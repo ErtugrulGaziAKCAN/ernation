@@ -40,7 +40,9 @@ const PLACEHOLDER_EMAIL_SQL = `'notion-' || substr(source, 8) || '@placeholder.i
 type Parsed = { notionId: string; email: string | null; name: string; bot: boolean; userId: string | null; accept: boolean };
 
 const refuse = (notionId: unknown): never =>
-  fail(400, 'invalid_import_record', typeof notionId === 'string' && notionId.length <= 64 ? { params: { notion_id: notionId } } : {});
+  fail(400, 'invalid_import_record', {
+    params: typeof notionId === 'string' && notionId.length <= 64 ? { notion_id: notionId, reason: 'person' } : { reason: 'person' },
+  });
 
 /** The request's people records, checked whole before anything is read or written (400 `invalid_import_record`). */
 export function parseImportUsers(v: unknown): Parsed[] {

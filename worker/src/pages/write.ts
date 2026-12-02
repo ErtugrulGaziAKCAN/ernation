@@ -103,6 +103,11 @@ function iconOf(v: unknown): string | null {
   return optional(v, MAX_ICON, 'invalid_icon');
 }
 
+/** A page cover value, or null (removes it); 400 invalid_cover otherwise (the Notion import checks its covers with it). */
+export function pageCover(v: unknown): string | null {
+  return coverOf(v);
+}
+
 /** A cover value, or null (removes it); 400 invalid_cover otherwise. */
 function coverOf(v: unknown): string | null {
   if (v === null) return null;

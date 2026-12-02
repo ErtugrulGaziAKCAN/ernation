@@ -140,6 +140,7 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/import/values/:dbId', READ],
   ['POST', '/api/import/settle/:dbId', WRITE],
   ['POST', '/api/import/users', NONE],
+  ['POST', '/api/import/batch', NONE],
 ];
 
 /** A route as an anchored pattern over the decoded path. */

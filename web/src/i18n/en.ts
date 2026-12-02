@@ -245,7 +245,7 @@ export const en: Messages = {
 
     // Notion import
     import_key_invalid: 'The import key is invalid or has expired.',
-    invalid_import_record: 'An import record is not valid.',
+    invalid_import_record: 'An import record is not valid: {reason}.',
     placeholder_not_shareable: 'This person has no account yet; invite them first.',
 
     // Databases: schema and values
@@ -297,6 +297,10 @@ export const en: Messages = {
     import_closed: 'The import is finished; it can’t be opened again.',
     import_locked: 'This content is being moved from Notion; it is read-only until the move is finished.',
     import_step_pending: 'This import step is not available in this version yet.',
+    import_target_exists: 'A page with this id was made in ErNation; the import does not change it.',
+    import_target_purged: 'This id was deleted for good in ErNation; the import does not create it again.',
+    import_parent_forbidden: 'This record’s parent does not belong to this import.',
+    import_batch_too_large: 'The import batch is too large ({max}).',
   },
   signup: {
     title: 'Create an account',

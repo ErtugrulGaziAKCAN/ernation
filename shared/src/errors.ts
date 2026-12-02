@@ -225,6 +225,11 @@ export const ERRORS = {
   import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
   import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
   import_step_pending: 'Bu taşıma adımı bu sürümde henüz yok.',
+  // Import batches (Plan 8 Task 3: worker/src/import/apply.ts); the first three are per-record result codes.
+  import_target_exists: 'Bu kimlikte ErNation\'da oluşturulmuş bir sayfa var; taşıma onu değiştirmez.',
+  import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',
+  import_parent_forbidden: 'Bu kaydın üst öğesi bu taşımaya ait değil.',
+  import_batch_too_large: 'İçe aktarma parçası çok büyük ({max}).',
 
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',
@@ -259,7 +264,7 @@ export const ERRORS = {
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
 
   // Notion import (Plan 8: worker/src/import)
-  invalid_import_record: 'İçe aktarma kaydı geçersiz.',
+  invalid_import_record: 'İçe aktarma kaydı geçersiz: {reason}.',
   placeholder_not_shareable: 'Bu kişinin henüz hesabı yok; önce davet edin.',
 } satisfies Record<string, string>;
 

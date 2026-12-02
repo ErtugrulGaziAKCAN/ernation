@@ -125,6 +125,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/runs/:id/close': 'the import itself (owner session)',
   'POST /api/import/settle/:dbId': 'the import key’s own (run items only, F7)',
   'POST /api/import/users': 'the import key’s own (the people map: users rows, not imported content)',
+  'POST /api/import/batch': 'the import key’s own: the one writer of imported content (Workspace.importBatch), records scoped to the run (F7)',
   'POST /auth/desktop/cancel': 'sign-in',
   'POST /auth/desktop/redeem': 'sign-in',
   'POST /auth/join': 'sign-in',
@@ -218,12 +219,13 @@ describe('the route census', () => {
       purgedRows: 'the system: rows deleted for good leave relations',
       touched: 'the system: recompute after a bypass write',
       importClose: 'the import’s close',
+      importBatch: 'the import key’s own writer of imported content (Task 3): the one write path that skips the lock',
       // Inside the class only (`private`): every one runs within a public method above.
       importRefusal: 'private', formRefusal: 'private', noteForm: 'private', duplicateRefusal: 'private', noteDuplicate: 'private',
       countingCtx: 'private', recomputeAfter: 'private', d1: 'private', rowsCtx: 'private', liveMax: 'private', dependantTypes: 'private',
       announce: 'private', timing: 'private', noteWrites: 'private', schedule: 'private', lock: 'private', markPending: 'private',
       rearmPending: 'private', backfillStep: 'private', snapshotsDue: 'private', copyOpts: 'private', afterWrite: 'private',
-      afterBypass: 'private', runCleanup: 'private',
+      afterBypass: 'private', runCleanup: 'private', learnImport: 'private',
     };
     const unknown = Object.getOwnPropertyNames(Workspace.prototype).filter((m) => !(m in writes) && !(m in others));
     expect(unknown, 'Workspace methods the census does not know').toEqual([]);

@@ -1,0 +1,1191 @@
+import {
+  blocksToMarkdown,
+  blocksToSearchText,
+  estimateStatements,
+  IMPORT_MAX_BATCH_BYTES,
+  IMPORT_MAX_RECORD_BYTES,
+  IMPORT_MAX_RECORDS,
+  IMPORT_MAX_STATEMENTS,
+  importRecordKey,
+  MAX_LINKED_VIEWS_PER_HOST,
+  MAX_SEARCH_BODY,
+  MAX_VIEWS,
+  MAX_VIEWS_BYTES,
+  normalizeForSearch,
+  normalizeValue,
+  normalizeView,
+  READ_ONLY_TYPES,
+  searchPropsText,
+  validateImportRecord,
+  validateSchema,
+  viewsBytes,
+  type Block,
+  type ErrorCode,
+  type ErrorParams,
+  type FullView,
+  type ImportDatabase,
+  type ImportFavorite,
+  type ImportGrant,
+  type ImportLinkedView,
+  type ImportPage,
+  type ImportParent,
+  type ImportRecord,
+  type ImportRow,
+  type ImportSchemas,
+  type ImportShare,
+  type ImportTeamspace,
+  type ImportTrash,
+  type Level,
+  type Schema,
+} from '@ernation/shared';
+import { HTTPException } from 'hono/http-exception';
+import { customizeSql, rankOnPageSql } from '../acl/acl';
+import { bumpSeq, insertChangesSql, type Writer } from '../changes';
+import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
+import { refuse } from '../databases/result';
+import { CHUNK_JSON, formulaTypes } from '../databases/schema-ops';
+import { pageCover, pageIcon } from '../pages/write';
+import { copyFits } from '../rooms/flush';
+
+// The Notion import's writer (Plan 8 Task 3, spec §11): the import records of one batch, applied by
+// the Workspace DO (`Workspace.importBatch`) in one D1 read batch and one D1 write batch. Pure
+// statement builders: every statement binds one JSON parameter read with `json_each` (F18; the run
+// id and the time ride as scalars), never inlined values, so a batch stays within D1's 100 bound
+// parameters and 100 KB of SQL whatever its records hold. The one exception is a page whose body is
+// too big to ride in a shared parameter: its content columns are bound one by one in a statement of
+// its own (as the search backfill does), so no bound value passes D1's 2 MB.
+//
+// Rules (F3, F7, F9–F11, F17, F19, F22, F25–F27):
+// - Idempotent by `import_items.source_id` (`importRecordKey`): the same `hash` is `unchanged` and
+//   writes nothing; a new record is inserted, a changed one updates the columns it carries (never
+//   `rid`, `seq`, the parent or the ACL: moves and share changes are not page updates). A changed
+//   record whose page row is gone is re-inserted, unless `purged_rows` holds it (`import_target_purged`).
+// - Every page, database and row the run inserts carries `pages.import_run` (the lock, P8-R2) and an
+//   `import_items` row (the key's scope, F7). An id that is an ordinary page is `import_target_exists`.
+// - A parent is an item of the run (in D1 or earlier in the batch; else `deferred`), a teamspace the
+//   run imported or mapped, or the private section of the run's owner or of a person the import
+//   mapped from Notion (Task 2: `users.source`); anything else is `import_parent_forbidden`.
+// - ACLs at insert (F22): `inherit` takes the parent's ACL; grants make `c:<id>` with its grants (a
+//   private page's owner and a teamspace's owners keep `full`, as `customizeSql` seeds them), and
+//   descendants inherit it from the start. Only a delta `share` record runs the share statements.
+// - Pages and rows are written as Plan 6's page writers write them (F17): `content_json`, its
+//   markdown, `blocksToSearchText` text and folded search body, `search_title`, rows' `search_props`;
+//   only when the page row is new. A changed body of an existing page goes through its room
+//   (`PageRoom.importContent`, Task 4): until that exists, such a record is refused with
+//   `import_step_pending` and nothing of it is written.
+// - Rows: values are already ErNation-shaped (checked with `normalizeValue`, never creating an
+//   option), relation values are written as sent on both sides and never mirrored, `unique_num` is
+//   Notion's and the counter never goes back (F11), `computed` stays NULL until settle, `dbv` is the
+//   database's version bumped in the same batch (the 0018 triggers stay off; F9).
+// - Change log (F10): one `create` row per new tree page and `bumpSeq` only then, one `row` change
+//   per database whose rows changed (meta.seq stays), `acl` rows for new teamspaces, members and
+//   share deltas; no `workspace` row, no `history` row.
+
+/** The DO stops taking new records after this much wall time and defers the rest (F29). */
+export const IMPORT_WALL_MS = 1000;
+
+export type ImportResult = { id: string; status: 'applied' | 'unchanged' | 'deferred' | 'refused'; code?: ErrorCode; params?: ErrorParams };
+export type ImportAnswer = {
+  applied: number;
+  unchanged: number;
+  deferred: number;
+  rows_written: number;
+  subrequests: number;
+  wall_ms: number;
+  results: ImportResult[];
+};
+
+/** One line of the batch: its record, or why it was refused before anything was read. */
+export type ImportLine = { key: string; record: ImportRecord | null; refusal?: { reason: string } };
+
+/** What the DO's cache learns from a batch (it is updated in place, never reconciled; F9). */
+export type CacheNews = {
+  /** Per database: the rows written (their stored columns) and the rows trashed. */
+  rows: Map<string, { written: PageColumns[]; trashed: string[] }>;
+  /** Databases whose schema was written (their relation edges follow). */
+  schemas: Map<string, Schema>;
+  /** Each written database's version and counter before and after the batch. */
+  versions: Map<string, { before: number | null; after: number; next: number }>;
+};
+
+/** A page row's columns as the import writes them (`pages`). */
+export type PageColumns = {
+  id: string; parent_id: string; parent_kind: string; kind: 'page' | 'database' | 'row'; space_kind: 'teamspace' | 'private'; space_id: string;
+  acl_id: string; custom: 0 | 1; locked: 0 | 1; title: string; st: string; icon: string | null; cover: string | null; position: string;
+  cb: string; ca: number; eb: string; ea: number; ur: 0 | 1; props: string | null; sp: string | null; n: number | null; pe: number | null;
+  cj: string | null; cm: string | null; ct: string | null; sb: string | null; ce: number | null; cbb: string | null;
+};
+
+type Outcome = { status: 'applied' | 'unchanged' | 'deferred' } | { status: 'refused'; code: ErrorCode; params?: ErrorParams };
+const APPLIED: Outcome = { status: 'applied' };
+const UNCHANGED: Outcome = { status: 'unchanged' };
+const DEFERRED: Outcome = { status: 'deferred' };
+/** A refusal of one record (the result's code; `refuse` keeps every code a literal the error table test finds). */
+const refused = (r: { code: ErrorCode; params?: ErrorParams }): Outcome => ({ status: 'refused', code: r.code, ...(r.params ? { params: r.params } : {}) });
+const invalid = (reason: string): Outcome => refused(refuse(400, 'invalid_import_record', { reason }));
+const forbidden = (): Outcome => refused(refuse(403, 'import_parent_forbidden'));
+
+// --- lines -------------------------------------------------------------------------------------------
+
+/** The batch body as lines (split on raw newlines: a UTF-8 multi-byte character never holds 0x0A), or null over `max` bytes. */
+export async function readLines(body: ReadableStream<Uint8Array>, max = IMPORT_MAX_BATCH_BYTES): Promise<Uint8Array[] | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  const lines: Uint8Array[] = [];
+  let start = 0;
+  for (let i = 0; i <= all.length; i++) {
+    if (i === all.length || all[i] === 0x0a) {
+      const line = all.subarray(start, i);
+      // Blank lines (a trailing newline, \r\n endings) are not records.
+      if (line.some((b) => b !== 0x20 && b !== 0x0d && b !== 0x09)) lines.push(line);
+      start = i + 1;
+    }
+  }
+  return lines;
+}
+
+/** Each line parsed and checked (`validateImportRecord`); a line that is not a record is refused with its reason. */
+export function parseLines(lines: Uint8Array[]): ImportLine[] {
+  const decoder = new TextDecoder();
+  return lines.map((bytes, i): ImportLine => {
+    const fallback = `line:${i + 1}`;
+    if (bytes.byteLength > IMPORT_MAX_RECORD_BYTES) return { key: fallback, record: null, refusal: { reason: 'record_too_large' } };
+    let input: unknown;
+    try {
+      input = JSON.parse(decoder.decode(bytes));
+    } catch {
+      return { key: fallback, record: null, refusal: { reason: 'json' } };
+    }
+    const checked = validateImportRecord(input, { bytes: bytes.byteLength + 1 });
+    if (checked.ok) return { key: importRecordKey(checked.record), record: checked.record };
+    const raw = input as Record<string, unknown> | null;
+    const id = raw && typeof raw === 'object' ? (typeof raw.id === 'string' && raw.id.length <= 80 ? raw.id : null) : null;
+    return { key: id ?? fallback, record: null, refusal: { reason: checked.reason } };
+  });
+}
+
+/**
+ * 413 `import_batch_too_large` for more than IMPORT_MAX_RECORDS lines or more than
+ * IMPORT_MAX_STATEMENTS estimated statements (room calls are not known before the read: the CLI
+ * counts them, F35); null when the batch may run.
+ */
+export function batchRefusal(lines: ImportLine[]) {
+  if (lines.length > IMPORT_MAX_RECORDS) return refuse(413, 'import_batch_too_large', { max: IMPORT_MAX_RECORDS });
+  const statements = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
+  if (statements > IMPORT_MAX_STATEMENTS) return refuse(413, 'import_batch_too_large', { max: IMPORT_MAX_STATEMENTS });
+  return null;
+}
+
+// --- the read ----------------------------------------------------------------------------------------
+
+type ItemRow = { source_id: string; kind: string; target_id: string; hash: string; run_id: string };
+type PageRead = {
+  id: string; kind: 'page' | 'database' | 'row'; parent_id: string | null; space_kind: 'teamspace' | 'private'; space_id: string; acl_id: string;
+  perm_custom: number; under_row: number; import_run: string | null; trashed_at: number | null;
+};
+type DbRead = { page_id: string; schema: string; views: string; version: number; next_unique_id: number; uid_prefix: string | null };
+type UserRead = { id: string; role: string; disabled_at: number | null; placeholder: number; source: string | null; status: string };
+type LinkRead = { id: string; host_id: string; block_id: string; database_id: string; deleted_at: number | null };
+
+/** A page, database or row as the batch knows it (read from D1, or written earlier in the batch). */
+type Node = { id: string; kind: 'page' | 'database' | 'row'; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; custom: boolean; under_row: boolean; run: boolean; parent_id: string | null };
+
+const OPEN = (run: string) => `EXISTS (SELECT 1 FROM import_runs WHERE id = ${run} AND state = 'open')`;
+const ids = (list: Iterable<string>) => JSON.stringify([...new Set(list)]);
+const parseJson = <T>(text: string | null | undefined, fallback: T): T => {
+  if (!text) return fallback;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+/** Every id the batch's records name, by what is read about them. */
+function referenced(lines: ImportLine[]) {
+  const pages = new Set<string>();
+  const dbs = new Set<string>();
+  const teamspaces = new Set<string>();
+  const users = new Set<string>();
+  const hosts = new Set<string>();
+  const links = new Set<string>();
+  const prefixes = new Set<string>();
+  const parentOf = (p: ImportParent) => {
+    if (p.kind === 'teamspace') teamspaces.add(p.id);
+    else if (p.kind === 'private') users.add(p.owner);
+    else pages.add(p.id);
+  };
+  const granted = (gs: ImportGrant[]) => {
+    for (const g of gs) (g.principal.startsWith('u:') ? users : teamspaces).add(g.principal.slice(2));
+  };
+  for (const { record: r } of lines) {
+    if (!r) continue;
+    switch (r.kind) {
+      case 'teamspace':
+        teamspaces.add(r.id);
+        for (const m of r.members) users.add(m.user);
+        break;
+      case 'page':
+      case 'database':
+        pages.add(r.id);
+        parentOf(r.parent);
+        if (r.acl !== 'inherit') granted(r.acl.grants);
+        users.add(r.created_by).add(r.edited_by);
+        if (r.kind === 'database') {
+          dbs.add(r.id);
+          if (r.uid_prefix) prefixes.add(r.uid_prefix);
+        }
+        break;
+      case 'row':
+        pages.add(r.id).add(r.db);
+        dbs.add(r.db);
+        users.add(r.created_by).add(r.edited_by);
+        break;
+      case 'schemas':
+        for (const s of r.schemas) {
+          pages.add(s.db);
+          dbs.add(s.db);
+        }
+        break;
+      case 'linked_view':
+        pages.add(r.host).add(r.database);
+        dbs.add(r.database);
+        hosts.add(r.host);
+        links.add(r.id);
+        break;
+      case 'share':
+        pages.add(r.page);
+        granted(r.grants);
+        break;
+      case 'favorite':
+        pages.add(r.page);
+        users.add(r.user);
+        break;
+      case 'trash':
+        pages.add(r.id);
+        break;
+    }
+  }
+  return { pages, dbs, teamspaces, users, hosts, links, prefixes };
+}
+
+/** The read batch: one D1 call whatever the batch holds (rows read: the named rows only). */
+function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
+  const ref = referenced(lines);
+  const keys = ids(lines.flatMap((l) => (l.record ? [l.key] : [])));
+  const pages = ids([...ref.pages, ...ref.teamspaces]);
+  return d1.batch([
+    d1.prepare(`SELECT created_by, state FROM import_runs WHERE id = ?1`).bind(run),
+    d1.prepare(`SELECT source_id, kind, target_id, hash, run_id FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(keys),
+    d1.prepare(`SELECT DISTINCT target_id, kind FROM import_items WHERE run_id = ?2 AND target_id IN (SELECT value FROM json_each(?1))`).bind(pages, run),
+    d1.prepare(
+      `SELECT id, kind, parent_id, space_kind, space_id, acl_id, perm_custom, under_row, import_run, trashed_at FROM pages WHERE id IN (SELECT value FROM json_each(?1))`,
+    ).bind(ids(ref.pages)),
+    d1.prepare(`SELECT row_id FROM purged_rows WHERE row_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.pages)),
+    // The named databases and their relation targets (formula result types of views, rollups).
+    d1.prepare(
+      `SELECT page_id, schema, views, version, next_unique_id, uid_prefix FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))
+         OR page_id IN (SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x
+                        WHERE y.page_id IN (SELECT value FROM json_each(?1)) AND x.value ->> '$.type' = 'relation')`,
+    ).bind(ids(ref.dbs)),
+    d1.prepare(`SELECT id, archived_at FROM teamspaces WHERE id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.teamspaces)),
+    d1.prepare(`SELECT teamspace_id, user_id FROM teamspace_members WHERE teamspace_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.teamspaces)),
+    d1.prepare(`SELECT id, role, disabled_at, placeholder, source, status FROM users WHERE id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.users)),
+    d1.prepare(`SELECT page_id, uid_prefix FROM databases WHERE uid_prefix IN (SELECT value FROM json_each(?1))`).bind(ids(ref.prefixes)),
+    d1.prepare(
+      `SELECT id, host_id, block_id, database_id, deleted_at FROM linked_views
+       WHERE host_id IN (SELECT value FROM json_each(?1)) OR id IN (SELECT value FROM json_each(?2))`,
+    ).bind(ids(ref.hosts), ids(ref.links)),
+  ]);
+}
+
+// --- the plan ----------------------------------------------------------------------------------------
+
+type Plan = {
+  teamspacesNew: { id: string; name: string; icon: string | null; access: string; is_default: number }[];
+  teamspacesChanged: { id: string; name: string; icon: string | null; access: string }[];
+  members: [string, string, string][];
+  grants: [string, string, Level][];
+  /** Share deltas on pages that already have their own ACL: their c: grants are replaced. */
+  replaced: { p: string; g: [string, Level][] }[];
+  customize: { page: string; acl: string }[];
+  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number }[];
+  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number }[];
+  /** Databases whose version moves once in this batch (their rows' `dbv` is that version). */
+  bump: Set<string>;
+  pagesNew: PageColumns[];
+  pagesChanged: PageColumns[];
+  counters: Map<string, number>;
+  links: { id: string; host: string; block: string; db: string; views: string }[];
+  favorites: { u: string; p: string; o: string }[];
+  trash: string[];
+  items: [string, string, string, string][];
+  creates: string[];
+  rowDbs: Set<string>;
+  acl: [string, string][];
+  shared: boolean;
+  news: CacheNews;
+};
+
+const emptyPlan = (): Plan => ({
+  teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], dbsNew: [], dbsChanged: [], bump: new Set(),
+  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
+});
+
+/** Within-batch and D1 state the records are checked against, in order. */
+class Batch {
+  readonly plan = emptyPlan();
+  readonly owner: string;
+  /** The run is not open (closed between the Worker's key check and this call). */
+  readonly closed: boolean;
+  private readonly items = new Map<string, ItemRow>();
+  private readonly runTargets = new Set<string>();
+  private readonly mappedTeamspaces = new Set<string>();
+  private readonly nodes = new Map<string, Node>();
+  private readonly purged = new Set<string>();
+  readonly dbs = new Map<string, { schema: Schema; views: FullView[]; version: number | null; next: number; prefix: string | null }>();
+  private readonly teamspaces = new Map<string, { archived: boolean }>();
+  private readonly members = new Set<string>();
+  private readonly users = new Map<string, UserRead>();
+  private readonly prefixes = new Map<string, string>();
+  private readonly links = new Map<string, LinkRead>();
+  private readonly hostLinks = new Map<string, Set<string>>();
+  /** Pages whose body changed although they exist: refused until Task 4's room path (`import_step_pending`). */
+  bodyChanged = new Set<string>();
+
+  constructor(
+    readonly run: string,
+    readonly now: number,
+    res: D1Result[],
+  ) {
+    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links] = res;
+    const runRow = runRes?.results[0] as { created_by: string; state: string } | undefined;
+    this.owner = runRow?.created_by ?? '';
+    this.closed = runRow?.state !== 'open';
+    for (const i of (items?.results ?? []) as ItemRow[]) this.items.set(i.source_id, i);
+    for (const t of (targets?.results ?? []) as { target_id: string; kind: string }[]) {
+      this.runTargets.add(t.target_id);
+      if (t.kind === 'teamspace') this.mappedTeamspaces.add(t.target_id);
+    }
+    for (const p of (pages?.results ?? []) as PageRead[]) {
+      this.nodes.set(p.id, {
+        id: p.id, kind: p.kind, acl_id: p.acl_id, space_kind: p.space_kind, space_id: p.space_id, custom: p.perm_custom === 1,
+        under_row: p.under_row === 1, run: p.import_run === run && this.runTargets.has(p.id), parent_id: p.parent_id,
+      });
+    }
+    for (const p of (purged?.results ?? []) as { row_id: string }[]) this.purged.add(p.row_id);
+    for (const d of (dbs?.results ?? []) as DbRead[]) {
+      const schema = parseJson<Schema>(d.schema, { properties: [], sub_items: null });
+      if (!Array.isArray(schema.properties)) schema.properties = [];
+      this.dbs.set(d.page_id, { schema, views: parseJson<FullView[]>(d.views, []), version: d.version, next: d.next_unique_id, prefix: d.uid_prefix });
+    }
+    for (const t of (teamspaces?.results ?? []) as { id: string; archived_at: number | null }[]) this.teamspaces.set(t.id, { archived: t.archived_at !== null });
+    for (const m of (members?.results ?? []) as { teamspace_id: string; user_id: string }[]) this.members.add(`${m.teamspace_id}:${m.user_id}`);
+    for (const u of (users?.results ?? []) as UserRead[]) this.users.set(u.id, u);
+    for (const p of (prefixes?.results ?? []) as { page_id: string; uid_prefix: string }[]) this.prefixes.set(p.uid_prefix, p.page_id);
+    for (const l of (links?.results ?? []) as LinkRead[]) {
+      this.links.set(l.id, l);
+      if (l.deleted_at === null) this.hostSet(l.host_id).add(l.id);
+    }
+  }
+
+  private hostSet(host: string): Set<string> {
+    let s = this.hostLinks.get(host);
+    if (!s) this.hostLinks.set(host, (s = new Set()));
+    return s;
+  }
+
+  /** Records whose page exists and whose hash changed (their bodies are compared in a second read). */
+  changedBodies(lines: ImportLine[]): Record<string, string | null> {
+    const out: Record<string, string | null> = {};
+    for (const { key, record: r } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'row')) continue;
+      const item = this.items.get(key);
+      if (item && item.hash !== r.hash && this.nodes.has(r.id)) out[r.id] = bodyJson(r.content);
+    }
+    return out;
+  }
+
+  // --- shared checks --------------------------------------------------------------------------------
+
+  /** The record's import item: `unchanged` for the same hash, a refusal for a kind or run that differs, else what exists. */
+  private item(key: string, kind: string, hash: string): { done: Outcome } | { existing: ItemRow | null } {
+    const existing = this.items.get(key) ?? null;
+    if (!existing) return { existing: null };
+    if (existing.run_id !== this.run) return { done: refused(refuse(409, 'import_target_exists')) };
+    if (existing.kind !== kind) return { done: invalid('kind') };
+    if (existing.hash === hash) return { done: UNCHANGED };
+    return { existing };
+  }
+
+  private noteItem(key: string, kind: string, target: string, hash: string): void {
+    this.plan.items.push([key, kind, target, hash]);
+    this.items.set(key, { source_id: key, kind, target_id: target, hash, run_id: this.run });
+  }
+
+  private user(id: string): UserRead | undefined {
+    return this.users.get(id);
+  }
+
+  /** A person who may own a private root of the run (F27): the run's owner, or a person the import mapped from Notion (Task 2) with an account. */
+  private privateOwner(id: string): boolean {
+    if (id === this.owner) return true;
+    const u = this.user(id);
+    return !!u && u.source !== null && u.source.startsWith('notion:') && u.placeholder === 0 && u.disabled_at === null && u.role !== 'guest' && u.status === 'active';
+  }
+
+  /** The run's own page, database or row `id` (D1 or this batch), else how to answer. */
+  private runNode(id: string): Node | Outcome {
+    const n = this.nodes.get(id);
+    if (!n) return DEFERRED;
+    if (!n.run) return forbidden();
+    return n;
+  }
+
+  /** Where a page or database under `p` goes (F7, F26, F27). */
+  private parentOf(p: ImportParent): { parent_id: string; parent_kind: 'teamspace' | 'private' | 'page'; space_kind: 'teamspace' | 'private'; space_id: string; acl_id: string; under_row: boolean; node: Node | null } | Outcome {
+    if (p.kind === 'teamspace') {
+      if (this.mappedTeamspaces.has(p.id)) return { parent_id: p.id, parent_kind: 'teamspace', space_kind: 'teamspace', space_id: p.id, acl_id: `t:${p.id}`, under_row: false, node: null };
+      return this.teamspaces.has(p.id) ? forbidden() : DEFERRED;
+    }
+    if (p.kind === 'private') {
+      if (!this.privateOwner(p.owner)) return forbidden();
+      return { parent_id: p.owner, parent_kind: 'private', space_kind: 'private', space_id: p.owner, acl_id: `p:${p.owner}`, under_row: false, node: null };
+    }
+    if (p.kind === 'database') return invalid('parent_kind');
+    const n = this.runNode(p.id);
+    if ('status' in n) return n;
+    if (n.kind === 'database') return invalid('parent_kind');
+    return { parent_id: n.id, parent_kind: 'page', space_kind: n.space_kind, space_id: n.space_id, acl_id: n.acl_id, under_row: n.kind === 'row' || n.under_row, node: n };
+  }
+
+  /**
+   * The grants of an own ACL in space (`kind`, `id`): people (`u:`) and, in a teamspace, the
+   * teamspace's members (`t:` → `tm:`); a private page's owner and a teamspace's owners keep `full`.
+   */
+  private grantsOf(list: ImportGrant[], space: { kind: 'teamspace' | 'private'; id: string }): [string, Level][] | Outcome {
+    const out = new Map<string, Level>();
+    for (const g of list) {
+      const target = g.principal.slice(2);
+      if (g.principal.startsWith('u:')) {
+        if (!this.user(target)) return invalid('grant_user');
+        out.set(g.principal, g.level);
+      } else {
+        if (space.kind !== 'teamspace' || target !== space.id) return invalid('grant_teamspace');
+        out.set(`tm:${target}`, g.level);
+      }
+    }
+    if (space.kind === 'private') out.set(`u:${space.id}`, 'full');
+    else out.set(`to:${space.id}`, 'full');
+    return [...out];
+  }
+
+  private checkMeta(r: { icon: string | null; cover: string | null; created_by: string; edited_by: string }): Outcome | null {
+    if (!accepts(pageIcon, r.icon)) return invalid('icon');
+    if (!accepts(pageCover, r.cover)) return invalid('cover');
+    if (!this.user(r.created_by) || !this.user(r.edited_by)) return invalid('author');
+    return null;
+  }
+
+  /** The page's own columns (a page or database record; a row's are added by `row`). */
+  private columns(
+    r: ImportPage | ImportDatabase | ImportRow,
+    where: { parent_id: string; parent_kind: string; space_kind: 'teamspace' | 'private'; space_id: string; acl_id: string; custom: boolean; under_row: boolean },
+    body: { cj: string | null; cm: string | null; ct: string | null; sb: string | null },
+  ): PageColumns {
+    const kind = r.kind === 'row' ? 'row' : r.kind === 'database' ? 'database' : 'page';
+    return {
+      id: r.id, parent_id: where.parent_id, parent_kind: where.parent_kind, kind, space_kind: where.space_kind, space_id: where.space_id,
+      acl_id: where.acl_id, custom: where.custom ? 1 : 0, locked: r.locked ? 1 : 0, title: r.title, st: normalizeForSearch(r.title), icon: r.icon,
+      cover: r.cover, position: r.position, cb: r.created_by, ca: r.created_at, eb: r.edited_by, ea: r.edited_at, ur: where.under_row ? 1 : 0,
+      props: null, sp: null, n: null, pe: null, ...body, ce: body.cj === null ? null : r.edited_at, cbb: body.cj === null ? null : r.edited_by,
+    };
+  }
+
+  private addNode(c: PageColumns): void {
+    this.nodes.set(c.id, {
+      id: c.id, kind: c.kind, acl_id: c.acl_id, space_kind: c.space_kind, space_id: c.space_id, custom: c.custom === 1, under_row: c.ur === 1, run: true,
+      parent_id: c.parent_id,
+    });
+    this.runTargets.add(c.id);
+  }
+
+  private bumpDb(db: string): void {
+    this.plan.bump.add(db);
+    const d = this.dbs.get(db);
+    if (d && !this.plan.news.versions.has(db)) this.plan.news.versions.set(db, { before: d.version, after: 0, next: d.next });
+  }
+
+  private noteRow(db: string, c: PageColumns): void {
+    let n = this.plan.news.rows.get(db);
+    if (!n) this.plan.news.rows.set(db, (n = { written: [], trashed: [] }));
+    n.written.push(c);
+    this.plan.rowDbs.add(db);
+    this.bumpDb(db);
+  }
+
+  // --- kinds ----------------------------------------------------------------------------------------
+
+  apply(key: string, r: ImportRecord): Outcome {
+    switch (r.kind) {
+      case 'teamspace':
+        return this.teamspace(r);
+      case 'page':
+      case 'database':
+        return this.page(key, r);
+      case 'row':
+        return this.row(key, r);
+      case 'schemas':
+        return this.schemas(key, r);
+      case 'linked_view':
+        return this.linkedView(key, r);
+      case 'share':
+        return this.share(key, r);
+      case 'favorite':
+        return this.favorite(key, r);
+      case 'trash':
+        return this.trash(key, r);
+    }
+  }
+
+  private teamspace(r: ImportTeamspace): Outcome {
+    const it = this.item(r.source_id, 'teamspace', r.hash);
+    if ('done' in it) return it.done;
+    const exists = this.teamspaces.get(r.id);
+    for (const m of r.members) {
+      const u = this.user(m.user);
+      if (!u) return invalid('member');
+      if (u.role === 'guest') return invalid('member_guest');
+    }
+    if (r.mode === 'existing') {
+      // An ErNation teamspace the user confirmed (F26): no teamspace row, only its members and the map.
+      if (!exists || exists.archived) return invalid('teamspace_missing');
+    } else if (exists && !this.mappedTeamspaces.has(r.id)) {
+      return refused(refuse(409, 'import_target_exists'));
+    } else if (!exists) {
+      this.plan.teamspacesNew.push({ id: r.id, name: r.name, icon: r.icon, access: r.access, is_default: r.is_default ? 1 : 0 });
+      this.teamspaces.set(r.id, { archived: false });
+      this.plan.acl.push(['', `t:${r.id}`]);
+      this.grantTeamspace(r);
+    } else {
+      this.plan.teamspacesChanged.push({ id: r.id, name: r.name, icon: r.icon, access: r.access });
+      this.grantTeamspace(r);
+    }
+    // Members are added, never removed.
+    for (const m of r.members) {
+      if (this.members.has(`${r.id}:${m.user}`)) continue;
+      this.members.add(`${r.id}:${m.user}`);
+      this.plan.members.push([r.id, m.user, m.role]);
+      this.plan.acl.push(['', `u:${m.user}`]);
+    }
+    this.mappedTeamspaces.add(r.id);
+    this.noteItem(r.source_id, 'teamspace', r.id, r.hash);
+    return APPLIED;
+  }
+
+  private grantTeamspace(r: ImportTeamspace): void {
+    this.plan.grants.push([`t:${r.id}`, `to:${r.id}`, 'full'], [`t:${r.id}`, `tm:${r.id}`, 'full'], [`t:${r.id}`, 'w', r.access === 'open' ? 'view' : 'none']);
+  }
+
+  private page(key: string, r: ImportPage | ImportDatabase): Outcome {
+    const it = this.item(key, r.kind, r.hash);
+    if ('done' in it) return it.done;
+    const bad = this.checkMeta(r);
+    if (bad) return bad;
+    const target = this.nodes.get(r.id);
+    if (!it.existing && target) return refused(refuse(409, 'import_target_exists'));
+    if (it.existing && !target && this.purged.has(r.id)) return refused(refuse(409, 'import_target_purged'));
+    if (target && target.kind !== (r.kind === 'database' ? 'database' : 'page')) return invalid('kind');
+    // A database: its schema (Phase A, validated alone) and views.
+    let db: { schema: Schema; views: FullView[] } | null = null;
+    if (r.kind === 'database') {
+      const views = this.views(r.id, r.schema, r.views, new Map([[r.id, r.schema]]));
+      if ('status' in views) return views;
+      if (r.uid_prefix !== null) {
+        const holder = this.prefixes.get(r.uid_prefix);
+        if (holder !== undefined && holder !== r.id) return refused(refuse(409, 'unique_id_prefix_taken'));
+      }
+      db = { schema: r.schema, views };
+    }
+    if (target) {
+      // A changed record of a page that exists: its own columns, never its place or ACL.
+      if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
+      const cols = this.columns(r, { parent_id: target.parent_id ?? '', parent_kind: '', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY);
+      this.plan.pagesChanged.push(cols);
+      if (r.kind === 'database') this.databaseChanged(r, db!);
+      this.noteItem(key, r.kind, r.id, r.hash);
+      return APPLIED;
+    }
+    const where = this.parentOf(r.parent);
+    if ('status' in where) return where;
+    // An inline database lives in a page's (or a row page's) body (Plan 5 Task 10).
+    if (r.kind === 'database' && r.inline && !where.node) return invalid('inline');
+    let acl = where.acl_id;
+    let custom = false;
+    if (r.acl !== 'inherit') {
+      const g = this.grantsOf(r.acl.grants, { kind: where.space_kind, id: where.space_id });
+      if ('status' in g) return g;
+      acl = `c:${r.id}`;
+      custom = true;
+      for (const [principal, level] of g) this.plan.grants.push([acl, principal, level]);
+    }
+    const body = r.kind === 'page' ? bodyColumns(r.content) : EMPTY_BODY;
+    if (body === null) return invalid('content_too_large');
+    const cols = this.columns(r, { ...where, acl_id: acl, custom }, body);
+    this.plan.pagesNew.push(cols);
+    this.plan.creates.push(r.id);
+    this.addNode(cols);
+    if (r.kind === 'database') {
+      this.plan.dbsNew.push({ id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id });
+      this.dbs.set(r.id, { schema: db!.schema, views: db!.views, version: null, next: r.next_unique_id, prefix: r.uid_prefix });
+      if (r.uid_prefix !== null) this.prefixes.set(r.uid_prefix, r.id);
+      this.plan.news.schemas.set(r.id, db!.schema);
+      this.bumpDb(r.id);
+      this.noteSource(r);
+    }
+    this.noteItem(key, r.kind, r.id, r.hash);
+    return APPLIED;
+  }
+
+  /**
+   * A changed database record: its page columns, `inline`, the counter (never back), and its schema
+   * and views only while it has no relation or rollup property yet (Phase B's `schemas` record owns
+   * them once written: a Phase A schema must never drop them).
+   */
+  private databaseChanged(r: ImportDatabase, db: { schema: Schema; views: FullView[] }): void {
+    const stored = this.dbs.get(r.id);
+    const linked = stored?.schema.properties.some((p) => p.type === 'relation' || p.type === 'rollup') ?? false;
+    this.plan.dbsChanged.push({
+      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id,
+      ...(linked ? {} : { schema: JSON.stringify(db.schema), views: JSON.stringify(db.views), prefix: r.uid_prefix }),
+    });
+    if (!linked) {
+      this.plan.news.schemas.set(r.id, db.schema);
+      if (stored) Object.assign(stored, { schema: db.schema, views: db.views, prefix: r.uid_prefix });
+      if (r.uid_prefix !== null) this.prefixes.set(r.uid_prefix, r.id);
+    }
+    this.bumpDb(r.id);
+    this.noteSource(r);
+  }
+
+  /**
+   * Notion's data source id of a database, kept in `import_items` (kind `data_source`): Plan 7's
+   * `databases.data_source_id` column is not on this branch yet (migration 0029 of p7-task3); once it
+   * is, the database statements write it too. A data source id equal to the database's own id needs no entry.
+   */
+  private noteSource(r: ImportDatabase): void {
+    if (r.data_source_id !== r.id) this.noteItem(r.data_source_id, 'data_source', r.id, r.hash);
+  }
+
+  /** Views normalized for `schema` (formula result types from `schemas`), within the set limits; else the refusal. */
+  private views(db: string, schema: Schema, list: FullView[], schemas: ReadonlyMap<string, Schema>): FullView[] | Outcome {
+    if (list.length > MAX_VIEWS) return refused(refuse(400, 'view_limit', { max: MAX_VIEWS }));
+    const types = formulaTypes(db, schemas);
+    const out: FullView[] = [];
+    for (const v of list) {
+      const checked = normalizeView(schema, v, types);
+      if (!checked.ok) return refused(refuse(400, 'invalid_view', { database: db, ...(checked.params ?? {}) }));
+      out.push(checked.view);
+    }
+    if (viewsBytes(out) > MAX_VIEWS_BYTES) return refused(refuse(400, 'views_too_large'));
+    return out;
+  }
+
+  private row(key: string, r: ImportRow): Outcome {
+    const it = this.item(key, 'row', r.hash);
+    if ('done' in it) return it.done;
+    const bad = this.checkMeta(r);
+    if (bad) return bad;
+    const target = this.nodes.get(r.id);
+    if (!it.existing && target) return refused(refuse(409, 'import_target_exists'));
+    if (it.existing && !target && this.purged.has(r.id)) return refused(refuse(409, 'import_target_purged'));
+    if (target && (target.kind !== 'row' || target.parent_id !== r.db)) return invalid('db');
+    const dbNode = this.runNode(r.db);
+    if ('status' in dbNode) return dbNode;
+    if (dbNode.kind !== 'database') return invalid('db');
+    const db = this.dbs.get(r.db);
+    if (!db) return DEFERRED;
+    const values = rowValues(db.schema, r.props, (id) => this.users.has(id));
+    if (typeof values === 'string') return invalid(values);
+    const props = Object.keys(values).length > 0 ? JSON.stringify(values) : null;
+    const rowCols = { props, sp: searchPropsText(db.schema, values) || null, n: r.unique_num, pe: r.edited_at };
+    if (target) {
+      if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
+      const cols = { ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY), ...rowCols };
+      this.plan.pagesChanged.push(cols);
+      this.noteRow(r.db, cols);
+    } else {
+      const body = bodyColumns(r.content);
+      if (body === null) return invalid('content_too_large');
+      const cols = {
+        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, body),
+        ...rowCols,
+      };
+      this.plan.pagesNew.push(cols);
+      this.addNode(cols);
+      this.noteRow(r.db, cols);
+    }
+    if (r.unique_num !== null) this.plan.counters.set(r.db, Math.max(this.plan.counters.get(r.db) ?? 0, r.unique_num + 1));
+    this.noteItem(key, 'row', r.id, r.hash);
+    return APPLIED;
+  }
+
+  private schemas(key: string, r: ImportSchemas): Outcome {
+    const it = this.item(key, 'schemas', r.hash);
+    if ('done' in it) return it.done;
+    for (const s of r.schemas) {
+      const n = this.runNode(s.db);
+      if ('status' in n) return n;
+      if (n.kind !== 'database' || !this.dbs.has(s.db)) return invalid('db');
+    }
+    // Every schema of the component is validated against all of them, in one call (F3): all or nothing.
+    const raw = new Map(r.schemas.map((s) => [s.db, s.schema]));
+    const valid = new Map<string, Schema>();
+    for (const s of r.schemas) {
+      const checked = safeValidate(s.schema, raw);
+      if (!checked.ok) return refused(refuse(400, 'invalid_schema', { database: s.db, reason: checked.code, ...culprit(s.schema, raw) }));
+      const stored = this.dbs.get(s.db)!;
+      const uid = checked.schema.properties.find((p) => p.type === 'unique_id');
+      if ((uid?.type === 'unique_id' ? uid.config.prefix : null) !== stored.prefix) return refused(refuse(400, 'invalid_schema', { database: s.db, reason: 'uid_prefix' }));
+      valid.set(s.db, checked.schema);
+    }
+    const views = new Map<string, FullView[]>();
+    for (const s of r.schemas) {
+      const v = this.views(s.db, valid.get(s.db)!, s.views, valid);
+      if ('status' in v) return v;
+      views.set(s.db, v);
+    }
+    for (const s of r.schemas) {
+      const schema = valid.get(s.db)!;
+      this.plan.dbsChanged.push({ id: s.db, schema: JSON.stringify(schema), views: JSON.stringify(views.get(s.db)) });
+      Object.assign(this.dbs.get(s.db)!, { schema, views: views.get(s.db) });
+      this.plan.news.schemas.set(s.db, schema);
+      this.bumpDb(s.db);
+    }
+    this.noteItem(key, 'schemas', key, r.hash);
+    return APPLIED;
+  }
+
+  private linkedView(key: string, r: ImportLinkedView): Outcome {
+    const it = this.item(key, 'linked_view', r.hash);
+    if ('done' in it) return it.done;
+    const host = this.runNode(r.host);
+    if ('status' in host) return host;
+    if (host.kind === 'database') return invalid('host');
+    const dbNode = this.runNode(r.database);
+    if ('status' in dbNode) return dbNode;
+    const db = this.dbs.get(r.database);
+    if (dbNode.kind !== 'database' || !db) return invalid('database');
+    const same = this.links.get(r.id);
+    if (same && (same.host_id !== r.host || same.block_id !== r.block)) return refused(refuse(409, 'import_target_exists'));
+    for (const l of this.links.values()) if (l.host_id === r.host && l.block_id === r.block && l.id !== r.id) return refused(refuse(409, 'import_target_exists'));
+    const live = this.hostSet(r.host);
+    if (!live.has(r.id) && live.size >= MAX_LINKED_VIEWS_PER_HOST) return refused(refuse(400, 'linked_view_limit', { max: MAX_LINKED_VIEWS_PER_HOST }));
+    const schemas = new Map([...this.dbs].map(([id, d]) => [id, d.schema]));
+    const views = this.views(r.database, db.schema, r.views, schemas);
+    if ('status' in views) return views;
+    live.add(r.id);
+    this.links.set(r.id, { id: r.id, host_id: r.host, block_id: r.block, database_id: r.database, deleted_at: null });
+    this.plan.links.push({ id: r.id, host: r.host, block: r.block, db: r.database, views: JSON.stringify(views) });
+    this.noteItem(key, 'linked_view', r.id, r.hash);
+    return APPLIED;
+  }
+
+  /** A delta of a root's grants (F22), through the share statements (`customizeSql` with its planner hints when the page still inherits). */
+  private share(key: string, r: ImportShare): Outcome {
+    const it = this.item(key, 'share', r.hash);
+    if ('done' in it) return it.done;
+    const page = this.runNode(r.page);
+    if ('status' in page) return page;
+    if (page.kind === 'row') return invalid('share_row');
+    const g = this.grantsOf(r.grants, { kind: page.space_kind, id: page.space_id });
+    if ('status' in g) return g;
+    if (!page.custom) {
+      // One page a batch takes its own ACL: the walk is a recursive statement set of its own.
+      if (this.plan.customize.length > 0) return DEFERRED;
+      this.plan.customize.push({ page: page.id, acl: page.acl_id });
+      this.plan.acl.push([page.id, page.acl_id]);
+      page.custom = true;
+      page.acl_id = `c:${page.id}`;
+    }
+    this.plan.replaced.push({ p: page.id, g });
+    this.plan.acl.push([page.id, `c:${page.id}`], ...g.map(([principal]): [string, string] => [page.id, principal]));
+    this.plan.shared = true;
+    this.noteItem(key, 'share', page.id, r.hash);
+    return APPLIED;
+  }
+
+  private favorite(key: string, r: ImportFavorite): Outcome {
+    const it = this.item(key, 'favorite', r.hash);
+    if ('done' in it) return it.done;
+    const u = this.user(r.user);
+    if (!u || u.placeholder === 1 || u.disabled_at !== null) return invalid('user');
+    const page = this.runNode(r.page);
+    if ('status' in page) return page;
+    this.plan.favorites.push({ u: r.user, p: r.page, o: r.position });
+    this.noteItem(key, 'favorite', r.page, r.hash);
+    return APPLIED;
+  }
+
+  /** A trashed Notion item: in the trash at the time of import, never Notion's (F25: the 30-day purge must not fire at once). */
+  private trash(key: string, r: ImportTrash): Outcome {
+    const it = this.item(key, 'trash', r.hash);
+    if ('done' in it) return it.done;
+    const page = this.runNode(r.id);
+    if ('status' in page) return page;
+    this.plan.trash.push(r.id);
+    if (page.kind === 'row' && page.parent_id) {
+      let n = this.plan.news.rows.get(page.parent_id);
+      if (!n) this.plan.news.rows.set(page.parent_id, (n = { written: [], trashed: [] }));
+      n.trashed.push(r.id);
+      this.plan.rowDbs.add(page.parent_id);
+      this.bumpDb(page.parent_id);
+    }
+    this.noteItem(key, 'trash', r.id, r.hash);
+    return APPLIED;
+  }
+}
+
+const EMPTY_BODY = { cj: null, cm: null, ct: null, sb: null };
+/** Whether a page writer's check (`pageIcon`, `pageCover`: they throw the route's 400) takes `value`. */
+function accepts(check: (v: unknown) => unknown, value: string | null): boolean {
+  try {
+    check(value);
+    return true;
+  } catch (e) {
+    if (e instanceof HTTPException) return false;
+    throw e;
+  }
+}
+
+/** A body's stored JSON (null for none: the room starts empty). */
+function bodyJson(content: Block[] | null): string | null {
+  return content && content.length > 0 ? JSON.stringify(content) : null;
+}
+
+/** Plan 6's body columns of a new page (rooms/flush.ts rules), or null when they do not fit one D1 row (the CLI cuts, Task 10). */
+function bodyColumns(content: Block[] | null): { cj: string | null; cm: string | null; ct: string | null; sb: string | null } | null {
+  const cj = bodyJson(content);
+  if (cj === null) return EMPTY_BODY;
+  if (!copyFits(content!)) return null;
+  const ct = blocksToSearchText(content!);
+  return { cj, cm: blocksToMarkdown(content!), ct, sb: normalizeForSearch(ct).slice(0, MAX_SEARCH_BODY) };
+}
+
+/** A row's values checked against its database's schema (already ErNation-shaped: no option is created), or the refusal reason. */
+function rowValues(schema: Schema, props: Record<string, unknown>, isUser: (id: string) => boolean): Record<string, unknown> | string {
+  const out: Record<string, unknown> = {};
+  for (const [id, value] of Object.entries(props)) {
+    const prop = schema.properties.find((p) => p.id === id);
+    if (!prop || prop.type === 'title' || READ_ONLY_TYPES.has(prop.type)) return `props:${id}`;
+    const checked = normalizeValue(prop, value, {
+      newId: () => {
+        throw new Error('no new option');
+      },
+      // People are mapped by the CLI (Task 2); an id the read did not bring is any UUID-shaped id.
+      isUser: (u) => isUser(u) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(u),
+    });
+    if (!checked.ok || checked.newOptions) return `props:${id}`;
+    if (checked.value !== null) out[id] = checked.value;
+  }
+  return out;
+}
+
+function safeValidate(schema: Schema, targets: ReadonlyMap<string, Schema>) {
+  try {
+    return validateSchema(schema, targets);
+  } catch {
+    return { ok: false as const, code: 'invalid_schema' as ErrorCode };
+  }
+}
+
+/** The property whose removal makes `schema` valid (a refusal names it), when there is one. */
+function culprit(schema: Schema, targets: ReadonlyMap<string, Schema>): { property?: string } {
+  for (const p of schema.properties) {
+    if (p.id === 'title') continue;
+    const without = { ...schema, properties: schema.properties.filter((x) => x.id !== p.id) };
+    const others = new Map(targets);
+    if (safeValidate(without, others).ok) return { property: p.name };
+  }
+  return {};
+}
+
+// --- the write ---------------------------------------------------------------------------------------
+
+/** Pages whose JSON is larger than this get a statement of their own with the body columns bound one by one. */
+const OWN_STATEMENT_CHARS = CHUNK_JSON / 4;
+
+/** A field of the statement's JSON object `u.v`, parenthesized: `->>` binds as tightly as `||`. */
+const v = (k: string) => `(u.v ->> '$.${k}')`;
+const PAGE_COLUMNS = `id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, locked, title, search_title, search_body, search_props,
+  icon, cover, position, created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv,
+  content_json, content_md, content_text, content_edited_at, content_edited_by, import_run`;
+/** The SELECT list of a page insert; `body(k)`: where a body column comes from. */
+const pageValues = (body: (k: string) => string) => `${v('id')}, ${v('parent_id')}, ${v('parent_kind')}, ${v('kind')}, ${v('space_kind')}, ${v('space_id')},
+  ${v('acl_id')}, ${v('custom')}, ${v('locked')}, ${v('title')}, ${v('st')}, COALESCE(${body('sb')}, ''), ${v('sp')}, ${v('icon')}, ${v('cover')},
+  ${v('position')}, ${v('cb')}, ${v('ca')}, ${v('eb')}, ${v('ea')}, ${v('ur')}, ${v('props')}, ${v('n')}, ${v('pe')},
+  CASE WHEN ${v('kind')} = 'row' THEN (SELECT version FROM databases WHERE page_id = ${v('parent_id')}) ELSE 0 END,
+  ${body('cj')}, ${body('cm')}, COALESCE(${body('ct')}, ''), ${v('ce')}, ${v('cbb')}, ?2`;
+
+/** Splits page objects into statement parameters of at most CHUNK_JSON characters; big bodies alone. */
+function pageChunks(pages: PageColumns[], splitBig = true): { small: string[]; big: PageColumns[] } {
+  const small: string[] = [];
+  const big: PageColumns[] = [];
+  let part: string[] = [];
+  let size = 0;
+  for (const p of pages) {
+    const text = JSON.stringify(p);
+    if (splitBig && text.length > OWN_STATEMENT_CHARS) {
+      big.push(p);
+      continue;
+    }
+    if (part.length > 0 && size + text.length > CHUNK_JSON) {
+      small.push(`[${part.join(',')}]`);
+      part = [];
+      size = 0;
+    }
+    part.push(text);
+    size += text.length + 1;
+  }
+  if (part.length > 0) small.push(`[${part.join(',')}]`);
+  return { small, big };
+}
+
+/** The write batch's statements (in order) and where the versions' read-back sits. */
+function writeStatements(d1: D1Database, run: string, now: number, by: Writer, plan: Plan): { stmts: D1PreparedStatement[]; versionsAt: number } {
+  const open = OPEN('?2');
+  const out: D1PreparedStatement[] = [];
+  const add = (sql: string, json: unknown, ...more: unknown[]) => out.push(d1.prepare(sql).bind(typeof json === 'string' ? json : JSON.stringify(json), run, ...more));
+  const from = `FROM (SELECT j.value AS v FROM json_each(?1) j) u`;
+
+  // Teamspaces, their grants and members.
+  if (plan.teamspacesNew.length) {
+    add(
+      `INSERT INTO teamspaces (id, name, icon, access, is_default, created_by, created_at)
+       SELECT ${v('id')}, ${v('name')}, ${v('icon')}, ${v('access')}, ${v('is_default')}, ?3, ?4 ${from}
+       WHERE ${open} AND NOT EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = ${v('id')})`,
+      plan.teamspacesNew, by.id, now,
+    );
+  }
+  if (plan.teamspacesChanged.length) {
+    add(`UPDATE teamspaces SET name = ${v('name')}, icon = ${v('icon')}, access = ${v('access')} ${from} WHERE teamspaces.id = ${v('id')} AND ${open}`, plan.teamspacesChanged);
+  }
+  if (plan.members.length) {
+    add(
+      `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
+       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', 0 FROM json_each(?1) j WHERE ${open}`,
+      plan.members,
+    );
+  }
+  // Databases: new ones (version 0, moved to 1 below), then changed ones.
+  if (plan.dbsNew.length) {
+    add(
+      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version)
+       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0 ${from}
+       WHERE ${open} AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.page_id = ${v('id')})`,
+      plan.dbsNew,
+    );
+  }
+  if (plan.dbsChanged.length) {
+    add(
+      `UPDATE databases SET schema = COALESCE(${v('schema')}, schema), views = COALESCE(${v('views')}, views),
+         views_version = views_version + CASE WHEN ${v('views')} IS NULL THEN 0 ELSE 1 END,
+         uid_prefix = CASE WHEN json_type(u.v, '$.prefix') IS NULL THEN uid_prefix ELSE ${v('prefix')} END,
+         inline = COALESCE(${v('inline')}, inline), next_unique_id = MAX(next_unique_id, COALESCE(${v('next')}, 0))
+       ${from} WHERE databases.page_id = ${v('id')} AND ${open}`,
+      plan.dbsChanged,
+    );
+  }
+  // Each written database's version moves once; its rows below take that version as `dbv` (F9).
+  if (plan.bump.size) add(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1)) AND ${open}`, [...plan.bump]);
+  // Pages, databases and rows.
+  const inserted = pageChunks(plan.pagesNew);
+  for (const part of inserted.small) {
+    add(`INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues(v)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`, part);
+  }
+  for (const p of inserted.big) {
+    const body: Record<string, string> = { cj: '?3', cm: '?4', ct: '?5', sb: '?6' };
+    add(
+      `INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues((k) => body[k]!)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`,
+      [{ ...p, cj: null, cm: null, ct: null, sb: null }], p.cj, p.cm, p.ct, p.sb,
+    );
+  }
+  // An update carries no body (a changed body goes through the room): its objects are small.
+  for (const part of pageChunks(plan.pagesChanged, false).small) {
+    add(
+      `UPDATE pages SET title = ${v('title')}, search_title = ${v('st')}, icon = ${v('icon')}, cover = ${v('cover')}, position = ${v('position')},
+         created_by = ${v('cb')}, created_at = ${v('ca')}, edited_by = ${v('eb')}, edited_at = ${v('ea')}, locked = ${v('locked')},
+         props = CASE WHEN kind = 'row' THEN ${v('props')} ELSE props END, search_props = CASE WHEN kind = 'row' THEN ${v('sp')} ELSE search_props END,
+         unique_num = CASE WHEN kind = 'row' THEN ${v('n')} ELSE unique_num END, props_edited_at = CASE WHEN kind = 'row' THEN ${v('pe')} ELSE props_edited_at END,
+         dbv = CASE WHEN kind = 'row' THEN (SELECT version FROM databases WHERE page_id = pages.parent_id) ELSE dbv END
+       ${from} WHERE pages.id = ${v('id')} AND pages.import_run = ?2 AND ${open}`,
+      part,
+    );
+  }
+  // Unique-id counters never go back (F11).
+  if (plan.counters.size) {
+    add(
+      `UPDATE databases SET next_unique_id = MAX(next_unique_id, j.value ->> '$[1]') FROM json_each(?1) j WHERE databases.page_id = j.value ->> '$[0]' AND ${open}`,
+      [...plan.counters],
+    );
+  }
+  // Share deltas: a page that still inherits takes its own ACL first (the share statements, P4-R83 hints).
+  for (const c of plan.customize) {
+    const guard = `(SELECT acl_id FROM pages WHERE id = ?1) = ?2 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?3 AND state = 'open')`;
+    for (const sql of customizeSql(guard)) out.push(d1.prepare(sql).bind(c.page, c.acl, run));
+    out.push(
+      d1.prepare(insertChangesSql(databasesChangedSql(`SELECT id FROM pages WHERE acl_id = 'c:' || ?1`, '?2', '?3', `d.acl_id = 'c:' || ?1`), by)).bind(c.page, by.id, now),
+    );
+  }
+  if (plan.replaced.length) {
+    add(
+      `DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || (j.value ->> '$.p') FROM json_each(?1) j) AND ${open}
+         AND NOT EXISTS (SELECT 1 FROM json_each(?1) j, json_each(j.value, '$.g') g
+                         WHERE 'c:' || (j.value ->> '$.p') = acl_grants.acl_id AND g.value ->> '$[0]' = acl_grants.principal)`,
+      plan.replaced,
+    );
+  }
+  const grants = [...plan.grants, ...plan.replaced.flatMap((s) => s.g.map(([principal, level]): [string, string, Level] => [`c:${s.p}`, principal, level]))];
+  if (grants.length) {
+    add(
+      `INSERT INTO acl_grants (acl_id, principal, level) SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]' FROM json_each(?1) j WHERE ${open}
+       ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`,
+      grants,
+    );
+  }
+  // Linked views (F19): one row per (host, block), the id the record gives.
+  if (plan.links.length) {
+    add(
+      `INSERT INTO linked_views (id, host_id, block_id, database_id, views, version, created_by, created_at, edited_at)
+       SELECT ${v('id')}, ${v('host')}, ${v('block')}, ${v('db')}, ${v('views')}, 0, ?3, ?4, ?4 ${from} WHERE ${open}
+       ON CONFLICT (id) DO UPDATE SET views = excluded.views, version = linked_views.version + 1, edited_at = excluded.edited_at, deleted_at = NULL`,
+      plan.links, by.id, now,
+    );
+  }
+  if (plan.favorites.length) {
+    add(
+      `INSERT INTO favorites (user_id, page_id, position) SELECT ${v('u')}, ${v('p')}, ${v('o')} ${from} JOIN pages p ON p.id = ${v('p')}
+       WHERE ${open} AND ${rankOnPageSql('p', v('u'))} >= 1
+       ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position`,
+      plan.favorites,
+    );
+  }
+  // Trash: the item and its subtree, at the time of import (F25); rows stamped with their database's new version.
+  if (plan.trash.length) {
+    const sub = `WITH RECURSIVE sub(id) AS (SELECT value FROM json_each(?1)
+      UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))`;
+    add(
+      `${sub} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, open)}`,
+      plan.trash,
+    );
+    add(`${sub} UPDATE pages SET trashed_at = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND import_run = ?2 AND ${open}`, plan.trash, now);
+  }
+  // The map (F7).
+  if (plan.items.length) {
+    add(
+      `INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
+       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', j.value ->> '$[3]', ?2, ?3 FROM json_each(?1) j WHERE ${open}
+       ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at WHERE import_items.run_id = excluded.run_id`,
+      plan.items, now,
+    );
+  }
+  // The change log (F10).
+  if (plan.creates.length) {
+    add(
+      insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?3 AS actor_id, ?4 AS at FROM pages p
+        WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.import_run = ?2 AND p.kind <> 'row'`, by),
+      plan.creates, by.id, now,
+    );
+  }
+  if (plan.rowDbs.size) add(insertChangesSql(databasesChangedSql(`SELECT value FROM json_each(?1)`, '?3', '?4', 'd.import_run = ?2'), by), [...plan.rowDbs], by.id, now);
+  if (plan.acl.length) {
+    add(
+      insertChangesSql(`SELECT j.value ->> '$[0]' AS page_id, 'acl' AS kind, j.value ->> '$[1]' AS acl_id, ?3 AS actor_id, ?4 AS at FROM json_each(?1) j WHERE ${open}`, by),
+      plan.acl, by.id, now,
+    );
+  }
+  if (plan.creates.length || plan.shared) out.push(bumpSeq(d1));
+  const versionsAt = out.length;
+  const dbs = [...plan.bump];
+  if (dbs.length) out.push(d1.prepare(`SELECT page_id AS id, version, next_unique_id AS next FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbs)));
+  return { stmts: out, versionsAt };
+}
+
+// --- the call ----------------------------------------------------------------------------------------
+
+/**
+ * Applies a batch's checked lines for run `run`: one read batch (a second, small one only when an
+ * existing page's record changed: its stored body is compared), the records in order until
+ * `wallMs` has passed since `started` (the rest `deferred`, F29), then one write batch.
+ */
+export async function applyImport(
+  d1: D1Database,
+  run: string,
+  lines: ImportLine[],
+  opts: { started: number; wallMs: number; now?: number },
+): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
+  const now = opts.now ?? Date.now();
+  let subrequests = 1;
+  const state = new Batch(run, now, await readStatements(d1, run, lines));
+  if (state.closed) return refuse(409, 'import_closed');
+  const changed = state.changedBodies(lines);
+  if (Object.keys(changed).length > 0) {
+    subrequests++;
+    const res = await d1.prepare(`SELECT j.key AS id FROM json_each(?1) j JOIN pages p ON p.id = j.key WHERE p.content_json IS NOT j.value`).bind(JSON.stringify(changed)).all<{ id: string }>();
+    for (const r of res.results) state.bodyChanged.add(r.id);
+  }
+  const results: ImportResult[] = [];
+  let taken = 0;
+  for (const line of lines) {
+    if (!line.record) {
+      const why = refuse(400, 'invalid_import_record', { reason: line.refusal?.reason ?? 'invalid' });
+      results.push({ id: line.key, status: 'refused', code: why.code, params: why.params! });
+      continue;
+    }
+    if (taken > 0 && Date.now() - opts.started >= opts.wallMs) {
+      results.push({ id: line.key, status: 'deferred' });
+      continue;
+    }
+    taken++;
+    const out = state.apply(line.key, line.record);
+    results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
+  }
+  let rowsWritten = 0;
+  const { stmts, versionsAt } = writeStatements(d1, run, now, { id: state.owner }, state.plan);
+  if (stmts.length > 0) {
+    subrequests++;
+    const res = await d1.batch(stmts);
+    for (const r of res) rowsWritten += r.meta.rows_written ?? 0;
+    for (const v of (res[versionsAt]?.results ?? []) as { id: string; version: number; next: number }[]) {
+      const known = state.plan.news.versions.get(v.id);
+      state.plan.news.versions.set(v.id, { before: known?.before ?? null, after: v.version, next: v.next });
+    }
+  }
+  const count = (s: ImportResult['status']) => results.filter((r) => r.status === s).length;
+  return {
+    ok: true,
+    answer: {
+      applied: count('applied'), unchanged: count('unchanged'), deferred: count('deferred'), rows_written: rowsWritten, subrequests,
+      wall_ms: Date.now() - opts.started, results,
+    },
+    news: state.plan.news,
+  };
+}

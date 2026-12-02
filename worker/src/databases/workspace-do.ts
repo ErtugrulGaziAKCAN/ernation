@@ -1,8 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Level, Schema } from '@ernation/shared';
+import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
-import { DbCacheStore, type DbCache, type Ensured } from './cache';
+import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
+import { applyImport, batchRefusal, IMPORT_WALL_MS, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
@@ -105,6 +106,8 @@ export class Workspace extends DurableObject {
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
+  /** The wall time after which an import call defers its remaining records (IMPORT_WALL_MS, F29; tests lower it). */
+  importWallMs = IMPORT_WALL_MS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -1026,6 +1029,67 @@ export class Workspace extends DurableObject {
       this.cache.trim(new Set());
       return { databases: ids.length, versions };
     });
+  }
+
+  /**
+   * POST /api/import/batch (Plan 8 Task 3, import/apply.ts): the import records of run `runId` as
+   * NDJSON, the request body stream as the Worker received it (F41: the Worker never reads it). The
+   * stream is read before the lock (the team's database work waits only for the apply); more than
+   * IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS lines or IMPORT_MAX_STATEMENTS estimated statements is
+   * 413 import_batch_too_large. The one write path that skips the import lock (`guardWritable`): the
+   * import key is the only writer of imported content. No `reconcile`, no `noteWrites` (F9): the
+   * cache takes the written rows in place, `computed` waits for settle (Task 4), and no database
+   * version is scheduled. Answers the batch's JSON (`ImportAnswer`).
+   */
+  async importBatch(runId: string, body: ReadableStream<Uint8Array>): Promise<DbResult<string>> {
+    const started = Date.now();
+    const raw = await readLines(body);
+    if (raw === null) return refuse(413, 'import_batch_too_large', { max: IMPORT_MAX_BATCH_BYTES });
+    const lines = parseLines(raw);
+    const tooLarge = batchRefusal(lines);
+    if (tooLarge) return tooLarge;
+    return this.lock(async () => {
+      const r = await applyImport(this.d1, runId, lines, { started, wallMs: this.importWallMs });
+      if (!r.ok) return r;
+      this.learnImport(runId, r.news);
+      return ok(JSON.stringify(r.answer));
+    });
+  }
+
+  /**
+   * What an import batch wrote, into the cache without a recompute (F9): a cached database whose
+   * version was the one the batch read takes its written rows in place (their `computed` as cached:
+   * D1's is untouched) and the new version, so the next `ensure` reads nothing of them and no
+   * catch-up computes them before settle; a database whose schema was written leaves the cache (its
+   * relation edges follow). Open tables of the written databases hear of it.
+   */
+  private learnImport(runId: string, news: CacheNews): void {
+    for (const [id, schema] of news.schemas) {
+      this.cache.evict(id);
+      this.cache.setTargets(id, schema);
+    }
+    for (const [id, rows] of news.rows) {
+      const db = this.cache.get(id);
+      const v = news.versions.get(id);
+      if (!db || !v || v.before === null || db.version !== v.before) continue;
+      for (const c of rows.written) {
+        const old = db.rows.get(c.id);
+        const row = rowOf(
+          {
+            id: c.id, title: c.title, icon: c.icon, cover: c.cover, position: c.position, created_at: c.ca, created_by: c.cb, edited_at: c.ea, edited_by: c.eb,
+            unique_num: c.n, props: c.props, computed: null, acl_id: c.acl_id, props_edited_at: c.pe, trashed_at: null, dbv: v.after, locked: c.locked,
+            template: 0, import_run: runId,
+          },
+          db.schema,
+        );
+        this.cache.setRow(db, old ? { ...row, computed: old.computed } : row);
+      }
+      for (const t of rows.trashed) this.cache.dropRow(db, t);
+      db.version = v.after;
+      db.next_unique_id = v.next;
+    }
+    for (const [id, v] of news.versions) if (v.after > 0) notify(this.ctx, id, news.schemas.has(id) ? 'schema' : 'changed', v.after);
+    this.cache.trim(new Set());
   }
 
   /**

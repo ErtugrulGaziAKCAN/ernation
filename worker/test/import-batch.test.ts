@@ -1,0 +1,658 @@
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { app } from '../src/app';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { json, query } from './db-helpers';
+import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { workspaceStub } from './import-helpers';
+
+// Import records applied by the Workspace DO (Plan 8 Task 3, spec §11; F3, F7, F9–F11, F17–F19,
+// F22, F25–F27, F29, F35, F41). An invented workspace: teamspace "Takım", Ayşe's private section,
+// databases "Görevler" (title, status, number, a two-way relation to itself, people, unique id GRV),
+// "Projeler" and "Notlar", related in a cycle (Görevler → Projeler → Notlar → Görevler).
+
+const e = env as unknown as Env;
+let owner: Who;
+let ayse: Who;
+let bora: Who;
+let run = '';
+let key = '';
+
+const hex = (n: number) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const h = () => hex(32);
+const uuid = () => crypto.randomUUID();
+/** A Notion-shaped id of version 1 (Notion ids keep their version, F39). */
+const v1 = () => `${hex(4)}-${hex(2)}-1${hex(2).slice(1)}-${hex(2)}-${hex(6)}`;
+/** A Notion option id as the CLI maps it (F2): `n` + 32 hex. */
+const opt = () => `n${hex(16)}`;
+const T0 = 1_700_000_000_000;
+
+type Rec = Record<string, unknown>;
+const meta = (id: string, title: string, more: Rec = {}) => ({
+  id, title, icon: null, cover: null, position: 'a0', created_by: owner.id, created_at: T0, edited_by: ayse.id, edited_at: T0 + 60_000, locked: false, hash: h(), ...more,
+});
+const paragraph = (text: string) => ({ id: uuid(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+const pageRec = (id: string, parent: Rec, more: Rec = {}): Rec => ({ kind: 'page', ...meta(id, 'Sayfa'), parent, acl: 'inherit', content: [paragraph('Merhaba')], ...more });
+const table = () => ({ id: uuid(), name: '', type: 'table' });
+const dbRec = (id: string, parent: Rec, title: string, properties: Rec[], more: Rec = {}): Rec => ({
+  kind: 'database', ...meta(id, title), parent, acl: 'inherit', data_source_id: v1(), inline: false,
+  schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, ...properties], sub_items: null },
+  views: [table()], uid_prefix: null, next_unique_id: 1, content: null, ...more,
+});
+const rowRec = (id: string, db: string, title: string, props: Rec = {}, more: Rec = {}): Rec => ({
+  kind: 'row', ...meta(id, title), db, props, unique_num: null, content: null, ...more,
+});
+const teamspaceRec = (id: string, more: Rec = {}): Rec => ({
+  kind: 'teamspace', id, source_id: id, mode: 'new', name: 'Takım', icon: null, access: 'open', is_default: false,
+  members: [{ user: owner.id, role: 'owner' }, { user: ayse.id, role: 'member' }], hash: h(), ...more,
+});
+
+type Result = { id: string; status: 'applied' | 'unchanged' | 'deferred' | 'refused'; code?: string; params?: Rec };
+type Answer = { applied: number; unchanged: number; deferred: number; rows_written: number; subrequests: number; wall_ms: number; results: Result[] };
+
+const post = (body: string, headers: Record<string, string> = {}) =>
+  SELF.fetch(`${ORIGIN}/api/import/batch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-ndjson', authorization: `Bearer ${key}`, ...headers },
+    body,
+  });
+const ndjson = (records: unknown[]) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+async function batch(records: unknown[]): Promise<Answer> {
+  const res = await post(ndjson(records));
+  expect(res.status, await res.clone().text()).toBe(200);
+  return (await res.json()) as Answer;
+}
+const statusOf = (a: Answer, id: string) => a.results.find((r) => r.id === id);
+const pageRow = (id: string) => e.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first<Record<string, any>>();
+const count = async (sql: string, ...binds: unknown[]) => (await e.DB.prepare(sql).bind(...binds).first<{ n: number }>())!.n;
+const metaSeq = async () => Number((await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<{ value: string }>())!.value);
+
+// --- the fixture -----------------------------------------------------------------------------------
+
+const TS = uuid();
+const HUB = v1();
+const GOREVLER = uuid();
+const PROJELER = uuid();
+const NOTLAR = uuid();
+const ACIK = opt();
+const SURUYOR = opt();
+const BITTI = opt();
+const ROWS = Array.from({ length: 12 }, () => uuid());
+const PROJE_ROW = uuid();
+const NOT_ROW = uuid();
+let fixture: { teamspace: Rec; hub: Rec; gorevler: Rec; projeler: Rec; notlar: Rec; schemas: Rec; rows: Rec[] };
+
+const durum = {
+  id: 'durum', type: 'status', name: 'Durum',
+  config: {
+    options: [{ id: ACIK, name: 'Açık', color: 'default' }, { id: SURUYOR, name: 'Sürüyor', color: 'blue' }, { id: BITTI, name: 'Bitti', color: 'green' }],
+    groups: [{ id: 'to_do', option_ids: [ACIK] }, { id: 'in_progress', option_ids: [SURUYOR] }, { id: 'complete', option_ids: [BITTI] }],
+    default: ACIK,
+  },
+};
+const gorevlerA = [durum, { id: 'puan', type: 'number', name: 'Puan' }, { id: 'kisi', type: 'people', name: 'Sorumlu' }, { id: 'no', type: 'unique_id', name: 'No', config: { prefix: 'GRV' } }];
+const board = () => ({
+  id: uuid(), name: 'Pano', type: 'board', group_by: { property: 'durum' },
+  group_settings: { hidden: [BITTI], hide_empty: false, sort: 'manual', manual: [SURUYOR, ACIK, BITTI], colored: true },
+});
+const filtered = () => ({ id: uuid(), name: 'Açıklar', type: 'table', filter: { property: 'durum', condition: 'equals', value: ACIK } });
+const fullSchemas = () => ({
+  kind: 'schemas', id: `schemas:${[GOREVLER, PROJELER, NOTLAR].sort()[0]}`, hash: h(),
+  schemas: [
+    {
+      db: GOREVLER,
+      schema: {
+        properties: [
+          { id: 'title', type: 'title', name: 'Ad' }, ...gorevlerA,
+          { id: 'proje', type: 'relation', name: 'Proje', config: { target: PROJELER } },
+          { id: 'ust', type: 'relation', name: 'Üst', config: { target: GOREVLER, partner: 'alt' } },
+          { id: 'alt', type: 'relation', name: 'Alt', config: { target: GOREVLER, partner: 'ust' } },
+          { id: 'butce', type: 'rollup', name: 'Bütçe', config: { relation: 'proje', target: 'tutar', function: 'sum' } },
+        ],
+        sub_items: null,
+      },
+      views: [table(), board(), filtered()],
+    },
+    {
+      db: PROJELER,
+      schema: {
+        properties: [
+          { id: 'title', type: 'title', name: 'Ad' }, { id: 'tutar', type: 'number', name: 'Tutar' },
+          { id: 'not', type: 'relation', name: 'Not', config: { target: NOTLAR } },
+          { id: 'notlar', type: 'rollup', name: 'Not sayısı', config: { relation: 'not', target: 'title', function: 'count' } },
+        ],
+        sub_items: null,
+      },
+      views: [table()],
+    },
+    {
+      db: NOTLAR,
+      schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'gorev', type: 'relation', name: 'Görev', config: { target: GOREVLER } }], sub_items: null },
+      views: [table()],
+    },
+  ],
+});
+
+/** Opens the run through the owner's session (its key once) and maps Ayşe and Bora as Notion people (Task 2). */
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@ernation.test');
+  ayse = await newUser(owner, 'ayse@ernation.test', 'member');
+  bora = await newUser(owner, 'bora@ernation.test', 'member');
+  const opened = await send('POST', '/api/import/runs', owner, {});
+  expect(opened.status, await opened.clone().text()).toBe(201);
+  const o = await json(opened);
+  [run, key] = [o.run.id, o.key];
+  const people = await SELF.fetch(`${ORIGIN}/api/import/users`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({ users: [
+      { notion_id: uuid(), email: 'ayse@ernation.test', name: 'Ayşe', avatar_url: null, bot: false },
+      { notion_id: uuid(), email: 'bora@ernation.test', name: 'Bora', avatar_url: null, bot: false },
+    ] }),
+  });
+  expect(people.status, await people.clone().text()).toBe(200);
+  fixture = {
+    teamspace: teamspaceRec(TS),
+    hub: pageRec(HUB, { kind: 'teamspace', id: TS }, { title: 'Merkez' }),
+    gorevler: dbRec(GOREVLER, { kind: 'teamspace', id: TS }, 'Görevler', gorevlerA, { uid_prefix: 'GRV', next_unique_id: 13, position: 'a1' }),
+    projeler: dbRec(PROJELER, { kind: 'teamspace', id: TS }, 'Projeler', [{ id: 'tutar', type: 'number', name: 'Tutar' }], { position: 'a2' }),
+    notlar: dbRec(NOTLAR, { kind: 'teamspace', id: TS }, 'Notlar', [], { position: 'a3' }),
+    schemas: fullSchemas(),
+    rows: ROWS.map((id, i) =>
+      rowRec(id, GOREVLER, `Görev ${i + 1}`, { durum: i % 3 === 0 ? ACIK : i % 3 === 1 ? SURUYOR : BITTI, puan: i, kisi: [ayse.id], proje: [PROJE_ROW] }, {
+        unique_num: i + 1, position: `a${'0123456789ABCDEF'[i]}`, created_at: T0 + i, edited_at: T0 + 1000 + i,
+      }),
+    ),
+  };
+  const a = await batch([fixture.teamspace, fixture.hub, fixture.gorevler, fixture.projeler, fixture.notlar]);
+  expect(a.results.map((r) => r.status), JSON.stringify(a.results)).toEqual(['applied', 'applied', 'applied', 'applied', 'applied']);
+  const b = await batch([fixture.schemas]);
+  expect(b.results[0]?.status, JSON.stringify(b.results)).toBe('applied');
+  const projeRow = rowRec(PROJE_ROW, PROJELER, 'Proje A', { tutar: 100, not: [NOT_ROW] });
+  const notRow = rowRec(NOT_ROW, NOTLAR, 'Not A', { gorev: [ROWS[0]!] });
+  const c = await batch([projeRow, notRow, ...fixture.rows.slice(0, 6)]);
+  expect(c.applied, JSON.stringify(c.results)).toBe(8);
+  const d = await batch(fixture.rows.slice(6));
+  expect(d.applied, JSON.stringify(d.results)).toBe(6);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('POST /api/import/batch: the run’s marker and its scope (F6, F7)', () => {
+  it('every inserted page, database and row carries import_run = the run; an ordinary page in the same teamspace stays NULL', async () => {
+    const items = await e.DB.prepare(
+      `SELECT i.kind, p.import_run FROM import_items i JOIN pages p ON p.id = i.target_id WHERE i.run_id = ?1 AND i.kind IN ('page', 'database', 'row')`,
+    ).bind(run).all<{ kind: string; import_run: string | null }>();
+    expect(items.results.length).toBe(1 + 3 + 12 + 2);
+    expect(items.results.every((r) => r.import_run === run)).toBe(true);
+    const ordinary = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan' });
+    expect(ordinary.status, await ordinary.clone().text()).toBe(201);
+    const id = (await json(ordinary)).page.id as string;
+    expect((await pageRow(id))?.import_run).toBeNull();
+  });
+
+  it('a record whose id is an ordinary ErNation page is refused with import_target_exists and the page is untouched', async () => {
+    const made = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Benim sayfam' });
+    const id = (await json(made)).page.id as string;
+    const before = await pageRow(id);
+    const a = await batch([pageRec(id, { kind: 'teamspace', id: TS }, { title: 'Üzerine yazma' })]);
+    expect(statusOf(a, id)).toMatchObject({ status: 'refused', code: 'import_target_exists' });
+    expect(await pageRow(id)).toEqual(before);
+    expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE target_id = ?', id)).toBe(0);
+  });
+
+  it('a page record under an ordinary private page → refused (import_parent_forbidden)', async () => {
+    const mine = await send('POST', '/api/pages', ayse, { parent: { kind: 'private', id: ayse.id }, title: 'Ayşe’nin notu' });
+    const priv = (await json(mine)).page.id as string;
+    const id = uuid();
+    const a = await batch([pageRec(id, { kind: 'page', id: priv })]);
+    expect(statusOf(a, id)).toMatchObject({ status: 'refused', code: 'import_parent_forbidden' });
+    expect(await pageRow(id)).toBeNull();
+    // An ordinary member's private section, someone the import did not map, is no root either.
+    const carol = await newUser(owner, 'carol@ernation.test', 'member');
+    const other = uuid();
+    expect(statusOf(await batch([pageRec(other, { kind: 'private', owner: carol.id })]), other)).toMatchObject({ status: 'refused', code: 'import_parent_forbidden' });
+  });
+
+  it('a page under a teamspace the run does not map → refused', async () => {
+    const genel = await createTeamspace(owner, 'Genel', 'open');
+    const id = uuid();
+    const a = await batch([pageRec(id, { kind: 'teamspace', id: genel })]);
+    expect(statusOf(a, id)).toMatchObject({ status: 'refused', code: 'import_parent_forbidden' });
+    expect(await pageRow(id)).toBeNull();
+  });
+});
+
+describe('Notion ids, authors, times and numbers (F11)', () => {
+  it('a teamspace, a database and its rows land with Notion’s ids, authors and times', async () => {
+    const ts = await e.DB.prepare('SELECT * FROM teamspaces WHERE id = ?').bind(TS).first<Record<string, any>>();
+    expect(ts).toMatchObject({ name: 'Takım', access: 'open', is_default: 0 });
+    expect(await count('SELECT COUNT(*) AS n FROM teamspace_members WHERE teamspace_id = ?', TS)).toBe(2);
+    const db = await pageRow(GOREVLER);
+    expect(db).toMatchObject({ kind: 'database', title: 'Görevler', created_by: owner.id, created_at: T0, edited_by: ayse.id, edited_at: T0 + 60_000, space_id: TS, acl_id: `t:${TS}` });
+    const r = await pageRow(ROWS[4]!);
+    expect(r).toMatchObject({ id: ROWS[4], kind: 'row', parent_id: GOREVLER, title: 'Görev 5', created_at: T0 + 4, edited_by: ayse.id, edited_at: T0 + 1004, acl_id: `t:${TS}` });
+    expect(r?.computed).toBeNull();
+    // The Notion data source id is kept (F19/P7): in import_items until Plan 7's column is on this branch.
+    const ds = await e.DB.prepare(`SELECT source_id FROM import_items WHERE kind = 'data_source' AND target_id = ?`).bind(GOREVLER).first<{ source_id: string }>();
+    expect(ds?.source_id).toBe(fixture.gorevler.data_source_id);
+    // A version-1 Notion page id is kept as it is.
+    expect((await pageRow(HUB))?.id).toBe(HUB);
+    expect(JSON.parse((await pageRow(HUB))!.content_json)[0].content[0].text).toBe('Merhaba');
+    expect((await pageRow(HUB))!.content_md).toContain('Merhaba');
+    expect((await pageRow(HUB))!.search_body).toContain('merhaba');
+  });
+
+  it('GRV-1…12 keep their numbers and the next is 13', async () => {
+    const nums = await e.DB.prepare(`SELECT unique_num FROM pages WHERE parent_id = ?1 AND kind = 'row' ORDER BY unique_num`).bind(GOREVLER).all<{ unique_num: number }>();
+    expect(nums.results.map((r) => r.unique_num)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const d = await e.DB.prepare('SELECT next_unique_id, uid_prefix FROM databases WHERE page_id = ?').bind(GOREVLER).first<{ next_unique_id: number; uid_prefix: string }>();
+    expect(d).toEqual({ next_unique_id: 13, uid_prefix: 'GRV' });
+    const read = await query(owner, GOREVLER, {});
+    expect(read.rows.map((x: any) => x.unique_id).sort((a: string, b: string) => Number(a.slice(4)) - Number(b.slice(4)))).toEqual(ROWS.map((_, i) => `GRV-${i + 1}`));
+  });
+});
+
+describe('two-phase databases (F3)', () => {
+  it('a relation cycle across three databases loads in one schemas record', async () => {
+    // The fixture loaded Phase A alone, then one schemas record for all three.
+    const schemaOf = async (id: string) => JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(id).first<{ schema: string }>())!.schema);
+    expect((await schemaOf(GOREVLER)).properties.map((p: any) => p.id)).toEqual(['title', 'durum', 'puan', 'kisi', 'no', 'proje', 'ust', 'alt', 'butce']);
+    expect((await schemaOf(PROJELER)).properties.find((p: any) => p.id === 'notlar').config).toEqual({ relation: 'not', target: 'title', function: 'count' });
+    expect((await schemaOf(NOTLAR)).properties.find((p: any) => p.id === 'gorev').config.target).toBe(GOREVLER);
+    // A component whose one rollup is wrong writes nothing of it.
+    const [a, b] = [uuid(), uuid()];
+    const phaseA = await batch([dbRec(a, { kind: 'teamspace', id: TS }, 'A', [], { position: 'b10' }), dbRec(b, { kind: 'teamspace', id: TS }, 'B', [{ id: 'sayi', type: 'number', name: 'Sayı' }], { position: 'b20' })]);
+    expect(phaseA.applied).toBe(2);
+    const bad = {
+      kind: 'schemas', id: `schemas:${[a, b].sort()[0]}`, hash: h(),
+      schemas: [
+        { db: a, schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'rb', type: 'relation', name: 'B', config: { target: b } },
+          { id: 'top', type: 'rollup', name: 'Toplam', config: { relation: 'rb', target: 'yok', function: 'sum' } }] }, views: [table()] },
+        { db: b, schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'sayi', type: 'number', name: 'Sayı' }, { id: 'ra', type: 'relation', name: 'A', config: { target: a } }] }, views: [table()] },
+      ],
+    };
+    const out = await batch([bad]);
+    expect(out.results[0]).toMatchObject({ status: 'refused', code: 'invalid_schema', params: { database: a, property: 'Toplam' } });
+    expect((await schemaOf(a)).properties.map((p: any) => p.id)).toEqual(['title']);
+    expect((await schemaOf(b)).properties.map((p: any) => p.id)).toEqual(['title', 'sayi']);
+  });
+
+  it('an imported board grouped by status keeps its manual group order and hidden groups for a member, and a status filter matches', async () => {
+    const res = await send('GET', `/api/databases/${GOREVLER}`, bora);
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain('$hidden');
+    const views = JSON.parse(text).database.views as any[];
+    const pano = views.find((v) => v.type === 'board');
+    expect(pano.group_settings).toMatchObject({ hidden: [BITTI], sort: 'manual', manual: [SURUYOR, ACIK, BITTI] });
+    const groups = await query(bora, GOREVLER, { view_id: pano.id });
+    expect(groups.groups!.map((g) => g.key)).toEqual([SURUYOR, ACIK]);
+    const open = views.find((v) => v.name === 'Açıklar');
+    expect(open.filter).toEqual({ property: 'durum', condition: 'equals', value: ACIK });
+    expect((await query(bora, GOREVLER, { view_id: open.id })).rows.map((r: any) => r.title).sort()).toEqual(['Görev 1', 'Görev 10', 'Görev 4', 'Görev 7']);
+  });
+});
+
+describe('teamspaces (F26)', () => {
+  it('an existing ErNation teamspace target gets the pages and new members; no teamspace row is written', async () => {
+    const hq = await createTeamspace(owner, 'HQ', 'open');
+    const before = await count('SELECT COUNT(*) AS n FROM teamspaces');
+    const notionTs = uuid();
+    const page = uuid();
+    const a = await batch([
+      { kind: 'teamspace', id: hq, source_id: notionTs, mode: 'existing', name: 'HQ', icon: null, access: 'open', is_default: false, members: [{ user: bora.id, role: 'member' }], hash: h() },
+      pageRec(page, { kind: 'teamspace', id: hq }),
+    ]);
+    expect(a.results.map((r) => r.status)).toEqual(['applied', 'applied']);
+    expect(await count('SELECT COUNT(*) AS n FROM teamspaces')).toBe(before);
+    expect(await count('SELECT COUNT(*) AS n FROM teamspaces WHERE id = ?', notionTs)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2', hq, bora.id)).toBe(1);
+    expect(await e.DB.prepare('SELECT target_id, kind FROM import_items WHERE source_id = ?').bind(notionTs).first()).toEqual({ target_id: hq, kind: 'teamspace' });
+    expect(await pageRow(page)).toMatchObject({ space_id: hq, acl_id: `t:${hq}`, import_run: run });
+  });
+
+  it('a new teamspace is not default unless sent', async () => {
+    const [x, y] = [uuid(), uuid()];
+    await batch([teamspaceRec(x, { name: 'Yeni' }), teamspaceRec(y, { name: 'Varsayılan', is_default: true })]);
+    const rows = await e.DB.prepare('SELECT id, is_default FROM teamspaces WHERE id IN (?1, ?2)').bind(x, y).all<{ id: string; is_default: number }>();
+    expect(Object.fromEntries(rows.results.map((r) => [r.id, r.is_default]))).toEqual({ [x]: 0, [y]: 1 });
+  });
+});
+
+describe('idempotency (Review Focus 1, F25)', () => {
+  it('re-applying a batch changes nothing and reports unchanged', async () => {
+    const records = [fixture.teamspace, fixture.hub, fixture.gorevler];
+    const seqs = (await e.DB.prepare(`SELECT id, seq, rid, dbv, edited_at FROM pages WHERE id IN (?1, ?2) ORDER BY id`).bind(HUB, GOREVLER).all()).results;
+    const top = await metaSeq();
+    const again = await batch(records);
+    expect(again).toMatchObject({ applied: 0, unchanged: 3, deferred: 0, rows_written: 0 });
+    expect((await e.DB.prepare(`SELECT id, seq, rid, dbv, edited_at FROM pages WHERE id IN (?1, ?2) ORDER BY id`).bind(HUB, GOREVLER).all()).results).toEqual(seqs);
+    expect(await metaSeq()).toBe(top);
+  });
+
+  it('a changed hash updates in place', async () => {
+    const before = await pageRow(ROWS[1]!);
+    const edited = { ...fixture.rows[1]!, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, hash: h() };
+    const a = await batch([edited]);
+    expect(statusOf(a, ROWS[1]!)?.status).toBe('applied');
+    const after = await pageRow(ROWS[1]!);
+    expect(after).toMatchObject({ rid: before!.rid, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, unique_num: 2, import_run: run });
+    expect(after!.dbv).toBeGreaterThan(before!.dbv);
+    // The DO's warm cache has it too (no reconcile, no stale title).
+    const read = await query(owner, GOREVLER, {});
+    expect(read.rows.find((r: any) => r.id === ROWS[1])?.title).toBe('Görev 2 (düzeltildi)');
+    fixture.rows[1] = edited;
+  });
+
+  it('a changed record whose row was purged is refused with import_target_purged; one whose row is simply missing is re-inserted', async () => {
+    const [gone, missing] = [uuid(), uuid()];
+    const recs = [rowRec(gone, NOTLAR, 'Silinecek'), rowRec(missing, NOTLAR, 'Kaybolacak')];
+    expect((await batch(recs)).applied).toBe(2);
+    await e.DB.batch([
+      e.DB.prepare('DELETE FROM pages WHERE id IN (?1, ?2)').bind(gone, missing),
+      e.DB.prepare('INSERT INTO purged_rows (row_id, database_id, purged_at) VALUES (?1, ?2, ?3)').bind(gone, NOTLAR, Date.now()),
+    ]);
+    const a = await batch(recs.map((r) => ({ ...r, title: `${r.title as string} 2`, hash: h() })));
+    expect(statusOf(a, gone)).toMatchObject({ status: 'refused', code: 'import_target_purged' });
+    expect(statusOf(a, missing)?.status).toBe('applied');
+    expect(await pageRow(gone)).toBeNull();
+    expect(await pageRow(missing)).toMatchObject({ title: 'Kaybolacak 2', import_run: run, parent_id: NOTLAR });
+  });
+
+  it('a row whose database is not there yet is deferred, then applied after its database', async () => {
+    const [db, r] = [uuid(), uuid()];
+    const row = rowRec(r, db, 'Erken satır');
+    const first = await batch([row]);
+    expect(statusOf(first, r)?.status).toBe('deferred');
+    expect(await pageRow(r)).toBeNull();
+    const second = await batch([dbRec(db, { kind: 'teamspace', id: TS }, 'Geç tablo', [], { position: 'b30' }), row]);
+    expect(second.results.map((x) => x.status)).toEqual(['applied', 'applied']);
+    expect(await pageRow(r)).toMatchObject({ parent_id: db, kind: 'row', import_run: run });
+  });
+});
+
+describe('ACLs at insert (F22, F27)', () => {
+  it('a private page goes to its owner’s private section; a page with grants is inserted as c:<page> with its grants and its child inherits c:<page>', async () => {
+    const [root, child] = [uuid(), uuid()];
+    const aclRows = await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'acl'`);
+    const a = await batch([
+      pageRec(root, { kind: 'private', owner: ayse.id }, { title: 'Ayşe’nin Notion sayfası', acl: { grants: [{ principal: `u:${owner.id}`, level: 'edit' }] } }),
+      pageRec(child, { kind: 'page', id: root }, { title: 'Alt sayfa' }),
+    ]);
+    expect(a.results.map((r) => r.status), JSON.stringify(a.results)).toEqual(['applied', 'applied']);
+    expect(await pageRow(root)).toMatchObject({ space_kind: 'private', space_id: ayse.id, parent_kind: 'private', parent_id: ayse.id, acl_id: `c:${root}`, perm_custom: 1 });
+    expect(await pageRow(child)).toMatchObject({ space_kind: 'private', space_id: ayse.id, parent_kind: 'page', acl_id: `c:${root}`, perm_custom: 0 });
+    const grants = await e.DB.prepare('SELECT principal, level FROM acl_grants WHERE acl_id = ? ORDER BY principal').bind(`c:${root}`).all();
+    expect(grants.results).toEqual([{ principal: `u:${ayse.id}`, level: 'full' }, { principal: `u:${owner.id}`, level: 'edit' }].sort((x, y) => (x.principal < y.principal ? -1 : 1)));
+    // No share statement ran: no `acl` change rows.
+    expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'acl'`)).toBe(aclRows);
+    // Ayşe sees it, the grantee finds it under Paylaşılanlar (view-only while the run is open), Bora gets 404.
+    expect((await send('GET', `/api/pages/${root}`, ayse)).status).toBe(200);
+    const tree = await json(await send('GET', '/api/tree', owner));
+    expect(tree.shared).toContain(root);
+    expect((await send('GET', `/api/pages/${child}`, owner)).status).toBe(200);
+    expect((await send('GET', `/api/pages/${root}`, bora)).status).toBe(404);
+    expect((await send('GET', `/api/pages/${child}`, bora)).status).toBe(404);
+  });
+
+  it('a relation value is stored on both sides as sent and not mirrored twice', async () => {
+    const [x, y] = [uuid(), uuid()];
+    const a = await batch([
+      rowRec(x, GOREVLER, 'Üst görev', { alt: [y] }, { position: 'b51' }),
+      rowRec(y, GOREVLER, 'Alt görev', { ust: [x] }, { position: 'b52' }),
+    ]);
+    expect(a.applied).toBe(2);
+    expect(JSON.parse((await pageRow(x))!.props)).toEqual({ alt: [y] });
+    expect(JSON.parse((await pageRow(y))!.props)).toEqual({ ust: [x] });
+  });
+});
+
+describe('share deltas, favorites and bodies', () => {
+  it('a share delta gives an inheriting root its own ACL through the share statements, and replaces the grants of a root that has one', async () => {
+    const [root, child, own] = [uuid(), uuid(), uuid()];
+    await batch([
+      pageRec(root, { kind: 'teamspace', id: TS }, { title: 'Paylaşılacak' }),
+      pageRec(child, { kind: 'page', id: root }, { title: 'Altı' }),
+      pageRec(own, { kind: 'teamspace', id: TS }, { title: 'Kendi ACL’i', acl: { grants: [{ principal: `u:${ayse.id}`, level: 'edit' }] } }),
+    ]);
+    const top = await metaSeq();
+    const a = await batch([
+      { kind: 'share', page: root, grants: [{ principal: `u:${bora.id}`, level: 'comment' }, { principal: `t:${TS}`, level: 'view' }], hash: h() },
+      { kind: 'share', page: own, grants: [{ principal: `u:${bora.id}`, level: 'view' }], hash: h() },
+    ]);
+    expect(a.results.map((r) => r.status), JSON.stringify(a.results)).toEqual(['applied', 'applied']);
+    expect(await pageRow(root)).toMatchObject({ acl_id: `c:${root}`, perm_custom: 1 });
+    expect(await pageRow(child)).toMatchObject({ acl_id: `c:${root}`, perm_custom: 0 });
+    const grants = async (acl: string) =>
+      Object.fromEntries((await e.DB.prepare('SELECT principal, level FROM acl_grants WHERE acl_id = ?').bind(acl).all<{ principal: string; level: string }>()).results.map((g) => [g.principal, g.level]));
+    expect(await grants(`c:${root}`)).toEqual({ [`u:${bora.id}`]: 'comment', [`tm:${TS}`]: 'view', [`to:${TS}`]: 'full' });
+    expect(await grants(`c:${own}`)).toEqual({ [`u:${bora.id}`]: 'view', [`to:${TS}`]: 'full' });
+    expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'acl' AND page_id IN (?1, ?2)`, root, own)).toBeGreaterThanOrEqual(3);
+    expect(await metaSeq()).toBeGreaterThan(top);
+    // Bora reads both now (view-only while the run is open).
+    expect((await send('GET', `/api/pages/${child}`, bora)).status).toBe(200);
+    expect((await send('GET', `/api/pages/${own}`, bora)).status).toBe(200);
+  });
+
+  it('a favorite lands in the person’s sidebar', async () => {
+    const page = uuid();
+    await batch([pageRec(page, { kind: 'teamspace', id: TS }, { title: 'Sık kullanılan' })]);
+    const a = await batch([{ kind: 'favorite', user: ayse.id, page, position: 'a5', hash: h() }]);
+    expect(a.applied).toBe(1);
+    expect(await e.DB.prepare('SELECT position FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(ayse.id, page).first()).toEqual({ position: 'a5' });
+    const tree = await json(await send('GET', '/api/tree', ayse));
+    expect(JSON.stringify(tree.favorites)).toContain(page);
+  });
+
+  it('a changed body of a page that exists waits for the room path (Task 4) and writes nothing', async () => {
+    const page = uuid();
+    const rec = pageRec(page, { kind: 'teamspace', id: TS }, { title: 'Gövde' });
+    await batch([rec]);
+    const before = await pageRow(page);
+    const a = await batch([{ ...rec, title: 'Gövde 2', content: [paragraph('Yeni gövde')], hash: h() }]);
+    expect(statusOf(a, page)).toMatchObject({ status: 'refused', code: 'import_step_pending' });
+    expect(await pageRow(page)).toEqual(before);
+    // The same body with a changed title is an ordinary update.
+    const b = await batch([{ ...rec, title: 'Gövde 3', hash: h() }]);
+    expect(statusOf(b, page)?.status).toBe('applied');
+    expect((await pageRow(page))?.title).toBe('Gövde 3');
+  });
+
+  it('a large body is stored whole through a statement of its own', async () => {
+    const page = uuid();
+    const text = 'Uzun bir paragraf, içinde Türkçe harfler: çğıöşü. '.repeat(5_000);
+    const a = await batch([pageRec(page, { kind: 'teamspace', id: TS }, { title: 'Büyük', content: [paragraph(text)] }), pageRec(uuid(), { kind: 'teamspace', id: TS })]);
+    expect(a.applied, JSON.stringify(a.results)).toBe(2);
+    const row = await pageRow(page);
+    expect(JSON.parse(row!.content_json)[0].content[0].text).toBe(text);
+    expect(row!.content_text.length).toBeGreaterThanOrEqual(text.trim().length);
+    expect(row!.search_body.length).toBe(100_000);
+  });
+});
+
+describe('inline databases and linked views (F19)', () => {
+  it('an inline database sets inline and its host block points at it', async () => {
+    const [host, inline] = [uuid(), uuid()];
+    const block = { id: uuid(), type: 'database', props: { databaseId: inline, linkId: '' }, children: [] };
+    const a = await batch([
+      pageRec(host, { kind: 'teamspace', id: TS }, { title: 'Ev sahibi', content: [paragraph('Üstte'), block] }),
+      dbRec(inline, { kind: 'page', id: host }, 'Satır içi', [], { inline: true }),
+    ]);
+    expect(a.results.map((r) => r.status), JSON.stringify(a.results)).toEqual(['applied', 'applied']);
+    expect((await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(inline).first<{ inline: number }>())?.inline).toBe(1);
+    const body = JSON.parse((await pageRow(host))!.content_json);
+    expect(body[1]).toMatchObject({ type: 'database', props: { databaseId: inline, linkId: '' } });
+    expect(await pageRow(inline)).toMatchObject({ parent_id: host, parent_kind: 'page', acl_id: `t:${TS}` });
+  });
+
+  it('a linked_view record creates one linked_views row with the given id', async () => {
+    const id = uuid();
+    const a = await batch([{ kind: 'linked_view', id, host: HUB, block: 'blok-1', database: GOREVLER, views: [board()], hash: h() }]);
+    expect(statusOf(a, id)?.status, JSON.stringify(a.results)).toBe('applied');
+    const rows = await e.DB.prepare('SELECT id, host_id, block_id, database_id, views FROM linked_views WHERE host_id = ?').bind(HUB).all<Record<string, any>>();
+    expect(rows.results).toHaveLength(1);
+    expect(rows.results[0]).toMatchObject({ id, host_id: HUB, block_id: 'blok-1', database_id: GOREVLER });
+    expect(JSON.parse(rows.results[0]!.views)[0]).toMatchObject({ type: 'board', group_by: { property: 'durum' } });
+    // A link to a database the run did not make is refused.
+    const ordinary = await json(await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan tablo' }));
+    const other = uuid();
+    const b = await batch([{ kind: 'linked_view', id: other, host: HUB, block: 'blok-2', database: ordinary.page.id, views: [table()], hash: h() }]);
+    expect(statusOf(b, other)).toMatchObject({ status: 'refused', code: 'import_parent_forbidden' });
+  });
+
+  it('a trash record stamps the import time, not Notion’s', async () => {
+    const [p, r] = [uuid(), uuid()];
+    await batch([pageRec(p, { kind: 'teamspace', id: TS }, { title: 'Çöpe gidecek' }), rowRec(r, NOTLAR, 'Çöpe gidecek satır')]);
+    const t = Date.now();
+    const a = await batch([{ kind: 'trash', id: p, hash: h() }, { kind: 'trash', id: r, hash: h() }]);
+    expect(a.applied).toBe(2);
+    for (const id of [p, r]) {
+      const row = await pageRow(id);
+      expect(row!.trashed_at).toBeGreaterThanOrEqual(t - 1000);
+      expect(row!.trashed_at).toBeLessThanOrEqual(Date.now());
+    }
+    expect((await query(owner, NOTLAR, {})).rows.map((x: any) => x.id)).not.toContain(r);
+  });
+});
+
+describe('limits (F18, F29, F35, F41)', () => {
+  it('26 records → 413 import_batch_too_large; a bad line is refused and the others apply', async () => {
+    const many = Array.from({ length: 26 }, () => ({ kind: 'trash', id: uuid(), hash: h() }));
+    const res = await post(ndjson(many));
+    expect(res.status).toBe(413);
+    expect((await res.json()) as Rec).toMatchObject({ code: 'import_batch_too_large', params: { max: 25 } });
+    const id = uuid();
+    const mixed = `${JSON.stringify(pageRec(id, { kind: 'teamspace', id: TS }))}\n{"kind": "page", broken\n${JSON.stringify({ kind: 'page', id: 'BAD' })}\n`;
+    const r2 = await post(mixed);
+    expect(r2.status).toBe(200);
+    const a = (await r2.json()) as Answer;
+    expect(a.results.map((r) => [r.status, r.code])).toEqual([['applied', undefined], ['refused', 'invalid_import_record'], ['refused', 'invalid_import_record']]);
+    expect(a.results[1]!.params).toMatchObject({ reason: 'json' });
+    expect(await pageRow(id)).toMatchObject({ import_run: run });
+    // Over the byte limit by its Content-Length, or not NDJSON: refused before the DO.
+    expect((await post('x', { 'content-length': '2000001' })).status).toBe(413);
+    expect((await post('{}', { 'content-type': 'application/json' })).status).toBe(415);
+    // Too many estimated statements (14 rows: 42 > 40).
+    const rows = Array.from({ length: 14 }, () => rowRec(uuid(), NOTLAR, 'Satır'));
+    const over = await post(ndjson(rows));
+    expect(over.status).toBe(413);
+    expect((await over.json()) as Rec).toMatchObject({ code: 'import_batch_too_large', params: { max: 40 } });
+  });
+
+  it('the DO stops taking new records after its wall-time cap and defers the rest', async () => {
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      w.importWallMs = 0;
+    });
+    try {
+      const ids = [uuid(), uuid(), uuid()];
+      const a = await batch(ids.map((id) => pageRec(id, { kind: 'teamspace', id: TS })));
+      expect(a.results.map((r) => r.status)).toEqual(['applied', 'deferred', 'deferred']);
+      expect(a.deferred).toBe(2);
+      expect(await pageRow(ids[1]!)).toBeNull();
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        w.importWallMs = 1000;
+      });
+    }
+  });
+
+  it('the Worker passes the body stream through unread', async () => {
+    // The route with the Workspace DO stubbed: what it hands over is the request's own stream, unread.
+    let got: ReadableStream | null = null;
+    const stub = { importBatch: async (_run: string, body: ReadableStream) => ((got = body), { ok: true, value: '{"applied":0}' }) };
+    // D1 stubbed too (the key check's one batch answers the run): nothing else runs in the isolate meanwhile.
+    const hash = await sha256Hex(key);
+    const fakeDb = {
+      prepare: () => ({ bind: () => ({}) }),
+      batch: async () => [{ meta: {} }, { results: [{ key_hash: hash, run_id: run, owner: owner.id }] }],
+    };
+    const fakeEnv = { ...e, DB: fakeDb, WORKSPACE: { idFromName: () => 'w', get: () => stub } };
+    const text = vi.spyOn(Request.prototype, 'text');
+    const arrayBuffer = vi.spyOn(Request.prototype, 'arrayBuffer');
+    const jsonRead = vi.spyOn(Request.prototype, 'json');
+    const parse = vi.spyOn(JSON, 'parse');
+    const big = ndjson(Array.from({ length: 20 }, () => pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph('x'.repeat(90_000))] })));
+    const res = await app.request(`${ORIGIN}/api/import/batch`, {
+      method: 'POST', headers: { 'content-type': 'application/x-ndjson', authorization: `Bearer ${key}`, 'content-length': String(new TextEncoder().encode(big).byteLength) }, body: big,
+    }, fakeEnv);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await res.text()).toBe('{"applied":0}');
+    expect([text.mock.calls.length, arrayBuffer.mock.calls.length, jsonRead.mock.calls.length, parse.mock.calls.length]).toEqual([0, 0, 0, 0]);
+    expect(got).toBeInstanceOf(ReadableStream);
+    expect(got!.locked).toBe(false);
+  });
+
+  it('a 25-record batch is one DO call and ≤ 40 subrequests', async () => {
+    // 5 pages (15), 10 favorites (10) and 10 linked views (10): 25 records, 35 estimated statements.
+    const pages = Array.from({ length: 5 }, (_, i) => pageRec(uuid(), { kind: 'teamspace', id: TS }, { title: `Ölçüm ${i}`, position: `b4${i}` }));
+    const favs = Array.from({ length: 16 }, (_, i) => ({ kind: 'favorite', user: i % 2 ? owner.id : ayse.id, page: (pages[i % 5] as { id: string }).id, position: `a${i}`, hash: h() }));
+    // Distinct (user, page) pairs only.
+    const seen = new Set<string>();
+    const uniqueFavs = favs.filter((f) => !seen.has(`${f.user}:${f.page}`) && seen.add(`${f.user}:${f.page}`)).slice(0, 10);
+    const links = Array.from({ length: 10 }, (_, i) => ({ kind: 'linked_view', id: uuid(), host: (pages[i % 5] as { id: string }).id, block: `blok-${i}`, database: GOREVLER, views: [table()], hash: h() }));
+    const records = [...pages, ...uniqueFavs, ...links];
+    expect(records).toHaveLength(25);
+    const n = { batches: 0, statements: 0, rooms: 0 };
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as { env: Env };
+      const real = self.env.DB;
+      const counted = new Proxy(real, {
+        get(t, k) {
+          if (k === 'batch') return (stmts: D1PreparedStatement[]) => ((n.batches++, (n.statements += stmts.length)), t.batch(stmts));
+          const v = Reflect.get(t, k);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+      });
+      const rooms = new Proxy(self.env.PAGE_ROOM, { get: (t, k) => (k === 'get' ? (...a: unknown[]) => (n.rooms++, (t.get as (...x: unknown[]) => unknown)(...a)) : Reflect.get(t, k)) });
+      self.env = { ...self.env, DB: counted, PAGE_ROOM: rooms as typeof self.env.PAGE_ROOM };
+    });
+    try {
+      const a = await batch(records);
+      expect(a.applied, JSON.stringify(a.results)).toBe(25);
+      expect(a.subrequests).toBe(n.batches + n.rooms);
+      expect(n.statements + n.rooms).toBeLessThanOrEqual(40);
+      expect(n.batches).toBeLessThanOrEqual(3);
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        const self = w as unknown as { env: Env };
+        self.env = { ...self.env, DB: e.DB, PAGE_ROOM: e.PAGE_ROOM };
+      });
+    }
+  });
+
+  it('no history rows, no workspace change row, one row change per database and seq moves only for new tree pages', async () => {
+    expect(await count('SELECT COUNT(*) AS n FROM history')).toBe(0);
+    expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'workspace'`)).toBe(0);
+    // The fixture's tree pages each have one create row.
+    for (const id of [HUB, GOREVLER, PROJELER, NOTLAR]) expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ?1 AND kind = 'create'`, id)).toBe(1);
+    for (const id of ROWS) expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ?1`, id)).toBe(0);
+    // A batch of rows: one `row` change per database, meta.seq stays.
+    const top = await metaSeq();
+    const before = await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'row' AND page_id IN (?1, ?2)`, NOTLAR, PROJELER);
+    const a = await batch([rowRec(uuid(), NOTLAR, 'Bir'), rowRec(uuid(), NOTLAR, 'İki'), rowRec(uuid(), PROJELER, 'Üç')]);
+    expect(a.applied).toBe(3);
+    expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE kind = 'row' AND page_id IN (?1, ?2)`, NOTLAR, PROJELER)).toBe(before + 2);
+    expect(await metaSeq()).toBe(top);
+    // A batch with a new page moves it.
+    await batch([pageRec(uuid(), { kind: 'teamspace', id: TS })]);
+    expect(await metaSeq()).toBeGreaterThan(top);
+    // Nothing scheduled a database version (F9).
+    const due = await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const sql = (w as unknown as { ctx: DurableObjectState }).ctx.storage.sql;
+      return sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM snapshot_due').one().n;
+    });
+    expect(due).toBe(0);
+  });
+});
+
+describe('the batch answer', () => {
+  it('reports rows written, subrequests and wall time', async () => {
+    const a = await batch([pageRec(uuid(), { kind: 'teamspace', id: TS })]);
+    expect(a.rows_written).toBeGreaterThan(0);
+    expect(a.subrequests).toBeGreaterThanOrEqual(2);
+    expect(typeof a.wall_ms).toBe('number');
+  });
+});
