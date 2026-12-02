@@ -13,6 +13,8 @@ describe('apiCapability: one case per row of the table', () => {
     ['DELETE', '/api/tokens/0c3c5b8e-6f7a-4b1c-9d2e-3f4a5b6c7d8e', []],
     ['POST', '/api/search', ['read_content']],
     ['POST', `/api/databases/${page}/query`, ['read_content']],
+    ['POST', `/api/databases/${page}/rows/read`, ['read_content']],
+    ['POST', '/api/pages/previews', ['read_content']],
     ['GET', '/api/users', ['read_content', 'read_user_info']],
     ['HEAD', '/api/users/manage', ['read_content', 'read_user_info']],
     ['GET', `/api/pages/${page}/threads`, ['read_content', 'read_comments']],
@@ -104,6 +106,15 @@ describe('the gate on /api', () => {
     expect(await res.json()).toEqual(missing('read_user_info'));
     // With read_user_info it reads the list.
     expect((await as(await tokenWith(['read_content', 'read_user_info']), 'GET', '/api/users')).status).toBe(200);
+  });
+
+  it('a read_content token reads through the POST reads: previews and rows/read (ruling on review m6)', async () => {
+    const token = await tokenWith(['read_content']);
+    const previews = await as(token, 'POST', '/api/pages/previews', { ids: [page] });
+    expect(previews.status).toBe(200);
+    // rows/read passes the gate: an id that is no database answers the route's own 404, not capability_missing.
+    const rows = await as(token, 'POST', `/api/databases/${page}/rows/read`, { ids: [crypto.randomUUID()] });
+    expect(((await rows.json()) as { code: string }).code).not.toBe('capability_missing');
   });
 
   it('GET /api/pages/:id/threads without read_comments → 403', async () => {

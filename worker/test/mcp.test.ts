@@ -1184,6 +1184,24 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(q.groups).toEqual([{ key: member.id, value: expect.any(String), count: 1 }]);
     // With read_user_email the same reads show the email.
     expect((await ok(memberToken, 'fetch', { id: row!.id })).properties.Sorumlu).toEqual(['member@mcp.test']);
+
+    // A formula's email() is an email too (rereview I3a): a token that may edit the schema adds one and still reads none.
+    const editor = ((await (await send('POST', '/api/tokens', member, {
+      label: 'E-postasız düzenleyici', capabilities: ['read_content', 'update_content', 'insert_content', 'read_user_info'],
+    })).json()) as { token: string }).token;
+    await ok(editor, 'update-database', { id: gorevler(), changes: [{ add: { name: 'Sorumlu e-posta', type: 'formula', expression: 'prop("Sorumlu").map(current.email()).join(",")' } }] });
+    expect((await ok(editor, 'fetch', { id: row!.id })).properties['Sorumlu e-posta']).toEqual({ error: 'restricted' });
+    const fq = await ok(editor, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'E-postasız satır' } });
+    expect(fq.rows[0].properties['Sorumlu e-posta']).toEqual({ error: 'restricted' });
+    expect(JSON.stringify(fq)).not.toContain('"member@mcp.test"');
+    const rest = await send('GET', `/api/pages/${row!.id}/properties`, null, undefined, { authorization: `Bearer ${editor}` });
+    expect(rest.status).toBe(200);
+    const restText = await rest.text();
+    expect(restText).not.toContain('member@mcp.test"');
+    expect(restText).toContain('"restricted"');
+    // A token with read_user_email reads the formula's email.
+    expect((await ok(memberToken, 'fetch', { id: row!.id })).properties['Sorumlu e-posta']).toBe('member@mcp.test');
+    await ok(memberToken, 'update-database', { id: gorevler(), changes: [{ delete: 'Sorumlu e-posta' }] });
     await ok(memberToken, 'trash-page', { id: row!.id });
   });
 });

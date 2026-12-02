@@ -58,7 +58,7 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/pages/:id/threads/*', READ_COMMENTS],
   [WRITES, '/api/pages/:id/threads/*', WRITE_COMMENTS],
   // Pages: reads.
-  ['POST', '/api/pages/previews', WRITE], // a read sent as POST: the brief's table keeps it a write (review m6)
+  ['POST', '/api/pages/previews', READ], // a read sent as POST (ruling on review m6)
   ['GET', '/api/pages/:id', READ],
   ['GET', '/api/pages/:id/content', READ],
   ['GET', '/api/pages/:id/properties', READ],
@@ -99,7 +99,7 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/databases/:id/templates', READ],
   ['GET', '/api/databases/:id/live', READ],
   ['POST', '/api/databases/:id/query', READ],
-  ['POST', '/api/databases/:id/rows/read', WRITE], // a read sent as POST: kept a write (review m6)
+  ['POST', '/api/databases/:id/rows/read', READ], // a read sent as POST (ruling on review m6)
   ['POST', '/api/databases', WRITE],
   ['POST', '/api/databases/:id/duplicate', WRITE],
   ['POST', '/api/databases/:id/export', WRITE],

@@ -7,7 +7,7 @@ import type { AppEnv } from '../src/env';
 import worker from '../src/index';
 import { v1Door } from '../src/v1/door';
 import { v1OnError } from '../src/v1/errors';
-import { b64url, bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { b64url, bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 
 // The /v1 door (Plan 7 Task 1; spec §7, §8): integration tokens only, Notion-Version, Notion's
 // error object with the ErNation code, /v1/users over the list-users set, and the rate limit.
@@ -286,6 +286,39 @@ describe('the rate limit', () => {
     expect(c.keys).toEqual([`t:${(await sha256Hex(token)).slice(0, 32)}`, `t:${(await sha256Hex(token)).slice(0, 32)}`]);
     // With room left, the same encoded path reaches the route.
     expect((await run(new Request(`${ORIGIN}/%61pi/changes`, { headers: { authorization: `Bearer ${token}` } }), counter().binding)).status).toBe(200);
+  });
+
+  it('made-up tokens share one bucket per client address; once spent, that address is refused before any D1 read (review m1)', async () => {
+    const counts = new Map<string, number>();
+    const keys: string[] = [];
+    const limiter = {
+      limit: async ({ key }: { key: string }) => {
+        keys.push(key);
+        const n = (counts.get(key) ?? 0) + 1;
+        counts.set(key, n);
+        return { success: n <= (key.startsWith('bad:') ? 3 : 180) };
+      },
+    };
+    const madeUp = () => `ern_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+    const from = (ip: string, token: string, db: D1Database = env.DB) => {
+      const ctx = createExecutionContext();
+      const req = new Request(`${ORIGIN}/v1/users/me`, { headers: { authorization: `Bearer ${token}`, 'notion-version': V, 'cf-connecting-ip': ip } });
+      return worker.fetch!(req as never, { ...env, DB: db, API_LIMIT: limiter } as never, ctx).then(async (r) => (await waitOnExecutionContext(ctx), r));
+    };
+    const good = await mint(owner, 'Aynı adresten');
+    expect((await from('203.0.113.7', good)).status).toBe(200); // seen proving someone here
+    for (let i = 0; i < 3; i++) await notionError(await from('203.0.113.7', madeUp()), 401, 'unauthorized', 'session_required');
+    expect(keys.filter((k) => k === 'bad:203.0.113.7')).toHaveLength(3);
+    // The fourth failure spends the bucket: 429, and the address is refused for a minute.
+    await notionError(await from('203.0.113.7', madeUp()), 429, 'rate_limited', 'rate_limited');
+    const counted = countingDb(env.DB);
+    const refused = await from('203.0.113.7', madeUp(), counted.db);
+    await notionError(refused, 429, 'rate_limited', 'rate_limited');
+    expect(refused.headers.get('retry-after')).toBe('60');
+    expect(counted.calls()).toBe(0);
+    // A token this isolate saw prove someone still works from that address; other addresses are untouched.
+    expect((await from('203.0.113.7', good)).status).toBe(200);
+    await notionError(await from('198.51.100.9', madeUp()), 401, 'unauthorized', 'session_required');
   });
 
   it('an OAuth connection is counted by its userId:grantId', async () => {
