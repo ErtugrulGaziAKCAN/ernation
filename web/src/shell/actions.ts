@@ -3,6 +3,7 @@ import { errorText, messages } from '../i18n';
 import { updateMe } from '../me';
 import { resolvedTheme, setTheme } from '../theme';
 import { toast } from '../ui/toast';
+import { startTypeAhead } from '../ui/type-ahead';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
 import { expandRow } from './sidebar-prefs';
@@ -18,20 +19,45 @@ export function openPage(pageId: string, opts: { newTab?: boolean; title?: strin
   tabsStore().open(pageId, opts);
 }
 
-/** A new page under `parent`; it opens in the active tab with its title focused. */
+/**
+ * A new page under `parent`; it opens in the active tab with its title focused. One at a time
+ * (Plan 6 Task 13): pressing "Yeni sayfa" again (Enter on the button, a double click) while one is
+ * being made makes none. What is typed meanwhile is kept and lands in the new title, as in Notion
+ * (ui/type-ahead.ts).
+ */
 export async function createPage(parent: ParentRef, opts: { after?: After; expandKey?: string } = {}) {
+  if (creating) return null;
+  setCreating(true);
+  const typed = startTypeAhead({ target: (el) => el.classList.contains('page-title') });
   try {
     const page = await api.createPage(parent, { after: opts.after });
     if (opts.expandKey) expandRow(opts.expandKey);
     await refreshTree();
     focusTitleOf = page.id;
     openPage(page.id, { title: '' });
+    // Its title takes the focus (and the kept keys) on its first render; never hold the keys longer.
+    setTimeout(() => typed.stop(), 3000);
     return page;
   } catch (e) {
+    typed.stop();
     fail(e);
     return null;
+  } finally {
+    setCreating(false);
   }
 }
+
+/** A page is being made (createPage): its buttons show it and do nothing meanwhile. */
+let creating = false;
+const creatingListeners = new Set<() => void>();
+function setCreating(on: boolean) {
+  creating = on;
+  for (const l of [...creatingListeners]) l();
+}
+export const creatingPage = {
+  get: () => creating,
+  subscribe: (l: () => void) => (creatingListeners.add(l), () => void creatingListeners.delete(l)),
+};
 
 /** The page whose title should take focus when it opens (just created). */
 export let focusTitleOf: string | null = null;

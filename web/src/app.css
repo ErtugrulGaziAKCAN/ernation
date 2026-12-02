@@ -1411,6 +1411,10 @@ body.resizing {
 .secondary-button:hover {
   background: var(--bg-hover);
 }
+/* Waiting for what it asked for (Home's "Yeni sayfa" while the page is made): a second press does nothing. */
+.secondary-button[aria-busy='true'] {
+  cursor: progress;
+}
 .wide {
   width: 100%;
 }
