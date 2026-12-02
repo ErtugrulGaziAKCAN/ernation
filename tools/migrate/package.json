@@ -1,0 +1,20 @@
+{
+  "name": "@ernation/migrate",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json",
+    "migrate": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@ernation/shared": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "tsx": "4.23.15",
+    "vitest": "4.1.12"
+  }
+}
