@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { api, type After, type ParentRef, type User } from '../api';
+import { api, ApiError, TIMED_OUT, type After, type ParentRef, type User } from '../api';
 import { errorText, messages } from '../i18n';
 import { updateMe } from '../me';
 import { resolvedTheme, setTheme } from '../theme';
@@ -31,10 +31,13 @@ export async function createPage(parent: ParentRef, opts: { after?: After; expan
   const key = parentKey(parent);
   if (creating.has(key)) return null;
   setCreating(key, true);
-  // In the press's own handler: the keyboard leaves the button (or the page body) at once.
-  const typed = startTypeAhead({ target: (el) => el.classList.contains('page-title') });
+  // In the press's own handler: the keyboard leaves the button (or the page body) at once. The text
+  // goes to this page's title only (with two parents in flight, to the one pressed last).
+  let made: string | null = null;
+  const typed = startTypeAhead({ target: (el) => made !== null && el.classList.contains('page-title') && el.dataset.pageId === made });
   try {
     const page = await api.createPage(parent, { after: opts.after });
+    made = page.id;
     if (opts.expandKey) expandRow(opts.expandKey);
     await refreshTree();
     focusTitleOf = page.id;
@@ -45,6 +48,9 @@ export async function createPage(parent: ParentRef, opts: { after?: After; expan
   } catch (e) {
     typed.stop('failed');
     fail(e);
+    // A create that timed out may still land on the server: the tree shows it if it did (the
+    // message says so), so a retry is not made blindly.
+    if (e instanceof ApiError && e.code === TIMED_OUT) await refreshTree();
     return null;
   } finally {
     setCreating(key, false);

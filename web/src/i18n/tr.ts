@@ -15,6 +15,9 @@ export const tr = {
   offline: 'Sunucuya ulaşılamıyor. Bağlantınızı kontrol edin.',
   /** A request the server did not answer in time (a page or row being made, Plan 6 Task 13). */
   timedOut: 'Sunucu zamanında yanıt vermedi. Biraz sonra yeniden deneyin.',
+  /** A page or row create that gave up waiting: the server may still have made it (Plan 6 Task 13). */
+  pageMayExist: 'Sunucu zamanında yanıt vermedi; sayfa yine de oluşturulmuş olabilir. Yeniden denemeden önce kenar çubuğuna bakın.',
+  rowMayExist: 'Sunucu zamanında yanıt vermedi; satır yine de eklenmiş olabilir. Yeniden denemeden önce tabloya bakın.',
   /** Keys typed while a page or a row was being made (ui/type-ahead.ts). */
   typeAhead: {
     label: 'Açılan alana yazılanlar',
