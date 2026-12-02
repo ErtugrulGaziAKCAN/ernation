@@ -152,6 +152,28 @@ describe('the search backfill', () => {
     await runAll();
   });
 
+  it('pages without a body (most rows) cost no write: only the progress is written', async () => {
+    const first = await insertPage({ title: 'Gövdesiz 0', createdBy: owner.id, teamspace: genel });
+    for (let i = 1; i < 40; i++) await insertPage({ title: `Gövdesiz ${i}`, createdBy: owner.id, teamspace: genel });
+    await setProgress(String((await ridOf(first)) - 1));
+    const out = await runInDurableObject(ws(), async (inst: Workspace) => {
+      inst.backfillStepMs = 3_600_000;
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const c = countingDb(real.DB);
+      holder.env = { ...real, DB: c.db };
+      try {
+        return { step: await inst.backfill(), written: c.rowsWritten() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(out.step).toEqual({ done: true });
+    // meta.backfill only (its row); no page row and no FTS row.
+    expect(out.written).toBe(1);
+    expect(await e.DB.prepare('SELECT search_body FROM pages WHERE id = ?').bind(first).first('search_body')).toBe('');
+  });
+
   it('a pending recompute and a backfill step both run', async () => {
     const { id: db, schema } = await newDb(owner, 'Hesaplı', [{ name: 'Sayı', type: 'number' }]);
     await rows(owner, db, [{ title: 'S', values: { [pid(schema, 'Sayı')]: 1 } }]);
@@ -233,9 +255,9 @@ describe('the search backfill', () => {
   });
 
   it('until a page is backfilled only its title is searched, never its body; afterwards its body is, without labels', async () => {
-    // Migration 0022 clears every search_body (its labels, F1, are never matched).
+    // Migration 0022 clears every page's search_body that has a body (its labels, F1, are never matched).
     const migration = (e as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS.find((m) => m.name.startsWith('0022'))!;
-    expect(migration.queries.map((x) => x.trim())).toContain('UPDATE pages SET search_body = NULL');
+    expect(migration.queries.map((x) => x.trim())).toContain('UPDATE pages SET search_body = NULL WHERE content_json IS NOT NULL');
     const child = await insertPage({ title: 'Saklı ikramiye', createdBy: owner.id, teamspace: genel });
     const page = await insertPage({ title: 'Eski sayfa mercan', createdBy: owner.id, teamspace: genel });
     // A body as the room copied it before 0022 (labels in its text), then 0022's clearing.

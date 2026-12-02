@@ -38,8 +38,12 @@ import { spaceVisibleSql } from '../pages/tree';
 
 /** Visible matches a date sort, or a filtered `best`, reads at most per request. */
 export const SEARCH_SCAN_CAP = 1000;
-/** Pages an `in` walk reads at most (each costs ~2 rows to walk and ~3 to test, sort and count: ~2,200 at the cap). */
-export const SEARCH_SUBTREE_CAP = 400;
+/**
+ * Pages an `in` walk reads at most: each costs ~5 rows to walk (~2), test, sort and count, and ~6 when the
+ * filters or a date sort read its row (~1,600 / ~1,900 rows at the cap, measured), leaving room for the
+ * reader's own ACLs (~10 rows each to read, outside the budget; spec §12).
+ */
+export const SEARCH_SUBTREE_CAP = 300;
 /** The rows any search reads at most, besides the reader's ACLs (checked by quota.test.ts on adversarial data). */
 export const SEARCH_READ_BUDGET = 2500;
 export const SEARCH_DEFAULT_LIMIT = 20;
@@ -59,6 +63,19 @@ type Cursor = { p: 1 | 2; id: string } | { o: number };
  */
 export function notTemplate(_p: string): string | null {
   return null;
+}
+
+/**
+ * The expression of the generated column `pages.search_acl` (migration 0022): the page's ACL as one FTS5
+ * token, NULL in the trash, so neither hidden nor trashed pages take places in a search's caps.
+ * `templates`: Task 8's form, which also gives NULL to templates and the pages under them (the
+ * `template` column of 0025; how a page under a template is marked is Task 8's). Task 8's migration
+ * re-creates the column (and the FTS triggers, then `rebuild`) with that form: search.test.ts checks
+ * that the stored column matches `searchAclSql(<pages has a template column>)`.
+ */
+export function searchAclSql(templates: boolean): string {
+  const live = templates ? 'trashed_at IS NULL AND template = 0' : 'trashed_at IS NULL';
+  return `CASE WHEN ${live} THEN replace(replace(acl_id, ':', ''), '-', '') END`;
 }
 
 /** An FTS5 string: the folded word or phrase in double quotes (a quote inside is doubled). */
@@ -158,7 +175,15 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     }
     return conds.length ? conds.join(' AND ') : '1';
   };
-  const head = (q: Params) => `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id))})`;
+  /**
+   * The reader's ACLs (`acl_id`, `r`): read through myAclsSql, or, in a request's second D1 call,
+   * taken from the first one's answer (`acls`: [[acl_id, r], …]), so they are read once a request
+   * (their rows grow with the reader's grants, spec §12).
+   */
+  const head = (q: Params, acls?: string) =>
+    acls === undefined
+      ? `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id))})`
+      : `WITH RECURSIVE my_acl AS MATERIALIZED (SELECT a.value ->> '$[0]' AS acl_id, a.value ->> '$[1]' AS r FROM json_each(${q.p(acls)}) a)`;
   /** A visible FTS5 match of `expr` (the reader's ACLs ANDed in). */
   const visibleMatch = (q: Params, expr: string) => `'(' || ${q.p(expr)} || ') AND ' || ${ACL_CLAUSE}`;
   /** The rowid of the cursor's page when the reader still sees it (else none: an unknown and a hidden id read the same). */
@@ -173,7 +198,9 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
         'url', ${q.p(origin)} || '/p/' || p.id)`;
     }
     // Where the snippet starts: the first word found in the body as written (lower-cased; a CJK word
-    // recomposed), else its place in the folded copy (the same length for Turkish and Latin).
+    // recomposed), else its place in the folded copy (the same length for Turkish and Latin). SQLite's
+    // lower() folds ASCII only, on purpose: an upper-case Turkish or other non-ASCII word is not found
+    // by the first lookup and takes the second, whose position is right because folding keeps their length.
     const shown = q.p(JSON.stringify(anchors.map((a) => a.normalize('NFC'))));
     const folded = q.p(JSON.stringify(anchors));
     const at = `COALESCE(
@@ -194,7 +221,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     titleOnly ? `'title'` : `CASE WHEN ${ph} = 1 OR (${ph} = 0 AND ${has(q, x.title)}) THEN 'title' WHEN ${has(q, x.body)} THEN 'body' ELSE 'props' END`;
 
   /** D1 builds the JSON of these pages (in this order); `t` rides along (a date sort's `truncated`). */
-  const build = async (picked: { ph: number; rid: number }[], truncated?: { expr: string; below: number }) => {
+  const build = async (acls: string, picked: { ph: number; rid: number }[], truncated?: { expr: string; below: number }) => {
     const q = new Params();
     const t = truncated
       ? `EXISTS (SELECT 1 FROM pages_fts WHERE pages_fts MATCH ${visibleMatch(q, truncated.expr)} AND rowid < ${q.p(truncated.below)})`
@@ -202,7 +229,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     const list = q.p(JSON.stringify(picked.map((r) => [r.rid, r.ph])));
     const rows = (
       await db.prepare(
-        `${head(q)}
+        `${head(q, acls)}
          SELECT tt.v AS t, k.key AS k, p.rid AS rid, ${result(q, hitSql(q, `(k.value ->> '$[1]')`))} AS j
          FROM (SELECT ${t} AS v) tt LEFT JOIN json_each(${list}) k
            LEFT JOIN pages p ON p.rid = (k.value ->> '$[0]') AND ${visibleSql('p')}
@@ -219,15 +246,29 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
   // --- in: the reader's own subtree, each page tested by rowid ------------------------------------
   if (within) {
     const q = new Params();
-    // The walk copies the columns the filters and sorts read, so no page row is read twice.
-    const cols = 'id, rid, created_by, space_kind, space_id, edited_at, created_at';
-    const sub = `sub(${cols}) AS (
-        SELECT r.id, r.rid, r.created_by, r.space_kind, r.space_id, r.edited_at, r.created_at FROM pages r
+    // A child either inherits its parent's ACL or has its own ('c:<its id>'): the walk seeks a node's
+    // children under the node's ACL in idx_pages_acl (0022: pages by ACL, parent, trash state and id),
+    // and takes the children with their own ACL from `own`, the reader's 'c:' ACLs read once (scanned only
+    // under a node that is the parent of one: the IN test runs on a Bloom filter first). Hidden and
+    // trashed children are never read, and a node costs the same however many ACLs the reader holds, so
+    // the cost and the cap count visible pages only (P6-R61). INDEXED BY makes a plan without the index
+    // an error rather than a slow walk. (No `acl_id IN my_acl` there: SQLite would seek once per ACL;
+    // the parent's ACL is the reader's already. A child's parent_kind is not read either: only pages and
+    // databases have page ids.) A page's row is read only when it matches and the filters or the date
+    // sort need it.
+    const own = `own(id, rid, acl, parent) AS MATERIALIZED (
+        SELECT o.id, o.rid, o.acl_id, o.parent_id FROM my_acl a CROSS JOIN pages o ON o.id = substr(a.acl_id, 3)
+        WHERE a.acl_id LIKE 'c:%' AND o.acl_id = a.acl_id AND ${visibleSql('o', true)})`;
+    const sub = `sub(id, rid, acl) AS (
+        SELECT r.id, r.rid, r.acl_id FROM pages r
         WHERE r.id IN (SELECT value FROM json_each(${q.p(JSON.stringify(input.in))})) AND ${visibleSql('r', true)}
-        UNION SELECT c.id, c.rid, c.created_by, c.space_kind, c.space_id, c.edited_at, c.created_at
-        FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database')
-        WHERE ${visibleSql('c', true)}
+        UNION SELECT c.id, c.rid, c.acl_id
+        FROM sub CROSS JOIN pages c INDEXED BY idx_pages_acl ON c.acl_id = sub.acl AND c.parent_id = sub.id
+        WHERE ${['c.trashed_at IS NULL', notTemplate('c')].filter(Boolean).join(' AND ')}
+        UNION SELECT k.id, k.rid, k.acl FROM sub CROSS JOIN own k ON k.parent = sub.id WHERE sub.id IN (SELECT parent FROM own)
         LIMIT ${SEARCH_SUBTREE_CAP + 1})`;
+    // Filters and date keys read the matching pages' rows; a plain best needs their rowids only.
+    const rowsNeeded = filtered || !best;
     const match = titleOnly ? x.title : x.all;
     const phase = titleOnly ? '1' : `CASE WHEN EXISTS (SELECT 1 FROM pages_fts m WHERE m.pages_fts MATCH ${q.p(x.title)} AND m.rowid = s.rid) THEN 1 ELSE 2 END`;
     const after =
@@ -238,10 +279,11 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     const offset = !best && cursor && 'o' in cursor ? cursor.o : 0;
     const out = (
       await db.prepare(
-        `${head(q)}, ${sub},
-         hits AS (SELECT s.rid AS rid, s.edited_at AS e, s.created_at AS c, ${phase} AS ph FROM sub s
+        `${head(q)}, ${own}, ${sub},
+         hits AS (SELECT s.rid AS rid, ${rowsNeeded ? 'pr.edited_at' : 'NULL'} AS e, ${rowsNeeded ? 'pr.created_at' : 'NULL'} AS c, ${phase} AS ph
+           FROM sub s${rowsNeeded ? ' CROSS JOIN pages pr ON pr.rid = s.rid' : ''}
            WHERE EXISTS (SELECT 1 FROM pages_fts m WHERE m.pages_fts MATCH ${q.p(match)} AND m.rowid = s.rid)
-             AND ${filtersSql(q, (n) => `s.${n}`)}),
+             AND ${rowsNeeded ? filtersSql(q, (n) => `pr.${n}`) : '1'}),
          pick AS MATERIALIZED (SELECT h.rid, h.ph, h.e, h.c FROM hits h WHERE 1${after} ORDER BY ${order} LIMIT ${q.p(limit + 1)} OFFSET ${q.p(offset)})
          SELECT tt.v AS t, pick.ph AS ph, pick.e AS e, pick.c AS c, p.id AS id, p.rid AS rid, ${result(q, hitSql(q, 'pick.ph'))} AS j
          FROM (SELECT (SELECT COUNT(*) FROM sub) > ${SEARCH_SUBTREE_CAP} AS v) tt LEFT JOIN pick ON 1 LEFT JOIN pages p ON p.rid = pick.rid`,
@@ -293,15 +335,20 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     return `SELECT ${ph} AS ph, rowid AS r FROM pages_fts WHERE pages_fts MATCH ${visibleMatch(q, e)}${below} ORDER BY rowid DESC LIMIT ${SEARCH_SCAN_CAP}`;
   };
   const arms = expr !== null ? [stream(1, expr)] : [...(after && after.p === 2 ? [] : [stream(1, x.title)]), stream(2, x.rest)];
-  const found = (
+  // The first row carries the reader's ACLs for the second call; the others are the matches read.
+  const answerRows = (
     await db.prepare(
       `${head(q)}
-       SELECT m.ph AS ph, m.r AS rid, p.id AS id, p.edited_at AS e, p.created_at AS c,
-              CASE WHEN ${visibleSql('p')} AND ${filtersSql(q, (n) => `p.${n}`)} THEN 1 ELSE 0 END AS ok
+       SELECT NULL AS ph, NULL AS rid, NULL AS id, NULL AS e, NULL AS c, NULL AS ok, (SELECT json_group_array(json_array(acl_id, r)) FROM my_acl) AS acls
+       UNION ALL
+       SELECT * FROM (SELECT m.ph AS ph, m.r AS rid, p.id AS id, p.edited_at AS e, p.created_at AS c,
+              CASE WHEN ${visibleSql('p')} AND ${filtersSql(q, (n) => `p.${n}`)} THEN 1 ELSE 0 END AS ok, NULL AS acls
        FROM (${arms.map((a) => `SELECT * FROM (${a})`).join(' UNION ALL ')} LIMIT ${SEARCH_SCAN_CAP}) m
-       CROSS JOIN pages p ON p.rid = m.r`,
-    ).bind(...q.values).all<{ ph: number; rid: number; id: string; e: number; c: number; ok: number }>()
+       CROSS JOIN pages p ON p.rid = m.r)`,
+    ).bind(...q.values).all<{ ph: number; rid: number; id: string; e: number; c: number; ok: number; acls: string | null }>()
   ).results;
+  const acls = answerRows[0]?.acls ?? '[]';
+  const found = answerRows.slice(1);
   if (best) {
     found.sort((a, b) => a.ph - b.ph || b.rid - a.rid);
     const ok = found.filter((r) => r.ok === 1);
@@ -313,7 +360,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
       : found.length === SEARCH_SCAN_CAP && lastRead ? { p: lastRead.ph as 1 | 2, id: lastRead.id }
       : null;
     if (picked.length === 0) return answer([], next, false);
-    const built = await build(picked);
+    const built = await build(acls, picked);
     return answer(built.items, next, false);
   }
   const offset = cursor && 'o' in cursor ? cursor.o : 0;
@@ -323,6 +370,6 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
   // Visible matches past the ones read (an FTS5 seek below the oldest one; hidden pages are not in it).
   const lowest = found.length === SEARCH_SCAN_CAP ? Math.min(...found.map((r) => r.rid)) : null;
   if (picked.length === 0 && lowest === null) return answer([], null, false);
-  const built = await build(picked.map((r) => ({ ph: 0, rid: r.rid })), lowest === null ? undefined : { expr: expr!, below: lowest });
+  const built = await build(acls, picked.map((r) => ({ ph: 0, rid: r.rid })), lowest === null ? undefined : { expr: expr!, below: lowest });
   return answer(built.items, next, built.truncated);
 }

@@ -6,6 +6,7 @@ import type { AuthUser } from '../src/auth/session';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { runTool } from '../src/mcp/tools';
+import { searchAclSql } from '../src/search/search';
 import { flushStatements } from '../src/rooms/flush';
 import type { RoomClock } from '../src/rooms/schedule';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
@@ -221,6 +222,25 @@ describe('who sees what', () => {
     // A trashed page between stops the walk too.
     expect((await send('DELETE', `/api/pages/${hidden}`, owner)).status).toBe(200);
     expect(idsOf(await find(owner, { q: 'lavantali', in: [root] }))).toEqual([direct]);
+  });
+
+  it('pages.search_acl is the expression searchAclSql gives (Task 8 re-creates it with templates left out)', async () => {
+    const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
+    const table = (await e.DB.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pages'`).first<string>('sql'))!;
+    const squash = (x: string) => x.replace(/\s+/g, ' ');
+    expect(squash(table)).toContain(squash(`search_acl TEXT GENERATED ALWAYS AS (${searchAclSql(cols.includes('template'))}) VIRTUAL`));
+  });
+
+  it('a template and the pages under it take no place in the index (search_acl NULL; Task 8: on once pages.template exists)', async (ctx) => {
+    const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
+    if (!cols.includes('template')) ctx.skip();
+    const { id: db } = await newDb(owner, 'Şablon dizini', [], [[member, 'view']]);
+    const [tpl] = await rows(owner, db, [{ title: 'Ardıçlı şablon' }]);
+    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl.id).run();
+    expect(await e.DB.prepare('SELECT search_acl FROM pages WHERE id = ?').bind(tpl.id).first('search_acl')).toBeNull();
+    const fts = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages_fts WHERE pages_fts MATCH '"ardicli"*' AND rowid = (SELECT rid FROM pages WHERE id = ?)`).bind(tpl.id).first<number>('n');
+    expect(fts).toBe(1); // still indexed by its text
+    expect(idsOf(await find(owner, { q: 'ardicli' }))).toEqual([]);
   });
 
   it('templates and the pages under them are never found (Task 8: on once pages.template exists)', async (ctx) => {

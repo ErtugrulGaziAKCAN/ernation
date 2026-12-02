@@ -90,7 +90,9 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
     const keep = p.json !== null && (!Array.isArray(blocks) || !fits(p.json, p.md, text, search));
     // Its old text stays until the room's next copy (its body is not searched meanwhile: 0022 cleared it).
     if (keep) console.warn(JSON.stringify({ event: 'BACKFILL_BODY_KEPT', page: p.id, reason: Array.isArray(blocks) ? 'too_large' : 'not_blocks' }));
-    const v = { t: text, s: search, sp, ce: keep ? -1 : p.ce };
+    // A page without a body (most rows) has nothing to rewrite there: only its values are written,
+    // when they change (0022 left its search_body as it was).
+    const v = { t: text, s: search, sp, ce: keep || p.json === null ? -1 : p.ce };
     // A body whose text alone nears a chunk goes in a statement of its own (D1: 2 MB a value).
     if (v.t.length + v.s.length > CHUNK_JSON / 2) large.push({ id: p.id, v });
     else small.push([p.id, v]);
