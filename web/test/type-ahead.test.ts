@@ -34,8 +34,12 @@ const isCell = (el: HTMLElement) => el.classList.contains('cell');
 const isTitle = (el: HTMLElement) => el.classList.contains('title');
 
 let onInput: ReturnType<typeof vi.fn<(e: Event) => void>>;
+let clock = 0;
 beforeEach(() => {
   vi.useFakeTimers();
+  // Each test starts long after the last one's pointer presses.
+  clock += 60_000;
+  vi.setSystemTime(Date.now() + clock);
   document.body.replaceChildren();
   toasts.length = 0;
   onInput = vi.fn<(e: Event) => void>();
@@ -112,11 +116,12 @@ describe('type-ahead', () => {
     expect(title.textContent).toBe('abc');
   });
 
-  it('a press on a button meanwhile (the same "Yeni sayfa" again) leaves typing in the proxy', async () => {
+  it('a pointer press on a button meanwhile (the same "Yeni sayfa" again) leaves typing in the proxy', async () => {
     const t = startTypeAhead({ target: isTitle });
     type('a');
     const button = document.createElement('button');
     document.body.append(button);
+    button.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 10, clientY: 10 }));
     button.focus();
     vi.advanceTimersByTime(0);
     expect(document.activeElement).toBe(proxy());
@@ -141,13 +146,13 @@ describe('type-ahead', () => {
     expect(title.textContent).toBe('xyz');
   });
 
-  it('Enter is recorded, not pressed: nothing after it is kept, and the target gets it after the text', async () => {
+  it('Enter is recorded, not pressed: the target gets the text, then the Enter; what followed it is shown, not dropped', async () => {
     startTypeAhead({ target: isCell });
     type('Görev');
     const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
     proxy()!.dispatchEvent(enter);
     expect(enter.defaultPrevented).toBe(true);
-    expect(proxy()!.readOnly).toBe(true);
+    type(' sonra');
     const input = field('cell') as HTMLInputElement;
     const keys: string[] = [];
     input.addEventListener('keydown', (e) => keys.push(e.key));
@@ -155,6 +160,67 @@ describe('type-ahead', () => {
     await settle();
     expect(input.value).toBe('Görev');
     expect(keys).toEqual(['Enter']);
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toContain('sonra');
+  });
+
+  it('the keyboard moving on (Tab to a button) keeps the focus there; the text waits for the target', async () => {
+    startTypeAhead({ target: isTitle });
+    type('xy');
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.focus();
+    vi.advanceTimersByTime(10);
+    expect(document.activeElement).toBe(button);
+    expect(proxy()).toBeNull();
+    const title = field('title', 'span');
+    title.focus();
+    await settle();
+    expect(title.textContent).toBe('xy');
+  });
+
+  it('a target that loses the focus before it gets the text: a notice shows it', async () => {
+    startTypeAhead({ target: isCell });
+    type('kaçan');
+    const input = field('cell') as HTMLInputElement;
+    const other = document.createElement('button');
+    document.body.append(other);
+    input.focus();
+    other.focus();
+    await settle();
+    expect(input.value).toBe('');
+    expect(toasts).toEqual([expect.stringContaining('kaçan')]);
+  });
+
+  it('the proxy sits where the press was, in 16 px type (IME candidates there, no iOS zoom)', () => {
+    document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 120, clientY: 340 }));
+    const t = startTypeAhead({ target: isCell });
+    const p = proxy()!;
+    expect(p.style.left).toBe('120px');
+    expect(p.style.top).toBe('340px');
+    expect(p.style.fontSize).toBe('16px');
+    t.stop('failed');
+  });
+
+  it('two creates in flight: the text goes to the field of the press made last', async () => {
+    let madeA: string | null = null;
+    let madeB: string | null = null;
+    const titleOf = (id: () => string | null) => (el: HTMLElement) => isTitle(el) && el.dataset.pageId === id();
+    startTypeAhead({ target: titleOf(() => madeA) });
+    type('ab');
+    startTypeAhead({ target: titleOf(() => madeB) });
+    madeA = 'a';
+    const a = field('title', 'span');
+    a.dataset.pageId = 'a';
+    a.focus();
+    await settle();
+    expect(a.textContent).toBe('');
+    madeB = 'b';
+    const b = field('title', 'span');
+    b.dataset.pageId = 'b';
+    b.focus();
+    await settle();
+    expect(b.textContent).toBe('ab');
   });
 
   it('an Enter inside a composition (an IME confirming) is the browser\'s, not ours', () => {

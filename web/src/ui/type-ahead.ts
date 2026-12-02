@@ -6,22 +6,26 @@ import { toast } from './toast';
 // answers in a few hundred milliseconds and people type on at once, as Notion lets them. Until the
 // field opens, those keys must not reach what still has the focus: the button pressed (Enter would
 // press it again) or the page body around an inline database (the letters would land in the page).
-// (Plan 6 Task 13; fix round 1, P6-R71.)
+// (Plan 6 Task 13; fix rounds 1 and 2, P6-R71 and its re-review.)
 //
-// The keyboard goes to an off-screen textarea (the proxy), focused in the same handler as the
-// press, so the browser itself writes into it: IME composition, dead keys, AltGr and Option
-// characters, dictation, all as they would land in the field. When the field takes the focus the
-// proxy's text (newlines out) is put there as typing would put it (its input events fire, so it is
-// saved as typed); an Enter typed meanwhile is recorded instead of pressed, nothing after it is
-// kept, and it is sent to the field after the text (a title then leaves for the body, a cell
-// commits). There is one owner at a time: a second press while the first one waits takes over what
-// was typed, so the text is handed over exactly once. A press on a button meanwhile leaves typing in
-// the proxy; another field (a search, a dialog, a menu) taking the focus first gets nothing (the
-// user moved on) and the text waits for the target. If the target never
-// comes (the caller's stop, or STOP_AFTER_MS) the focus goes back where it was and a notice shows
-// the text, so it is never lost silently; a failed request says so itself (`stop('failed')`).
+// The keyboard goes to an invisible textarea (the proxy) at the pressed control, 16 px type (no iOS
+// zoom), focused in the same handler as the press, so the browser itself writes into it: IME
+// composition (its candidates show by the control), dead keys, AltGr and Option characters,
+// dictation, all as they would land in the field. When the field takes the focus the proxy's text
+// (newlines out) is put there as typing would put it (its input events fire, so it is saved as
+// typed); an Enter typed meanwhile is recorded instead of pressed and sent to the field after the
+// text (a title then leaves for the body, a cell commits). There is one owner at a time, the press
+// made last: it takes over what was typed, so the text is handed over exactly once, to the field
+// that press opens. A pointer press on a button meanwhile leaves typing in the proxy; the keyboard
+// moving on (Tab) or another field taking the focus (a search, a dialog, a menu) leaves the focus
+// there, nothing goes there, and the text waits for the target. Nothing typed is lost silently: text
+// the target cannot take (typed after the Enter, or the target gone before the hand-over), or a
+// target that never comes (the caller's stop, or STOP_AFTER_MS), shows a notice with it, and the
+// focus goes back where it was; a failed request says so itself (`stop('failed')`).
 
 export const STOP_AFTER_MS = 10_000;
+/** A focus this soon after a pointer press came from it (a click), not from the keyboard. */
+const POINTER_MS = 800;
 
 export type TypeAhead = {
   /** Ends it, if it still owns the keyboard: the text is not handed over (a notice shows it unless `failed`). */
@@ -32,8 +36,8 @@ type Owner = {
   target: (el: HTMLElement) => boolean;
   /** Text typed so far that left the proxy (another field took the focus meanwhile). */
   kept: string;
-  /** An Enter was typed: it is sent to the target after the text. */
-  enter: boolean;
+  /** An Enter was typed after this many characters: it is sent to the target after them. */
+  enterAt: number | null;
   /** What had the focus before the first press (it gets it back when nothing is handed over). */
   previous: Element | null;
   timer: ReturnType<typeof setTimeout>;
@@ -41,6 +45,11 @@ type Owner = {
 
 let owner: Owner | null = null;
 let proxy: HTMLTextAreaElement | null = null;
+/** The last pointer press (where, when): the proxy goes there, and a focus right after it is a click's. */
+let press: { x: number; y: number; at: number } | null = null;
+if (typeof window !== 'undefined') {
+  window.addEventListener('pointerdown', (e) => void (press = { x: e.clientX, y: e.clientY, at: Date.now() }), { capture: true, passive: true });
+}
 
 /** Puts `text` at the caret of `el` as typing would: input events fire, so its handlers save it. */
 export function insertTyped(el: HTMLElement, text: string): void {
@@ -63,6 +72,10 @@ export function insertTyped(el: HTMLElement, text: string): void {
 }
 
 const clean = (text: string) => text.replace(/[\r\n]+/g, '');
+const lost = (text: string) => {
+  const t = clean(text);
+  if (t) toast(messages().typeAhead.lost(t));
+};
 
 /** The proxy's text, taken out of it (it leaves the page). */
 function takeProxy(): string {
@@ -74,6 +87,17 @@ function takeProxy(): string {
   return p.value;
 }
 
+/** Where the proxy goes: the pointer press that started it, else the focused control, else a corner. */
+function placeOf(): { left: string; top: string } {
+  if (press && Date.now() - press.at < POINTER_MS) return { left: `${Math.round(press.x)}px`, top: `${Math.round(press.y)}px` };
+  const el = document.activeElement;
+  if (el instanceof HTMLElement && el !== document.body) {
+    const r = el.getBoundingClientRect();
+    return { left: `${Math.round(r.left)}px`, top: `${Math.round(r.bottom)}px` };
+  }
+  return { left: '0px', top: `${Math.max(0, innerHeight - 24)}px` };
+}
+
 function makeProxy(): HTMLTextAreaElement {
   const p = document.createElement('textarea');
   p.className = 'type-ahead-proxy';
@@ -82,8 +106,12 @@ function makeProxy(): HTMLTextAreaElement {
   p.setAttribute('autocapitalize', 'off');
   p.spellcheck = false;
   p.tabIndex = -1;
-  // Off the visible page but focusable, and laid out (an IME places its candidates by it).
-  Object.assign(p.style, { position: 'fixed', left: '0', bottom: '0', width: '1px', height: '1px', padding: '0', border: '0', opacity: '0', resize: 'none', pointerEvents: 'none', zIndex: '-1' });
+  // Invisible but focusable and laid out where the press was (an IME places its candidates by it);
+  // 16 px type, so iOS does not zoom the page when it takes the focus.
+  Object.assign(p.style, {
+    position: 'fixed', ...placeOf(), width: '1px', height: '1px', padding: '0', border: '0', margin: '0',
+    fontSize: '16px', lineHeight: '1', opacity: '0', resize: 'none', overflow: 'hidden', pointerEvents: 'none', zIndex: '-1',
+  });
   p.addEventListener('keydown', onProxyKey);
   document.body.append(p);
   return p;
@@ -94,10 +122,9 @@ function onProxyKey(e: KeyboardEvent) {
   const p = proxy;
   if (!o || !p || e.target !== p) return;
   if (e.key !== 'Enter' || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
-  // Recorded, not pressed (it would press the button again or split the line); nothing after it is kept.
+  // Recorded, not pressed (it would press the button again or split the line).
   e.preventDefault();
-  o.enter = true;
-  p.readOnly = true;
+  if (o.enterAt === null) o.enterAt = o.kept.length + p.value.length;
 }
 
 function onFocusIn(e: FocusEvent) {
@@ -106,16 +133,17 @@ function onFocusIn(e: FocusEvent) {
   if (!o || !(el instanceof HTMLElement) || el === proxy) return;
   if (o.target(el)) return handOver(o, el);
   if (!proxy) return;
-  // A press on a button or row (the same "Yeni sayfa" again, a sidebar row): typing still goes on
-  // into the proxy, which takes the focus back once that press is done.
-  if (!isTextField(el) && !el.closest('[aria-modal="true"], [data-layer]')) {
+  // A pointer press on a button or row (the same "Yeni sayfa" again, a "Yeni" in a database block):
+  // typing goes on into the proxy, which takes the focus back once that press is done.
+  const clicked = !!press && Date.now() - press.at < POINTER_MS;
+  if (clicked && !isTextField(el) && !el.closest('[aria-modal="true"], [data-layer]')) {
     setTimeout(() => {
       if (owner === o && proxy && document.activeElement === el) proxy.focus({ preventScroll: true });
     });
     return;
   }
-  // Another field (a search, a dialog, a menu) took the focus: the user moved on, and nothing goes
-  // there. What was typed waits for the target.
+  // The keyboard moved on (Tab), or another field (a search, a dialog, a menu) took the focus: the
+  // focus stays there and nothing goes there. What was typed waits for the target.
   o.kept += takeProxy();
 }
 
@@ -132,10 +160,16 @@ function handOver(o: Owner, el: HTMLElement) {
   // After the proxy's blur has committed any composition, and after the field's own focus handlers
   // (a cell puts its caret at the end).
   queueMicrotask(() => {
-    const text = clean(o.kept + takeProxy());
-    if (document.activeElement !== el) return;
-    insertTyped(el, text);
-    if (o.enter) el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    const all = o.kept + takeProxy();
+    const at = o.enterAt ?? all.length;
+    const text = all.slice(0, at);
+    const after = all.slice(at);
+    // The field lost the focus before it got the text (another field, a closed view): say so.
+    if (document.activeElement !== el) return lost(all);
+    insertTyped(el, clean(text));
+    if (o.enterAt !== null) el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+    // What followed the Enter has no field to go to (the title or cell has finished): it is shown.
+    lost(after);
   });
 }
 
@@ -155,7 +189,7 @@ export function startTypeAhead(opts: { target: (el: HTMLElement) => boolean }): 
   const me: Owner = {
     target: opts.target,
     kept: before?.kept ?? '',
-    enter: before?.enter ?? false,
+    enterAt: before?.enterAt ?? null,
     previous: before ? before.previous : document.activeElement,
     timer: setTimeout(() => stop(), STOP_AFTER_MS),
   };
@@ -163,17 +197,16 @@ export function startTypeAhead(opts: { target: (el: HTMLElement) => boolean }): 
   owner = me;
   window.addEventListener('focusin', onFocusIn, true);
   if (!proxy) proxy = makeProxy();
-  if (me.enter) proxy.readOnly = true;
   if (document.activeElement !== proxy) proxy.focus({ preventScroll: true });
 
   function stop(reason?: 'failed') {
     if (owner !== me) return;
     finish(me);
     const hadFocus = !!proxy && document.activeElement === proxy;
-    const text = clean(me.kept + takeProxy());
+    const text = me.kept + takeProxy();
     const back = me.previous;
     if (hadFocus && back instanceof HTMLElement && back.isConnected && back !== document.body) back.focus({ preventScroll: true });
-    if (text && reason !== 'failed') toast(messages().typeAhead.lost(text));
+    if (reason !== 'failed') lost(text);
   }
   return { stop };
 }

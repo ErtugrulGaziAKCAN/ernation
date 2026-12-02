@@ -192,6 +192,7 @@ function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
         ref={ref}
         className="page-title"
         data-testid="page-title"
+        data-page-id={page.id}
         data-placeholder={m.page.titlePlaceholder}
         contentEditable={editable ? 'plaintext-only' : false}
         suppressContentEditableWarning

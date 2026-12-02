@@ -267,11 +267,16 @@ export function DatabaseView({
     // A table's new row opens its title cell. Keys typed while the row is being made go there, as in
     // Notion, never to what still has the focus: in a page's body that is the page's editor, so
     // they would land in the page around the database (Plan 6 Task 13, ui/type-ahead.ts).
+    // The text goes to this row's title (a second "Yeni" meanwhile owns it for its own row).
+    let made: string | null = null;
     const typed =
       state.view?.type === 'table'
-        ? startTypeAhead({ target: (el) => el.classList.contains('db-cell-input') && !!viewRoot.current?.contains(el) })
+        ? startTypeAhead({
+            target: (el) => made !== null && el.classList.contains('db-cell-input') && !!viewRoot.current?.contains(el) && el.closest<HTMLElement>('tr[data-row]')?.dataset.row === made,
+          })
         : null;
     const row = await store.addRow(undefined, init);
+    made = row?.id ?? null;
     // A refused row says so itself (the store's notice).
     if (!row) return typed?.stop('failed');
     setFresh(row.id);
