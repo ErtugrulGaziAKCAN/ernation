@@ -32,6 +32,11 @@ describe('bodyEditable', () => {
     expect(bodyEditable(tree('full'), state({ room: { status: 'reconnecting', readonly: false, tooLarge: true, ended: null } }))).toBe(true);
   });
 
+  it("a database template's body takes typing only with edit (P6-R65 I1)", () => {
+    expect(bodyEditable(tree('edit_content'), state({ detail: detail({ level: 'edit_content', template: true }) }))).toBe(false);
+    expect(bodyEditable(tree('edit'), state({ detail: detail({ level: 'edit', template: true }) }))).toBe(true);
+  });
+
   it('a locked page takes typing only after "Bana aç"', () => {
     expect(bodyEditable(tree('full'), state({ detail: detail({ locked: true }) }))).toBe(false);
     expect(bodyEditable(tree('full'), state({ detail: detail({ locked: true }), unlocked: true }))).toBe(true);

@@ -97,7 +97,7 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 ## Limits
 
 - `search` returns at most 20 results; refine the words if the page is not there.
-- `search` needs at least 3 letters (at least 2 per word when there are several words).
+- `search` needs at least 3 letters (at least 2 per word when there are several words; 2 for a Chinese, Japanese or Korean word). Words in double quotes match that exact phrase.
 - `create-pages` takes up to 20 pages (or rows) per call, `move-pages` up to 3.
 - `query` returns at most 100 rows and 1000 groups per call; `create-database` takes up to 50 properties, `update-database` up to 20 changes.
 - A body write takes at most 200.000 characters of markdown; a `create-pages` call at most 200.000 for all its bodies together.

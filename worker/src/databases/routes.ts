@@ -16,6 +16,7 @@ import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
 import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
+import { requireExportLevel, requireSession } from '../export/export';
 
 // Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
 // its schema, query its rows, read a row's values, resolve a `PREFIX-n` address and subscribe to
@@ -346,6 +347,68 @@ databases.post('/:id/rows/:rowId/duplicate', async (c) => {
   return jsonText(c, unwrap(await workspace(c.env).duplicateRow(callerOf(me), id, rowId)), 201);
 });
 
+// --- templates (Plan 6 Task 8) ---------------------------------------------------------------------
+
+/** A template write needs the web session (F26): an access token or an AI connection → 403 account_session_required. */
+async function sessionUser(c: Context<AppEnv>): Promise<AuthUser> {
+  const me = await requireUser(c);
+  if (isAgent(me)) fail(403, 'account_session_required');
+  return me;
+}
+
+/** GET /api/databases/:id/templates (`view`) → `{ templates: [{ id, title, icon, position }], default_template }`. One DO call. */
+databases.get('/:id/templates', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).listTemplates(callerOf(me), id)));
+});
+
+/** POST /api/databases/:id/templates { title?, from? } (`edit`, the web session) → 201 `{ template }`. One DO call. */
+databases.post('/:id/templates', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).createTemplate(callerOf(me), id, input)), 201);
+});
+
+/**
+ * PUT /api/databases/:id/default-template { template, view? } (`edit`, the web session): the
+ * database's default (`{ default_template }`) or one view's (`{ views, views_version }`). One DO call.
+ */
+databases.put('/:id/default-template', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).setDefaultTemplate(callerOf(me), id, input)));
+});
+
+/**
+ * POST /api/databases/:id/rows/from-template { template?, view?, values?, after?, tz }
+ * (`edit_content`, the web session) → 201 `{ rows }`: a row made from the view's default template,
+ * the database's, the one named, or none ('none'). One DO call.
+ */
+databases.post('/:id/rows/from-template', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).createFromTemplate(callerOf(me), id, input)), 201);
+});
+
+/**
+ * POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row, the web
+ * session) → `{ row }`: the template's values fill the row's empty ones, its body and sub-pages
+ * become the row's. One DO call.
+ */
+export async function applyTemplateRoute(c: Context<AppEnv>) {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  return jsonText(c, unwrap(await workspace(c.env).applyTemplate(callerOf(me), c.req.param('id') ?? '', input)));
+}
+
 /**
  * POST /api/databases/:id/rows {rows}: up to 20 rows (`edit_content` on the database) → 201
  * {rows}. The Worker checks the access in one D1 call and makes one DO call, whose JSON text it
@@ -415,6 +478,35 @@ databases.post('/:id/query', async (c) => {
 });
 
 /**
+ * POST /api/databases/:id/export { view?, link?, cursor?, stale_ok?, tz, locale } (Plan 6 Task 9): 1,000 rows a call as
+ * CSV lines, `{ header, csv, rows, next_cursor }` (Workspace.exportCsv). The web session only (F26);
+ * `view` on the database, guests `full`.
+ */
+databases.post('/:id/export', async (c) => {
+  const me = await requireUser(c);
+  requireSession(me);
+  const id = c.req.param('id');
+  const input = await body(c);
+  // A linked view block's view (`link`): checked as the query route checks it (F24).
+  const link = input.link ?? null;
+  if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
+  const linkStmt = link === null ? [] : [
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
+  ];
+  const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
+  const { page, level } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  if (link !== null) {
+    const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
+    if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
+  }
+  requireExportLevel(me, level);
+  const { view, cursor, tz, locale, stale_ok } = input;
+  const origin = new URL(c.req.url).origin;
+  return jsonText(c, unwrap(await workspace(c.env).exportCsv(callerOf(me), id, { view, link, cursor, tz, locale, stale_ok, origin }, { level })));
+});
+
+/**
  * GET /api/databases/:id/live: a WebSocket of change notices (live.ts). The same checks as a page
  * room's socket (rooms/routes.ts): an upgrade, our own Origin, `view` on the database; then the DO
  * gets only the handshake headers and the database id. No per-message recheck (P4-R43): the DO
@@ -476,6 +568,10 @@ export async function patchProperties(c: Context<AppEnv>) {
   const since = input.if_unchanged_since;
   if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
   if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
-  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, since === undefined ? {} : { ifUnchangedSince: since as number });
+  // A template's values need the web session (F26, the DO dispatches them).
+  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, {
+    session: me.via === 'session',
+    ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
+  });
   return jsonText(c, unwrap(out));
 }

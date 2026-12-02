@@ -4,7 +4,7 @@ import { checkLevel, pageAccess, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import type { Env } from '../env';
-import { requireLive } from '../pages/write';
+import { requireLive, requireTemplateWrite } from '../pages/write';
 import { roomStub, type WriteContentResult } from '../rooms/page-room';
 
 // Page content outside an open editor (spec §4, §8): REST (content/routes.ts) and the MCP
@@ -151,7 +151,10 @@ export async function writeContentWithPage(
       ? [env.DB.prepare(`SELECT id FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND parent_id = ?2 AND parent_kind = 'page' AND kind = 'database'`).bind(JSON.stringify(refs), pageId)]
       : [],
   );
-  const { page, level } = requireLive(access, 'edit_content');
+  const live = requireLive(access, 'edit_content');
+  // A database template's body: `edit` and the web session (P6-R65 I1).
+  requireTemplateWrite(me, live);
+  const { page, level } = live;
   if (page.kind === 'database') fail(400, 'database_has_no_content');
   if (page.locked) fail(409, 'page_locked');
   const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));

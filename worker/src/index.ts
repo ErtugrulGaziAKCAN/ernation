@@ -9,9 +9,11 @@ import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
+import { threads } from './comments/routes';
 import { linkedViews } from './databases/linked';
 import { databases, resolve } from './databases/routes';
 import { linkPreview } from './files/link-preview';
+import { exportRoutes } from './export/routes';
 import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
 import { thinHistory } from './history/thin';
@@ -23,6 +25,7 @@ import { purgeTrash } from './pages/write';
 import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
 import { rooms } from './rooms/routes';
+import { search } from './search/routes';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { purgePendingSignups, signups } from './users/signups';
@@ -78,12 +81,15 @@ app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
 app.route('/api/pages', history);
+app.route('/api/pages', threads);
 app.route('/api/databases', databases);
 app.route('/api/linked-views', linkedViews);
 app.route('/api/resolve', resolve);
+app.route('/api/search', search);
 app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
+app.route('/api/export', exportRoutes);
 app.route('/api', tree);
 app.route('/', authorize);
 
@@ -148,7 +154,8 @@ export default {
    * one Files call per shard, the rest by the next runs), recounts the file quota `files_bytes`
    * and each shard's bytes from the `files` rows (a drift from a failed rollback lasts a day at
    * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts);
-   * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts).
+   * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts);
+   * and it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63).
    * The room purge runs after the others, so their D1 calls are spent when it takes its share.
    * Each purge runs on its own: one failing is logged and the others still run; the run then
    * fails so the dashboard shows it.
@@ -170,6 +177,8 @@ export default {
       ['history thinning', () => thinHistory(env.DB, now)],
       // Weekly (Mondays): linked views whose block left its host's body (F15).
       ['linked views', () => (isCleanupDay(now) ? cleanupLinkedViews(env, now) : Promise.resolve(0))],
+      // The search backfill (P6-R63): started after migration 0022, and started again daily while it is not done.
+      ['search backfill', () => workspaceDo(env).startBackfill()],
     ] as const;
     const first = await Promise.allSettled(purges.map(([, run]) => run()));
     const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS))]);

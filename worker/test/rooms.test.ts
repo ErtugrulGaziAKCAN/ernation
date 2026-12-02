@@ -132,7 +132,7 @@ describe('GET /api/rooms/:id refusals', () => {
     expect(counting.calls()).toBe(2);
     const recheck = countingDb(e.DB);
     const hash = await sha256Hex(/^ern_session=(.*)$/.exec(ali.cookie)![1]!);
-    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false });
+    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false, template: false });
     expect(recheck.calls()).toBe(1);
     console.log('room rows_read', JSON.stringify({ upgrade: counting.rowsRead(), recheck: recheck.rowsRead() }));
     // Measured 10 (session 3 + pageAccess 7) and 7 here; both grow only with the page's grants and the caller's teamspaces.

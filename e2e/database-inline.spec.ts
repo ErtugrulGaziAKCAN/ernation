@@ -107,7 +107,7 @@ test('"/Veritabanı - Satır içi" adds a table inside the page; typing rows wor
   const block = dbBlocks(owner);
   await expect(block).toHaveCount(1);
   await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${id}/rows`) && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${id}/rows/from-template`) && r.ok());
   await block.getByTestId('db-new-row').click();
   const rowId = ((await (await created).json()) as { rows: { id: string }[] }).rows[0]!.id;
   const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().endsWith(`/api/pages/${rowId}/properties`) && r.ok());
@@ -136,7 +136,7 @@ test('an inline database on a row page renders and works although it is not in t
   await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
   await expect(block.getByTestId('db-embed-title')).toHaveText('Satırdaki tablo');
   await expect(block.getByTestId('db-elsewhere')).toHaveCount(0);
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${made.page.id}/rows`) && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${made.page.id}/rows/from-template`) && r.ok());
   await block.getByTestId('db-new-row').click();
   await created;
   await expect(block.locator('tbody tr[data-row]')).toHaveCount(1);

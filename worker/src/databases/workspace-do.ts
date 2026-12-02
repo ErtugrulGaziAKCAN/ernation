@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
@@ -16,11 +16,13 @@ import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type Vie
 import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
 import { setLayout } from './layout';
+import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
+import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
   gzipText,
@@ -72,8 +74,12 @@ export const RETRY_MAX_TRIES = 8;
  * stored values or schema it notes the database in its SQLite table `snapshot_due`, and its alarm
  * writes the due versions; restores, duplicates (pages/duplicate.ts, duplicate.ts) and a parent
  * item's trash and restore with its sub-items are its writes too. The alarm time is the earliest of
- * the next socket expiry, the next pending-recompute retry, the next relation-cleanup retry and the
- * next due version.
+ * the next socket expiry, the next pending-recompute retry, the next relation-cleanup retry, the
+ * next due version and the next search backfill step.
+ *
+ * The search backfill (backfill.ts, Plan 6 F17, F18, P6-R63): while `meta.backfill` is not 'done',
+ * the DO rewrites pages' search text in steps its alarm runs. The daily cron starts it, and starts it
+ * again when it stopped (`startBackfill`); nothing else does.
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
@@ -95,6 +101,10 @@ export class Workspace extends DurableObject {
   formRowsPerHour = FORM_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
+  /** Bytes of page bodies one backfill step reads (BACKFILL_BATCH_BYTES; tests lower it). */
+  backfillBatchBytes = BACKFILL_BATCH_BYTES;
+  /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
+  backfillStepMs = BACKFILL_STEP_MS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -257,12 +267,17 @@ export class Workspace extends DurableObject {
     await this.schedule();
   }
 
-  /** Sets the alarm to the earliest of the next live socket expiry, the next pending retry and the next due version (none: no alarm). */
+  /**
+   * Sets the alarm to the earliest of the next live socket expiry, the next pending retry, the next
+   * relation-cleanup retry, the next backfill step and the next due version (none: no alarm). The
+   * DO's only alarm (F18): nothing else calls setAlarm.
+   */
   private async schedule(): Promise<void> {
     const times = [
       nextExpiry(this.ctx, this.liveMax),
       (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
       (await this.ctx.storage.get<number>(CLEANUP_AT_KEY)) ?? null,
+      (await this.ctx.storage.get<number>(BACKFILL_AT_KEY)) ?? null,
       nextSnapshotAt(this.ctx.storage.sql, this.timing),
     ].filter((t): t is number => t !== null);
     const current = await this.ctx.storage.getAlarm();
@@ -463,7 +478,8 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * Closes live sockets older than DB_LIVE_MAX_MS (code 4000), then retries the pending recomputes
+   * Runs every job that is due (F18): closes live sockets older than DB_LIVE_MAX_MS (code 4000),
+   * writes due versions, retries a failed relation cleanup, runs a search backfill step, then retries the pending recomputes
    * (every row of those databases) once their retry is due (an alarm for a socket leaves it); on
    * failure again later, the wait doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it
    * logs once and stops; the recompute stays pending (the next schema change retries it, a fresh
@@ -478,6 +494,9 @@ export class Workspace extends DurableObject {
       // A relation cleanup after a purge that failed, once its retry is due (never before its time).
       const cleanupAt = (await this.ctx.storage.get<number>(CLEANUP_AT_KEY)) ?? null;
       if (cleanupAt !== null && cleanupAt <= now) await this.runCleanup();
+      // A search backfill step, once due (F18).
+      const backfillAt = (await this.ctx.storage.get<number>(BACKFILL_AT_KEY)) ?? null;
+      if (backfillAt !== null && backfillAt <= now) await this.backfillStep();
       // The catch-up may have read databases no call uses now: the memory budget holds (P4-R73 M9).
       this.cache.trim(new Set());
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
@@ -502,6 +521,56 @@ export class Workspace extends DurableObject {
     });
     this.announce(ctx);
     await this.schedule();
+  }
+
+  /**
+   * The daily cron's call (P6-R63): while `meta.backfill` is not 'done', the next backfill step is
+   * due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
+   */
+  startBackfill(): Promise<{ started: boolean }> {
+    return this.lock(async () => {
+      const state = await this.d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`).first<string>('value');
+      if (state === null || state === 'done') return { started: false };
+      await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
+      await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
+      await this.schedule();
+      return { started: true };
+    });
+  }
+
+  /**
+   * One step of the search backfill (backfill.ts, F17), as the alarm runs it: `done` once
+   * `meta.backfill` says so. Public for tests and for a manual run.
+   */
+  backfill(): Promise<{ done: boolean }> {
+    return this.lock(() => this.backfillStep());
+  }
+
+  /**
+   * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
+   * A failure is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a
+   * row; the next daily cron starts it again.
+   */
+  private async backfillStep(): Promise<{ done: boolean }> {
+    let done = false;
+    try {
+      done = (await runBackfillStep(this.d1, this.backfillBatchBytes)).done;
+      await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
+      if (done) await this.ctx.storage.delete(BACKFILL_AT_KEY);
+      else await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now() + this.backfillStepMs);
+    } catch (e) {
+      const tries = ((await this.ctx.storage.get<number>(BACKFILL_TRIES_KEY)) ?? 0) + 1;
+      await this.ctx.storage.put(BACKFILL_TRIES_KEY, tries);
+      if (tries >= RETRY_MAX_TRIES) {
+        console.error(JSON.stringify({ event: 'BACKFILL_GAVE_UP', tries, error: String(e) }));
+        await this.ctx.storage.delete([BACKFILL_AT_KEY, BACKFILL_TRIES_KEY]);
+      } else {
+        console.error(JSON.stringify({ event: 'BACKFILL_RETRY', tries, error: String(e) }));
+        await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
+      }
+    }
+    await this.schedule();
+    return { done };
   }
 
   /** Writes the versions due at `now` (versions.ts); a failure leaves them due (the next alarm tries again). */
@@ -593,8 +662,10 @@ export class Workspace extends DurableObject {
       const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
       if ('row' in r) {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        // Inline databases copied with the rows: their formulas and rollups follow (P6-R65 I5).
+        if (out.ok) await this.recomputeAfter(ctx, out.value.databases, by, true);
         if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-        await this.afterWrite(ctx, by);
+        await this.afterWrite(ctx, by, out.ok ? out.value.databases : []);
         return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}${incomplete(out.value.incomplete)}}`) : out;
       }
       if (!r.ok) return r;
@@ -614,9 +685,90 @@ export class Workspace extends DurableObject {
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-      await this.afterWrite(ctx, by);
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(`{"page":${r.value.page}${incomplete(r.value.incomplete)}}`) : r;
+    });
+  }
+
+  // --- templates (templates.ts, Plan 6 Task 8) --------------------------------------------------------
+
+  /** The duplicate limits and budget a template's copy runs under (F12): its refusal is asked only when the copy has sub-pages or files. */
+  private copyOpts(by: Caller) {
+    const stats: DuplicateStats = { bodiesRead: [] };
+    this.lastDuplicate = stats;
+    return { limits: this.duplicateLimits, stats, budget: () => this.duplicateRefusal(by) };
+  }
+
+  /** GET /api/databases/:id/templates: the database's templates and its default (`view`). */
+  listTemplates(by: Caller, dbId: string): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await listTemplates(this.rowsCtx(), by, dbId);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /** POST /api/databases/:id/templates { title?, from? } (`edit`): a new template, or a copy of one; a copy with sub-pages or files counts as a duplicate. */
+  createTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await createTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
+    });
+  }
+
+  /** PUT /api/databases/:id/default-template { template, view? } (`edit`): the database's default, or one view's (a partial view update, F43). */
+  setDefaultTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      let views: number | null = null;
+      const r = await setDefaultTemplate(ctx, by, dbId, input, async (ops) => {
+        const v = await updateViews(this.d1, this.cache, by, { db: dbId }, ops);
+        if (!v.ok) return v;
+        views = v.value.views_version;
+        return ok(v.value.text);
+      });
+      if (r.ok && views !== null) notify(this.ctx, dbId, 'views', views);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows/from-template (`edit_content`): one row made from a template (the
+   * view's default, else the database's, unless named or 'none'). A use that copies sub-pages or
+   * files counts as one duplicate and its rows go to the hourly rows budget (F12); else none.
+   */
+  createFromTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await createFromTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      // Inline databases copied with the template's sub-pages: their formulas follow (P6-R65 I5).
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
+    });
+  }
+
+  /** POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row): the template's values, body, sub-pages and files. */
+  applyTemplate(by: Caller, rowId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await applyTemplate(ctx, this.env as unknown as Env, by, rowId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
     });
   }
 
@@ -678,6 +830,21 @@ export class Workspace extends DurableObject {
   }
 
   /**
+   * POST /api/databases/:id/export (query.ts `exportRows`, Plan 6 Task 9): 1,000 rows a call as CSV
+   * lines on the reader's masked rows, `{ header, csv, rows, next_cursor }` as JSON text.
+   * `input`: `{ view?, link?, cursor?, stale_ok?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
+   */
+  exportCsv(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await exportRows(ctx, by, dbId, input, access);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
    * /api/databases/:id/rows/read, only that database's rows (F19).
@@ -723,11 +890,20 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`). */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  /**
+   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
+   */
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
-      const r = await writeValues(ctx, by, rowId, values, opts);
+      const { session, ...rest } = opts;
+      const template = () =>
+        session && !opts.agent
+          ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
+          : Promise.resolve(refuse(403, 'account_session_required'));
+      // A template the cache knows goes straight to its writer: one read, not two (review M3).
+      const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
       this.announce(ctx);

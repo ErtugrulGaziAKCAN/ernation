@@ -228,6 +228,21 @@ async function layoutRowPage(page: Page, seed: Seed) {
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
 }
 
+/** The export window (Plan 6 Task 9), open: from a page's "⋯" or from Görevler's toolbar "⋯". */
+async function exportDialog(page: Page, ctx: Ctx, from: 'page' | 'database') {
+  if (from === 'page') {
+    await seededPage(page, ctx.seed, 'plan');
+    await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+  } else {
+    await databasePage(page, ctx.seed, 'tasks', 8);
+    await page.getByTestId('db-view-settings').click();
+  }
+  await page.getByRole('menuitem', { name: ctx.m.exportDialog.title }).click();
+  const dialog = page.getByTestId('export-dialog');
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
 /** A database's "⋯ › Veritabanı ayarları" menu, open. */
 async function databaseSettings(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
   await databasePage(page, seed, key, rows);
@@ -659,6 +674,50 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
       // The relation shows its project's title once the related database answered.
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+    },
+  },
+  // ---- database templates (Plan 6 Task 8) ----
+  {
+    name: 'database-new-menu',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      const templates = page.getByTestId('db-new-menu').getByTestId('db-template');
+      await expect(templates).toHaveCount(1);
+      await expect(templates).toContainText(m.templates.default);
+    },
+  },
+  {
+    name: 'template-menu-default',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      await page.getByTestId('db-new-menu').getByTestId('db-template-options').click();
+      await page.getByTestId('db-template-menu').getByRole('menuitem', { name: m.templates.setDefault }).click();
+      await expect(page.getByTestId('db-template-defaults').getByRole('menuitem')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'template-editing',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'taskTemplate');
+      await expect(page.getByTestId('template-banner')).toContainText(m.templates.editing(TITLES.tasks));
+      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Sorumlu}"]`)).toContainText(m.templates.me);
+      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps['Bitiş']}"]`)).toContainText(m.templates.today);
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('editor-body')).toContainText('Gündem');
+    },
+  },
+  {
+    name: 'row-empty-templates',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'emptyTemplateRow');
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('empty-row-templates')).toContainText(m.templates.startWith);
     },
   },
   // ---- the peek, the row page layout, the database settings (Plan 5 Task 9) ----
@@ -2207,6 +2266,21 @@ export const SCREENS: Screen[] = [
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
       await expect(page.locator('.toast')).toBeVisible();
+    },
+  },
+
+  // ---- export (Plan 6 Task 9) ----
+  { name: 'export-dialog-page', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'page')) },
+  { name: 'export-dialog-database', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'database')) },
+  {
+    name: 'export-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // The bodies never answer here: the window stays on its progress.
+      await page.route('**/api/export/pages', () => {});
+      const dialog = await exportDialog(page, ctx, 'page');
+      await dialog.getByTestId('export-start').click();
+      await expect(dialog.getByTestId('export-progress')).toBeVisible();
     },
   },
 

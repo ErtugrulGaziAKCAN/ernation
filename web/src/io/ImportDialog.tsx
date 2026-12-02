@@ -11,7 +11,7 @@ import { TabStrip } from '../ui/TabStrip';
 import { CsvMapping } from './CsvMapping';
 import { openImport, useImportRequest, type ImportRequest } from './import-ui';
 import { importDeps, ImportRefused, MARKDOWN_TYPES, runImport, type ImportJob, type ImportProgress, type ImportResult } from './import-run';
-import './import.css';
+import './io.css';
 
 // The import window (Plan 6 Task 10). Opened from the sidebar's "İçe aktar" (it asks where the
 // result goes: Özel, a teamspace or a page), a page's "⋯ › İçe aktar" (into that page) and a

@@ -46,7 +46,7 @@ const optionId = (schema: Schema, prop: string, name: string) => {
 const schemaOf = async (db: string) => JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema'))!) as Schema;
 
 /** The tasks database the cells form fills: a title, status, date, text, select, people and a unique ID. */
-async function tasks(who: Who, title: string, others: [Who, 'view' | 'edit_content'][] = []) {
+async function tasks(who: Who, title: string, others: [Who, 'view' | 'edit_content' | 'edit'][] = []) {
   const { id, schema } = await newDb(
     who,
     title,
@@ -236,9 +236,48 @@ describe('POST /api/databases/:id/rows/import { columns, cells }', () => {
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications').first<number>('n')).toBe(before);
     expect((await stored(t.id)).map((r) => JSON.parse(r.props)[t.sorumlu])).toEqual([[bea.id], [can.id]]);
   });
-  // Carried to the merges (not in this task's base): templates are Task 8, search_props Task 1.
-  it.todo('the default template is not applied to imported rows, and an appended row is never a template (Task 8 merge)');
-  it.todo('imported rows get search_props (Task 1 merge, F11)');
+
+  it('imported rows get search_props and are found by search (Task 1, F11)', async () => {
+    const t = await tasks(ali, 'Aranır');
+    const res = await importCells(ali, t.id, ['title', t.not, t.tur], [['Liman kaydı', 'Kıyıdaki Ambar notu', 'Kitap']]);
+    expect(res.status, await res.clone().text()).toBe(201);
+    const [row] = await stored(t.id);
+    const sp = await e.DB.prepare('SELECT search_props FROM pages WHERE id = ?').bind(row!.id).first<string>('search_props');
+    expect(sp).toContain('kiyidaki ambar notu');
+    const found = await send('POST', '/api/search', ali, { q: 'ambar' });
+    expect(found.status, await found.clone().text()).toBe(200);
+    expect(((await json(found)).results as { id: string }[]).map((r) => r.id)).toContain(row!.id);
+  });
+
+  it('an appended row is never a template, and the default template is not applied to it (Task 8, F10)', async () => {
+    const t = await tasks(ali, 'Şablonlu');
+    const made = await send('POST', `/api/databases/${t.id}/templates`, ali, { title: 'Toplantı şablonu' });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const tpl = (await json(made)).template.id as string;
+    expect((await send('PATCH', `/api/pages/${tpl}/properties`, ali, { values: { [t.not]: [{ type: 'text', text: 'şablon notu', styles: {} }] } })).status).toBe(200);
+    expect((await send('PUT', `/api/databases/${t.id}/default-template`, ali, { template: tpl })).status).toBe(200);
+    expect((await importCells(ali, t.id, ['title'], [['CSV 1'], ['CSV 2']])).status).toBe(201);
+    expect((await send('POST', `/api/databases/${t.id}/rows/import`, ali, { rows: [{ title: 'Satır 3' }] })).status).toBe(201);
+    const imported = (await e.DB.prepare(`SELECT title, template, props FROM pages WHERE parent_id = ? AND kind = 'row' AND id <> ? ORDER BY position`).bind(t.id, tpl).all<{ title: string; template: number; props: string }>()).results;
+    expect(imported.map((r) => [r.title, r.template])).toEqual([['CSV 1', 0], ['CSV 2', 0], ['Satır 3', 0]]);
+    for (const r of imported) expect(JSON.parse(r.props)[t.not]).toBeUndefined();
+    // The template is still one, and still left out of the rows.
+    expect(await e.DB.prepare('SELECT template FROM pages WHERE id = ?').bind(tpl).first<number>('template')).toBe(1);
+    expect((await query(ali, t.id)).total).toBe(3);
+  });
+
+  it('a database in a template\'s tree takes imported rows only with edit (P6-R68)', async () => {
+    const t = await tasks(ali, 'Şablon ağacı', [[bea, 'edit_content'], [can, 'edit']]);
+    const tpl = (await json(await send('POST', `/api/databases/${t.id}/templates`, ali, { title: 'Şablon' }))).template.id as string;
+    const inner = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: tpl }, title: 'İç tablo', inline: true, properties: [], subpage_block: false });
+    expect(inner.status, await inner.clone().text()).toBe(201);
+    const innerId = (await json(inner)).page.id as string;
+    expect(await refusal(await importCells(bea, innerId, ['title'], [['Üye']]))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await send('POST', `/api/databases/${innerId}/rows/import`, bea, { rows: [{ title: 'Üye' }] }))).toEqual({ status: 403, code: 'forbidden' });
+    expect((await importCells(can, innerId, ['title'], [['Düzenleyen']])).status).toBe(201);
+    const rowsIn = (await e.DB.prepare(`SELECT title, under_template FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(innerId).all<{ title: string; under_template: number }>()).results;
+    expect(rowsIn).toEqual([{ title: 'Düzenleyen', under_template: 1 }]);
+  });
 
   it('rows written per imported row on the dense fixture', async () => {
     const { id, schema } = await newDb(ali, 'Yoğun', [

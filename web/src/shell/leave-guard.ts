@@ -1,5 +1,5 @@
 import { pendingDbWrites } from '../database/db-store';
-import { hasUnsynced } from '../page/unsynced';
+import { addUnloadCheck, hasUnsynced } from '../page/unsynced';
 import { navigate, pagePath } from '../router';
 import { useSyncExternalStore } from 'react';
 import type { TabsStore } from './tabs-store';
@@ -78,19 +78,23 @@ export function guardTabs(store: TabsStore, guard: Guard = defaults): TabsStore 
   };
 }
 
-// Running import and export jobs (F29): a job registers while it runs, so leaving the window asks
-// first. Plan 6 Task 9 owns this registry (and wires `beforeunload` to it); Task 10's import uses
-// the same two functions.
+// Import and export jobs (F29): while one runs, closing or reloading the window would lose it, so
+// the window asks first (unsynced.ts `onBeforeUnload`; the desktop app shows its
+// `will-prevent-unload` dialog). Moving between pages inside the app does not stop a job.
 let ioJobs = 0;
-/** Registers a running import or export job; the returned function ends it (once). */
+
+/** Registers a running import or export job; the returned function releases it (once). */
 export function startIoJob(): () => void {
   ioJobs++;
-  let ended = false;
+  let released = false;
   return () => {
-    if (ended) return;
-    ended = true;
+    if (released) return;
+    released = true;
     ioJobs--;
   };
 }
-/** True while an import or export job runs. */
-export const ioJobRunning = () => ioJobs > 0;
+
+/** Whether an import or export job is running. */
+export const ioJobRunning = (): boolean => ioJobs > 0;
+
+addUnloadCheck(ioJobRunning);

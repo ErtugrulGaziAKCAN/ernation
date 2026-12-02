@@ -170,7 +170,9 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
     }
     for (const id of restore) {
       trashedHere.delete(id);
-      api.restorePage(id).then(
+      // The block is already back in this editor: the server must not add another while this
+      // change is still on its way to the room.
+      api.restorePage(id, { subpageBlock: false }).then(
         () => {
           toast(messages().trash.restored);
           void refreshTree();

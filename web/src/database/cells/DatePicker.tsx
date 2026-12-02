@@ -1,4 +1,4 @@
-import { parseDateValue, type DateValue } from '@ernation/shared';
+import { parseDateValue, TEMPLATE_NOW, TEMPLATE_TODAY, type DateValue } from '@ernation/shared';
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import { Popover } from '../../ui/Popover';
@@ -38,7 +38,22 @@ const withTime = (s: string, on: boolean) => (on ? (s.includes('T') ? s : `${s}T
 let zones: string[] | null = null;
 const allZones = () => (zones ??= (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? []);
 
-export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: unknown; label: string; anchor: HTMLElement; onWrite(v: DateValue | null): void; onClose(): void }) {
+export function DatePicker({
+  value,
+  label,
+  anchor,
+  template,
+  onWrite,
+  onClose,
+}: {
+  value: unknown;
+  label: string;
+  anchor: HTMLElement;
+  /** A template's page: "Bugün" and "Şimdi" write their tokens (Plan 6 Task 8). */
+  template?: boolean;
+  onWrite(v: DateValue | null): void;
+  onClose(): void;
+}) {
   const m = useT();
   const d = m.database.date;
   const id = useId();
@@ -128,9 +143,29 @@ export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: 
       )}
       <div className="menu-divider" role="separator" />
       <div className="db-date-actions">
-        <button type="button" className="menu-item" onClick={today}>
-          {d.today}
-        </button>
+        {template ? (
+          ([[TEMPLATE_TODAY, m.templates.today, m.templates.todayHint], [TEMPLATE_NOW, m.templates.now, m.templates.todayHint]] as const).map(([token, text, hint]) => (
+            <button
+              key={token}
+              type="button"
+              className="menu-item"
+              title={hint}
+              data-testid={`db-date-${token.slice(1)}`}
+              onClick={() => {
+                closed.current = true;
+                pending.release();
+                onWrite({ start: token, end: null, tz: null });
+                onClose();
+              }}
+            >
+              {text}
+            </button>
+          ))
+        ) : (
+          <button type="button" className="menu-item" onClick={today}>
+            {d.today}
+          </button>
+        )}
         <button
           type="button"
           className="menu-item"

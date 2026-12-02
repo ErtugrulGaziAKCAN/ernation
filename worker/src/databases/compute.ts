@@ -253,7 +253,9 @@ export class Computer {
     for (const id of ids) {
       const db = this.store.get(id);
       if (!db || db.touchedReady) continue;
-      if (this.hasComputed([id]) && db.rows.size > 0) todo.push([id, [...db.rows.values()]]);
+      // Templates are no rows (F10): nothing reads their computed values, so they are never evaluated (review M2).
+      const rows = [...db.rows.values()].filter((r) => !r.template);
+      if (this.hasComputed([id]) && rows.length > 0) todo.push([id, rows]);
       else db.touchedReady = true;
     }
     if (todo.length === 0) return;
@@ -408,22 +410,22 @@ class Run {
     this.index.clear();
   }
 
-  /** A live row of a cached database (the overlay's version first). */
+  /** A live row of a cached database (the overlay's version first); a template is none, so no rollup or formula reads one (F10). */
   row(id: string): { db: string; row: CachedRow } | null {
     const o = this.overlay.get(id);
-    if (o) return o;
+    if (o) return o.row.template ? null : o;
     const f = this.store.findRow(id);
-    return f ? { db: f.db.id, row: f.row } : null;
+    return f && !f.row.template ? { db: f.db.id, row: f.row } : null;
   }
 
   computedOf(row: CachedRow): Record<string, Computed> {
     return this.working.get(row.id) ?? row.computed;
   }
 
-  /** Every row of a database, the overlay's versions and new rows included. */
+  /** Every row of a database, the overlay's versions and new rows included (templates are none: they are never recomputed, review M2). */
   private *rowsOf(db: string): Generator<CachedRow> {
     const d = this.store.get(db);
-    if (d) for (const r of d.rows.values()) yield this.overlay.get(r.id)?.row ?? r;
+    if (d) for (const r of d.rows.values()) if (!r.template) yield this.overlay.get(r.id)?.row ?? r;
     for (const [id, o] of this.overlay) if (o.db === db && !d?.rows.has(id)) yield o.row;
   }
 

@@ -6,7 +6,7 @@ import { checkLevel, pageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
-import { requireLive } from '../pages/write';
+import { requireLive, requireTemplateWrite } from '../pages/write';
 import { room, type RestoreRefusal } from '../rooms/page-room';
 
 // Version history of a page (spec §4, parity §2.17), mounted at /api/pages. The page room writes
@@ -164,7 +164,10 @@ history.post('/:id/history/:vid/restore', async (c) => {
   ).bind(pageId, now - HOUR_MS, JSON.stringify([me.id]));
   const exists = db.prepare('SELECT 1 AS ok FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
   const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [recent, exists] : [recent]);
-  const { page } = requireLive(access, levelFor(access));
+  const checked = requireLive(access, levelFor(access));
+  // A database template's body: `edit` and the web session (P6-R65 I1).
+  requireTemplateWrite(me, checked);
+  const { page } = checked;
   if (page.locked) fail(409, 'page_locked');
   if (!extra[1]?.results[0]) fail(404, 'version_not_found');
   const used = extra[0]?.results[0] as { n: number; first: number | null } | undefined;
