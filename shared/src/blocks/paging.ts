@@ -25,7 +25,7 @@ export function utf16Index(s: string, cp: number): number {
  * closing tag (`</details>`, `</columns>`, `</table>`), the next row of a GFM table, nor inside a
  * top-level code fence or `$$` equation, whose lines are not indented.
  */
-function* cutPoints(text: string): Generator<number> {
+export function* cutPoints(text: string): Generator<number> {
   let fence: string | null = null;
   let math = false;
   let i = 0;

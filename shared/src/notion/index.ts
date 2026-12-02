@@ -4,13 +4,17 @@
 // it; it never imports Worker code (P7-R15/F8).
 export { filePageOfHref, ownAddress, ownPathOf, pageOfHref, refsOfHref, unseenHref, parseRef, uuidOf, workspaceHost, type ParsedRef } from './ids';
 export {
+  agentMergeHiddenRefs,
   fromRichText,
   INACCESSIBLE_PAGE,
+  maskAgentInline,
   MAX_RICH_TEXT_ITEMS,
   MAX_TEXT_OBJECT_CHARS,
   mergeHiddenRefs,
   NOTION_COLORS,
   notionDate,
+  pageRefsOf,
+  revealsTarget,
   toRichText,
   type HiddenRef,
   type MergeCtx,

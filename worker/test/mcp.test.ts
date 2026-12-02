@@ -458,6 +458,75 @@ describe('page content', () => {
     person.close();
   });
 
+  it('update-page content insert after an anchor', async () => {
+    const id = await newPage('Günlüklü');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: '## Notlar\nBir satır\n## Değişiklik günlüğü\nSon' } });
+    const r = await ok(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: '- yeni madde', after: '## Değişiklik günlüğü' } });
+    expect(r).toMatchObject({ page: { id }, warnings: [] });
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('## Notlar\nBir satır\n## Değişiklik günlüğü\n- yeni madde\nSon');
+    // before an anchor, and update with one match missing (a warning).
+    await ok(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: 'Giriş', before: '## Notlar' } });
+    const u = await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'Bir satır', new_str: 'İlk satır' }, { old_str: 'yok', new_str: 'x' }] } });
+    expect(u.warnings).toEqual(['Not found: “yok”']);
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('Giriş\n## Notlar\nİlk satır\n## Değişiklik günlüğü\n- yeni madde\nSon');
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: 'x', after: '## Yok' } })).toBe('anchor_not_found');
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'l', new_str: 'x' }] } })).toBe('anchor_ambiguous');
+    expect(await refused(viewerToken, 'update-page', { id: sharedChild, content: { mode: 'update', updates: [{ old_str: 'a', new_str: 'b' }] } })).toBe('forbidden');
+  });
+
+  it('update-page content update with a stale if_unchanged_since → page_conflict with current_markdown', async () => {
+    const id = await newPage('Eşleşmeli çakışma');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI okudu.' } });
+    const fetched = await ok(memberToken, 'fetch', { id });
+    const person = await connectRoom(id, { cookie: member.cookie });
+    await person.synced;
+    writeBlocks(person.doc, [para('Kişi yazdı.')], 'append');
+    await person.roundTrip();
+    person.close();
+    const r = await call(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'okudu', new_str: 'yazdı' }] }, if_unchanged_since: fetched.edited_at });
+    expect(r.isError, r.text).toBe(true);
+    expect(r.data.error.code).toBe('page_conflict');
+    expect(r.data.current_markdown).toBe('AI okudu.\nKişi yazdı.');
+    const again = await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'okudu', new_str: 'yazdı' }] }, if_unchanged_since: r.data.edited_at });
+    expect(again.warnings).toEqual([]);
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('AI yazdı.\nKişi yazdı.');
+  });
+
+  it('fetch masks a mention of a hidden page', async () => {
+    const id = await newPage('Anan sayfa');
+    // Someone who could see the page wrote the mention; the member cannot see it.
+    expect((await send('PUT', `/api/pages/${id}/content`, member, { mode: 'replace', markdown: `Bak <mention-page id="${ownerPrivate}">Sahibin gizli planı</mention-page>\n<page-link id="${ownerPrivate}">Sahibin gizli planı</page-link>` })).status).toBe(200);
+    const r = await call(memberToken, 'fetch', { id });
+    expect(r.isError).toBe(false);
+    expect(r.text).not.toContain(ownerPrivate);
+    expect(r.text).not.toContain('Sahibin gizli');
+    expect(r.data.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page>\n<page-link hidden>Erişilemeyen sayfa</page-link>');
+  });
+
+  it('placeholders: kept in place by update; refused in a new body (create-pages, replace); a dropped hidden reference returns the masked body and its time', async () => {
+    const id = await newPage('Yer tutuculu');
+    expect((await send('PUT', `/api/pages/${id}/content`, member, { mode: 'replace', markdown: `Bak <mention-page id="${ownerPrivate}">Sahibin gizli planı</mention-page> sonra` })).status).toBe(200);
+    const read = await ok(memberToken, 'fetch', { id });
+    expect(read.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page> sonra');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'sonra', new_str: 'en son' }] }, if_unchanged_since: read.edited_at });
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: read.content } })).toBe('hidden_placeholder_in_body');
+    const dropped = await call(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'Yepyeni' } });
+    expect(dropped.isError).toBe(true);
+    expect(dropped.data.error.code).toBe('content_reference_changed');
+    expect(dropped.data.current_markdown).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page> en son');
+    expect(Number.isNaN(Date.parse(dropped.data.edited_at))).toBe(false);
+    expect(dropped.text).not.toContain(ownerPrivate);
+    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopya', content: read.content }] })).toBe('hidden_placeholder_in_body');
+    // Spellings the markdown reader takes as placeholders are refused before any page exists too (P7-R71).
+    for (const content of ['a <hidden-page >x</hidden-page>', 'a <hidden-page foo="1">x</hidden-page>', '<image src="a>b" hidden/>', '<PAGE-LINK HIDDEN>x</PAGE-LINK>']) {
+      expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopya', content }] }), content).toBe('hidden_placeholder_in_body');
+    }
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n')).toBe(before);
+    const many = Array.from({ length: 51 }, (_, i) => ({ old_str: `yok ${i}`, new_str: 'x' }));
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'update', updates: many } })).toBe('too_many_edits');
+  });
+
   it('replace without if_unchanged_since merges into the open room', async () => {
     const id = await newPage('Birleşen');
     const person = await connectRoom(id, { cookie: member.cookie });
@@ -704,6 +773,44 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(await refused(memberToken, 'fetch', { id: 'GOREV-99999' })).toBe('page_not_found');
     // A 32-hex id (Notion's link form) opens the page too.
     expect((await ok(memberToken, 'fetch', { id: `${ORIGIN}/Birinci-${a!.id.replace(/-/g, '')}` })).id).toBe(a!.id);
+  });
+
+  it('fetch and query accept collection://<data source id> and a notion.so URL (P7-R14/F7)', async () => {
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, gorevler()).run();
+    try {
+      const hex = ds.replace(/-/g, '');
+      for (const id of [`collection://${ds}`, `collection://${hex}`, `https://www.notion.so/ernation/${hex}?v=${hex}`, `collection://${gorevler()}`]) {
+        expect((await ok(memberToken, 'fetch', { id })).id, id).toBe(gorevler());
+        expect((await ok(memberToken, 'query', { database: id, page_size: 1 })).rows, id).toHaveLength(1);
+      }
+      // The notion.so link of the database id itself.
+      expect((await ok(memberToken, 'fetch', { id: `https://www.notion.so/Gorevler-${gorevler().replace(/-/g, '')}` })).id).toBe(gorevler());
+      // A data source the caller cannot see is not found, as an unknown one.
+      expect(await refused(memberToken, 'fetch', { id: `collection://${crypto.randomUUID()}` })).toBe('page_not_found');
+    } finally {
+      await env.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(gorevler()).run();
+    }
+  });
+
+  it('a direct id that misses as a page resolves as a data source id', async () => {
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, gorevler()).run();
+    try {
+      expect((await ok(memberToken, 'fetch', { id: ds })).id).toBe(gorevler());
+      expect((await ok(memberToken, 'query', { database: ds.replace(/-/g, ''), page_size: 1 })).rows).toHaveLength(1);
+      // A data source id of a database the caller cannot see is not found, as an unknown id.
+      const made = await send('POST', '/api/databases', owner, { parent: { kind: 'private', id: owner.id }, title: 'Sahibin tablosu' });
+      expect(made.status).toBe(201);
+      const secret = ((await made.json()) as { page: { id: string } }).page.id;
+      const hiddenDs = crypto.randomUUID();
+      await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(hiddenDs, secret).run();
+      expect(await refused(memberToken, 'fetch', { id: hiddenDs })).toBe('page_not_found');
+      expect(await refused(memberToken, 'query', { database: `collection://${hiddenDs}` })).toBe('page_not_found');
+      expect((await ok(ownerToken, 'fetch', { id: hiddenDs })).id).toBe(secret);
+    } finally {
+      await env.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(gorevler()).run();
+    }
   });
 
   it('fetch a row returns properties by name, the body, edited_at and properties_edited_at', async () => {

@@ -211,6 +211,16 @@ describe('hidden references survive a read and a write (P7-R52)', () => {
     expect(echo()).toEqual({ ok: true, inline: STORED });
   });
 
+  it('a hidden link whose text is its own address or id reads as the inaccessible-page label and round-trips (P7-R65)', () => {
+    const stored: InlineContent[] = [run('A '), link(`${ORIGIN}/p/${HIDDEN_PAGE}`, `${ORIGIN}/p/${HIDDEN_PAGE}`), run(' B '), link(`/p/${HIDDEN_PAGE}`, `kimlik ${HIDDEN_PAGE.replace(/-/g, '')}`)];
+    const read = JSON.parse(JSON.stringify(toRichText(stored, CTX))) as Record<string, unknown>[];
+    expect(JSON.stringify(read)).not.toContain(HIDDEN_PAGE);
+    expect(JSON.stringify(read)).not.toContain(HIDDEN_PAGE.replace(/-/g, ''));
+    expect(read.filter((o) => o.$hidden !== undefined).map((o) => o.plain_text)).toEqual(['Erişilemeyen sayfa', 'Erişilemeyen sayfa']);
+    const r = fromRichText(read);
+    expect(r.ok && mergeHiddenRefs(stored, r.inline, M)).toEqual({ ok: true, inline: stored });
+  });
+
   it('editing the visible text around a placeholder is allowed', () => {
     const out = echo((items) => [{ text: { content: 'Başta ' } }, ...items.slice(1, 5), { text: { content: ' — ve son' } }]);
     expect(out).toEqual({ ok: true, inline: [run('Başta '), STORED[1], STORED[2], STORED[3], run(' — ve son')] });

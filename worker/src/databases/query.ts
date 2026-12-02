@@ -39,10 +39,27 @@ import {
   type TypeEnv,
   type Schema,
   type WeekStart,
+  collatorFor,
+  compareSortKeys,
+  fromNotionFilter,
+  fromNotionSorts,
+  notionUser,
+  refsOfHref,
+  rowValue,
+  sortKeysOf,
+  toNotionPage,
+  toNotionValue,
+  toRichText,
+  type InlineContent,
+  type NotionCtx,
+  type NotionRowInput,
+  type PageMeta,
+  type Sort,
+  type SortKey,
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
-import { VISIBLE_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { aclsOf, emailReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -118,6 +135,13 @@ export class Visibility {
   private readonly noEmails: boolean;
 
   /**
+   * Template content does not exist for this reader (an agent: its calls carry a connection;
+   * P7-R68): the rows of a database under a template are neither seen nor counted as hidden, and
+   * such a database is no relation target it may name (`templateHidden`).
+   */
+  readonly noTemplates: boolean;
+
+  /**
    * `by`: the reader, who may always list themselves (list-users' set): their own email needs no
    * lookup (P4-R69 I1). A reader without `read_user_email` (`by.emails === false`) may read no
    * email at all: every value that read one (a formula's `email()`) is `restricted`, as for a
@@ -129,6 +153,12 @@ export class Visibility {
   ) {
     this.people.set(by.id, true);
     this.noEmails = by.emails === false;
+    this.noTemplates = by.connection !== undefined;
+  }
+
+  /** A database this reader may not know of: under a template, for an agent (P7-R68). */
+  templateHidden(db: DbCache | undefined): boolean {
+    return this.noTemplates && !!db?.page.under_template;
   }
 
   /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
@@ -224,13 +254,13 @@ export class Visibility {
   /** A live row of a cached database the reader can see (a template is no row: neither seen nor counted, F10). */
   visible(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) > 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) > 0;
   }
 
-  /** A live row the reader cannot see: counted as hidden, never named. */
+  /** A live row the reader cannot see: counted as hidden, never named (template content for an agent is neither). */
   hidden(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) <= 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) <= 0;
   }
 }
 
@@ -424,8 +454,8 @@ function targetsOf(schema: Schema): string[] {
  */
 function schemaFor(store: DbCacheStore, vis: Visibility, schema: Schema): Schema {
   return hideTargets(schema, (db) => {
-    const acl = store.get(db)?.page.acl_id;
-    return acl === undefined || vis.rank(acl) <= 0;
+    const d = store.get(db);
+    return d === undefined || vis.rank(d.page.acl_id) <= 0 || vis.templateHidden(d);
   });
 }
 
@@ -489,8 +519,11 @@ export async function presentAgentRows(
   // The whole listable set: the emails values read need no lookup (P4-R67).
   vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
-  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()) };
-  return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
+  const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
+  // Pages its text, url and files values name that the writer cannot see read as missing (P7-R72): one lookup, only when a value names one.
+  const visible = await referenceVisibility(ctx, by, vis, referencedPages(schema, shown.map((s) => s.row), origin));
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()), visible };
+  return shown.map((s, i) => agentRow(db, s, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, actx));
 }
 
 /** Whom an agent read shows as an email: the listable people, or no one for a caller without `read_user_email` (P7-R51; everyone reads as `{ id, name }`). */
@@ -658,15 +691,16 @@ function decodeCursor(raw: unknown, dbId: string, group: string | undefined): nu
   return c.o as number;
 }
 
-type Common = { tz: string; locale: 'tr' | 'en'; format: 'ids' | 'agent'; origin: string };
+type Common = { tz: string; locale: 'tr' | 'en'; format: 'ids' | 'agent' | 'notion'; origin: string };
 
-function commonOf(raw: Record<string, unknown>, workspaceTz: string): Common {
+/** `notion`: Notion's shapes (Plan 7 Task 3), a query's only (`queryRows`); a row read refuses it. */
+function commonOf(raw: Record<string, unknown>, workspaceTz: string, notion = false): Common {
   const tz = raw.tz ?? workspaceTz;
   if (typeof tz !== 'string' || !isZone(tz)) return stop(refuse(400, 'invalid_request'));
   const locale = raw.locale ?? 'tr';
   if (locale !== 'tr' && locale !== 'en') return stop(refuse(400, 'invalid_request'));
   const format = raw.format ?? 'ids';
-  if (format !== 'ids' && format !== 'agent') return stop(refuse(400, 'invalid_request'));
+  if (format !== 'ids' && format !== 'agent' && !(notion && format === 'notion')) return stop(refuse(400, 'invalid_request'));
   const origin = raw.origin ?? '';
   if (typeof origin !== 'string' || origin.length > 200) return stop(refuse(400, 'invalid_request'));
   return { tz, locale, format, origin };
@@ -987,7 +1021,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   if (!UUID.test(dbId) || rank <= 0) return refuse(404, 'page_not_found');
   if (!isObj(input)) return refuse(400, 'invalid_request');
   const paging = pagingOf(input, dbId);
-  const common = commonOf(input, ctx.computer.tz);
+  const common = commonOf(input, ctx.computer.tz, true);
   const weekStart = (input.week_start ?? 'monday') as WeekStart;
   const { store, computer } = ctx;
   const vis = new Visibility(store, by);
@@ -1028,15 +1062,24 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   if (listable) vis.listAll(listable);
   const db = store.get(dbId);
   if (!db) return refuse(400, 'not_a_database');
+  // Template content (P6-R68 `under_template`) is read only in its editor: an agent (MCP) and
+  // Notion's API (/v1) find no such database, as a missing one (P7-R57).
+  if ((agent || common.format === 'notion') && db.page.under_template) return refuse(404, 'page_not_found');
   await catchUp(ctx, ensured, comp, SYSTEM);
   computer.touchAll(comp);
   vis.vouch(db.page.acl_id, rank);
 
   const types = computer.formulaTypes(dbId);
   const view = viewOf(db, input, linkViews, types);
-  const check = validateQuery(db.schema, queryOf(db, view, input, paging.byName, values), types);
+  // Notion's filter and sorts (format: 'notion') name properties and options as Notion does (Task 2's model).
+  const asked = common.format === 'notion' ? notionQueryOf(db.schema, input.notion, types) : queryOf(db, view, input, paging.byName, values);
+  const check = validateQuery(db.schema, asked, types);
   if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
-  const q = check.query as Query;
+  const checked = check.query as Query;
+  // Notion's listing (P7-R31/F24): no sort means `created_time` (never `position`), and runQuery
+  // sorts once in the keyset's order (`flat`: ties by id, no tree order; review m9).
+  const notion = common.format === 'notion';
+  const q: Query = notion && !(checked.sorts && checked.sorts.length > 0) ? { ...checked, sorts: NO_SORT } : checked;
   const project = projectionOf(db.schema, input.properties, paging.byName);
   const opts: QueryOptions = {
     ...settingsOf(view, q),
@@ -1048,6 +1091,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     // A table whose sub-items are off shows the top-level rows only: its counts and pages too (review M9).
     // Only a table view draws sub-items (a board, calendar or chart that was a table keeps its rows; re-review M-r3).
     ...(view?.type === 'table' && view.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
+    ...(notion ? { flat: true } : {}),
   };
 
   const now = Date.now();
@@ -1091,6 +1135,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   return catching(async () => {
     const m = await matchQuery(ctx, by, dbId, input, access);
     if (!m.ok) return m;
+    if (m.value.common.format === 'notion') return notionList(ctx, by, m.value, input as Record<string, unknown>);
     const { paging, common, db, vis, comp, q, project, result, shown, titles, listable, now } = m.value;
     const { store, computer } = ctx;
     // `total` counts every match: a cap on groups cuts what is listed (and paged), not the count (re-review server N1).
@@ -1113,7 +1158,14 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       page = slice.entries;
       next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
     }
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
+    // An agent's page: pages its returned values name that it cannot see read as missing (P7-R72),
+    // one lookup for the whole answer, only when a returned value names one.
+    const agentVisible =
+      common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), common.origin, project)) : undefined;
+    const actx: AgentCtx = {
+      locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
+      ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
+    };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     let typeEnv: TypeEnv | null = null;
     const kindOf = (prop: PropertyDef | undefined): KeyKind => {
@@ -1324,6 +1376,113 @@ function unlistedNames(
 
 // --- row reads -----------------------------------------------------------------------------------
 
+/** A row a read picked: its database, the cached or D1 row, and its values evaluated now (volatile, or outside the cache). */
+type Picked = { db: DbCache; row: CachedRow; override?: Override };
+/** A page that is no row, as pickRows reads it (`plain`). */
+type PlainPage = PageRowOut & { parent_id: string | null; kind: string; under_template: number };
+
+/**
+ * The rows of `wanted` (ids already checked as UUIDs) the reader can see, read as readRows reads them
+ * (see there): the cache's live rows, else D1's (in the trash, or read since) with their computed
+ * values evaluated now; templates only for `one` outside an agent's read (F10); with `db`, only that
+ * database's rows. None visible → 404 page_not_found, or 400 not_a_row for a page the reader sees
+ * that is no row (with `one`). The reader's `Visibility` comes back knowing every rank and person
+ * the rows' values depend on.
+ */
+async function pickRows(
+  ctx: RowsCtx,
+  by: Caller,
+  wanted: string[],
+  opts: { tz: string; agent: boolean; one: boolean; db?: string; plain?: boolean; noTemplates?: boolean },
+): Promise<DbResult<{ vis: Visibility; comp: Set<string>; visible: Picked[]; listable: Set<string> | undefined; now: number; plain?: PlainPage }>> {
+  const { store, computer, d1 } = ctx;
+  const vis = new Visibility(store, by);
+  // `db` (rows/read, F19): rows of other databases are never loaded, read or computed (review I1).
+  const ours = (dbId: string | null | undefined) => opts.db === undefined || dbId === opts.db;
+  const cached = wanted.flatMap((id) => store.findRow(id) ?? []).filter((c) => ours(c.db.id));
+  // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
+  // catch-up then drops it from the cache.
+  const agent = opts.agent;
+  const pre = [
+    d1.prepare(`SELECT ${ROW_COLUMNS}, parent_id, kind, under_template FROM pages WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(wanted)),
+    // An agent reads emails only of the people it may list (P4-R65).
+    ...(agent ? [listableStatement(d1, by)] : []),
+  ];
+  let listable: Set<string> | undefined;
+  const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
+  const knownPeople = agent ? [] : emailsReadOf(store, cached.map((c) => c.row));
+  let found: (PageRowOut & { parent_id: string | null; kind: string; under_template: number })[] = [];
+  const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
+    pre, acls: knownAcls, people: knownPeople,
+    more: (res) => {
+      found = (res[0]?.results ?? []) as typeof found;
+      if (agent) listable = listableOf(ctx, res[1]);
+      return found.filter((r) => r.kind === 'row' && r.parent_id && ours(r.parent_id)).map((r) => r.parent_id!);
+    },
+  });
+  if (listable) vis.listAll(listable);
+  await catchUp(ctx, ensured, comp, SYSTEM);
+  computer.touchAll(comp);
+
+  // Each wanted row: the cache's (live), else D1's (in the trash, or read since).
+  const now = Date.now();
+  const picked: Picked[] = [];
+  let notRow = false;
+  // A template (F10) is read only as its own page (`one`, its editor) and never by an agent: a list
+  // of rows (rows/read, a peek's neighbours) or an agent's fetch finds none, as an unknown id. Nor
+  // does an agent find the rows of a database under a template (P6-R68, P7-R57).
+  // `noTemplates`: a token reading by id on /api (P7-R68), which has no connection the DO could tell.
+  const noTemplates = agent || opts.noTemplates === true;
+  const templateShown = opts.one && !noTemplates;
+  for (const id of wanted) {
+    const f = store.findRow(id);
+    if (f && !ours(f.db.id)) continue;
+    if (f && f.row.template && !templateShown) continue;
+    if (f && noTemplates && f.db.page.under_template) continue;
+    if (f) {
+      const vol = computer.volatileProps(f.db.id);
+      picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: opts.tz, only: vol }) } : {}) });
+      continue;
+    }
+    const r = found.find((x) => x.id === id);
+    const db = r?.parent_id ? store.get(r.parent_id) : undefined;
+    if (r && r.kind !== 'row') notRow = true;
+    if (!r || r.kind !== 'row' || !db || !ours(db.id) || (r.template && !templateShown) || (noTemplates && (r.under_template || db.page.under_template))) continue;
+    const row = rowOf(r, db.schema);
+    picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: opts.tz }) });
+  }
+  const acls = new Set<string>();
+  const people = new Set<string>();
+  for (const p of picked) {
+    for (const id of emailsReadOf(store, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) people.add(id);
+    acls.add(p.db.page.acl_id);
+    for (const t of targetsOf(p.db.schema)) {
+      const acl = store.get(t)?.page.acl_id;
+      if (acl) acls.add(acl);
+    }
+    for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
+  }
+  await vis.load(d1, by, acls, people);
+  const visible = picked.filter((p) => vis.rank(p.row.acl_id) > 0);
+  if (visible.length === 0) {
+    // A page the reader can see that is not a row: say so (an invisible one stays not found).
+    if (notRow && opts.one) {
+      const page = found.find((x) => x.kind !== 'row');
+      // Template content is no page at all for an agent (P7-R68): not found, as a missing one.
+      if (page && !((by.connection || noTemplates) && (page.template || page.under_template))) {
+        await vis.load(d1, by, [page.acl_id]);
+        if (vis.rank(page.acl_id) > 0) {
+          // `plain` (property items, review m7): a plain page is answered by its title.
+          if (opts.plain && page.kind === 'page') return ok({ vis, comp, visible: [], listable, now, plain: page });
+          return refuse(400, 'not_a_row');
+        }
+      }
+    }
+    return refuse(404, 'page_not_found');
+  }
+  return ok({ vis, comp, visible, listable, now });
+}
+
 /**
  * Workspace.rows: rows by id with their values as the reader sees them; the DO checks the reader's
  * access itself (`myAclsSql` on each row's ACL). Rows outside the cache (in the trash) are read
@@ -1338,100 +1497,33 @@ export function readRows(
   ctx: RowsCtx,
   by: Caller,
   ids: unknown,
-  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string },
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string; noTemplates?: boolean },
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
     const common = commonOf({ tz: opts.tz ?? undefined, locale: opts.locale ?? undefined, format: opts.format ?? undefined, origin: opts.origin ?? undefined }, ctx.computer.tz);
-    const { store, computer, d1 } = ctx;
+    const { store, computer } = ctx;
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
-    const vis = new Visibility(store, by);
-    // `db` (rows/read, F19): rows of other databases are never loaded, read or computed (review I1).
-    const ours = (dbId: string | null | undefined) => opts.db === undefined || dbId === opts.db;
-    const cached = wanted.flatMap((id) => store.findRow(id) ?? []).filter((c) => ours(c.db.id));
-    // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
-    // catch-up then drops it from the cache.
-    const agent = common.format === 'agent';
-    const pre = [
-      d1.prepare(`SELECT ${ROW_COLUMNS}, parent_id, kind FROM pages WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(wanted)),
-      // An agent reads emails only of the people it may list (P4-R65).
-      ...(agent ? [listableStatement(d1, by)] : []),
-    ];
-    let listable: Set<string> | undefined;
-    const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
-    const knownPeople = agent ? [] : emailsReadOf(store, cached.map((c) => c.row));
-    let found: (PageRowOut & { parent_id: string | null; kind: string })[] = [];
-    const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
-      pre, acls: knownAcls, people: knownPeople,
-      more: (res) => {
-        found = (res[0]?.results ?? []) as typeof found;
-        if (agent) listable = listableOf(ctx, res[1]);
-        return found.filter((r) => r.kind === 'row' && r.parent_id && ours(r.parent_id)).map((r) => r.parent_id!);
-      },
+    const loaded = await pickRows(ctx, by, wanted, {
+      tz: common.tz, agent: common.format === 'agent', one: opts.one === true, ...(opts.db !== undefined ? { db: opts.db } : {}), ...(opts.noTemplates ? { noTemplates: true } : {}),
     });
-    if (listable) vis.listAll(listable);
-    await catchUp(ctx, ensured, comp, SYSTEM);
-    computer.touchAll(comp);
-
-    // Each wanted row: the cache's (live), else D1's (in the trash, or read since).
-    const now = Date.now();
-    const picked: { db: DbCache; row: CachedRow; override?: Override }[] = [];
-    let notRow = false;
-    // A template (F10) is read only as its own page (`one`, its editor) and never by an agent: a list
-    // of rows (rows/read, a peek's neighbours) or an agent's fetch finds none, as an unknown id.
-    const templateShown = opts.one === true && !agent;
-    for (const id of wanted) {
-      const f = store.findRow(id);
-      if (f && !ours(f.db.id)) continue;
-      if (f && f.row.template && !templateShown) continue;
-      if (f) {
-        const vol = computer.volatileProps(f.db.id);
-        picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: common.tz, only: vol }) } : {}) });
-        continue;
-      }
-      const r = found.find((x) => x.id === id);
-      const db = r?.parent_id ? store.get(r.parent_id) : undefined;
-      if (r && r.kind !== 'row') notRow = true;
-      if (!r || r.kind !== 'row' || !db || !ours(db.id) || (r.template && !templateShown)) continue;
-      const row = rowOf(r, db.schema);
-      picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
-    }
-    const acls = new Set<string>();
-    const people = new Set<string>();
-    for (const p of picked) {
-      for (const id of emailsReadOf(store, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) people.add(id);
-      acls.add(p.db.page.acl_id);
-      for (const t of targetsOf(p.db.schema)) {
-        const acl = store.get(t)?.page.acl_id;
-        if (acl) acls.add(acl);
-      }
-      for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
-    }
-    await vis.load(d1, by, acls, people);
-    const visible = picked.filter((p) => vis.rank(p.row.acl_id) > 0);
-    const first = visible[0];
-    if (!first) {
-      // A page the reader can see that is not a row: say so (an invisible one stays not found).
-      if (notRow && opts.one) {
-        const page = found.find((x) => x.kind !== 'row');
-        if (page) {
-          await vis.load(d1, by, [page.acl_id]);
-          if (vis.rank(page.acl_id) > 0) return refuse(400, 'not_a_row');
-        }
-      }
-      return refuse(404, 'page_not_found');
-    }
+    if (!loaded.ok) return loaded;
+    const { vis, comp, visible, listable, now } = loaded.value;
+    const first = visible[0]!;
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
-    const out = visible
-      .filter((p) => p.db.id === db.id)
-      .map((p) => {
-        const s = mask(vis, store, db.schema, p.row, p.override);
-        const level = levelOf(vis.rank(p.row.acl_id));
-        return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
-      });
+    const picked = visible.filter((p) => p.db.id === db.id).map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
+    // An agent's rows: pages their values name that it cannot see read as missing (P7-R72), one lookup only when one is named.
+    const agentVisible = common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, picked.map((x) => x.s.row), common.origin)) : undefined;
+    const actx: AgentCtx = {
+      locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
+      ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
+    };
+    const out = picked.map(({ p, s }) => {
+      const level = levelOf(vis.rank(p.row.acl_id));
+      return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
+    });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const schema = schemaFor(store, vis, db.schema);
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
@@ -1439,5 +1531,355 @@ export function readRows(
     const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
     const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, shown, titles), ...(targets ? { relation_targets: targets } : {}) } : {};
     return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
+  });
+}
+
+// --- Notion's shapes (Plan 7 Task 3) -----------------------------------------------------------------
+
+/** A keyset cursor's text: the sort keys of a page's last row (text keys may be long). */
+const MAX_KEYSET_CHARS = 100_000;
+/** Items GET /v1/pages/:id/properties/:propId answers per call (Notion's 25 by default, at most 100). */
+export const PROPERTY_ITEMS_PAGE = 25;
+const MAX_PROPERTY_ITEMS_PAGE = 100;
+const NO_SORT: Sort[] = [{ timestamp: 'created_time', direction: 'ascending' }];
+
+/** base64url JSON (UTF-8), as shared `encodeCursor` writes a web cursor. */
+function base64urlJson(v: unknown): string {
+  let bin = '';
+  for (const b of new TextEncoder().encode(JSON.stringify(v))) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** A sort key as `sortKeysOf` makes it (a cursor's `k` items come from outside). */
+function isSortKey(k: unknown): k is SortKey {
+  if (k === null) return true;
+  if (!isObj(k) || !Number.isFinite(k.r)) return false;
+  if (k.n !== undefined && !Number.isFinite(k.n)) return false;
+  if (k.s !== undefined && typeof k.s !== 'string') return false;
+  return k.a === undefined || (Array.isArray(k.a) && k.a.every((x) => Number.isFinite(x)));
+}
+
+/**
+ * A keyset cursor (P7-R31/F24, `format: 'notion'` only): base64url JSON `{ d: database, k: the sort
+ * keys of the page's last row, id }`. The next page starts strictly after (k, id) in the query's
+ * order, so rows created, edited or trashed between pages never push a live row past the walk (a
+ * row whose keys moved may come twice). Malformed, of another database, of another number of sorts,
+ * or a web offset cursor (P4-R33) → 400 invalid_cursor.
+ */
+function decodeKeyset(raw: unknown, dbId: string, sorts: number): { k: SortKey[]; id: string } {
+  if (typeof raw !== 'string' || raw.length > MAX_KEYSET_CHARS || !/^[A-Za-z0-9_-]+$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
+  const c = cursorJson(raw);
+  if (!isObj(c) || c.d !== dbId || !Array.isArray(c.k) || c.k.length !== sorts || !c.k.every(isSortKey) || typeof c.id !== 'string' || !UUID.test(c.id)) {
+    return stop(refuse(400, 'invalid_cursor'));
+  }
+  return { k: c.k as SortKey[], id: c.id };
+}
+
+/** Notion's filter and sorts (`input.notion`) as the query model's, against the schema (Task 2). */
+function notionQueryOf(schema: Schema, raw: unknown, types: ReadonlyMap<string, FType>): Record<string, unknown> {
+  const n = isObj(raw) ? raw : {};
+  const out: Record<string, unknown> = {};
+  if (n.filter !== undefined && n.filter !== null) {
+    const f = fromNotionFilter(schema, n.filter, { formulaTypes: types });
+    if (!f.ok) return stop(f.params?.property !== undefined ? refuse(400, f.code, { property: f.params.property }) : refuse(400, f.code));
+    out.filter = f.filter;
+  }
+  if (n.sorts !== undefined && n.sorts !== null) {
+    const r = fromNotionSorts(schema, n.sorts);
+    if (!r.ok) return stop(refuse(400, r.code));
+    out.sorts = r.sorts;
+  }
+  return out;
+}
+
+/** A shown row as Task 2's model takes it (P7-R15/F8): the cached row, masked for its reader. */
+export function notionRowOf(shown: { row: CachedRow; hidden: Map<string, number> | null }, trashedAt: number | null = null): NotionRowInput {
+  const r = shown.row;
+  return {
+    id: r.id, title: r.title ? [{ type: 'text', text: r.title, styles: {} }] : [], icon: r.icon, cover: r.cover ?? null,
+    created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at, edited_by: r.edited_by, trashed_at: trashedAt,
+    locked: r.locked === 1, unique_num: r.unique_num, values: r.values, computed: r.computed,
+    ...(shown.hidden ? { hidden: Object.fromEntries(shown.hidden) } : {}),
+  };
+}
+
+/** A row page's columns for its page object: its database is its parent. */
+function rowMetaOf(db: DbCache, r: CachedRow, trashedAt: number | null = null): PageMeta {
+  return {
+    id: r.id, parent_kind: 'database', parent_id: db.id, space_kind: db.page.space_kind, db_id: db.id, icon: r.icon, cover: r.cover ?? null,
+    locked: r.locked === 1, trashed_at: trashedAt, created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at, edited_by: r.edited_by, title: r.title,
+  };
+}
+
+/**
+ * The pages and rows the shown values of `schema` name by reference: page mentions and own-origin
+ * links in text, url and files values. `keep`: only these properties' (the ones the answer shows;
+ * P7-R58: a title-only query looks up nothing, the row title being plain text).
+ */
+function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: string, keep: ReadonlySet<string> | null = null): Set<string> {
+  const out = new Set<string>();
+  const add = (href: unknown) => {
+    if (typeof href === 'string' && href !== '') for (const id of refsOfHref(href, origin)) out.add(id);
+  };
+  const props = keep === null ? schema.properties : schema.properties.filter((p) => keep.has(p.id));
+  if (props.every((p) => p.type !== 'rich_text' && p.type !== 'url' && p.type !== 'files')) return out;
+  for (const r of rows) {
+    for (const p of props) {
+      const v = r.values[p.id];
+      if (p.type === 'rich_text' && Array.isArray(v)) {
+        for (const i of v as InlineContent[]) {
+          if (!isObj(i)) continue;
+          if (i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && typeof i.props.id === 'string') out.add(i.props.id);
+          else if (i.type === 'link') add((i as { href?: unknown }).href);
+        }
+      } else if (p.type === 'url') add(v);
+      else if (p.type === 'files' && Array.isArray(v)) for (const f of v) if (isObj(f)) add(f.url);
+    }
+  }
+  return out;
+}
+
+/**
+ * What a Notion-shaped answer knows of its reader (Task 2's NotionCtx): the DO's visibility for rows
+ * and databases, and for any other page a value names by reference (`refs`) one D1 lookup of the
+ * ones it does not know (VISIBLE_SQL; none when no value names one). People are named only when the
+ * reader may list them (P4-R65); formulas whose result is `restricted` read as null of their type.
+ */
+/**
+ * Whether the reader sees a page a returned value names by reference (`refs`): the DO's visibility
+ * for rows and databases, and for any other page one D1 lookup (VISIBLE_SQL; for an agent without
+ * template content, P7-R68) of the ones it does not know: none when `refs` holds none. Hidden,
+ * template and missing pages all answer false (P7-R72).
+ */
+async function referenceVisibility(ctx: RowsCtx, by: Caller, vis: Visibility, refs: ReadonlySet<string>): Promise<(id: string) => boolean> {
+  const { store } = ctx;
+  const dbSeen = (id: string) => {
+    const d = store.get(id);
+    return d !== undefined && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d);
+  };
+  const ask = [...refs].filter((id) => UUID.test(id) && !vis.visible(id) && !vis.hidden(id) && !store.get(id));
+  const seen = new Set<string>();
+  if (ask.length > 0) {
+    // Template content is no page an agent's answer may name (P7-R68): as a missing one.
+    const r = await ctx.d1.prepare(vis.noTemplates ? VISIBLE_NO_TEMPLATES_SQL : VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
+    for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
+  }
+  return (id) => vis.visible(id) || dbSeen(id) || seen.has(id);
+}
+
+async function notionCtxOf(
+  ctx: RowsCtx,
+  by: Caller,
+  vis: Visibility,
+  db: DbCache,
+  common: { tz: string; locale: 'tr' | 'en'; origin: string },
+  refs: Set<string>,
+  now: number,
+): Promise<NotionCtx> {
+  const { store, computer } = ctx;
+  const visible = await referenceVisibility(ctx, by, vis, refs);
+  return {
+    origin: common.origin, now, tz: common.tz, lang: common.locale,
+    dataSourceOf: (id) => store.get(id)?.data_source_id ?? id,
+    visible,
+    userName: (id) => (vis.listable(id) ? computer.users.get(id)?.name ?? null : null),
+    formulaTypes: computer.formulaTypes(db.id),
+    schemaOf: (id) => {
+      const d = store.get(id);
+      return d && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null;
+    },
+  };
+}
+
+/**
+ * POST /v1/data_sources/:id/query (Workspace.query with `format: 'notion'`, P7-R30/F23, P7-R31/F24):
+ * the rows of the query as Notion's list of page objects. Every passing row, parent or child, is
+ * listed flat (sub-items' context ancestors are left out); the order is the sorts, then the id (no
+ * sort: `created_at`, then the id, never `position`), and `next_cursor` is a keyset cursor
+ * (`decodeKeyset`). `filter_properties` (ids or names, decoded once by the Worker) keeps
+ * only those properties; one the schema does not have → 400 invalid_filter.
+ */
+async function notionList(ctx: RowsCtx, by: Caller, m: Matched, input: Record<string, unknown>): Promise<DbResult<string>> {
+  const { common, db, vis, q, result, shown, titles, now } = m;
+  const { store, computer } = ctx;
+  const schema = schemaFor(store, vis, db.schema);
+  let wanted: string[] | undefined;
+  let keep: Set<string> | null = null;
+  if (input.filter_properties !== undefined && input.filter_properties !== null) {
+    const list = input.filter_properties;
+    if (!Array.isArray(list) || list.length > MAX_PAGE_SIZE || list.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
+    for (const k of list as string[]) if (!schema.properties.some((p) => p.id === k || p.name === k)) return refuse(400, 'invalid_filter', named(k));
+    wanted = list as string[];
+    keep = new Set(schema.properties.filter((p) => wanted!.includes(p.id) || wanted!.includes(p.name)).map((p) => p.id));
+  }
+  // matchQuery gave the sorts (no sort: NO_SORT) and runQuery's `flat` order: (sort keys, id).
+  const sorts = q.sorts ?? NO_SORT;
+  const list = result.entries.map((e) => shown.get(e.row.id)!);
+  const props = new Map(db.schema.properties.map((p) => [p.id, p] as const));
+  const kctx = { now, tz: common.tz, week_start: 'monday' as const, locale: common.locale, me: by.id, users: computer.users, titles };
+  // Keys of the rows the cursor needs only (a binary search and the page's last row): keys are per row.
+  const keyOf = (x: Shown) => sortKeysOf(props, sorts, [x.row], kctx).get(x.row.id)!;
+  const collator = collatorFor(common.locale);
+  const order = (ka: readonly SortKey[], a: string, kb: readonly SortKey[], b: string) => compareSortKeys(ka, kb, sorts, collator) || (a < b ? -1 : a > b ? 1 : 0);
+  let start = 0;
+  if (input.start_cursor !== undefined && input.start_cursor !== null) {
+    const c = decodeKeyset(input.start_cursor, db.id, sorts.length);
+    // The first row strictly after (k, id).
+    let hi = list.length;
+    while (start < hi) {
+      const mid = (start + hi) >> 1;
+      const x = list[mid]!;
+      if (order(keyOf(x), x.row.id, c.k, c.id) > 0) hi = mid;
+      else start = mid + 1;
+    }
+  }
+  const page = list.slice(start, start + m.paging.size);
+  const more = start + page.length < list.length;
+  const last = page[page.length - 1];
+  const next = more && last ? base64urlJson({ d: db.id, k: keyOf(last), id: last.row.id }) : null;
+  const nctx = await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, page.map((x) => x.row), common.origin, keep), now);
+  const pctx = wanted ? { ...nctx, properties: wanted } : nctx;
+  const results = page.map((x) => toNotionPage({ row: notionRowOf(x), meta: rowMetaOf(db, x.row) }, schema, pctx));
+  return ok(JSON.stringify({ object: 'list', results, next_cursor: next, has_more: more, type: 'page_or_data_source', page_or_data_source: {} }));
+}
+
+/** A property-items cursor: base64url JSON `{ r: row, p: property, o: offset }`. */
+function decodeItemsCursor(raw: unknown, rowId: string, propId: string): number {
+  if (typeof raw !== 'string' || raw.length > 1000 || !/^[A-Za-z0-9_-]+$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
+  const c = cursorJson(raw);
+  if (!isObj(c) || c.r !== rowId || c.p !== propId || !Number.isSafeInteger(c.o) || (c.o as number) < 0) return stop(refuse(400, 'invalid_cursor'));
+  return c.o as number;
+}
+
+/** One page of `items` as Notion's paginated property-item list; `extra`: `property_item`'s own value (a rollup's result). */
+function itemsPage(prop: PropertyDef, rowId: string, items: Record<string, unknown>[], offset: number, size: number, extra: Record<string, unknown> = { [prop.type]: {} }): string {
+  const pageItems = items.slice(offset, offset + size);
+  const more = offset + size < items.length;
+  return JSON.stringify({
+    object: 'list', results: pageItems, next_cursor: more ? base64urlJson({ r: rowId, p: prop.id, o: offset + size }) : null, has_more: more,
+    type: 'property_item', property_item: { id: prop.id, type: prop.type, next_url: null, ...extra },
+  });
+}
+
+/**
+ * GET /v1/pages/:id/properties/:propId (Workspace.propertyItems, P7-R47/F40): a row's property as
+ * the reader sees it. title, rich_text, people, relation and rollup are Notion's paginated list of
+ * `property_item`s (`property_item` names the type, `[type]: {}`; relations only the rows the reader
+ * sees; a rollup lists its array's items and carries its result in `property_item.rollup`, review
+ * m4; `opts.page_size` items a call, 25 by default; `next_cursor` an offset in this row's
+ * property); any other type one `property_item`. A plain page answers its title (review m7).
+ * `propId` is the property's id (the Worker decoded it once). A row or page the reader cannot see,
+ * a template and template content (P7-R57) → 404 page_not_found; a database → 400 not_a_row; an
+ * unknown property → 404 property_not_found.
+ */
+export function propertyItems(
+  ctx: RowsCtx,
+  by: Caller,
+  rowId: string,
+  propId: string,
+  opts: { cursor?: string; page_size?: number; origin?: string; lang?: 'tr' | 'en' },
+): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
+    const size = opts.page_size ?? PROPERTY_ITEMS_PAGE;
+    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_PROPERTY_ITEMS_PAGE) return refuse(400, 'invalid_request');
+    const origin = opts.origin ?? '';
+    if (typeof origin !== 'string' || origin.length > 200) return refuse(400, 'invalid_request');
+    const locale = opts.lang === 'en' ? 'en' : 'tr';
+    const tz = ctx.computer.tz;
+    const loaded = await pickRows(ctx, by, [rowId], { tz, agent: false, one: true, plain: true });
+    if (!loaded.ok) return loaded;
+    const { vis, visible, now, plain } = loaded.value;
+    if (plain) {
+      // A plain page has one property, its title (Notion's `title`), as plain text.
+      if (plain.under_template) return refuse(404, 'page_not_found');
+      if (propId !== 'title') return refuse(404, 'property_not_found');
+      const title: PropertyDef = { id: 'title', name: 'title', type: 'title', config: {} };
+      const text = plain.title ? [{ type: 'text', text: plain.title, styles: {} } as InlineContent] : [];
+      const pctx: NotionCtx = { origin, now, tz, lang: locale, dataSourceOf: (id) => id, visible: () => false };
+      const offset = opts.cursor === undefined ? 0 : decodeItemsCursor(opts.cursor, rowId, propId);
+      return ok(itemsPage(title, rowId, toRichText(text, pctx).map((t) => ({ object: 'property_item', id: 'title', type: 'title', title: t })), offset, size));
+    }
+    const { db, row, override } = visible[0]!;
+    // A template is read only in its editor (F10), and so is a database under one (P6-R68, P7-R57): as an unknown page here.
+    if (row.template || db.page.under_template) return refuse(404, 'page_not_found');
+    const schema = schemaFor(ctx.store, vis, db.schema);
+    const prop = schema.properties.find((p) => p.id === propId);
+    if (!prop) return refuse(404, 'property_not_found');
+    const offset = opts.cursor === undefined ? 0 : decodeItemsCursor(opts.cursor, rowId, propId);
+    const s = mask(vis, ctx.store, db.schema, row, override);
+    const nrow = notionRowOf(s);
+    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin, new Set([prop.id])), now);
+    const item = (type: string, v: unknown) => ({ object: 'property_item', id: prop.id, type, [type]: v });
+    let items: Record<string, unknown>[] | null = null;
+    const value = rowValue(prop, nrow);
+    switch (prop.type) {
+      case 'title':
+      case 'rich_text':
+        items = toRichText(Array.isArray(value) ? (value as InlineContent[]) : [], nctx).map((t) => item(prop.type, t));
+        break;
+      case 'people': {
+        const ids = strings(value);
+        // Names only of people the reader may list (P4-R65): a member's or admin's set is the active
+        // accounts the DO holds; a guest's is asked.
+        if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
+        else await vis.load(ctx.d1, by, [], ids);
+        items = ids.map((id) => item('people', notionUser(id, nctx)));
+        break;
+      }
+      case 'relation':
+        items = strings(value).filter((id) => nctx.visible(id)).map((id) => item('relation', { id }));
+        break;
+      case 'rollup': {
+        // Notion pages a rollup: the array's items (each typed as its source property), the result in property_item.
+        const out = toNotionValue(prop, value, { ...nctx, schema }) as { rollup: { type: string; array?: Record<string, unknown>[] } };
+        const list = out.rollup.type === 'array' ? out.rollup.array ?? [] : [];
+        const rollupItems = list.map((x) => ({ object: 'property_item', id: prop.id, ...x }));
+        // The array's items are the results: property_item.rollup names its type and function only (as Notion).
+        return ok(itemsPage(prop, rowId, rollupItems, offset, size, { rollup: out.rollup.type === 'array' ? { ...out.rollup, array: [] } : out.rollup }));
+      }
+    }
+    if (items === null) return ok(JSON.stringify({ object: 'property_item', ...toNotionValue(prop, value, { ...nctx, schema }) }));
+    return ok(itemsPage(prop, rowId, items, offset, size));
+  });
+}
+
+/**
+ * GET /v1/pages/:id of a row (Workspace.notionPage; the Task 3 + Task 4 merge): the row as Notion's
+ * page object, built by the code a /v1 query's results use (notionRowOf, rowMetaOf, notionCtxOf), so
+ * both answers agree: the parent's data source id (`COALESCE(data_source_id, page_id)`), formula
+ * result types, typed rollup items, hidden relation counts, people named only when the reader may
+ * list them, and pages the values name that the reader cannot see masked (one D1 lookup, only when
+ * a value names one). `trashedAt`: the page's own, from the Worker's access read (a trashed row is
+ * read from D1 here). A row the reader cannot see → 404 page_not_found; a template or a row of a
+ * database under one (P7-R57) → 404 alike; a page that is no row → 400 not_a_row.
+ */
+export function notionPage(
+  ctx: RowsCtx,
+  by: Caller,
+  rowId: string,
+  opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null },
+): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
+    const origin = opts.origin ?? '';
+    if (typeof origin !== 'string' || origin.length > 200) return refuse(400, 'invalid_request');
+    const locale = opts.lang === 'en' ? 'en' : 'tr';
+    const tz = ctx.computer.tz;
+    const loaded = await pickRows(ctx, by, [rowId], { tz, agent: false, one: true });
+    if (!loaded.ok) return loaded;
+    const { vis, visible, now } = loaded.value;
+    const { db, row, override } = visible[0]!;
+    if (row.template || db.page.under_template) return refuse(404, 'page_not_found');
+    const s = mask(vis, ctx.store, db.schema, row, override);
+    // People the page names: a member's or admin's from the active accounts the DO holds, a guest's asked.
+    if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
+    else {
+      const people = db.schema.properties.filter((p) => p.type === 'people').flatMap((p) => strings(s.row.values[p.id]));
+      await vis.load(ctx.d1, by, [], [...people, s.row.created_by, s.row.edited_by]);
+    }
+    const trashedAt = opts.trashedAt ?? null;
+    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now);
+    return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
   });
 }

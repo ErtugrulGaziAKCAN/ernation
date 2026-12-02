@@ -6,7 +6,11 @@ import {
   type InlineContent,
   markdownToInline,
   MAX_MARKDOWN_CHARS,
+  MAX_MARKDOWN_UPDATES,
+  hasPlaceholder,
+  markdownToBlocks,
   pageIdOf,
+  parseRef,
   PROPERTY_TYPES,
   randomId,
   ROLLUP_FUNCTIONS,
@@ -18,18 +22,20 @@ import {
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
+import { myAclsSql, pageAccess, rankOnPageSql, templateFreeSql, UUID } from '../acl/acl';
 import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import { hasCapability, requireCapability, type AuthUser } from '../auth/session';
-import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
-import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
+import {
+  appendSubpages, contentWindowStmt, ContentConflict, editContentWithPage, maskedBodyPart, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeRoomContent,
+} from '../content/content';
+import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
 import type { Env } from '../env';
 import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
-import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
+import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../databases/address';
 import { descriptionSql } from '../databases/description';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
@@ -103,31 +109,77 @@ const MAX_TOP_PAGES = 100;
 const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
 const ID_IN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
-/** A page id written directly: dashed (anywhere in the text, as in an ErNation link) or Notion's 32 hex digits. */
+/**
+ * A page id written directly: an id (dashed or Notion's 32 hex digits), a notion.so or notion.site
+ * link (its page, not a `?v=` view; Task 2's `parseRef`), an ErNation link, or a dashed id anywhere
+ * in the text.
+ */
 function directId(v: string): string | null {
+  const r = parseRef(v);
+  if (r?.kind === 'id' && !COLLECTION.test(v.trim())) return r.id;
   const m = ID_IN.exec(v.trim());
   const id = m ? m[0].toLowerCase() : pageIdOf(v);
   return id && UUID.test(id) ? id : null;
+}
+
+/** `collection://<id>`: a Notion data source id as the skill writes it (P7-R14/F7). */
+const COLLECTION = /^collection:\/\//i;
+/** The data source id of a `collection://` argument; null for anything else. */
+function collectionId(v: string): string | null {
+  if (!COLLECTION.test(v.trim())) return null;
+  const r = parseRef(v);
+  return r?.kind === 'id' ? r.id : null;
 }
 
 /** Page ids from a call's arguments: `get(v)` gives the id of `v`, or fails as page_not_found. */
 type Ids = (v: string) => string;
 
 /**
- * Resolves page arguments: ids and links directly, row addresses (`GOREV-12`) all in one D1 call
- * (address.ts, as GET /api/resolve: a row the caller cannot see is not found). Anything else is
- * not found when it is used.
+ * Resolves page arguments: ids and links directly, row addresses (`GOREV-12`) and `collection://`
+ * data source ids (`databases.data_source_id`, Plan 7 Task 3) all in one D1 call (address.ts, as
+ * GET /api/resolve: a row or database the caller cannot see is not found). A `collection://` id that
+ * names no data source is its database's own id (the column is NULL for databases made here). A
+ * direct id that misses as a page is looked up as a data source by the tools that open it
+ * (`accessOrDataSource`). Anything else is not found when it is used.
  */
 async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
-  const addresses = raws.flatMap((v) => (typeof v === 'string' && !directId(v) ? (addressOf(v) ?? []) : []));
+  const given = raws.filter((v): v is string => typeof v === 'string');
+  const sources = given.flatMap((v) => collectionId(v) ?? []);
+  const addresses = given.flatMap((v) => (!collectionId(v) && !directId(v) ? (addressOf(v) ?? []) : []));
   const found = new Map<string, string>();
-  if (addresses.length > 0) for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id).all<AddressRow>()).results) found.set(r.a, r.id);
+  if (addresses.length > 0 || sources.length > 0) {
+    for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id, sources).all<AddressRow>()).results) found.set(r.a, r.id);
+  }
   return (v) => {
+    const ds = collectionId(v);
+    if (ds) return found.get(ds) ?? ds;
     const id = directId(v);
     if (id) return id;
     const a = addressOf(v);
     return (a && found.get(a)) || fail(404, 'page_not_found');
   };
+}
+
+/**
+ * `pageAccess` of a tool's page argument `id` with `extras(id)` in its batch. An id that names no
+ * page the caller can see may be a Notion data source id (Plan 8 keeps them; P7-R14/F7): only then
+ * one `dataSourceStmt` lookup, and the access read again for the database it names. `id` is the
+ * page the answer is about.
+ *
+ * HAND-OFF TO PLAN 8 (P7-R59): only `fetch` and `query` take a bare data source id through this
+ * fallback; every tool takes `collection://<id>` (resolveIds). Until Plan 8's import fills
+ * `databases.data_source_id` every data source id equals its database id, so nothing misses. Plan 8
+ * must give the fallback (best as one helper next to `pageAccess`) to every tool that takes a
+ * database by id: `create-pages` and `move-pages` with a database parent (rows), `update-database`,
+ * and the page tools a database is also given to (`duplicate-page`, `trash-page`, `restore-page`,
+ * `get-share`, `share-page`, `unshare-page`), and to any later tool that names a database by id.
+ */
+async function accessOrDataSource(ctx: { db: D1Database; me: AuthUser }, id: string, extras: (id: string) => D1PreparedStatement[]) {
+  const first = await pageAccess(ctx.db, ctx.me, id, extras(id));
+  if (first.access && first.access.level !== 'none') return { id, ...first };
+  const ds = await dataSourceStmt(ctx.db, id, ctx.me.id).first<AddressRow>();
+  if (!ds || ds.id === id) return { id, ...first };
+  return { id: ds.id, ...(await pageAccess(ctx.db, ctx.me, ds.id, extras(ds.id))) };
 }
 
 /** One page argument (see resolveIds). */
@@ -250,28 +302,15 @@ type Crumb = { id: string | null; title: string | null; icon: string | null; dep
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-type WindowRow = { content: string | null; total: number; edited_at: number };
-
 /**
- * A page body for the AI, one part at a time (Ruling R9: a whole 1.7 MB body measured a p90
- * over the 10 ms CPU limit): at most FETCH_PART_CHARS characters from `offset`, cut between two
- * top-level blocks (content/paging.ts), with the content's own edit time (ISO 8601). When more
- * follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
- * A single block longer than the part (rare) is read whole with one more D1 call.
+ * A page body for the AI, one part at a time (content.ts `bodyPart`: at most FETCH_PART_CHARS
+ * characters from `offset`, cut between two top-level blocks), with the content's own edit time
+ * (ISO 8601) and references to pages the caller cannot see masked (`maskPart`, P7-R12/F5). When
+ * more follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
  */
-async function bodyOut(db: D1Database, pageId: string, offset: number, res: D1Result | undefined) {
-  const row = res?.results[0] as WindowRow | undefined;
-  const window = row?.content ?? '';
-  const total = row?.total ?? 0;
-  const edited_at = iso(row?.edited_at ?? 0);
-  if (offset >= total) return { content: '', edited_at, more_content: false };
-  let part = cutPart(window, FETCH_PART_CHARS, offset + FETCH_PART_CHARS + FETCH_LOOKAHEAD >= total);
-  if (part === null) {
-    const rest = await db.prepare('SELECT substr(content_md, ?2) AS content FROM pages WHERE id = ?1').bind(pageId, offset + 1).first<{ content: string | null }>();
-    part = firstCutAfter(rest?.content ?? '', FETCH_PART_CHARS);
-  }
-  const next = offset + codePoints(part);
-  return next < total ? { content: part, edited_at, more_content: true, next_offset: next } : { content: part, edited_at, more_content: false };
+async function bodyOut(ctx: { db: D1Database; me: AuthUser; origin: string }, pageId: string, offset: number, res: D1Result | undefined) {
+  const { markdown: content, edited_at, next } = await maskedBodyPart(ctx.db, ctx.me, pageId, offset, res, ctx.origin, 'tr');
+  return next !== null ? { content, edited_at: iso(edited_at), more_content: true, next_offset: next } : { content, edited_at: iso(edited_at), more_content: false };
 }
 
 /** `if_unchanged_since` (ISO 8601, as fetch returned it) in ms; 400 `invalid_request` when it is not a time. */
@@ -313,7 +352,7 @@ const describeSql = (names: 'rollups' | 'all') =>
           CASE WHEN tg.named THEN (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) ELSE '{}' END,
           NULL
    FROM targets tg CROSS JOIN databases d CROSS JOIN pages p
-   WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`;
+   WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${templateFreeSql('p')} AND ${rankOnPageSql('p', '?2')} > 0`;
 
 type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
 /**
@@ -415,7 +454,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   capability: 'read_content',
   title: 'Open a page',
   description:
-    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
+    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are; a page you cannot see shows as a placeholder with no id (<hidden-page>Erişilemeyen sayfa</hidden-page>, <page hidden>…): leave it where it is. The copy may trail live typing by up to 30 s. A body over 200,000 characters comes in parts cut between blocks (a part may be shorter when it names many pages you cannot see): then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
   inputSchema: z.object({
     id: PAGE_ID,
     content_offset: z
@@ -428,22 +467,27 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   annotations: { readOnlyHint: true },
   async run(ctx, args) {
     const { db, me, origin } = ctx;
-    const id = await pageId(ctx, args.id);
     const offset = args.content_offset ?? 0;
     const seen = `(a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0)`;
-    const crumbs = db.prepare(
-      `WITH RECURSIVE up(id, depth) AS (
-         SELECT parent_id, 1 FROM pages WHERE id = ?1 AND parent_kind IN ('page', 'database')
-         UNION ALL
-         SELECT a.parent_id, up.depth + 1 FROM up JOIN pages a ON a.id = up.id WHERE a.parent_kind IN ('page', 'database') AND up.depth < 64)
-       SELECT CASE WHEN s.seen THEN s.id END AS id, CASE WHEN s.seen THEN s.title END AS title, CASE WHEN s.seen THEN s.icon END AS icon, s.depth, s.seen
-       FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
-    ).bind(id, me.id);
-    // A database's children are its rows: read with query, not listed here (the constant NOT EXISTS skips the walk).
-    const children = db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id);
-    const describe = db.prepare(describeSql('rollups')).bind(id, me.id);
-    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD), describe]);
+    const statements = (id: string) => [
+      db.prepare(
+        `WITH RECURSIVE up(id, depth) AS (
+           SELECT parent_id, 1 FROM pages WHERE id = ?1 AND parent_kind IN ('page', 'database')
+           UNION ALL
+           SELECT a.parent_id, up.depth + 1 FROM up JOIN pages a ON a.id = up.id WHERE a.parent_kind IN ('page', 'database') AND up.depth < 64)
+         SELECT CASE WHEN s.seen THEN s.id END AS id, CASE WHEN s.seen THEN s.title END AS title, CASE WHEN s.seen THEN s.icon END AS icon, s.depth, s.seen
+         FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
+      ).bind(id, me.id),
+      // A database's children are its rows: read with query, not listed here (the constant NOT EXISTS skips the walk).
+      db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id),
+      contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD),
+      db.prepare(describeSql('rollups')).bind(id, me.id),
+    ];
+    // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
+    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.id), statements);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
+    // A template and everything under it (P6-R68) are read only in the template's editor: not found here (P7-R57).
+    if (access.page.template || access.page.under_template) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
     const trail: { id: string; title: string; icon: string | null; url: string }[] = [];
@@ -480,11 +524,11 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       const d = describedOf(id, extra[3]);
       return { ...out, content: null, ...describedFields(d), note: 'rows: use query' };
     }
-    if (page.kind !== 'row') return { ...out, ...(await bodyOut(db, id, offset, extra[2])) };
+    if (page.kind !== 'row') return { ...out, ...(await bodyOut(ctx, id, offset, extra[2])) };
     // A row: its values from the Workspace DO (masked for the caller), its body from D1.
     const [values, body] = await Promise.all([
       workspace(ctx.env).rows(callerOf(me), [id], { format: 'agent', origin, one: true }),
-      bodyOut(db, id, offset, extra[2]),
+      bodyOut(ctx, id, offset, extra[2]),
     ]);
     const r = JSON.parse(unwrap(values)) as { database: { id: string; title: string | null }; row: AgentRow };
     return {
@@ -538,6 +582,8 @@ const createTool: ToolDef<z.ZodObject<{
     // All bodies of a call together stay within one write's limit (Worker CPU: the request is
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    // A body holding a hidden reference's placeholder is refused before any page exists (P7-R63, P7-R64; the room refuses it too).
+    if (pages.some((p) => p.content !== undefined && holdsPlaceholder(p.content))) fail(400, 'hidden_placeholder_in_body');
     const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, after]);
     const ref = parentRef(ctx, parent, ids);
     // Rows: a database parent, or values given (createPages refuses them under anything but a database).
@@ -554,7 +600,7 @@ const createTool: ToolDef<z.ZodObject<{
     const writes = rows.flatMap((p, i) => {
       const markdown = pages[i]?.content;
       // A new page has no child database yet: an inline database tag in its body names none of its own (F13).
-      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown) }, ctx.me.id)] : [];
+      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown), agent: true }, ctx.me.id)] : [];
     });
     // Whatever a body write fails with, the pages it made are reported.
     const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -563,12 +609,43 @@ const createTool: ToolDef<z.ZodObject<{
   },
 };
 
+const ANCHOR = (where: string) =>
+  z
+    .string()
+    .min(1)
+    .max(10_000)
+    .optional()
+    .describe(`Insert ${where} the top-level block whose markdown starts with this text (as fetch shows it, e.g. "## Değişiklik günlüğü"); it must start exactly one block. / Bu metinle başlayan üst düzey bloğun ${where === 'after' ? 'ardına' : 'önüne'} ekler.`);
 const CONTENT = z
-  .object({
-    mode: z.enum(['replace', 'append']).describe('replace: the whole body; append: after the last block. / replace: tüm gövde; append: sona ekle.'),
-    markdown: MARKDOWN,
-  })
-  .describe('The new body or what to add, at most 200,000 characters. / Yeni gövde ya da eklenecek kısım.');
+  .discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('insert').describe('New blocks at an anchor (or at the end); nothing else changes. / Bir çapada (ya da sonda) yeni bloklar.'),
+      markdown: MARKDOWN,
+      after: ANCHOR('after'),
+      before: ANCHOR('before'),
+    }),
+    z.object({
+      mode: z.literal('update').describe('Replace text inside blocks; everything else (ids, comments) stays. / Blok içindeki metni değiştirir; gerisi (yorumlar dahil) kalır.'),
+      updates: z
+        .array(z.object({
+          old_str: z.string().min(1).max(MAX_MARKDOWN_CHARS).describe('Text as fetch shows it, inside one block (not its `##` / `-` marker). / fetch’te göründüğü gibi, tek bloğun içindeki metin.'),
+          new_str: z.string().max(MAX_MARKDOWN_CHARS).describe('Its replacement (inline markdown). / Yerine gelecek metin.'),
+          replace_all: z.boolean().optional().describe('Replace every match (else old_str must match once). / Tüm eşleşmeleri değiştirir.'),
+        }))
+        .min(1)
+        .describe(`At most ${MAX_MARKDOWN_UPDATES} (more: too_many_edits), applied in order. / En çok ${MAX_MARKDOWN_UPDATES}, sırayla uygulanır.`),
+    }),
+    z.object({ mode: z.literal('replace').describe('The whole body (comments on it are lost: prefer insert or update). / Tüm gövde.'), markdown: MARKDOWN }),
+    z.object({ mode: z.literal('append').describe('After the last block. / Sona ekler.'), markdown: MARKDOWN }),
+  ])
+  .describe('The body change, at most 200,000 characters. / Gövde değişikliği.');
+
+/**
+ * Whether markdown holds a hidden reference's placeholder, read as the room reads it (P7-R71: the
+ * markdown reader's tags, any spelling it takes). Only text naming `hidden` (any case) can hold one,
+ * so other bodies are not parsed here.
+ */
+const holdsPlaceholder = (markdown: string) => /hidden/i.test(markdown) && hasPlaceholder(markdownToBlocks(markdown, () => crypto.randomUUID()));
 
 const SINCE = (what: string) => z.string().max(64).optional().describe(what);
 
@@ -581,7 +658,7 @@ const updateTool: ToolDef<z.ZodObject<{
   capability: 'update_content',
   title: 'Change a page',
   description:
-    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; değiştir ya da sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
+    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), change its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). Body modes: `insert` adds blocks after (`after`) or before (`before`) the one top-level block whose markdown starts with the given text, or at the end; `update` replaces `old_str` with `new_str` inside one block’s text (each must match once unless `replace_all`; an unmatched one comes back in `warnings`); both keep the rest of the body, its comments included, so prefer them; `replace` rewrites the whole body and `append` adds at the end. Pages you cannot see show as <hidden-page>Erişilemeyen sayfa</hidden-page> (or <page hidden>…): such a placeholder stays where it is (edit around it with update); a body holding one is refused (`hidden_placeholder_in_body`) and a replace dropping one too (`content_reference_changed`, with `current_markdown`). At most 50 updates a call (`too_many_edits`). A locked page takes only unlocking (you may unlock and rename or write in one call). For a body change, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; insert: bir çapanın ardına/önüne ekle, update: blok içindeki metni değiştir, ikisi de yorumları korur; replace: tümünü değiştir; append: sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
@@ -635,13 +712,20 @@ const updateTool: ToolDef<z.ZodObject<{
       done.properties_edited_at = row.properties_edited_at;
     }
     let edited: string | undefined;
+    let warnings: string[] | undefined;
     let page = (done.page as Record<string, unknown> | undefined) ?? null;
     if (content !== undefined) {
       const r = await step(
-        () => writeContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, { mode: content.mode, markdown: content.markdown, ifUnchangedSince: since }),
+        () =>
+          editContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, content.mode === 'append' ? { mode: 'insert', markdown: content.markdown } : content, {
+            ifUnchangedSince: since,
+            origin: ctx.origin,
+            lang: 'tr',
+          }),
         (e) => (e instanceof ContentConflict ? { current_markdown: e.markdown, edited_at: iso(e.editedAt) } : null),
       );
       edited = iso(r.edited_at);
+      warnings = r.warnings;
       done.edited_at = edited;
       page ??= pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level: r.level as PageJson['level'], locked: r.page.locked === 1 });
     }
@@ -650,7 +734,7 @@ const updateTool: ToolDef<z.ZodObject<{
     page ??= row && { ...pageOut(ctx.origin, { id: row.id, title: row.title, icon: row.icon, kind: 'row', level: row.level, locked: false }), unique_id: row.unique_id };
     return {
       page,
-      ...(edited !== undefined ? { edited_at: edited } : {}),
+      ...(edited !== undefined ? { edited_at: edited, warnings: warnings ?? [] } : {}),
       ...(row ? { properties: row.properties, ...(row.hidden_pages ? { hidden_pages: row.hidden_pages } : {}), properties_edited_at: row.properties_edited_at } : {}),
     };
   },
@@ -702,14 +786,16 @@ const queryTool: ToolDef<z.ZodObject<{
   }),
   annotations: { readOnlyHint: true },
   async run(ctx, args) {
-    const id = await pageId(ctx, args.database);
     // A view by id or name, looked up by D1 in the access batch (the Worker never reads the views).
-    const viewStmt =
+    const viewStmt = (id: string) =>
       args.view === undefined
         ? []
         : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
-    const { access, extra } = await pageAccess(ctx.db, ctx.me, id, viewStmt);
+    // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
+    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database), viewStmt);
     const { page, level } = requireLive(access, 'view');
+    // A database under a template (P6-R68) is template content: not found, as the DO says too (P7-R57).
+    if (page.template || page.under_template) fail(404, 'page_not_found');
     if (page.kind !== 'database') fail(400, 'not_a_database');
     const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));
     const { database: _db, view: _view, ...rest } = args;

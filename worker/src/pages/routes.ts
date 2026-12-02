@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import { appendSubpages, relinkRestored, relinkSubpage } from '../content/content';
 import type { AppEnv } from '../env';
 import { fail, jsonBody, requireJson } from '../auth/http';
-import { requireUser } from '../auth/session';
+import { isAgent, requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
@@ -145,7 +145,10 @@ tree.delete('/trash/:id', async (c) => {
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);
   const n = Number(c.req.query('since') ?? 0);
-  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0));
+  // rows=1: the database-aware mode (Atlas's sync, P7-R8/F1): database writes included, with `ds`/`db`.
+  const rows = c.req.query('rows') === '1';
+  // A token caller never learns of template content (P7-R68): its entries are left out.
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, { rows, noTemplates: isAgent(me) }));
 });
 tree.put('/favorites/:pageId', async (c) => {
   const me = await requireUser(c);

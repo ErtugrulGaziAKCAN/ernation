@@ -119,6 +119,8 @@ const threadAnswer = (body) => {
 };
 const roomStub = {
   writeContent: async () => ({ ok: true, editedAt: Date.now() }),
+  // Plan 7 Task 4: anchor / match edits plan and apply in the room (its CPU is the DO's).
+  editContent: async () => ({ ok: true, edited_at: Date.now(), warnings: [] }),
   threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
 };
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
@@ -134,7 +136,9 @@ const workspaceStub = {
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
+// Workers Rate Limiting (Plan 7 Task 1): every call is under the limit here.
+const API_LIMIT = { limit: async () => ({ success: true }) };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE, API_LIMIT };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -177,6 +181,29 @@ const body17 = Array.from({ length: 17_000 }, (_, i) => `Satır ${i}: ${'çok uz
 const bigPage = crypto.randomUUID();
 sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
   VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Dolu gövde', 'dolu govde', '', ?3, 1, 'a1', 'x', 1, 'x', 1)`).run(bigPage, ts, body17);
+// Plan 7 Task 4: bodies naming pages (a page mention a paragraph, one of a page that does not exist,
+// so the reader cannot see it): fetch masks it, reading the part as blocks and writing it again.
+const missing = crypto.randomUUID();
+const mentions50 = Array.from({ length: 300 }, (_, i) => `Paragraf ${i}: <mention-page id="${dalRoot}">Dal kökü</mention-page> ${'içerik '.repeat(8)}`).join('\n') + `\nSon: <mention-page id="${missing}">Gizli</mention-page>`;
+const mentionPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Anan gövde', 'anan govde', '', ?3, 1, 'a3', 'x', 1, 'x', 1)`).run(mentionPage, ts, mentions50);
+const hidden17 = `<mention-page id="${missing}">Gizli</mention-page> başta\n` + body17.slice(0, 1_650_000);
+const hiddenBigPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Gizli anan dolu gövde', 'gizli anan dolu govde', '', ?3, 1, 'a4', 'x', 1, 'x', 1)`).run(hiddenBigPage, ts, hidden17);
+// Dense (P7-R62): a hidden mention on every line and an image every fourth, ~1.7 MB; and a part
+// of images only (their file ids never force the masked path when the reader sees the page).
+const dense17 = Array.from({ length: 13_000 }, (_, i) =>
+  i % 4 === 3 ? `<image src="/api/files/${dalRoot}/${crypto.randomUUID()}" name="resim-${i}.png"/>` : `Satır ${i}: <mention-page id="${missing}">Gizli</mention-page> ${'metin '.repeat(14)}`,
+).join('\n').slice(0, 1_700_000);
+const densePage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Yoğun gizli', 'yogun gizli', '', ?3, 1, 'a5', 'x', 1, 'x', 1)`).run(densePage, ts, dense17);
+const images17 = Array.from({ length: 16_000 }, (_, i) => `<image src="/api/files/${dalRoot}/${crypto.randomUUID()}" name="resim-${i}.png"/>\nAçıklama ${i}`).join('\n').slice(0, 1_700_000);
+const imagesPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Resimli', 'resimli', '', ?3, 1, 'a6', 'x', 1, 'x', 1)`).run(imagesPage, ts, images17);
 const replace200 = Array.from({ length: 2_000 }, (_, i) => `Paragraf ${i} ${'ğüşıöç '.repeat(13)}`).join('\n').slice(0, 200_000);
 const body10 = (i) => `# Sayfa ${i}\n` + 'Gövde satırı içerik. '.repeat(476).slice(0, 9_980); // 20 of them: just under 200,000
 const append20 = Array.from({ length: 200 }, (_, i) => `- Madde ${i}: ${'ek '.repeat(30)}`).join('\n').slice(0, 20_000);
@@ -240,6 +267,35 @@ dbAnswers = {
     next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
   }),
 };
+// Plan 7 Task 3: the DO's Notion-shaped answer to POST /v1/data_sources/:id/query, 100 page objects of
+// Görevler's 12 properties (as Atlas reads them, every property), recorded from toNotionPage's shapes.
+const rich = (t) => [{ type: 'text', text: { content: t, link: null }, annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' }, plain_text: t, href: null }];
+const notionPage = (i) => {
+  const id = crypto.randomUUID();
+  const at = new Date(1_700_000_000_000 + i * 60_000).toISOString();
+  return {
+    object: 'page', id, created_time: at, last_edited_time: at, created_by: { object: 'user', id: 'x' }, last_edited_by: { object: 'user', id: 'x' },
+    cover: null, icon: null, parent: { type: 'data_source_id', data_source_id: gorevler, database_id: gorevler }, archived: false, in_trash: false, is_locked: false,
+    properties: {
+      Ad: { id: 'title', type: 'title', title: rich(`Görev ${i}: raporu gözden geçir`) },
+      Durum: { id: 'durum', type: 'status', status: { id: durum[i % 3].id, name: durum[i % 3].name, color: 'default' } },
+      Etiketler: { id: 'etiket', type: 'multi_select', multi_select: [etiket[i % 5], etiket[(i + 2) % 5]].map((o) => ({ id: o.id, name: o.name, color: o.color })) },
+      Tarih: { id: 'tarih', type: 'date', date: { start: `2026-12-0${(i % 9) + 1}`, end: null, time_zone: null } },
+      Sorumlu: { id: 'kisi', type: 'people', people: [{ object: 'user', id: 'x', name: 'Sahip' }], has_more: false },
+      Puan: { id: 'puan', type: 'number', number: i },
+      Telefon: { id: 'tel', type: 'phone_number', phone_number: '+90 555 000 00 00' },
+      Tamam: { id: 'tamam', type: 'checkbox', checkbox: i % 2 === 0 },
+      No: { id: 'no', type: 'unique_id', unique_id: { prefix: 'GOREV', number: i + 1 } },
+      Proje: { id: 'proje', type: 'relation', relation: [{ id: projeler }], has_more: false },
+      Bütçe: { id: 'butce', type: 'rollup', rollup: { type: 'number', number: 1000 + i, function: 'sum' } },
+      'İki kat': { id: 'iki', type: 'formula', formula: { type: 'number', number: 2 * i } },
+    },
+    url: `${ORIGIN}/p/${id}`, public_url: null,
+  };
+};
+dbAnswers.notion = JSON.stringify({ object: 'list', results: Array.from({ length: 100 }, (_, i) => notionPage(i)), next_cursor: 'eyJkIjoieCIsImsiOltdLCJpZCI6IngifQ', has_more: true, type: 'page_or_data_source', page_or_data_source: {} });
+const v1Headers = () => ({ authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' });
+
 // Export (Plan 6 Task 9): four page bodies of ~480 KB (420,000 characters; a 1.5 MB answer stops
 // after three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
 const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 420_000), styles: {} }], children: [] }]);
@@ -311,9 +367,15 @@ const scenarios = [
   ['update-page', 'update'],
   ['fetch (50 KB body)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bodyPage } })],
   ['update-page append 20 KB', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'append', markdown: append20 } } })],
+  ['update-page insert (after an anchor, 20 KB)', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'insert', markdown: append20, after: '## Başlık' }, if_unchanged_since: new Date().toISOString() } })],
+  ['update-page update (5 matches)', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'update', updates: Array.from({ length: 5 }, (_, i) => ({ old_str: `eski ${i}`, new_str: `yeni ${i}` })) } } })],
   ['update-page replace 200,000 chars', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'replace', markdown: replace200 }, if_unchanged_since: new Date().toISOString() } })],
   ['create-pages ×20 at the body cap (20 × 10,000 chars)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'page', id: bodyPage }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Gövdeli ${i}`, content: body10(i) })) } })],
-  ['fetch (1.7 MB body, first 400,000-char part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (1.7 MB body, first part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (50 KB body, 300 mentions, one of a page the reader cannot see: masked)', () => mcp('tools/call', { name: 'fetch', arguments: { id: mentionPage } })],
+  ['fetch (1.7 MB body with a hidden mention, first part: masked)', () => mcp('tools/call', { name: 'fetch', arguments: { id: hiddenBigPage } })],
+  ['fetch (1.7 MB body, a hidden mention on every line and images: masked, budgeted part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: densePage } })],
+  ['fetch (1.7 MB body of images the reader sees, first part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: imagesPage } })],
   ['fetch (1.7 MB body, last part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage, content_offset: 1_600_000 } })],
   // Databases (Plan 4 Task 8); the Workspace DO answers with recorded JSON (its own CPU is db-cpu.mjs's).
   ['fetch database (12 properties, a rollup target)', () => mcp('tools/call', { name: 'fetch', arguments: { id: gorevler } })],
@@ -335,6 +397,17 @@ const scenarios = [
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
+  // Plan 7 Task 3: Atlas's query through /v1 (token, pageAccess with the data source lookup, one DO
+  // call whose 100 page objects pass through), and a data source read (its schema parsed and masked here).
+  ['POST /v1/data_sources/:id/query (100 rows, DO stubbed with recorded text)', () => {
+    workspaceStub.query = async () => ({ ok: true, value: dbAnswers.notion });
+    return call(`/v1/data_sources/${gorevler}/query?filter_properties=title`, {
+      method: 'POST', headers: v1Headers(),
+      body: JSON.stringify({ page_size: 100, filter: { timestamp: 'last_edited_time', last_edited_time: { on_or_after: '2026-12-01T10:03:00Z' } }, sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }] }),
+    });
+  }],
+  ['GET /v1/data_sources/:id (12 properties, a relation and a rollup)', () => call(`/v1/data_sources/${gorevler}`, { headers: v1Headers() })],
+  ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

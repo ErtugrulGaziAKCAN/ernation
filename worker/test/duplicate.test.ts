@@ -172,6 +172,25 @@ describe('duplicating a database', () => {
     expect(await rowsOf(copy)).toHaveLength(1);
   });
 
+  it('duplicating a database that has a data_source_id gives the copy NULL; the copy resolves by its own id only (P7-R17/F10)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const { id: db } = await newDb(top, 'Kaynaklı');
+    const ds = crypto.randomUUID();
+    await e.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, db).run();
+    const res = await dupDb(db);
+    expect(res.status).toBe(201);
+    const copy = (await json(res)).page.id as string;
+    expect(await e.DB.prepare('SELECT data_source_id FROM databases WHERE page_id = ?').bind(copy).first('data_source_id')).toBeNull();
+    const token = ((await json(await send('POST', '/api/tokens', ali, { label: 'Atlas' }))) as { token: string }).token;
+    const get = async (id: string) => {
+      const r = await SELF.fetch(`${ORIGIN}/v1/data_sources/${id}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+      expect(r.status).toBe(200);
+      return (await r.json()) as { id: string; parent: { database_id: string } };
+    };
+    expect(await get(ds)).toMatchObject({ id: ds, parent: { database_id: db } });
+    expect(await get(copy)).toMatchObject({ id: copy, parent: { database_id: copy } });
+  });
+
   it('a viewer of the parent cannot duplicate (403)', async () => {
     const top = await pageFor([[ali, 'full'], [can, 'view']]);
     const { id: db } = await newDb(top, 'Salt okunur');

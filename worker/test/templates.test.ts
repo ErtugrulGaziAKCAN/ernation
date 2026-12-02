@@ -7,7 +7,7 @@ import { dbHelpers, json, ops as dbOps, pid, query, refusal, rows as dbRows } fr
 import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, aclInvariantViolations, type Who } from './helpers';
 import type { PageRoom } from '../src/rooms/page-room';
-import { connectRoom, until, type RoomClient } from './room-client';
+import { connectRoom, roomRequest, until, type RoomClient } from './room-client';
 
 // Database templates (Plan 6 Task 8, parity §2.15): a template is a row page of its database with
 // `template = 1`. "Yeni" makes a row from the view's default (else the database's); every row
@@ -570,7 +570,7 @@ describe('sharing, rights and sessions', () => {
     expect(await refusal(await send('PUT', `/api/pages/${tpl}/share`, ali, { principal: `u:${bea.id}`, level: 'view' }))).toEqual({ status: 409, code: 'template_not_shareable' });
   });
 
-  it("a token caller's template write → account_session_required", async () => {
+  it("a token caller's template write → account_session_required on the session-only routes; a template named by id is not found (P7-R68)", async () => {
     const { id: db } = await newDb('Anahtarlı');
     const tpl = await newTemplate(db);
     const token = await mintToken(ali);
@@ -579,7 +579,7 @@ describe('sharing, rights and sessions', () => {
     expect(await refusal(await send('POST', `/api/databases/${db}/templates`, null, {}, auth))).toEqual(refused);
     expect(await refusal(await send('PUT', `/api/databases/${db}/default-template`, null, { template: tpl }, auth))).toEqual(refused);
     expect(await refusal(await send('POST', `/api/databases/${db}/rows/from-template`, null, { tz: TZ }, auth))).toEqual(refused);
-    expect(await refusal(await send('PATCH', `/api/pages/${tpl}/properties`, null, { values: { title: 'Ajan' } }, auth))).toEqual(refused);
+    expect(await refusal(await send('PATCH', `/api/pages/${tpl}/properties`, null, { values: { title: 'Ajan' } }, auth))).toEqual({ status: 404, code: 'page_not_found' });
     const [row] = await rows(db, [{ title: '' }]);
     expect(await refusal(await send('POST', `/api/pages/${row!.id}/apply-template`, null, { template: tpl, tz: TZ }, auth))).toEqual(refused);
     // Reads stay open.
@@ -626,21 +626,17 @@ describe('fix round 1 (P6-R65)', () => {
     expect(await roomText(tpl)).not.toContain('Üyenin satırı');
     b.close();
     c.close();
-    // An access token with edit is read-only in the room, and refused on the REST content write.
+    // For an access token, even with edit, the template does not exist (P7-R68): no room, no REST content write.
     const token = await mintToken(ali);
-    const t = await connectRoom(tpl, { token });
-    await t.synced;
-    typeIn(t, 'Anahtarın satırı');
-    await t.roundTrip();
+    expect((await roomRequest(tpl, { token })).status).toBe(404);
     expect(await roomText(tpl)).not.toContain('Anahtarın satırı');
-    t.close();
     const auth = { authorization: `Bearer ${token}` };
-    expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, null, { mode: 'replace', markdown: 'ajan' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, null, { mode: 'replace', markdown: 'ajan' }, auth))).toEqual({ status: 404, code: 'page_not_found' });
     expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, bea, { mode: 'replace', markdown: 'üye' }))).toEqual({ status: 403, code: 'forbidden' });
     // Its title, trash and restore follow the same rule (review M4).
-    expect(await refusal(await send('PATCH', `/api/pages/${tpl}`, null, { title: 'Ajanın adı' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('PATCH', `/api/pages/${tpl}`, null, { title: 'Ajanın adı' }, auth))).toEqual({ status: 404, code: 'page_not_found' });
     expect((await pageRow(tpl)).title).toBe('Korunan');
-    expect(await refusal(await send('DELETE', `/api/pages/${tpl}`, null, undefined, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('DELETE', `/api/pages/${tpl}`, null, undefined, auth))).toEqual({ status: 404, code: 'page_not_found' });
     // An ordinary row of the same database stays edit_content's.
     const [row] = await rows(db, [{ title: 'Sıradan' }]);
     expect((await send('PUT', `/api/pages/${row!.id}/content`, bea, { mode: 'replace', markdown: 'üye yazdı' })).status).toBe(200);
@@ -799,24 +795,21 @@ describe('fix round 2 (P6-R68)', () => {
     await b.roundTrip();
     expect(await roomText(sub)).not.toContain('Üyenin alt satırı');
     b.close();
-    // A token, even with full: refused on REST, read-only in the room, and its MCP-style writes too.
+    // A token, even with full: the template's tree does not exist for it (P7-R68): 404 on REST, no room.
     const token = await mintToken(ali);
     const auth = { authorization: `Bearer ${token}` };
-    expect(await refusal(await put(sub, null, 'ajan', auth))).toEqual({ status: 403, code: 'account_session_required' });
-    expect(await refusal(await send('PATCH', `/api/pages/${sub}`, null, { title: 'Ajan' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
-    expect(await refusal(await send('POST', '/api/pages', null, { parent: { kind: 'page', id: sub }, title: 'Ajanın sayfası', subpage_block: false }, auth))).toEqual({ status: 403, code: 'account_session_required' });
-    expect(await refusal(await send('DELETE', `/api/pages/${deep}`, null, undefined, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    const missing = { status: 404, code: 'page_not_found' };
+    expect(await refusal(await put(sub, null, 'ajan', auth))).toEqual(missing);
+    expect(await refusal(await send('PATCH', `/api/pages/${sub}`, null, { title: 'Ajan' }, auth))).toEqual(missing);
+    expect(await refusal(await send('POST', '/api/pages', null, { parent: { kind: 'page', id: sub }, title: 'Ajanın sayfası', subpage_block: false }, auth))).toEqual(missing);
+    expect(await refusal(await send('DELETE', `/api/pages/${deep}`, null, undefined, auth))).toEqual(missing);
     expect((await pageRow(deep)).trashed_at).toBeNull();
-    const t = await connectRoom(sub, { token });
-    await t.synced;
-    typeIn(t, 'Anahtarın alt satırı');
-    await t.roundTrip();
+    expect((await roomRequest(sub, { token })).status).toBe(404);
     expect(await roomText(sub)).not.toContain('Anahtarın alt satırı');
-    t.close();
     // The web session with edit writes it.
     expect((await put(sub, ali, 'sahip yazdı')).status).toBe(200);
     // Moved out of the template (by its owner), it and its sub-page are ordinary pages again.
-    expect(await refusal(await send('POST', `/api/pages/${sub}/move`, null, { parent: { kind: 'page', id: parent } }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('POST', `/api/pages/${sub}/move`, null, { parent: { kind: 'page', id: parent } }, auth))).toEqual(missing);
     const moved = await send('POST', `/api/pages/${sub}/move`, ali, { parent: { kind: 'page', id: parent } });
     expect(moved.status, await moved.clone().text()).toBe(200);
     expect([(await pageRow(sub)).under_template, (await pageRow(deep)).under_template]).toEqual([0, 0]);
@@ -894,7 +887,7 @@ describe('fix round 3 (copies keep template content page by page)', () => {
     expect((await pageRow(page)).under_template).toBe(1);
     expect(await refusal(await put(page, bea, 'üye'))).toEqual({ status: 403, code: 'forbidden' });
     const token = await mintToken(ali);
-    expect(await refusal(await put(page, null, 'ajan', { authorization: `Bearer ${token}` }))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await put(page, null, 'ajan', { authorization: `Bearer ${token}` }))).toEqual({ status: 404, code: 'page_not_found' });
   }
 
   it("a database's duplicate keeps its templates' sub-pages template content", async () => {

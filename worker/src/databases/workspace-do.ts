@@ -5,10 +5,10 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
-import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
@@ -818,6 +818,8 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
    * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
+   * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
   query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
     return this.lock(async () => {
@@ -847,9 +849,10 @@ export class Workspace extends DurableObject {
   /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
-   * /api/databases/:id/rows/read, only that database's rows (F19).
+   * /api/databases/:id/rows/read, only that database's rows (F19); `noTemplates`: a token's read, to
+   * which template content is a missing page (P7-R68).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; noTemplates?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);
@@ -860,8 +863,44 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  /**
+   * GET /v1/pages/:id of a row (query.ts `notionPage`): Notion's page object as the reader sees it,
+   * built as a /v1 query's results are. The DO checks the reader's access to the row itself.
+   * `trashedAt`: the page's, from the Worker's access read.
+   */
+  notionPage(by: Caller, rowId: string, opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await notionPage(ctx, by, rowId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * GET /v1/pages/:id/properties/:propId (query.ts `propertyItems`, Plan 7 Task 3): one property of a
+   * row as the reader sees it, Notion's property items (paged for title, rich_text, people and
+   * relation). The DO checks the reader's access to the row itself. `origin` and `lang`: the
+   * request's, for file addresses and the hidden-page label.
+   */
+  propertyItems(by: Caller, rowId: string, propId: string, opts: { cursor?: string; page_size?: number; origin?: string; lang?: 'tr' | 'en' }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await propertyItems(ctx, by, rowId, propId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
+   * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
+   */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await createRows(ctx, by, dbId, rows, opts);
@@ -891,17 +930,18 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * PATCH /api/pages/:id/properties, MCP update-page (`agent`) and PATCH /v1/pages/:id (`notion`:
+   * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const { session, ...rest } = opts;
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
-          : Promise.resolve(refuse(403, 'account_session_required'));
+          : Promise.resolve(by.connection ? refuse(404, 'page_not_found') : refuse(403, 'account_session_required'));
       // A template the cache knows goes straight to its writer: one read, not two (review M3).
       const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;

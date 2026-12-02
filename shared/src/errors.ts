@@ -70,6 +70,7 @@ export const ERRORS = {
   missing_version: 'Notion-Version başlığı gerekli.',
   unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
   invalid_request_url: 'Böyle bir API adresi yok.',
+  single_data_source: "Bir veritabanında tek veri kaynağı olabilir (birden çok kaynak Aşama 2'de).",
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
@@ -156,6 +157,18 @@ export const ERRORS = {
   content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
   invalid_content: 'İçerik okunamadı.',
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  // Anchor and match edits of a page body (Plan 7 Task 4, shared/src/blocks/markdown-edit.ts)
+  anchor_not_found: '“{anchor}” ile başlayan blok bulunamadı.',
+  anchor_ambiguous: '“{anchor}” birden çok yerde geçiyor; daha uzun bir parça verin.',
+  match_not_found: 'Değiştirilecek metin bulunamadı.',
+  match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
+  too_many_edits: 'Bir istekte en çok {max} değişiklik yapılabilir; daha küçük parçalara bölün.',
+  room_busy: 'Bu sayfa şu an çok sayıda yapay zekâ düzenlemesi alıyor; {seconds} sn sonra yeniden deneyin. Sayfayı açık düzenleyen kişiler etkilenmez.',
+  hidden_placeholder_in_body: 'Gövde “Erişilemeyen sayfa” yer tutucusu içeriyor; yer tutucular yalnız oldukları yerde kalabilir (insert ya da update ile); yeni gövdeye koymayın.',
+  content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
+  // The Notion-shaped API's pages (Plan 7 Task 4)
+  not_a_page: 'Bu bir veritabanı; sayfa değil.',
+  workspace_parent: 'ErNation’da sayfa bir teamspace’te ya da bir sayfanın altında durur; teamspace’e taşımak için uygulamayı ya da MCP move-pages aracını kullanın.',
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 

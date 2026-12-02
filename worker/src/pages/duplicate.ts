@@ -847,9 +847,9 @@ export async function duplicatePages(
   if (!root || root.r <= 0 || root.trashed_at !== null) return refuse(404, 'page_not_found');
   if (opts.database && root.kind !== 'database') return refuse(400, 'not_a_database');
   if (root.kind === 'row') return { row: true };
+  // A copy inside a template's tree is template content (P6-R68): for an agent no such page (P7-R68).
+  if (root.under_tpl && by.connection) return refuse(404, 'page_not_found');
   if (!root.can) return refuse(403, 'forbidden');
-  // A copy inside a template's tree is template content (P6-R68): never an agent's.
-  if (root.under_tpl && by.connection) return refuse(403, 'account_session_required');
   if (opts.after != null && root.prev === null) return refuse(400, 'invalid_position');
   const sub = (subRes?.results ?? []) as SubRow[];
   if (sub.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });

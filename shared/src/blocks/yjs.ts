@@ -2,8 +2,9 @@
 // an element per node (nodeName = type, attributes = attrs without nulls), one Y.XmlText per run
 // of text nodes, marks as formatting attributes `{ [mark]: attrs ?? {} }`. No ProseMirror, no DOM.
 import * as Y from 'yjs';
-import { blocksToPmDoc, pmDocToBlocks } from './pm';
-import { BLOCK_SPECS, FRAGMENT } from './spec';
+import type { BlockEditOp } from './markdown-edit';
+import { blocksToPmDoc, inlineToNodes, pmDocToBlocks } from './pm';
+import { BLOCK_SPECS, FRAGMENT, PLAIN_TEXT_BLOCKS } from './spec';
 import { structureProblem } from './validate';
 import type { Block, PmNode } from './types';
 
@@ -205,4 +206,185 @@ export function removeSubpageBlocks(doc: Y.Doc, pageId: string, origin?: unknown
     if (group && group.length === 0) group.insert(0, [filler]);
   }, origin);
   return found.length;
+}
+
+// ---------- edits in place (Plan 7 Task 4, P7-R24/F17) ----------
+
+type Delta = { insert: unknown; attributes?: Record<string, unknown> }[];
+
+/** Every block element (`blockContainer`, or a layout block) by its id, at any depth. */
+function blockElements(frag: Y.XmlFragment): Map<string, Y.XmlElement> {
+  const out = new Map<string, Y.XmlElement>();
+  const stack: (Y.XmlElement | Y.XmlFragment)[] = [frag];
+  while (stack.length > 0) {
+    for (const c of stack.pop()!.toArray()) {
+      if (!(c instanceof Y.XmlElement)) continue;
+      const id = c.getAttribute('id');
+      if (typeof id === 'string' && !out.has(id)) out.set(id, c);
+      stack.push(c);
+    }
+  }
+  return out;
+}
+
+const lengthOf = (c: Y.XmlElement | Y.XmlText | Y.XmlHook) => (c instanceof Y.XmlText ? c.length : 1);
+
+/** The runs of `delta` from position `from` on (text runs cut, embeds whole). */
+function deltaFrom(delta: Delta, from: number): Delta {
+  const out: Delta = [];
+  let at = 0;
+  for (const d of delta) {
+    const len = typeof d.insert === 'string' ? d.insert.length : 1;
+    if (at + len > from) {
+      const cut = Math.max(0, from - at);
+      out.push(typeof d.insert === 'string' ? { ...d, insert: d.insert.slice(cut) } : d);
+    }
+    at += len;
+  }
+  return out;
+}
+
+/** A new, not yet inserted text holding `delta`. */
+function textOf(delta: Delta): Y.XmlText {
+  const t = new Y.XmlText();
+  t.applyDelta(delta);
+  return t;
+}
+
+/** Empty texts go; two texts next to each other become one (y-prosemirror keeps one text per run of text nodes). */
+function tidyTexts(el: Y.XmlElement): void {
+  for (let i = el.length - 1; i >= 0; i--) {
+    const c = el.get(i);
+    if (!(c instanceof Y.XmlText)) continue;
+    if (c.length === 0) {
+      el.delete(i, 1);
+      continue;
+    }
+    const prev = i > 0 ? el.get(i - 1) : null;
+    if (prev instanceof Y.XmlText) {
+      // The later text's runs, with their marks (comment marks too), move to the end of the earlier one.
+      const delta = c.toDelta() as Delta;
+      prev.applyDelta([{ retain: prev.length }, ...delta] as never);
+      el.delete(i, 1);
+    }
+  }
+}
+
+/** Deletes positions `from..to` of an inline content element (a text character or an inline node each count 1). */
+function deleteRange(el: Y.XmlElement, from: number, to: number): void {
+  if (to <= from) return;
+  let at = 0;
+  const texts: [Y.XmlText, number, number][] = [];
+  const nodes: number[] = [];
+  el.toArray().forEach((c, i) => {
+    const len = lengthOf(c);
+    const a = Math.max(from, at);
+    const b = Math.min(to, at + len);
+    if (b > a) {
+      if (c instanceof Y.XmlText) texts.push([c, a - at, b - a]);
+      else nodes.push(i);
+    }
+    at += len;
+  });
+  for (const [t, a, n] of texts) t.delete(a, n);
+  for (const i of nodes.reverse()) el.delete(i, 1);
+}
+
+/** Inserts text with exactly the marks `attributes` at position `pos` (into the text there, or a new one). */
+function insertText(el: Y.XmlElement, pos: number, text: string, attributes: Record<string, unknown>): void {
+  let at = 0;
+  const kids = el.toArray();
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i]!;
+    const len = lengthOf(c);
+    // The text that holds `pos`, or ends at it, takes the new characters: Yjs gives them exactly
+    // `attributes` (marks around them, comment marks included, are not extended over them).
+    if (c instanceof Y.XmlText && pos >= at && pos <= at + len) {
+      c.insert(pos - at, text, attributes);
+      return;
+    }
+    if (pos <= at) {
+      el.insert(i, [textOf([{ insert: text, attributes }])]);
+      return;
+    }
+    at += len;
+  }
+  el.insert(el.length, [textOf([{ insert: text, attributes }])]);
+}
+
+/** Inserts an inline node at position `pos`, splitting the text there if it falls inside one. */
+function insertNode(el: Y.XmlElement, pos: number, node: Y.XmlElement): void {
+  let at = 0;
+  const kids = el.toArray();
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i]!;
+    const len = lengthOf(c);
+    if (pos <= at) {
+      el.insert(i, [node]);
+      return;
+    }
+    if (pos < at + len && c instanceof Y.XmlText) {
+      const local = pos - at;
+      const tail = deltaFrom(c.toDelta() as Delta, local);
+      c.delete(local, len - local);
+      el.insert(i + 1, [node, textOf(tail)]);
+      return;
+    }
+    at += len;
+  }
+  el.insert(el.length, [node]);
+}
+
+/**
+ * Applies `ops` (markdown-edit.ts) to the page in one transaction. `insert` puts new top-level
+ * blocks after block `after` (null: first) and never touches existing ones. `splice` edits a
+ * block's inline content in place: positions `from..to` (a character or an inline node each
+ * count 1) are deleted and `inline` goes in with exactly its own marks, so the block keeps its
+ * id, marks outside the range stay, and a mark overlapping the range (a comment's included)
+ * shrinks to what is left of it, as typing over a selection does. Every block an op names is
+ * found before the transaction: an unknown one throws and nothing is written.
+ */
+export function applyBlockEdits(doc: Y.Doc, ops: BlockEditOp[], origin?: unknown): void {
+  const frag = doc.getXmlFragment(FRAGMENT);
+  const group = blockGroupOf(frag);
+  const byId = blockElements(frag);
+  const work = ops.map((op) => {
+    if (op.op === 'insert') {
+      if (!group) throw new Error('applyBlockEdits: the page has no blocks');
+      if (op.after !== null && !byId.has(op.after)) throw new Error('applyBlockEdits: unknown block');
+      const problem = structureProblem(op.blocks);
+      if (problem) throw new Error(`applyBlockEdits: ${problem}`);
+      return { op, items: op.blocks.length ? (blocksToPmDoc(op.blocks).content![0]!.content ?? []).map(pmToY) : [] };
+    }
+    const content = byId.get(op.id)?.toArray()[0];
+    if (!(content instanceof Y.XmlElement) || BLOCK_SPECS[content.nodeName as keyof typeof BLOCK_SPECS]?.content !== 'inline') throw new Error('applyBlockEdits: no inline block');
+    return { op, content, nodes: inlineToNodes(op.inline, PLAIN_TEXT_BLOCKS.has(content.nodeName as never)) };
+  });
+  doc.transact(() => {
+    for (const w of work) {
+      if (w.op.op === 'insert') {
+        if (w.items!.length === 0) continue;
+        const kids = group!.toArray();
+        const at = w.op.after === null ? 0 : kids.indexOf(byId.get(w.op.after)!) + 1;
+        group!.insert(at, w.items!);
+        continue;
+      }
+      const el = w.content!;
+      const { from, to } = w.op;
+      deleteRange(el, from, to);
+      let pos = from;
+      for (const n of w.nodes!) {
+        if (n.type === 'text') {
+          const text = n.text ?? '';
+          if (text === '') continue;
+          insertText(el, pos, text, marksToAttributes(n.marks));
+          pos += text.length;
+        } else {
+          insertNode(el, pos, pmToY(n));
+          pos += 1;
+        }
+      }
+      tidyTexts(el);
+    }
+  }, origin);
 }
