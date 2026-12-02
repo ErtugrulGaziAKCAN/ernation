@@ -1,4 +1,4 @@
-import { FRAGMENT } from '@ernation/shared';
+import { FRAGMENT, THREADS_MAP } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
@@ -20,7 +20,10 @@ import * as Y from 'yjs';
 
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
-export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
+/** `backlinks`: how the page shows them (Plan 6 Task 6, F39); absent from an older room's message. */
+export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean; backlinks?: BacklinksMode };
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+const BACKLINK_MODES: ReadonlySet<unknown> = new Set(['expanded', 'popover', 'off']);
 export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
@@ -135,13 +138,19 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
   if (typeof small_text !== 'boolean' || typeof full_width !== 'boolean') return null;
-  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width };
+  const backlinks = BACKLINK_MODES.has(m.backlinks) ? { backlinks: m.backlinks as BacklinksMode } : {};
+  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width, ...backlinks };
 }
 
 export type Room = {
   doc: Y.Doc;
   provider: YProvider;
   fragment: Y.XmlFragment;
+  /**
+   * The page's comment threads (Plan 6 Task 4): BlockNote's thread store reads them; only the room
+   * writes them (REST → `threadOp`), and it closes a socket that tries (4400).
+   */
+  threads: Y.Map<unknown>;
   status: Store<RoomStatus>;
   ended: Store<RoomEnd | null>;
   /** This browser's edits the room does not hold yet, which it can still take (not while it refuses them: read-only). */
@@ -379,6 +388,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     doc,
     provider,
     fragment: doc.getXmlFragment(FRAGMENT),
+    threads: doc.getMap(THREADS_MAP),
     status,
     ended,
     pending: tracker.pending,

@@ -3,7 +3,8 @@ import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { hasCapability, isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
-import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, rankOnPageSql, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { noticeStatements, snippetOf } from '../comments/notify';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 
 // Sharing (spec §7 "Devralma"): the first change on an inheriting page copies
@@ -84,7 +85,7 @@ export async function requireInviteablePage(db: D1Database, me: AuthUser, pageId
  * (checked on what this request read, and again by the write's own guard, so a
  * concurrent change or revoke cannot slip through).
  */
-async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, change: { principal: string; level: Level | null }) {
+async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, change: { principal: string; level: Level | null }, opts: { notify?: boolean } = {}) {
   const { page, grants, principals } = access;
   const next = grants.filter((g) => g.principal !== change.principal);
   if (change.level) next.push({ principal: change.principal, level: change.level, name: null });
@@ -112,6 +113,13 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
           .bind(page.id, change.principal, null, me.id),
   );
   const grantAt = stmts.length - 1;
+  // A person given access they did not have is told (kind `share`, F45), after the grant and only
+  // when it landed; recipientsSql checks they can see the page now. The ids are checked UUIDs and the
+  // level a known one: inlined into the guard.
+  if (opts.notify && change.level && change.level !== 'none' && change.principal.startsWith('u:') && UUID.test(page.id) && UUID.test(change.principal.slice(2))) {
+    const landed = `EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:${page.id}' AND principal = '${change.principal}' AND level = '${change.level}')`;
+    stmts.push(...noticeStatements(db, 'share', [{ user: change.principal.slice(2), page: page.id, actor: me.id, snippet: snippetOf(page.title) }], Date.now(), landed));
+  }
   // Change rows, written only when the grant now is what this request set.
   const rows: ChangeRow[] = [[page.id, 'acl', `c:${page.id}`]];
   if (!page.perm_custom) rows.push([page.id, 'acl', page.acl_id]);
@@ -148,7 +156,10 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   const pending = db.prepare(
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
-  const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending]);
+  // The person's rank on the page before this change: a share notifies only someone who could not see it (F45).
+  const person = email ? `(SELECT id FROM users WHERE email = ?2 AND disabled_at IS NULL)` : '?2';
+  const before = db.prepare(`SELECT ${rankOnPageSql('p', person)} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, email ?? userId ?? '');
+  const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending, before]);
   const shareable = requireGrantable(access);
   const { page } = shareable;
   const found = extra[0]?.results[0] as { id: string; status: string } | undefined;
@@ -180,7 +191,8 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   }
   // Everyone in the workspace gets in only through an open teamspace.
   if (principal === 'w' && level !== 'none' && page.ts_access !== 'open') fail(400, 'closed_no_everyone');
-  await applyChange(db, me, shareable, { principal, level });
+  const hadNone = ((extra[2]?.results[0] as { r: number } | undefined)?.r ?? 0) < 1;
+  await applyChange(db, me, shareable, { principal, level }, { notify: hadNone });
   return { ok: true };
 }
 

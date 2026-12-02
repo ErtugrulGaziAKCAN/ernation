@@ -25,6 +25,8 @@ export const TITLES = {
   trashedPage: 'Çöpteki Not',
   trashedChild: 'Çöpteki Alt Not',
   buttonPage: 'Toplantı şablonu',
+  commentsPage: 'Yorumlu sayfa',
+  commentsScratch: 'Çözülecek yorumlar',
   tasks: 'Görevler',
   projects: 'Projeler',
   emptyDb: 'Boş Tablo',
@@ -47,6 +49,8 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  backlinkTarget: 'Bağlı Not',
+  backlinkSource: 'Bağlantı Kaynağı',
   meetingNotes: 'Toplantı notları',
   secretPlan: 'Gizli plan',
 } as const;
@@ -81,6 +85,14 @@ export type Seed = {
   trashedChild: string;
   /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
   buttonPage: string;
+  /**
+   * Plan 6 Task 4: "Yorumlu sayfa": an open inline thread on "toplantı" (the owner's comment, the
+   * member's reply, the member's 👍 on the first comment) and an image with a block thread; the
+   * guest may view it. Changed by no screen.
+   */
+  commentsPage: string;
+  /** Plan 6 Task 4: "Çözülecek yorumlar", one line; comment-thread-resolved adds a thread to it and resolves it in every cell (the only screen that opens it). */
+  commentsScratch: string;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
   tasks: string;
   projects: string;
@@ -148,6 +160,13 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 6: "Bağlı Not" (backlinks expanded) and "Bağlantı Kaynağı", whose body mentions it,
+   * both under Ekip Planı (no subpage block). Ekip Planı itself has one backlink in a popover (Tüm
+   * Bloklar' page link). Changed by no screen.
+   */
+  backlinkTarget: string;
+  backlinkSource: string;
   /**
    * Plan 6 Task 2 (search): "Toplantı notları" in Genel, whose body holds "bütçe kararı", and the
    * owner's private "Gizli plan" with the same words (the member never finds it). Changed by no screen.

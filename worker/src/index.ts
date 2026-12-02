@@ -4,6 +4,7 @@ import { purgeAuthLeftovers } from './auth/session';
 import { withRateLimit } from './rate-limit';
 import type { Env } from './env';
 import { recountFilesBytes } from './files/routes';
+import { purgeArchivedNotifications } from './inbox/inbox';
 import { thinHistory } from './history/thin';
 import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
 import { cleanupLinkedViews, isCleanupDay } from './databases/linked-cleanup';
@@ -86,7 +87,8 @@ export default {
    * and each shard's bytes from the `files` rows (a drift from a failed rollback lasts a day at
    * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts);
    * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts);
-   * and it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63).
+   * it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63), and it
+   * deletes notifications archived more than 180 days ago (F48).
    * The room purge runs after the others, so their D1 calls are spent when it takes its share.
    * Each purge runs on its own: one failing is logged and the others still run; the run then
    * fails so the dashboard shows it.
@@ -110,6 +112,8 @@ export default {
       ['linked views', () => (isCleanupDay(now) ? cleanupLinkedViews(env, now) : Promise.resolve(0))],
       // The search backfill (P6-R63): started after migration 0022, and started again daily while it is not done.
       ['search backfill', () => workspaceDo(env).startBackfill()],
+      // Archived notifications older than 180 days (Plan 6 Task 7, F48).
+      ['notifications', () => purgeArchivedNotifications(env.DB, now)],
     ] as const;
     const first = await Promise.allSettled(purges.map(([, run]) => run()));
     const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS))]);

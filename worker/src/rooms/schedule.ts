@@ -5,6 +5,8 @@ import type { RoomTiming } from './timing';
  * - `lastEditAt` / `lastEditBy`: the newest edit, copied to D1 as `edited_at` / `edited_by`;
  * - `flushedAt` / `d1Dirty`: the last D1 copy and whether the document changed since;
  * - `snapFirstAt` / `snapActors`: the first edit not in a version snapshot yet, and who edited since the last one;
+ * - `flushActors`: who edited since the last D1 copy that landed, in first-edit order (F19): a mention
+ *   the copy finds new is notified by the first of them other than the person mentioned;
  * - `oversize`: D1 can never hold the copy (too large, unreadable, or refused by D1 as too big); the editor shows the "too large" banner;
  * - `retryAt`: after a failed snapshot batch the snapshot is not tried before this time (one flush interval later);
  * - `copyFailures` / `copyRetryAt`: failed D1 copies in a row and when the next one is tried. A failing copy is its
@@ -22,6 +24,7 @@ export type RoomClock = {
   d1Dirty: boolean;
   snapFirstAt: number | null;
   snapActors: string[];
+  flushActors: string[];
   oversize: boolean;
   retryAt: number | null;
   copyFailures: number;
@@ -32,7 +35,7 @@ export type RoomClock = {
 };
 
 export function newClock(): RoomClock {
-  return { lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], oversize: false,
+  return { lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], flushActors: [], oversize: false,
     retryAt: null, copyFailures: 0, copyRetryAt: null, snapFailures: 0, seedRejected: false, snapLost: false };
 }
 

@@ -1,0 +1,169 @@
+/* Comments in the editor (Plan 6 Task 4). Colours are theme.css tokens: --comment-bg (an open
+   thread's text), --comment-bg-active (the selected thread's), --comment-underline (2 px under
+   commented text). Resolved and orphaned threads draw nothing (BlockNote marks their text
+   data-orphan). */
+
+.ern-editor .bn-thread-mark:not([data-orphan='true']) {
+  background: var(--comment-bg);
+  border-bottom: 2px solid var(--comment-underline);
+}
+.ern-editor .bn-thread-mark .bn-thread-mark-selected {
+  background: var(--comment-bg-active);
+}
+.ern-editor .bn-thread-mark[data-orphan='true'],
+.ern-editor .bn-thread-mark[data-orphan='true'] .bn-thread-mark-selected {
+  background: none;
+  border-bottom: 0;
+}
+
+/* The badges and chips beside the blocks: a layer at the editor's top left, positioned in it. */
+.ern-comment-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.ern-reaction-line {
+  position: absolute;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+  pointer-events: none;
+}
+.ern-block-comment-row {
+  position: absolute;
+  display: flex;
+  gap: 4px;
+  margin-top: 2px;
+  pointer-events: none;
+}
+.ern-block-comment-badge,
+.ern-reaction-chip {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.ern-block-comment-badge:hover,
+.ern-reaction-chip:hover:not([aria-disabled='true']) {
+  background: var(--button-hover);
+}
+.ern-block-comment-badge[aria-expanded='true'] {
+  color: var(--text);
+}
+.ern-reaction-chip {
+  border-radius: 12px;
+  font-size: 13px;
+}
+.ern-reaction-chip[aria-pressed='true'] {
+  border-color: var(--comment-underline);
+  background: var(--comment-bg);
+  color: var(--text);
+}
+.ern-reaction-chip[aria-disabled='true'] {
+  cursor: default;
+}
+
+/* A thread: our bar ("{name} çözdü", the thread menu) on top of BlockNote's card. */
+.ern-thread {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-block);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+}
+.ern-block-threads .ern-thread {
+  box-shadow: none;
+  border: 1px solid var(--border);
+}
+.ern-thread .ern-thread-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 4px 0 12px;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.ern-thread > .bn-thread {
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+}
+/* BlockNote's own "marked as resolved" entry: the bar says "{name} çözdü" instead. */
+.ern-thread .bn-thread-comment:has(> .bn-resolved-text) {
+  display: none;
+}
+
+/* The comment editor body: BlockNote's editor and the attach button. */
+.ern-comment-editor {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+.ern-comment-editor > .bn-container {
+  flex: 1;
+  min-width: 0;
+}
+
+/* A block's threads, in our popover. */
+.ern-block-comments {
+  padding: 8px;
+}
+.ern-block-threads {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+}
+.ern-block-composer .bn-thread {
+  box-shadow: none;
+  border: 1px solid var(--border);
+}
+
+/* A reader's "Yorum" on a block (fix round 1, I1): at the block's right edge on hover; a block that
+   takes block comments keeps it as a tab stop, shown while focused. */
+.ern-block-comment-add {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.ern-block-comment-add:hover {
+  background: var(--button-hover);
+}
+.ern-block-comment-add[data-shown='false']:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}

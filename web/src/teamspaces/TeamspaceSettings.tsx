@@ -60,7 +60,7 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
       ok = false;
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
     return ok;
   };
 
