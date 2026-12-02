@@ -11,7 +11,7 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
-import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
@@ -446,6 +446,8 @@ export class PageRoom extends YServer {
       return;
     }
     connection.setState(identity);
+    // Until the epoch check passed, nothing this connection sends is read (P8-R83).
+    this.unverified.add(connection.id);
     // The hello: the first message on every socket, before the sync starts. The epoch is read for
     // each connection (P8-R76), so a room that stays awake through a bump tells the new one: one
     // meta lookup per connection, none per wake.
@@ -456,9 +458,21 @@ export class PageRoom extends YServer {
     } catch (e) {
       // Without the epoch a device copy could not be judged: the client reconnects and asks again.
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
+      this.unverified.delete(connection.id);
       closeQuietly(connection, 1011, 'epoch_unreadable');
       return;
     }
+    // The epoch the client's document was loaded under (P8-R83): `new` is an empty document, any
+    // other value must be this room's epoch; a client that says nothing (a bundle from before the
+    // epoch existed) is served only while the epoch is still 0. Closed before the room reads or
+    // applies a sync message, so a stale client can never write.
+    const claimed = ctx.request.headers.get(EPOCH_HEADER);
+    if (claimed === null ? roomsEpoch !== '0' : claimed !== 'new' && claimed !== roomsEpoch) {
+      this.unverified.delete(connection.id);
+      closeQuietly(connection, 4410, 'stale');
+      return;
+    }
+    this.unverified.delete(connection.id);
     if (connection.readyState !== OPEN) return;
     this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', roomsEpoch }));
     super.onConnect(connection, ctx);
@@ -478,6 +492,7 @@ export class PageRoom extends YServer {
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
     const id = connection.id;
+    if (this.unverified.has(id)) return;
     const waiting = this.queues.get(id);
     if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
       this.handleMessage(connection, message);
@@ -515,6 +530,8 @@ export class PageRoom extends YServer {
    * connections out.
    */
   private contentBroadcast = false;
+  /** Connections whose epoch check is still running: their messages are not read (P8-R83). */
+  private unverified = new Set<string>();
   /** The library's listeners are registered (onStart is done). */
   private started = false;
 

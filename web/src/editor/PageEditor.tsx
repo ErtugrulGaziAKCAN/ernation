@@ -28,7 +28,7 @@ import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
-import { markUnsynced } from '../page/unsynced';
+import { allowReload, markUnsynced } from '../page/unsynced';
 import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
@@ -108,13 +108,17 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
     // The device's copy was made before the room was rolled back: it was dropped, and the page says so.
     const offDropped = r.dropped.subscribe(() => setRoomView(page.id, { droppedOffline: r.dropped.get() }));
     if (r.dropped.get()) setRoomView(page.id, { droppedOffline: true });
-    // A copy found stale after it was open: the page starts over without it (its notice shows then).
-    const offStale = r.stale.subscribe(() => {
+    // The room refused this document's epoch (4410) or a hello disagreed with it: the copy is gone and
+    // its edits with it, so the page starts over. The reload bypasses the leave guard, which would
+    // otherwise ask about another page's edits; those stay in their own device copies (P8-R84 F3).
+    const reloadIfStale = () => {
       if (!r.stale.get()) return;
-      // The copy is gone and its edits with it: nothing is left to ask about when the page reloads.
       markUnsynced(page.id, { pending: false, atRisk: false });
+      allowReload();
       location.reload();
-    });
+    };
+    const offStale = r.stale.subscribe(reloadIfStale);
+    reloadIfStale(); // a room that went stale before this editor took it
     const offCustom = r.onCustom((msg) => {
       // The write right changed (level raised or lowered, page trashed or restored): the page is
       // read again, so the body, the "⋯" options and the lock buttons follow the new level.

@@ -32,7 +32,7 @@ export function acquireRoom(pageId: string): Room {
   const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted, account: owner } : {});
   const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false };
   const follow = () => {
-    const pending = room.pending.get() && !room.ended.get();
+    const pending = room.pending.get() && !room.ended.get() && !room.stale.get();
     markUnsynced(pageId, { pending, atRisk: room.status.get() !== 'synced' });
     closeIfDone(pageId, entry);
   };
@@ -43,7 +43,7 @@ export function acquireRoom(pageId: string): Room {
       entry.loaded = true;
       follow();
     });
-  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow)];
+  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow), room.stale.subscribe(follow)];
   entry.off = () => {
     for (const off of offs) off();
   };
@@ -63,7 +63,8 @@ export function releaseRoom(pageId: string) {
 /** Nobody shows it, the device's copy is loaded and nothing waits to be delivered (or it ended): it closes. */
 function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
-  if (entry.room.ended.get() || (entry.loaded && !entry.room.pending.get())) close(pageId, entry);
+  // A stale room (the room closed it with 4410) has nothing left to deliver: its edits are doomed.
+  if (entry.room.ended.get() || entry.room.stale.get() || (entry.loaded && !entry.room.pending.get())) close(pageId, entry);
 }
 
 /**
@@ -102,7 +103,7 @@ function close(pageId: string, entry: Live) {
   entry.off();
   // Edits the room refuses (read-only now) stay on the device: a later visit with the right to
   // write sends them. Delivered ones, or an ended room's, need no copy.
-  const keepLocal = !entry.loaded || (entry.room.keepsLocal() && !entry.room.ended.get());
+  const keepLocal = !entry.room.stale.get() && (!entry.loaded || (entry.room.keepsLocal() && !entry.room.ended.get()));
   markUnsynced(pageId, { pending: false, atRisk: false });
   entry.room.destroy();
   const unlocked = entry.unlock();

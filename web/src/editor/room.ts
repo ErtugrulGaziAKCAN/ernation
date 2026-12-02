@@ -3,7 +3,7 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
 import { deleteCopy } from '../page/unsynced';
-import { dropCopyEpoch, hasNotice, hearHello, loadCopy, rememberEpoch, noticeDropped, NOTICE_KEY, takeNotice } from './room-epoch';
+import { copyEpoch, createRetry, createStale, hasNotice, judgeHello, loadCopy, noticeDropped, rememberEpoch, takeNotice, takeNoticeName } from './room-epoch';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
@@ -335,14 +335,14 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   let gotHello: (epoch: string) => void = () => {};
   const hello = new Promise<string | null>((resolve) => (gotHello = resolve));
   let copyOpen = false;
-  try {
-    if (persistAs && sessionStorage.getItem(NOTICE_KEY) === persistAs) {
-      sessionStorage.removeItem(NOTICE_KEY);
-      noticeDropped(persistAs);
-      dropped.set(true);
-    }
-  } catch {
-    // no session storage: no notice after a reload
+  // The epoch this document was loaded under (P8-R83): null while it holds nothing from an earlier
+  // epoch. Every connect says it in the URL (`new` for null) and the room closes a socket of
+  // another epoch with 4410; a hello is judged against it, never against the copy's shared stamp.
+  let docEpoch: string | null = null;
+  // The copy was dropped as stale before this page reloaded: its notice shows now.
+  if (persistAs && takeNoticeName(persistAs)) {
+    noticeDropped(persistAs);
+    dropped.set(true);
   }
   const loaded =
     persistAs && typeof indexedDB !== 'undefined'
@@ -366,6 +366,8 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
             },
             open: async () => {
               if (closed) return;
+              // The copy brings the epoch it was stamped with (loadCopy stamped it just now).
+              docEpoch = copyEpoch(persistAs);
               local = new IndexeddbPersistence(persistAs, doc);
               copyOpen = true;
               await local.whenSynced;
@@ -385,6 +387,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
+        params: () => ({ epoch: docEpoch ?? 'new' }),
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
@@ -397,30 +400,36 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     status,
     ask: (id) => provider.sendMessage(JSON.stringify({ type: 'sv?', id })),
   });
+  const goStale = createStale({
+    name: persistAs ?? null,
+    disconnect: () => provider.disconnect(),
+    closeLocal: async () => {
+      const l = local as IndexeddbPersistence | null;
+      local = null;
+      await l?.destroy();
+    },
+    deleteCopy: () => deleteCopy(persistAs!),
+    markStale: () => stale.set(true),
+  });
+  const retry = createRetry(provider as unknown as { shouldConnect: boolean; connect(): unknown }, () => !closed);
+  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch (back off).
+  const onClose = (e: { code?: number } | null) => {
+    if (e?.code === 4410) goStale();
+    else if (e?.code === 1011) retry.failed();
+  };
+  provider.on('connection-close', onClose as never);
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
     if (!msg) return;
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
     if (msg.type === 'hello') {
+      retry.ok();
       gotHello(msg.roomsEpoch);
+      rememberEpoch(opts.account ?? null, msg.roomsEpoch);
+      if (!persistAs || typeof indexedDB === 'undefined') docEpoch ??= msg.roomsEpoch;
       // The copy is open already (offline start, or the room was rolled back while this page was
-      // open) and another epoch is told: stop before the sync step, and the page starts over.
-      if (!(persistAs && copyOpen)) rememberEpoch(opts.account ?? null, msg.roomsEpoch);
-      else if (hearHello(persistAs, opts.account ?? null, msg.roomsEpoch) === 'stale') {
-        provider.disconnect();
-        void (async () => {
-          await (local as IndexeddbPersistence | null)?.destroy().catch(() => undefined);
-          local = null;
-          await deleteCopy(persistAs);
-          dropCopyEpoch(persistAs);
-          try {
-            sessionStorage.setItem(NOTICE_KEY, persistAs);
-          } catch {
-            // no notice after the reload
-          }
-          stale.set(true);
-        })();
-      }
+      // open) and another epoch is told: stop before the sync step; the page starts over.
+      else if (copyOpen && judgeHello(docEpoch, msg.roomsEpoch) === 'stale') goStale();
       return;
     }
     // The room drops this connection's updates while it is read-only: nothing to wait for. Refused
@@ -459,7 +468,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       dropped.set(false);
     },
     stale,
-    keepsLocal: () => tracker.unsynced.get() && !refusedFull,
+    keepsLocal: () => tracker.unsynced.get() && !refusedFull && !stale.get(),
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
@@ -470,6 +479,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', provider._unloadHandler);
       provider.off('custom-message', onMessage);
+      provider.off('connection-close', onClose as never);
       tracker.stop();
       stop();
       listeners.clear();

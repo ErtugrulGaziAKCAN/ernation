@@ -8,8 +8,8 @@ const key = (name: string) => `ern.epoch.${name}`;
 
 /** How long a copy waits for the room's hello before it opens anyway (offline: nothing will come). */
 export const EPOCH_WAIT_MS = 2500;
-/** Set when a stale copy was found after it opened: the page reloads, and the new start shows the notice. */
-export const NOTICE_KEY = 'ern.epoch.notice';
+/** sessionStorage: the copies dropped as stale whose notice the next start shows (one entry per copy). */
+const NOTICES_KEY = 'ern.epoch.notices';
 
 export function copyEpoch(name: string): string {
   try {
@@ -67,15 +67,11 @@ const hasStamp = (name: string): boolean => {
 };
 
 /**
- * A hello that arrives once the copy is open: the client remembers the epoch; a copy of the same
- * epoch is stamped with it again, any other is stale.
+ * A hello judged against the epoch this document was loaded under (null: nothing loaded yet). It is
+ * kept in memory by the room and never read from the shared stamp, which another tab may have
+ * rewritten (review F1).
  */
-export function hearHello(name: string, account: string | null, epoch: string): 'ok' | 'stale' {
-  const stale = isStale(name, epoch);
-  rememberEpoch(account, epoch);
-  if (!stale) storeCopyEpoch(name, epoch);
-  return stale ? 'stale' : 'ok';
-}
+export const judgeHello = (docEpoch: string | null, hello: string): 'ok' | 'stale' => (docEpoch !== null && docEpoch !== hello ? 'stale' : 'ok');
 
 /**
  * Opens the device copy once the room's epoch is known: `hello` resolves with it (null when the
@@ -131,3 +127,82 @@ const noticed = new Set<string>();
 export const noticeDropped = (name: string) => void noticed.add(name);
 export const hasNotice = (name: string) => noticed.has(name);
 export const takeNotice = (name: string) => noticed.delete(name);
+
+const noticeNames = (): string[] => {
+  try {
+    const v = JSON.parse(sessionStorage.getItem(NOTICES_KEY) ?? '[]') as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+const writeNoticeNames = (names: string[]) => {
+  try {
+    if (names.length) sessionStorage.setItem(NOTICES_KEY, JSON.stringify(names));
+    else sessionStorage.removeItem(NOTICES_KEY);
+  } catch {
+    // no session storage: no notice after the reload
+  }
+};
+/** The copy `name` was dropped as stale; its notice shows at the next start. */
+export const addNoticeName = (name: string) => writeNoticeNames([...new Set([...noticeNames(), name])]);
+/** Whether the next start owes the copy `name` its notice (taken once). */
+export function takeNoticeName(name: string): boolean {
+  const names = noticeNames();
+  if (!names.includes(name)) return false;
+  writeNoticeNames(names.filter((n) => n !== name));
+  return true;
+}
+
+/**
+ * A document found stale (the room closed it with 4410, or a hello disagreed): the socket is cut
+ * first, then the device copy is closed and deleted with its stamp, the notice is kept for the next
+ * start and `markStale` tells whoever holds the room. Once.
+ */
+export function createStale(o: {
+  name: string | null;
+  disconnect(): void;
+  closeLocal(): Promise<void>;
+  deleteCopy(): Promise<void>;
+  markStale(): void;
+}): () => void {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    o.disconnect();
+    void (async () => {
+      await o.closeLocal().catch(() => undefined);
+      if (o.name) {
+        await o.deleteCopy();
+        dropCopyEpoch(o.name);
+        addNoticeName(o.name);
+      }
+      o.markStale();
+    })();
+  };
+}
+
+/** The wait before the next try after the room could not read its epoch (close 1011): 1 s, doubling, up to 30 s. */
+export const backoffMs = (failures: number): number => Math.min(1000 * 2 ** (failures - 1), 30_000);
+
+/**
+ * The retries after a 1011 close. The socket was accepted before the room failed, so the library
+ * counts it as a success and would retry every 100 ms: its own retry is switched off (`shouldConnect`)
+ * and this one runs on the backoff until a hello arrives (`ok`).
+ */
+export function createRetry(provider: { shouldConnect: boolean; connect(): unknown }, alive: () => boolean): { failed(): void; ok(): void } {
+  let failures = 0;
+  return {
+    failed() {
+      failures++;
+      provider.shouldConnect = false;
+      setTimeout(() => {
+        if (alive()) void provider.connect();
+      }, backoffMs(failures));
+    },
+    ok() {
+      failures = 0;
+    },
+  };
+}

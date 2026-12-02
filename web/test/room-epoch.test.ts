@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyEpoch, EPOCH_WAIT_MS, hasNotice, hearHello, isStale, lastEpoch, loadCopy, noticeDropped, rememberEpoch, storeCopyEpoch, takeNotice } from '../src/editor/room-epoch';
+import { copyEpoch, addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, isStale, judgeHello, lastEpoch, loadCopy, noticeDropped, rememberEpoch, storeCopyEpoch, takeNotice, takeNoticeName } from '../src/editor/room-epoch';
 import { parseRoomMessage } from '../src/editor/room';
 import { memoryStorage } from './memory-storage';
 
@@ -146,14 +146,14 @@ describe('the last epoch the client saw', () => {
     expect(steps).toEqual(['open']);
     expect(copyEpoch(NAME)).toBe('9');
     expect(lastEpoch(ACCOUNT)).toBe('9');
-    expect(hearHello(NAME, ACCOUNT, '10')).toBe('stale');
+    expect(isStale(NAME, '10')).toBe(true);
   });
 
   it('a new copy made offline after an epoch was seen is kept: stamped with the last seen epoch', async () => {
     rememberEpoch(ACCOUNT, '2');
     expect(await open(null, false)).toEqual(['open']);
     expect(copyEpoch(NAME)).toBe('2');
-    expect(hearHello(NAME, ACCOUNT, '2')).toBe('ok');
+    expect(isStale(NAME, '2')).toBe(false);
   });
 
   it('a legacy copy with no stamp is dropped once the epoch is above 0, and kept at 0', async () => {
@@ -174,5 +174,88 @@ describe('the last epoch the client saw', () => {
     expect(await open('4', false)).toEqual(['open']);
     expect(copyEpoch(NAME)).toBe('4');
     expect(lastEpoch(ACCOUNT)).toBe('4');
+  });
+});
+
+// P8-R83/R84: the room closes a stale socket with 4410; the late hello is judged against the epoch
+// this document was loaded under, never the shared stamp.
+describe('the stale path', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', memoryStorage());
+    vi.stubGlobal('sessionStorage', memoryStorage());
+  });
+
+  it('a hello is judged against the epoch the document was loaded under, not the shared stamp', () => {
+    // Tab A re-stamped the shared copy with '2'; tab B's document was loaded under '1'.
+    storeCopyEpoch(NAME, '2');
+    expect(judgeHello('1', '2')).toBe('stale');
+    expect(judgeHello('2', '2')).toBe('ok');
+    // A document with nothing loaded yet (new) accepts the first hello.
+    expect(judgeHello(null, '2')).toBe('ok');
+  });
+
+  it('goes stale once: socket cut first, then the copy closed and deleted, the notice kept, stale set', async () => {
+    const steps: string[] = [];
+    storeCopyEpoch(NAME, '1');
+    const go = createStale({
+      name: NAME,
+      disconnect: () => void steps.push('disconnect'),
+      closeLocal: async () => void steps.push('close'),
+      deleteCopy: async () => void steps.push('delete'),
+      markStale: () => steps.push('stale'),
+    });
+    go();
+    go();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(steps).toEqual(['disconnect', 'close', 'delete', 'stale']);
+    expect(copyEpoch(NAME)).toBe('0'); // the stamp went with the copy
+  });
+
+  it('keeps one notice per copy, so two stale pages both show it after a reload', () => {
+    addNoticeName('a');
+    addNoticeName('b');
+    expect(takeNoticeName('a')).toBe(true);
+    expect(takeNoticeName('a')).toBe(false);
+    expect(takeNoticeName('b')).toBe(true);
+  });
+});
+
+describe('a room whose epoch cannot be read (close 1011, P8-R84 F5)', () => {
+  it('backs off 1 s, doubling, up to 30 s', () => {
+    expect([1, 2, 3, 4, 5, 6, 7].map(backoffMs)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  });
+
+  it('retries on the schedule and starts over after a hello', () => {
+    vi.useFakeTimers();
+    const provider = { shouldConnect: true, connects: 0, connect() { this.connects++; this.shouldConnect = true; } };
+    const retry = createRetry(provider, () => true);
+    retry.failed();
+    expect(provider.shouldConnect).toBe(false); // the library's own 100 ms retry is off
+    vi.advanceTimersByTime(999);
+    expect(provider.connects).toBe(0);
+    vi.advanceTimersByTime(1);
+    expect(provider.connects).toBe(1);
+    retry.failed();
+    vi.advanceTimersByTime(1999);
+    expect(provider.connects).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(provider.connects).toBe(2);
+    retry.ok();
+    retry.failed();
+    vi.advanceTimersByTime(1000);
+    expect(provider.connects).toBe(3);
+    vi.useRealTimers();
+  });
+
+  it('does not reconnect a room that was destroyed meanwhile', () => {
+    vi.useFakeTimers();
+    let alive = true;
+    const provider = { shouldConnect: true, connects: 0, connect() { this.connects++; } };
+    createRetry(provider, () => alive).failed();
+    alive = false;
+    vi.advanceTimersByTime(60_000);
+    expect(provider.connects).toBe(0);
+    vi.useRealTimers();
   });
 });

@@ -1,11 +1,14 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { apiIn, createWatch, signInViaUi } from './helpers';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { apiIn, createWatch, signInViaUi, stateDir } from './helpers';
 
-// Plan 8 Task 5 (F24): a device copy made under another rooms epoch is dropped before it syncs,
-// with a notice, so offline edits kept from before a rollback cannot come back. The room tells its
-// epoch in its hello; the copy's own epoch is kept in localStorage (`ern.epoch.<copy name>`). The
-// rollback itself is simulated by stamping the copy with another epoch: a real bump reaches a room
-// only at its next wake (worker/test/rooms-epoch.test.ts covers the bump).
+// Plan 8 Task 5 (F24; P8-R76, R83): a device copy made under another rooms epoch is dropped before it
+// syncs, with a notice, so offline edits kept from before a rollback cannot come back. The room tells
+// its epoch in its hello and reads it for every connection; every socket says in its URL the epoch its
+// document was loaded under, and the room closes a socket of another epoch with 4410 (the page then
+// reloads without the copy). The first case stamps a copy with another epoch by hand; the others bump
+// `meta.rooms_epoch` in the run's local D1, as the runbook does.
 
 const { watch, errors, unexpected } = createWatch([/^owner 401 GET \/auth\/me$/]);
 const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
@@ -17,6 +20,18 @@ test.describe.configure({ mode: 'serial' });
 let ctx: BrowserContext;
 let owner: Page;
 let ts = '';
+
+/** The runbook's bump, against the run's local D1. */
+function bumpEpoch() {
+  const root = join(__dirname, '..');
+  const run = spawnSync(
+    join(root, 'node_modules', '.bin', 'wrangler'),
+    ['d1', 'execute', 'DB', '--local', '--persist-to', join(stateDir(), 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'),
+      '--command', "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'"],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1' } },
+  );
+  if (run.status !== 0) throw new Error(`wrangler d1 execute: ${run.stderr}`);
+}
 
 const editorOf = (page: Page) => page.getByTestId('page-editor');
 const bodyOf = (page: Page) => page.getByTestId('editor-body');
@@ -95,17 +110,14 @@ test('a device copy from before a rollback does not reappear, and the page says 
   await expect(back.getByTestId('room-offline-dropped')).toHaveCount(0);
 });
 
-// P8-R78: the stale epoch is noticed after the copy has opened (the page was open while the room
-// was rolled back, or it started offline): the socket is cut before the sync, the copy is deleted
-// and the page reloads, showing the notice. The rollback is simulated by stamping the open page's
-// copy with another epoch while it is offline; the reconnect's hello then disagrees with it.
+// P8-R78 and R83: the page is open while the room is rolled back (the epoch is bumped while it is
+// offline): its reconnect says the old epoch, the room closes it with 4410 before any sync, the copy
+// is deleted and the page reloads, showing the notice. The offline edit never reaches the room.
 test('a stale epoch noticed after the copy opened cuts the socket before sync, deletes the copy and reloads', async () => {
   const page = await ctx.newPage();
   watch(page, 'owner');
   await page.goto('/');
   const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title: 'Geç fark' })).page.id;
-  const uid = (await apiIn<{ user: { id: string } }>(page, 'GET', '/auth/me')).user.id;
-  const copy = `ern-page-${uid}-${id}`;
   const roomHas = async (text: string) => (await apiIn<{ content: string }>(page, 'GET', `/api/pages/${id}/content`)).content.includes(text);
 
   await open(page, id);
@@ -115,8 +127,7 @@ test('a stale epoch noticed after the copy opened cuts the socket before sync, d
   await expect(page.getByTestId('room-reconnecting')).toBeVisible();
   await typeAtEnd(page, ' Geç yazılan.');
   await page.waitForTimeout(500);
-  // The copy on the device now belongs to another epoch.
-  await page.evaluate((name) => localStorage.setItem(`ern.epoch.${name}`, '99'), copy);
+  bumpEpoch();
   const reloaded = page.waitForEvent('load');
   await ctx.setOffline(false);
   await reloaded;
@@ -127,4 +138,36 @@ test('a stale epoch noticed after the copy opened cuts the socket before sync, d
   // The socket was cut before the sync: the edit never reached the room's copy of D1.
   await page.waitForTimeout(3_000);
   expect(await roomHas('Geç yazılan.')).toBe(false);
+});
+
+// R83 finding 1: the same page in two tabs. Neither can resurrect the room, whatever the shared
+// copy's stamp says, because the room judges each socket by the epoch its own document was loaded under.
+test('two tabs open on a page during a bump: both are refused and reload without the offline edit', async () => {
+  const a = await ctx.newPage();
+  watch(a, 'owner');
+  await a.goto('/');
+  const id = (await apiIn<{ page: { id: string } }>(a, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title: 'İki sekme' })).page.id;
+  const roomHas = async (text: string) => (await apiIn<{ content: string }>(a, 'GET', `/api/pages/${id}/content`)).content.includes(text);
+  const b = await ctx.newPage();
+  watch(b, 'owner');
+  await open(a, id);
+  await open(b, id);
+  await typeAtEnd(a, 'Ortak metin.');
+  await expect(bodyOf(b)).toContainText('Ortak metin.', { timeout: 5_000 });
+  await expect.poll(() => roomHas('Ortak metin.'), { timeout: 10_000 }).toBe(true);
+  await ctx.setOffline(true);
+  await expect(b.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(b, ' Sekmede kalan.');
+  await b.waitForTimeout(500);
+  bumpEpoch();
+  const reloaded = Promise.all([a.waitForEvent('load'), b.waitForEvent('load')]);
+  await ctx.setOffline(false);
+  await reloaded;
+  for (const p of [a, b]) {
+    await expect(editorOf(p)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+    await expect(bodyOf(p)).toContainText('Ortak metin.');
+    await expect(bodyOf(p)).not.toContainText('Sekmede kalan.');
+  }
+  await a.waitForTimeout(3_000);
+  expect(await roomHas('Sekmede kalan.')).toBe(false);
 });

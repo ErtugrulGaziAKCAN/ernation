@@ -554,7 +554,7 @@ describe('presence and forwarded requests', () => {
     expect(seen).toHaveLength(1);
     expect(new URL(seen[0]!.url).search).toBe('');
     expect(seen[0]!.id).not.toBe('secilmis-kimlik');
-    for (const h of seen[0]!.headers) expect(h === 'upgrade' || h === 'x-ern-identity' || h.startsWith('sec-websocket-'), h).toBe(true);
+    for (const h of seen[0]!.headers) expect(h === 'upgrade' || h === 'x-ern-identity' || h === 'x-ern-epoch' || h.startsWith('sec-websocket-'), h).toBe(true);
     c.close();
   });
 });
