@@ -16,6 +16,7 @@ import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type Vie
 import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
 import { setLayout } from './layout';
+import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -592,8 +593,10 @@ export class Workspace extends DurableObject {
       const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
       if ('row' in r) {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        // Inline databases copied with the rows: their formulas and rollups follow (P6-R65 I5).
+        if (out.ok) await this.recomputeAfter(ctx, out.value.databases, by, true);
         if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-        await this.afterWrite(ctx, by);
+        await this.afterWrite(ctx, by, out.ok ? out.value.databases : []);
         return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}${incomplete(out.value.incomplete)}}`) : out;
       }
       if (!r.ok) return r;
@@ -613,9 +616,90 @@ export class Workspace extends DurableObject {
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-      await this.afterWrite(ctx, by);
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(`{"page":${r.value.page}${incomplete(r.value.incomplete)}}`) : r;
+    });
+  }
+
+  // --- templates (templates.ts, Plan 6 Task 8) --------------------------------------------------------
+
+  /** The duplicate limits and budget a template's copy runs under (F12): its refusal is asked only when the copy has sub-pages or files. */
+  private copyOpts(by: Caller) {
+    const stats: DuplicateStats = { bodiesRead: [] };
+    this.lastDuplicate = stats;
+    return { limits: this.duplicateLimits, stats, budget: () => this.duplicateRefusal(by) };
+  }
+
+  /** GET /api/databases/:id/templates: the database's templates and its default (`view`). */
+  listTemplates(by: Caller, dbId: string): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await listTemplates(this.rowsCtx(), by, dbId);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /** POST /api/databases/:id/templates { title?, from? } (`edit`): a new template, or a copy of one; a copy with sub-pages or files counts as a duplicate. */
+  createTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await createTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
+    });
+  }
+
+  /** PUT /api/databases/:id/default-template { template, view? } (`edit`): the database's default, or one view's (a partial view update, F43). */
+  setDefaultTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      let views: number | null = null;
+      const r = await setDefaultTemplate(ctx, by, dbId, input, async (ops) => {
+        const v = await updateViews(this.d1, this.cache, by, { db: dbId }, ops);
+        if (!v.ok) return v;
+        views = v.value.views_version;
+        return ok(v.value.text);
+      });
+      if (r.ok && views !== null) notify(this.ctx, dbId, 'views', views);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows/from-template (`edit_content`): one row made from a template (the
+   * view's default, else the database's, unless named or 'none'). A use that copies sub-pages or
+   * files counts as one duplicate and its rows go to the hourly rows budget (F12); else none.
+   */
+  createFromTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await createFromTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      // Inline databases copied with the template's sub-pages: their formulas follow (P6-R65 I5).
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
+    });
+  }
+
+  /** POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row): the template's values, body, sub-pages and files. */
+  applyTemplate(by: Caller, rowId: string, input: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const { ctx, written } = this.countingCtx();
+      const opts = this.copyOpts(by);
+      const r = await applyTemplate(ctx, this.env as unknown as Env, by, rowId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
+      if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
+      return r.ok ? ok(r.value.text) : r;
     });
   }
 
@@ -722,11 +806,20 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`). */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  /**
+   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
+   */
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
-      const r = await writeValues(ctx, by, rowId, values, opts);
+      const { session, ...rest } = opts;
+      const template = () =>
+        session && !opts.agent
+          ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
+          : Promise.resolve(refuse(403, 'account_session_required'));
+      // A template the cache knows goes straight to its writer: one read, not two (review M3).
+      const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
       this.announce(ctx);

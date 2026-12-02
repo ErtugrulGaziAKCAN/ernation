@@ -212,6 +212,15 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
 
+  // Whether the synced body is empty (only empty paragraphs): an empty database row offers its
+  // templates above it (database/templates/EmptyRowTemplates.tsx, Plan 6 Task 8).
+  useEffect(() => {
+    if (!synced) return;
+    const read = () => setRoomView(pageId, { empty: bodyIsEmpty(editor.document as unknown as { type: string; content?: unknown; children: unknown[] }[]) });
+    read();
+    return editor.onChange(read);
+  }, [editor, synced, pageId]);
+
   // A subpage block is its page (F7): deleting it trashes the page, bringing it back restores it;
   // likewise an inline database's block, and a linked view block's link goes with it (Plan 5 Task 10).
   useEffect(() => watchSubpageBlocks(editor as unknown as AnyEditor), [editor]);
@@ -267,6 +276,11 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       <BlockPresence marks={marks} />
     </div>
   );
+}
+
+/** A body with no content: every block an empty paragraph without children. */
+function bodyIsEmpty(doc: { type: string; content?: unknown; children: unknown[] }[]): boolean {
+  return doc.every((b) => b.type === 'paragraph' && (!Array.isArray(b.content) || b.content.length === 0) && b.children.length === 0);
 }
 
 /**

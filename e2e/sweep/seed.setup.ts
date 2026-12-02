@@ -451,7 +451,25 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   const galleryKeys = ['cover', 'files', 'small', 'large', 'noTitle', 'grouped', 'empty'] as const;
   const readonlyGallery = (await views(readonly.page.id, [{ op: 'add', view: { type: 'gallery', name: 'Galeri', hidden: [], gallery: { preview: 'none' } } }])).views.at(-1)!.id;
 
+  // Database templates (Plan 6 Task 8): Görevler gains "Toplantı" (Durum Sürüyor, Sorumlu "Ben",
+  // Bitiş "Bugün", a to-do body), set as its default; "Şablon denemesi" holds one template and a
+  // row with an empty body (the empty row's template list). Changed by no screen.
+  const template = async (db: string, title: string, values: Record<string, unknown>, body: string) => {
+    const made = (await apiIn<{ template: { id: string } }>(owner, 'POST', `/api/databases/${db}/templates`, { title })).template.id;
+    if (Object.keys(values).length) await apiIn(owner, 'PATCH', `/api/pages/${made}/properties`, { values });
+    await apiIn(owner, 'PUT', `/api/pages/${made}/content`, { mode: 'replace', markdown: body });
+    return made;
+  };
+  const taskTemplate = await template(t, TITLES.taskTemplate, v({ Durum: opt('Durum', 'Sürüyor'), Sorumlu: ['@me'], Bitiş: { start: '@today', end: null, tz: null } }), '- [ ] Gündem\n- [ ] Kararlar');
+  await apiIn(owner, 'PUT', `/api/databases/${t}/default-template`, { template: taskTemplate });
+  const templateDemo = await create(TITLES.templateDemo, [{ name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }] } }]);
+  await template(templateDemo.page.id, 'Haftalık rapor', {}, '## Bu hafta\n\n- [ ] Özet');
+  const [emptyTemplateRow] = await rows(templateDemo.page.id, [{ title: TITLES.emptyTemplateRow }]);
+
   return {
+    taskTemplate,
+    templateDemo: templateDemo.page.id,
+    emptyTemplateRow: emptyTemplateRow!,
     tasks: t,
     projects: projects.page.id,
     emptyDb: emptyDb.page.id,

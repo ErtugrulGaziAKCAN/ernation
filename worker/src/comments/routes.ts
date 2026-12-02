@@ -3,7 +3,7 @@ import { checkLevel, pageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser, type AuthUser } from '../auth/session';
 import type { AppEnv } from '../env';
-import { requireLive } from '../pages/write';
+import { requireLive, requireTemplateWrite } from '../pages/write';
 import { roomStub } from '../rooms/page-room';
 import { threadJsonSql, type ThreadOp, type ThreadOpResult } from './thread-ops';
 
@@ -41,11 +41,16 @@ async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
 }
 
 /**
- * Runs `op` on page `pageId` for `me`: comment level on a live page that is not a database (one
- * D1 call), then the room (one RPC). The room's refusals are the answer's.
+ * Runs `op` on page `pageId` for `me`: comment level on a live page that is not a database (`edit`
+ * on a database template or a page under one, P6-R68; one D1 call), then the room (one RPC). The
+ * room's refusals are the answer's.
  */
 async function write(c: Context<AppEnv>, me: AuthUser, pageId: string, op: ThreadOp): Promise<Response> {
-  const { page, level } = requireLive((await pageAccess(c.env.DB, me, pageId)).access, 'comment');
+  const access = requireLive((await pageAccess(c.env.DB, me, pageId)).access, 'comment');
+  // A database template and every page under it are the database's to change (P6-R65, P6-R68):
+  // their comments too need `edit` (and the web session, already required).
+  requireTemplateWrite(me, access);
+  const { page, level } = access;
   if (page.kind === 'database') fail(400, 'database_has_no_content');
   const r = (await roomStub(c.env, page.id).threadOp(op, { id: me.id, name: me.name, level }, page.id)) as ThreadOpResult;
   if (!r.ok) fail(r.status, r.code, r.params ? { params: r.params } : {});

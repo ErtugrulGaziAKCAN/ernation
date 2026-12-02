@@ -727,6 +727,17 @@ describe('where comments may go', () => {
     expect(await create(ali, row!.id, { metadata: { anchor: 'block', block: 'yok-boyle-blok' } })).toMatchObject({ status: 400, body: { code: 'comment_anchor_invalid' } });
   });
 
+  it('a database template and a page under one take comments only with edit (P6-R68)', async () => {
+    for (const column of ['template', 'under_template']) {
+      const page = await pageFor([[ali, 'comment'], [dan, 'edit']]);
+      await e.DB.prepare(`UPDATE pages SET ${column} = 1 WHERE id = ?`).bind(page).run();
+      expect(await create(ali, page), column).toMatchObject({ status: 403, body: { code: 'forbidden' } });
+      const t = await created(dan, page);
+      expect(await reply(ali, page, t.id), column).toMatchObject({ status: 403, body: { code: 'forbidden' } });
+      expect((await reply(dan, page, t.id)).status, column).toBe(200);
+    }
+  });
+
   it('a database page refuses threads with database_has_no_content', async () => {
     const { id: db } = await newDb(owner, 'Yorumsuz', [], [[ali, 'comment']]);
     expect(await create(ali, db)).toMatchObject({ status: 400, body: { code: 'database_has_no_content' } });

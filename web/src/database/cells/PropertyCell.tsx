@@ -57,9 +57,9 @@ export function PropertyCell({
     case 'status':
       return <SelectCell prop={prop} value={value} {...common} />;
     case 'date':
-      return <DateCell value={value} {...common} />;
+      return <DateCell value={value} template={ctx.template} {...common} />;
     case 'people':
-      return <PeopleCell value={value} limit={prop.config.limit} {...common} />;
+      return <PeopleCell value={value} limit={prop.config.limit} template={ctx.template} {...common} />;
     case 'files':
       return <FilesCell value={value} rowId={row.id} {...common} />;
     case 'checkbox':

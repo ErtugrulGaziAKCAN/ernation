@@ -92,9 +92,9 @@ export function markSnapshotted(sql: SqlStorage, dbId: string, version: number |
 
 // --- snapshots --------------------------------------------------------------------------------------
 
-/** The version JSON of a database (its live rows in position order). */
+/** The version JSON of a database (its live rows in position order; templates are in no version, F10). */
 export function snapshotJson(db: { schema: Schema; views: View[]; version: number; rows: Iterable<CachedRow> }): string {
-  const rows = [...db.rows].sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1));
+  const rows = [...db.rows].filter((r) => !r.template).sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1));
   const out: Snapshot = {
     version: db.version,
     schema: db.schema,
@@ -246,12 +246,12 @@ function withoutDead(schema: Schema, values: Record<string, unknown>, dead: Read
 
 // --- preview ----------------------------------------------------------------------------------------
 
-/** Rows of `dbId` (live and trashed) with the caller's rank on each (myAclsSql: one pass over their ACLs). */
+/** Rows of `dbId` (live and trashed) with the caller's rank on each (myAclsSql: one pass over their ACLs); templates are no rows of a version (F10). */
 function rowRanksStatement(d1: D1Database, by: Caller, dbId: string, withProps = false): D1PreparedStatement {
   return d1
     .prepare(
       `SELECT p.id, p.trashed_at, p.acl_id, p.locked, COALESCE(v.r, 0) AS r${withProps ? `, CASE WHEN p.trashed_at IS NOT NULL THEN p.props END AS props` : ''}
-       FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.parent_id = ?1 AND p.kind = 'row'`,
+       FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.parent_id = ?1 AND p.kind = 'row' AND p.template = 0`,
     )
     .bind(dbId, by.id);
 }
@@ -521,9 +521,9 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
     stmts.push(
       d1.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv)
+           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv, under_template)
          SELECT j.key, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, j.value ->> '$.t', j.value ->> '$.s', '', j.value ->> '$.i', j.value ->> '$.o',
-                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}
+                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}, d.under_template
          FROM json_each(?1) j JOIN pages d ON d.id = ?4 WHERE ${MARK}`,
       ).bind(chunk, by.id, txn.now, dbId),
     );

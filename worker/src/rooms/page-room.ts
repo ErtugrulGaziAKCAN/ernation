@@ -564,7 +564,7 @@ export class PageRoom extends YServer {
         return;
       }
       const identity = identityOf(c)!;
-      const write = roomWrite(access.level, access.trashed);
+      const write = roomWrite(access.level, access.trashed, access.template, identity.credential.kind);
       c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
       allowed.add(c.id);
       if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));

@@ -6,11 +6,12 @@ import { room } from '../rooms/page-room';
 import {
   bodyFlagsStatement,
   copyFiles,
-  copyPagesSql,
   FileCopies,
   fileRowStatements,
   filesFitSql,
+  NO_SUBTREE,
   placeCopies,
+  planSubtreeCopy,
   removeCopies,
   rewriteAfter,
   rewriteBody,
@@ -21,10 +22,9 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { parentItemOf, type CachedRow, type DbCache } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, type RowsCtx, type Txn } from './rows';
-import { chunks } from './schema-ops';
+import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -45,13 +45,15 @@ import type { Caller } from './stub';
 
 const EDIT_CONTENT = rankOf('edit_content');
 const FULL = rankOf('full');
+const EDIT = rankOf('edit');
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
 /** The row ids under `rootId` in the sub-item tree of `db` (parent before child), `keep` deciding which ones (and what under them) count. */
 function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean): string[] {
   const kids = new Map<string, CachedRow[]>();
   for (const r of db.rows.values()) {
-    if (r.parent_item === null) continue;
+    // A template's parent preset makes it no sub-item (F10): it is never trashed or copied with a row.
+    if (r.parent_item === null || r.template) continue;
     let l = kids.get(r.parent_item);
     if (!l) kids.set(r.parent_item, (l = []));
     l.push(r);
@@ -71,7 +73,7 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
@@ -89,7 +91,7 @@ export async function duplicateRow(
   by: Caller,
   rowId: string,
   opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats },
-): Promise<DbResult<{ page: string; db: string; incomplete: boolean }>> {
+): Promise<DbResult<{ page: string; db: string; incomplete: boolean; databases: string[] }>> {
   const { d1, store } = ctx;
   if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
   const cached = store.findRow(rowId);
@@ -105,7 +107,10 @@ export async function duplicateRow(
   const full = await complete(ctx, ensured, comp, [dbId]);
   const db = store.get(dbId);
   const original = db?.rows.get(rowId);
-  if (!db || !original) return refuse(404, 'page_not_found');
+  // A template is copied by POST /api/databases/:id/templates {from} (templates.ts), never as a row.
+  if (!db || !original || original.template) return refuse(404, 'page_not_found');
+  const inTemplate = templateContentRefusal(db, dbAccess.r, by);
+  if (inTemplate) return inTemplate;
 
   // The ranks on the ACLs of the rows the copy reads (theirs and their relation targets').
   const acls = new Set<string>();
@@ -150,6 +155,13 @@ export async function duplicateRow(
     files.noteRef(map.get(p.id)!, p.icon);
     files.noteRef(map.get(p.id)!, p.cover);
   }
+  // Sub-pages, inline databases with their rows and `databases` rows, the copied bodies' linked views (P6-R65 I5).
+  // Read only when there are sub-pages or a body naming a page, a database or a file (review m1).
+  const below =
+    pages.length > 0 || rows.some((id) => flags.get(id)?.rewrite)
+      ? await planSubtreeCopy(d1, by, pages, map, files, rows, !!db.page.under_template)
+      : NO_SUBTREE;
+  if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const rewrite = [
     ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
@@ -160,7 +172,7 @@ export async function duplicateRow(
 
   // The new rows, right after the original, in tree order.
   const now = Date.now();
-  const keys = [...db.rows.values()].map((r) => r.position).sort();
+  const keys = [...db.rows.values()].filter(isRow).map((r) => r.position).sort();
   const next = keys.find((k) => k > original.position) ?? null;
   let prev: string | null = original.position;
   if ((prev && prev.length > MAX_POSITION_KEY) || (next && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
@@ -194,17 +206,6 @@ export async function duplicateRow(
   const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.changes.flatMap((c) => c.after)));
   for (const r of relations) if (r.changes.length) await stageMirrors(ctx, txn, r.id, r.changes, known);
 
-  // The pages under the rows, copied D1-side after them.
-  const entries: [string, Record<string, unknown>][] = pages.map((p) => {
-    const to = map.get(p.id)!;
-    const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id) };
-    e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
-    const icon = files.ref(to, p.icon);
-    if (icon) e.icon = icon;
-    const cover = files.ref(to, p.cover);
-    if (cover) e.cover = cover;
-    return [p.id, e];
-  });
   const placed = placeCopies(files.list(), shards, limits.streamedFiles);
   if (!placed) return refuse(413, 'storage_full');
   const newPages = [...map.values()];
@@ -217,7 +218,8 @@ export async function duplicateRow(
     AND ${filesFitSql(placed)}`;
   const custom = Object.fromEntries([...rows.filter((id) => db.rows.get(id)!.acl_id === `c:${id}`), ...pages.filter((p) => p.perm_custom).map((p) => p.id)].map((id) => [id, map.get(id)!]));
   txn.extra = (mark) => [
-    ...[...chunks(entries)].map((chunk) => d1.prepare(copyPagesSql(mark)).bind(chunk, by.id, now)),
+    // The pages under the rows, copied D1-side after them.
+    ...below.statements(mark, now),
     ...(Object.keys(custom).length
       ? [d1.prepare(`INSERT INTO acl_grants (acl_id, principal, level) SELECT 'c:' || j.value, g.principal, g.level FROM json_each(?1) j JOIN acl_grants g ON g.acl_id = 'c:' || j.key WHERE ${mark}`).bind(JSON.stringify(custom))]
       : []),
@@ -240,8 +242,15 @@ export async function duplicateRow(
     return out;
   }
   // Written: the bodies that name copied children or files follow, chunked (P4-R73 I3).
-  const rewritten = await rewriteAfter(d1, rewrite.map((x) => ({ ...x, to: map.get(x.id)! })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
-  return ok({ page: out.value.pages[0] ?? 'null', db: dbId, incomplete: !rewritten });
+  for (const d of below.databases) store.setTargets(d.id, d.schema);
+  const rewritten = await rewriteAfter(
+    d1,
+    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
+    limits.readBytes,
+    opts.stats,
+  );
+  return ok({ page: out.value.pages[0] ?? 'null', db: dbId, incomplete: !rewritten, databases: below.databases.map((d) => d.id) });
 }
 
 /**
@@ -275,8 +284,9 @@ function rowValues(
 
 // --- sub-item trash and restore ----------------------------------------------------------------------
 
-/** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6). */
-const rowRightSql = (r: string) => `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}))`;
+/** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6), a template edit (Plan 6 Task 8). */
+const rowRightSql = (r: string) =>
+  `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
 function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof refuse> | null {
@@ -284,13 +294,15 @@ function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof 
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+  // A template is the database's (Plan 6 Task 8): `edit` on it to trash or restore one.
+  if (access.template && access.r < EDIT) return refuse(403, 'forbidden');
   if (access.locked && access.r < FULL) return refuse(409, 'page_locked');
   return null;
 }
 
 /** The access row of `rowId` (the caller's rank on it). */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {
@@ -304,6 +316,8 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   const dbId = access!.parent_id!;
   await complete(ctx, ensured, comp, [dbId]);
   const db = store.get(dbId);
+  const inTemplate = templateContentRefusal(db, access!.r, by);
+  if (inTemplate) return inTemplate;
   let below: string[] = [];
   if (db?.schema.sub_items) {
     const acls = [...new Set([...db.rows.values()].map((r) => r.acl_id))];
@@ -365,14 +379,16 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
        WHERE p.parent_id = (SELECT parent_id FROM pages WHERE id = ?1) AND p.kind = 'row' AND p.id <> ?1
          AND p.trashed_at = (SELECT trashed_at FROM pages WHERE id = ?1)`,
     ).bind(rowId, by.id),
-    d1.prepare(`SELECT d.trashed_at, db.schema FROM pages d JOIN databases db ON db.page_id = d.id WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1)`).bind(rowId),
+    d1.prepare(`SELECT d.trashed_at, d.under_template, db.schema FROM pages d JOIN databases db ON db.page_id = d.id WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1)`).bind(rowId),
   ]);
   const access = (accessRes?.results[0] as Access | undefined) ?? null;
   const refusal = rowRefusal(access, true);
   if (refusal) return refusal;
   if (access!.trashed_at === null) return ok(null);
-  const dbRow = dbRes?.results[0] as { trashed_at: number | null; schema: string } | undefined;
+  const dbRow = dbRes?.results[0] as { trashed_at: number | null; under_template: number; schema: string } | undefined;
   if (!dbRow || dbRow.trashed_at !== null) return refuse(409, 'parent_trashed');
+  const inTemplate = templateContentRefusal({ page: dbRow }, access!.r, by);
+  if (inTemplate) return inTemplate;
   const dbId = access!.parent_id!;
   let schema: Schema | null = null;
   try {

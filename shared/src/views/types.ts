@@ -89,6 +89,12 @@ export type FullView = {
   calendar: { date_property: string | null; mode: 'month' | 'week'; show_weekends: boolean };
   chart: ChartSettings | null;
   form: FormSettings | null;
+  /**
+   * Plan 6 Task 8: the template "Yeni" uses in this view (a template row of the database), else the
+   * database's own default (`databases.default_template`). Set only through `setDefaultTemplate`'s
+   * partial update (F43); templates follow the database's sharing, so the id needs no masking.
+   */
+  default_template: string | null;
 };
 
 /** Plan 4's name for a view; every view is a FullView now. */

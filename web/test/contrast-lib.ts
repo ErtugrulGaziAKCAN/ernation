@@ -211,3 +211,10 @@ add('gallery card property names and empty notes: text-secondary on gallery-card
 add('gallery content preview: text-secondary on gallery-preview-bg', 'text-secondary', 'gallery-preview-bg', TEXT);
 add('gallery preview, unavailable page: text-tertiary on gallery-preview-bg', 'text-tertiary', 'gallery-preview-bg', TEXT);
 add('gallery drop bar: drop-line on bg', 'drop-line', 'bg', LARGE);
+// Database templates (Plan 6 Task 8): a template page's banner and its "Geri dön", an empty row's
+// template list (its heading, its items and a hovered item).
+add('template banner: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
+add('template banner "Geri dön": text on gray-bg', 'text', 'gray-bg', TEXT);
+add('empty row templates heading: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('empty row template: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('empty row template hovered: text on bg-hover', 'text', 'bg-hover', TEXT);

@@ -423,7 +423,7 @@ test('group by Durum, collapse one group, add a row inside "Sürüyor"', async (
   await expect(table(owner).locator('[data-testid="db-tgroup"][data-group="bsl"] [data-testid="db-tgroup-toggle"]')).toHaveAttribute('aria-expanded', 'false', { timeout: 15_000 });
   // "Yeni" in "Sürüyor": its row has the group's value. Its end is drawn once the window reaches it.
   const add = table(owner).locator('[data-testid="db-tgroup-add-row"][data-group="sry"]');
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows` && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows/from-template` && r.ok());
   await expect(async () => {
     await scrollBy(owner, 600);
     await expect(add).toBeVisible({ timeout: 1000 });

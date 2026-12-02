@@ -17,6 +17,7 @@ import {
   type Schema,
   type ValueResult,
   isObj,
+  usableTemplateValues,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
@@ -24,7 +25,7 @@ import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
 import { addressesStmt, addressOf, type AddressRow } from './address';
-import { aclsOf, emailsReadOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
+import { aclsOf, emailsReadOf, isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
@@ -68,6 +69,19 @@ export type RowOut = {
 /** Rows in one create call. */
 export const MAX_ROWS = 20;
 export const EDIT_CONTENT = rankOf('edit_content');
+const EDIT = rankOf('edit');
+
+/**
+ * A database in a template's tree (an inline database under a template page, P6-R68): its rows are
+ * template content, so writing them needs `edit` on it (403 forbidden) and the web session (403
+ * account_session_required for an agent: its writes carry a connection). Null elsewhere.
+ */
+export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
+  if (!db?.page.under_template) return null;
+  if (rank < EDIT) return refuse(403, 'forbidden');
+  if (by.connection) return refuse(403, 'account_session_required');
+  return null;
+}
 /** Account names are read again after this long (formulas' name()/email()). */
 export const USERS_TTL_MS = 5 * 60_000;
 
@@ -222,9 +236,9 @@ function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string
   return [...out];
 }
 
-type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number };
+type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number };
 /** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
 
 /**
  * One read batch: the subject page with the caller's rank on it, `others`, the relation edges
@@ -243,7 +257,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
   const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
   const res = await d1.batch([
-    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
+    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
     ...others, ...edgeStmt, ...usersStmt, ...aclStmt, ...ens.stmts,
   ]);
   const access = (res[0]?.results[0] as Access | undefined) ?? null;
@@ -362,14 +376,15 @@ export function reconcileSets(store: DbCacheStore, computer: Computer, ensured: 
     if (!ensured.fresh.has(id)) {
       if (read && read.size > 0) changed.set(id, read);
     } else if (computer.hasComputed([id])) {
-      const past = [...db.rows.values()].filter((r) => r.dbv > db.synced.self).map((r) => r.id);
+      const past = [...db.rows.values()].filter((r) => isRow(r) && r.dbv > db.synced.self).map((r) => r.id);
       if (past.length > 0) changed.set(id, new Set(past));
     }
     if (!computer.hasComputed([id])) continue;
     const forward = store.forward(id);
     const justRead = ensured.fresh.has(id) || [...forward].some((t) => ensured.fresh.has(t));
     const behind = [...forward].some((t) => (store.get(t)?.version ?? 0) > (db.synced.targets[t] ?? -1));
-    if (justRead && behind) stale.set(id, new Set(db.rows.keys()));
+    // Templates are never recomputed (review M2).
+    if (justRead && behind) stale.set(id, new Set([...db.rows.values()].filter(isRow).map((r) => r.id)));
   }
   return { changed, stale };
 }
@@ -549,7 +564,8 @@ export function applyValues(
       const target = prop!.config.target;
       for (const id of written) {
         const ref = refs.pages.get(id);
-        if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
+        // A template is no row (F10): never a relation target, refused as an unknown id.
+        if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target || ref.template) stop(refuse(404, 'relation_target_not_found'));
       }
       // Targets the writer cannot see (or in the trash) stay: they were never shown to them. Gone
       // ones go. A `limit: 1` relation written with a target holds that one, replacing the old one
@@ -630,6 +646,8 @@ export async function stageMirrors(
       const out = mirror(rowId, c.before, c.after, c.prop, (id) => {
         const s = txn.staged.get(id);
         const cached = s ? undefined : ctx.store.findRow(id);
+        // A template is no partner (F10): its list never changes through a mirror.
+        if (cached?.row.template) return null;
         const at = s ? { db: s.db, row: s.row } : cached ? { db: cached.db.id, row: cached.row } : trashed.get(id);
         const schema = at ? txn.schemas.get(at.db) ?? ctx.store.get(at.db)?.schema : undefined;
         if (!at || !schema) {
@@ -692,6 +710,45 @@ export type RowInput = { title?: string; icon?: string | null; values?: Record<s
 export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
 
 /**
+ * A row started from a database template (templates.ts `createFromTemplate`, Plan 6 Task 8): its
+ * id, the template's title, icon, cover and values (tokens resolved, file addresses already
+ * pointing at the copies), and `from`, the template whose body it starts with (copied D1-side).
+ * Relation presets keep only rows the writer can see and are mirrored like written ones; people
+ * presets stay as the template holds them (as a duplicate copies them). A use that copies sub-pages
+ * or files brings their statements (`extra`, under the batch's mark) and `guard` (the files fit).
+ */
+export type RowSeed = {
+  id: string;
+  from: string;
+  title: string;
+  icon: string | null;
+  cover: string | null;
+  values: Record<string, unknown>;
+  extra?: (mark: string) => D1PreparedStatement[];
+  guard?: string;
+};
+
+/** A seed's values with each relation preset cut to the rows the writer can see, and the relation changes those leave on a new row. */
+function seedValues(schema: Schema, seed: RowSeed, refs: Refs, written: ReadonlySet<string>) {
+  // Only values the current schema takes (P6-R65 I2): a template a type change or a restore made
+  // stale keeps what it holds, but a row never gets a wrong-typed value or an unknown option.
+  const values = usableTemplateValues(schema, seed.values);
+  const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
+  for (const p of schema.properties) {
+    if (p.type !== 'relation' || !Object.hasOwn(values, p.id)) continue;
+    const kept = (Array.isArray(values[p.id]) ? (values[p.id] as unknown[]) : []).filter((id): id is string => {
+      const ref = typeof id === 'string' ? refs.pages.get(id) : undefined;
+      return ref !== undefined && ref.r > 0 && ref.trashed_at === null && ref.kind === 'row' && ref.parent_id === p.config.target && !ref.template;
+    });
+    if (kept.length) values[p.id] = p.config.limit === 1 ? kept.slice(-1) : kept;
+    else delete values[p.id];
+    // A preset the input writes over is applyValues' change; any other is the new row's own.
+    if (kept.length && !written.has(p.id)) relations.push({ prop: p, before: [], after: values[p.id] as string[] });
+  }
+  return { values, relations };
+}
+
+/**
  * Up to 20 rows (`max`: an import's 200) in database `dbId` (`edit_content` on it), in the order
  * given: each between its slot's neighbours (`after`: undefined at the end, null first, a row id
  * right after it; rows with the same `after` follow each other), a unique id from
@@ -709,11 +766,12 @@ export function createRows(
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean; maxLinked?: number } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > (opts.max ?? MAX_ROWS)) return refuse(400, 'invalid_request');
+    if (opts.seed && raw.length !== 1) return refuse(400, 'invalid_request');
     const inputs: RowInput[] = [];
     for (const r of raw) {
       if (!isObj(r)) return refuse(400, 'invalid_request');
@@ -723,7 +781,7 @@ export function createRows(
       inputs.push({ title: r.title as string | undefined, icon: r.icon === undefined ? undefined : iconOf(r.icon), values: r.values as Record<string, unknown> | undefined, after: r.after as string | null | undefined });
     }
     const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], addresses: [] };
-    const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
+    const refIds = [...idsIn([...inputs.flatMap((i) => Object.values(i.values ?? {})), ...Object.values(opts.seed?.values ?? {})], inputs.map((i) => i.after)), ...named.ids];
     const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
     const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
     const cachedDb = ctx.store.get(dbId);
@@ -737,6 +795,8 @@ export function createRows(
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
+    const inTemplate = templateContentRefusal(db, access.r, by);
+    if (inTemplate) return inTemplate;
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
@@ -747,7 +807,7 @@ export function createRows(
     let nextNum = db.next_unique_id;
     // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, ranks, { acl: db.page.acl_id, rank: access.r });
-    const keys = [...db.rows.values()].filter((r) => (seen.get(r.acl_id) ?? 0) > 0).map((r) => r.position).sort();
+    const keys = [...db.rows.values()].filter((r) => isRow(r) && (seen.get(r.acl_id) ?? 0) > 0).map((r) => r.position).sort();
     let prevAfter: string | null | undefined | symbol = Symbol('none');
     let prevKey: string | null = null;
     const made: string[] = [];
@@ -761,7 +821,7 @@ export function createRows(
       else if (input.after === null) [prev, next] = [null, firstAbove(null)];
       else {
         const a = db.rows.get(input.after);
-        if (!a || (refs.pages.get(a.id)?.r ?? 0) <= 0) return refuse(400, 'invalid_position');
+        if (!a || !isRow(a) || (refs.pages.get(a.id)?.r ?? 0) <= 0) return refuse(400, 'invalid_position');
         [prev, next] = [a.position, firstAbove(a.position)];
       }
       if ((prev !== null && prev.length > MAX_POSITION_KEY) || (next !== null && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
@@ -774,21 +834,25 @@ export function createRows(
       prevAfter = input.after;
       prevKey = position;
 
-      const id = crypto.randomUUID();
+      const id = opts.seed?.id ?? crypto.randomUUID();
       const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
       const titleInput = input.title === undefined ? {} : { title: input.title };
       const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
-      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue);
+      // A template's row starts from its values; the input (a group's or a day's value) writes over them.
+      const seeded = opts.seed ? seedValues(draft.schema, opts.seed, refs, new Set(Object.keys(values))) : null;
+      if (seeded) relations.push(...seeded.relations);
+      const base = { values: seeded?.values ?? {}, title: opts.seed?.title ?? '' };
+      const applied = applyValues(draft, base, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue);
       // Status properties start at their default option.
       for (const p of draft.schema.properties) {
         if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;
       }
       const row: CachedRow = {
-        id, title: applied.title, icon: input.icon ?? null, position, created_at: now, created_by: by.id, edited_at: now, edited_by: by.id,
+        id, title: applied.title, icon: input.icon ?? opts.seed?.icon ?? null, position, created_at: now, created_by: by.id, edited_at: now, edited_by: by.id,
         unique_num: uidProp ? nextNum++ : null, values: applied.values, computed: {}, parent_item: parentItemOf(draft.schema, applied.values),
-        acl_id: db.page.acl_id, props_edited_at: now, dbv: 0,
+        acl_id: db.page.acl_id, props_edited_at: now, dbv: 0, ...(opts.seed?.cover ? { cover: opts.seed.cover } : {}),
       };
-      txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
+      txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true, ...(opts.seed ? { from: opts.seed.from } : {}) });
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
       await stageMirrors(ctx, txn, id, relations);
       // Other rows the call's relations change (two-way partners, staged beside the new rows): a
@@ -804,6 +868,9 @@ export function createRows(
     // edit_content on an unlocked database (the lock refuses schema changes, P5-R69).
     if (opts.form && draft.changed && access.locked) return refuse(409, 'page_locked');
     if (opts.form) txn.guard = draft.changed ? createGuard(EDIT_CONTENT, true) : createGuard(opts.form.minRank);
+    // A template's sub-pages and files ride in this batch, under its guard (the files still fit).
+    if (opts.seed?.extra) txn.extra = opts.seed.extra;
+    if (opts.seed?.guard) txn.guard = `(${txn.guard}) AND ${opts.seed.guard}`;
     const locked = schemaLock(txn, dbId, access.locked);
     if (locked) return locked;
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
@@ -839,7 +906,7 @@ export function refStatements(
   people: string[] = [],
 ): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
-  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
+  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, p.template, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
     ? d1.prepare(
         `SELECT ${cols} FROM pages p WHERE p.id IN (
@@ -916,7 +983,13 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * older than the row's `props_edited_at`: 409 page_conflict with the current row (P4-R22).
  * Answers `{ row: RowOut }`.
  */
-export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+export function writeValues(
+  ctx: RowsCtx,
+  by: Caller,
+  rowId: string,
+  raw: unknown,
+  opts: { ifUnchangedSince?: number; agent?: AgentWrite; template?: () => Promise<DbResult<string>> } = {},
+): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
     if (!isObj(raw)) return refuse(400, 'invalid_request');
@@ -941,6 +1014,10 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const row = db?.rows.get(rowId);
     if (!db) return refuse(400, 'not_a_row');
     if (!row) return refuse(404, 'page_not_found');
+    const inTemplate = templateContentRefusal(db, access!.r, by);
+    if (inTemplate && !row.template) return inTemplate;
+    // A template's values (Plan 6 Task 8) are written by `template` (templates.ts writeTemplateValues): no recompute, mirror or notice.
+    if (row.template) return opts.template ? opts.template() : refuse(404, 'page_not_found');
     const vouched = { acl: row.acl_id, rank: access!.r };
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
@@ -1015,7 +1092,7 @@ export async function reconcile(ctx: RowsCtx, dbIds: string[], by: Writer, opts:
 export async function catchUp(ctx: RowsCtx, ensured: Ensured, comp: Set<string>, by: Writer, all: string[] = []): Promise<void> {
   const { store } = ctx;
   const { changed, stale } = reconcileSets(store, ctx.computer, ensured, comp);
-  for (const id of all) if (store.get(id)) changed.set(id, new Set(store.get(id)!.rows.keys()));
+  for (const id of all) if (store.get(id)) changed.set(id, new Set([...store.get(id)!.rows.values()].filter(isRow).map((r) => r.id)));
   if (changed.size === 0 && stale.size === 0) return;
   await commit(ctx, { by, now: Date.now(), guard: '1', subject: '', staged: new Map(), schemas: new Map(), uid: new Map() }, changed, stale, comp);
 }
@@ -1142,7 +1219,7 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     const inserts = list.filter((s) => s.insert).map((s) => ({
       id: s.row.id, title: s.row.title, search: normalizeForSearch(s.row.title), icon: s.row.icon, position: s.row.position,
       props: JSON.stringify(s.row.values), computed: Object.keys(s.row.computed).length ? JSON.stringify(s.row.computed) : null, n: s.row.unique_num,
-      ...(s.from ? { from: s.from } : {}), ...(s.custom ? { acl: `c:${s.row.id}` } : {}),
+      ...(s.from ? { from: s.from } : {}), ...(s.custom ? { acl: `c:${s.row.id}` } : {}), ...(s.row.template ? { tpl: 1 } : {}), ...(s.row.cover ? { cover: s.row.cover } : {}),
     }));
     if (inserts.length > 0) {
       // A duplicated row starts with its source's body (`from`, copied here, D1-side) and may have its own permissions.
@@ -1150,12 +1227,13 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
         stmt(
           `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, icon, position,
              created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv,
-             content_json, content_md, content_text, content_edited_at, content_edited_by)
+             content_json, content_md, content_text, content_edited_at, content_edited_by, template, cover, under_template)
            SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, COALESCE(j.value ->> '$.acl', d.acl_id),
                   CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''),
                   j.value ->> '$.icon', j.value ->> '$.position', ?2, ?6, ?2, ?6, d.under_row, j.value ->> '$.props', j.value ->> '$.computed',
                   j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id),
-                  src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END
+                  src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END,
+                  COALESCE(j.value ->> '$.tpl', 0), j.value ->> '$.cover', d.under_template
            FROM json_each(?5) j JOIN pages d ON d.id = ?7 LEFT JOIN pages src ON src.id = j.value ->> '$.from' WHERE ${MARK}`,
           JSON.stringify(inserts), txn.now, db,
         ),

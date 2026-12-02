@@ -206,6 +206,13 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // Database templates (Plan 6 Task 8)
+  template_not_found: 'Şablon bulunamadı.',
+  template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',
+  template_too_large: 'Bir şablonda en çok {max} alt sayfa olabilir.',
+  template_not_shareable: 'Şablonlar veritabanının paylaşımını izler; ayrıca paylaşılamaz.',
+  row_not_empty: 'Şablon yalnız boş bir sayfaya uygulanabilir.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

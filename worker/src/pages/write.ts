@@ -1,7 +1,7 @@
-import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, type Level } from '@ernation/shared';
+import { atLeast, betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
@@ -162,6 +162,17 @@ const pageDetailSelect = (db: D1Database, id: string, uid: string) =>
 
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
 
+/**
+ * A database template's own columns and body, and every page under it (P6-R68), are the
+ * database's to change (Plan 6 Task 8, P6-R65 I1, F26): `edit` on it (403 forbidden below) and the web session (403 account_session_required for
+ * an access token or an AI connection). Any other page passes.
+ */
+export function requireTemplateWrite(me: AuthUser, access: PageAccess): void {
+  if (!access.page.template && !access.page.under_template) return;
+  if (!atLeast(access.level, 'edit')) fail(403, 'forbidden');
+  if (isAgent(me)) fail(403, 'account_session_required');
+}
+
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
 export function requireLive(access: PageAccess | null, need: Level): PageAccess {
   if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
@@ -194,6 +205,50 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
  */
 const UNDER_ROW_OF_PARENT = `COALESCE((SELECT CASE WHEN up.kind = 'row' OR up.under_row = 1 THEN 1 ELSE 0 END
     FROM pages up WHERE up.id = ?2 AND ?3 IN ('page', 'database')), 0)`;
+
+/** SQL 1 when a child of page `p` is template content (P6-R68): `p` is a template or under one; else 0. */
+export const UNDER_TEMPLATE_SQL = (p: string) => `(CASE WHEN ${p}.template = 1 OR ${p}.under_template = 1 THEN 1 ELSE 0 END)`;
+
+/**
+ * The sub-page tree of the database template page ?1 is in or under (Plan 6 Task 8, F12): one row
+ * `{ tpl, n }` (the template, its live pages below it) when ?1 is a template or one of its pages,
+ * else none. The walk up stops at the first row (a template or not), so a page under an ordinary
+ * row reads its few ancestors and nothing below.
+ */
+export const templateRoomStmt = (db: D1Database, pageId: string) => db.prepare(`${templateRoomCtes('?1')} SELECT tt.id AS tpl, (SELECT COUNT(*) FROM ts) AS n FROM tt`).bind(pageId);
+
+/** templateRoomStmt for the page parent of page ?1 (none when its parent is no page): where its copy would go. */
+export const templateRoomOfParentStmt = (db: D1Database, pageId: string) =>
+  db.prepare(`${templateRoomCtes(`(SELECT parent_id FROM pages WHERE id = ?1 AND parent_kind = 'page')`)} SELECT tt.id AS tpl, (SELECT COUNT(*) FROM ts) AS n FROM tt`).bind(pageId);
+
+/** templateRoomStmt's CTEs from the page `start` (an SQL expression): `tt` the template (none or one), `ts` its live pages below it. */
+const templateRoomCtes = (start: string) => `WITH RECURSIVE tu(id, parent_id, parent_kind, kind, template, depth) AS (
+       SELECT id, parent_id, parent_kind, kind, template, 0 FROM pages WHERE id = ${start}
+       UNION ALL SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.template, tu.depth + 1 FROM pages p JOIN tu ON p.id = tu.parent_id
+         WHERE tu.parent_kind IN ('page', 'database') AND tu.kind <> 'row' AND tu.depth < 64),
+     tt(id) AS (SELECT id FROM tu WHERE template = 1 LIMIT 1),
+     ts(id) AS (
+       SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT id FROM tt) AND c.parent_kind = 'page' AND +c.trashed_at IS NULL
+       UNION ALL SELECT c.id FROM pages c JOIN ts ON c.parent_id = ts.id AND c.parent_kind IN ('page', 'database') WHERE +c.trashed_at IS NULL)`;
+
+/**
+ * SQL true while restoring page ?1 with the pages trashed with it keeps the template sub-page tree
+ * its parent is in (if any) within TEMPLATE_MAX_SUBPAGES (F12). A row's parent is its database: always true.
+ */
+const RESTORE_ROOM_OK = `NOT EXISTS (${templateRoomCtes(`(SELECT parent_id FROM pages WHERE id = ?1 AND parent_kind = 'page')`)},
+     tr(id) AS (SELECT ?1 UNION SELECT c.id FROM pages c JOIN tr ON c.parent_id = tr.id AND c.parent_kind IN ('page', 'database')
+       WHERE +c.trashed_at = (SELECT trashed_at FROM pages WHERE id = ?1))
+     SELECT 1 FROM tt WHERE (SELECT COUNT(*) FROM ts) + (SELECT COUNT(*) FROM tr) > ${TEMPLATE_MAX_SUBPAGES})`;
+
+/** 413 template_too_large when `adding` pages would take a template's sub-page tree (`templateRoomStmt`'s row) past TEMPLATE_MAX_SUBPAGES. */
+export function checkTemplateRoom(room: D1Result | undefined, adding: number, already?: string | null): void {
+  const r = room?.results[0] as { tpl: string; n: number } | undefined;
+  if (!r || r.tpl === already) return;
+  if (r.n + adding > TEMPLATE_MAX_SUBPAGES) fail(413, 'template_too_large', { params: { max: TEMPLATE_MAX_SUBPAGES } });
+}
+
+/** `pages.under_template` of a new child of ?2 (parent kind ?3): 1 under a template page or a page under one (P6-R68). */
+const UNDER_TEMPLATE_OF_PARENT = `COALESCE((SELECT ${UNDER_TEMPLATE_SQL('ut')} FROM pages ut WHERE ut.id = ?2 AND ?3 IN ('page', 'database')), 0)`;
 
 /** At most this many pages in one create-pages call (one write batch: two D1 calls in all). */
 export const MAX_CREATE = 20;
@@ -256,9 +311,12 @@ export async function createPages(
   let slotRes: D1Result | undefined;
   if (parent.kind === 'page') {
     // The slot is read only for a page parent: a database's rows are placed by the Workspace DO.
-    const { access, extra } = await pageAccess(db, me, parent.id, [slot]);
+    const { access, extra } = await pageAccess(db, me, parent.id, [slot, templateRoomStmt(db, parent.id)]);
     const isDb = access?.page.kind === 'database';
-    const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
+    const parentAccess = requireLive(access, isDb ? 'edit_content' : 'edit');
+    // Under a template (or a database in one): template content, `edit` and the web session (P6-R68).
+    requireTemplateWrite(me, parentAccess);
+    const { page } = parentAccess;
     // A database is a page, never a row of another database.
     if (isDb && database) fail(400, 'invalid_parent');
     if (!isDb && opts.rows) fail(400, 'not_a_database');
@@ -274,6 +332,8 @@ export async function createPages(
       // An agent learns each new row's address (GOREV-12) from the answer (Task 8 M5).
       return made.pages.map((p, i) => JSON.stringify(opts.rows ? { ...p, unique_id: made.rows[i]?.unique_id ?? null } : p));
     }
+    // A template's sub-page tree holds at most TEMPLATE_MAX_SUBPAGES pages (F12).
+    checkTemplateRoom(extra[1], fields.length);
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
       AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
@@ -301,8 +361,8 @@ export async function createPages(
     stmts.push(
       db.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-           created_by, created_at, edited_by, edited_at, under_row)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13, ${UNDER_ROW_OF_PARENT} WHERE ${guard}`,
+           created_by, created_at, edited_by, edited_at, under_row, under_template)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13, ${UNDER_ROW_OF_PARENT}, ${UNDER_TEMPLATE_OF_PARENT} WHERE ${guard}`,
       ).bind(id, parent.id, parentKind, kind, spaceKind, spaceId, aclId, title, normalizeForSearch(title), icon, keys[i], me.id, now),
       db.prepare(insertChangesSql(`SELECT id AS page_id, 'create' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?1`, me))
         .bind(id, me.id, now),
@@ -391,8 +451,10 @@ export async function patchPage(
   // A database's lock needs full access (Plan 5 Task 9, P5-R71): it freezes the schema and views
   // `edit` may otherwise change. Pages and rows keep Plan 3's rule (`edit` locks them).
   const lockRule = body.locked !== undefined ? ` AND (pages.kind <> 'database' OR ${rankOnPageSql('pages', '?2')} >= ${FULL})` : '';
+  // A database template's page needs the web session (P6-R65, F26): an agent's write never lands on one.
+  const templateRule = isAgent(me) ? ' AND pages.template = 0 AND pages.under_template = 0' : '';
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
-    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}`;
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}${templateRule}`;
   const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
   const { access, extra } = await pageAccess(
     db,
@@ -408,7 +470,9 @@ export async function patchPage(
       ]
       : [update, pageDetailSelect(db, id, me.id)],
   );
-  const { page, level } = requireLive(access, 'edit');
+  const checked = requireLive(access, 'edit');
+  requireTemplateWrite(me, checked);
+  const { page, level } = checked;
   if (body.locked !== undefined && page.kind === 'database' && level !== 'full') fail(403, 'forbidden');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
@@ -463,6 +527,10 @@ const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (
 const TRASH_RIGHT = (allowTrashed: boolean) => `(${hasFullSql('?1', '?2', { allowTrashed })}
   OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND tr.locked = 0 AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
 
+/** SQL (over page ?1) that keeps an agent's write off a template's tree (P6-R68): its batch writes before the check reads. */
+const agentTemplateRule = (me: AuthUser) =>
+  isAgent(me) ? ` AND NOT EXISTS (SELECT 1 FROM pages tt WHERE tt.id = ?1 AND (tt.template = 1 OR tt.under_template = 1))` : '';
+
 /** A row below `full` cannot trash or restore it while it is locked (409 page_locked). */
 function checkRowLock(access: PageAccess): void {
   if (access.page.kind === 'row' && access.page.locked && access.level !== 'full') fail(409, 'page_locked');
@@ -480,7 +548,7 @@ function checkRowLock(access: PageAccess): void {
 export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: Env) {
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}`).bind(id, me.id, now),
+    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}${agentTemplateRule(me)}`).bind(id, me.id, now),
     db.prepare(`${SUBTREE} ${bumpDatabasesSql('SELECT id FROM sub', 'EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)')}`).bind(id, now),
     db.prepare(
       `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
@@ -494,6 +562,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  requireTemplateWrite(me, checked);
   checkRowLock(checked);
   if (checked.page.kind === 'row') {
     if (!env) throw new Error('trashPage: a row needs env');
@@ -522,7 +591,7 @@ export async function restorePage(
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
   const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.kind <> 'row' AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
-    AND ${TRASH_RIGHT(true)}`;
+    AND ${TRASH_RIGHT(true)} AND ${RESTORE_ROOM_OK}${agentTemplateRule(me)}`;
   // `+c.trashed_at` keeps the walk on the parent index: on the trashed_at index it read every page of
   // the stamp per page (a 3,000-row database: 9 M rows read per statement, P4-R83 I2).
   const trashedWith = `WITH RECURSIVE sub(id) AS (
@@ -530,7 +599,8 @@ export async function restorePage(
       UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE +c.trashed_at = ${stamp})`;
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed FROM pages p WHERE p.id = ?1`).bind(id),
+    // Read before the writes: whether the restore fits its template's sub-page tree (the guard holds it too).
+    db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed, ${RESTORE_ROOM_OK} AS room FROM pages p WHERE p.id = ?1`).bind(id),
     db.prepare(`${trashedWith} ${insertChangesSql(
       `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
        WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND p.kind <> 'row' AND ${guard}
@@ -544,10 +614,12 @@ export async function restorePage(
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  requireTemplateWrite(me, checked);
   const { page } = checked;
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  if ((extra[0]?.results[0] as { room: number } | undefined)?.room === 0) fail(413, 'template_too_large', { params: { max: TEMPLATE_MAX_SUBPAGES } });
   if (page.kind === 'row') {
     if (!env) throw new Error('restorePage: a row needs env');
     return unwrap(await workspace(env).restoreRow(callerOf(me), id));
@@ -558,6 +630,7 @@ export async function restorePage(
 }
 
 type PageTarget = {
+  under_tpl: number;
   kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null;
 };
 
@@ -585,7 +658,7 @@ export async function movePage(
   const targetStmt =
     parent.kind === 'page'
       ? db.prepare(
-          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r,
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
                   (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
            FROM pages tp WHERE tp.id = ?1`,
         ).bind(parent.id, me.id)
@@ -597,9 +670,26 @@ export async function movePage(
      SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
   ).bind(parent.id, id);
   const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
-  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
-  const { page } = requireLive(access, 'full');
+  // Into a template's sub-page tree (F12): the room there, the moved pages, and the template the page is under now.
+  const room =
+    parent.kind === 'page'
+      ? [
+          templateRoomStmt(db, parent.id),
+          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`).bind(id),
+          templateRoomStmt(db, id),
+        ]
+      : [];
+  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt, ...room]);
+  const moving = requireLive(access, 'full');
+  // Out of a template's tree or into one: template content, never an agent's (P6-R68).
+  requireTemplateWrite(me, moving);
+  const { page } = moving;
   if (page.kind === 'row') fail(400, 'rows_not_supported');
+  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(403, 'account_session_required');
+  if (room.length) {
+    const moving = (extra[5]?.results[0] as { n: number } | undefined)?.n ?? 1;
+    checkTemplateRoom(extra[4], moving, (extra[6]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);
+  }
 
   let to: { kind: 'teamspace' | 'private'; id: string };
   let targetAcl: string;
@@ -689,14 +779,19 @@ export async function movePage(
   // Within the same kind of place nothing below changes: the walk starts only when the moved page's
   // own value changes, else it reads that one row.
   stmts.push(
-    prep(db, `WITH RECURSIVE ur(id, kind, v) AS (
-        SELECT id, kind, v FROM (
-          SELECT m.id, m.kind, m.under_row,
-                 COALESCE((SELECT CASE WHEN np.kind = 'row' OR np.under_row = 1 THEN 1 ELSE 0 END FROM pages np WHERE np.id = ?4 AND ?5 = 'page'), 0) AS v
-          FROM pages m WHERE m.id = ?1) WHERE v <> under_row
-        UNION ALL SELECT c.id, c.kind, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END
+    // Into or out of a template's tree (P6-R68): `under_template` follows in the same walk, each page
+    // 1 when the moved page lands under a template page or a page under one, or a template lies
+    // between it and the moved page (one walk: its UPDATE … FROM reads the pages once, not twice).
+    prep(db, `WITH RECURSIVE ur(id, kind, tpl, v, t) AS (
+        SELECT id, kind, template, v, t FROM (
+          SELECT m.id, m.kind, m.template, m.under_row, m.under_template,
+                 COALESCE((SELECT CASE WHEN np.kind = 'row' OR np.under_row = 1 THEN 1 ELSE 0 END FROM pages np WHERE np.id = ?4 AND ?5 = 'page'), 0) AS v,
+                 COALESCE((SELECT ${UNDER_TEMPLATE_SQL('np')} FROM pages np WHERE np.id = ?4 AND ?5 = 'page'), 0) AS t
+          FROM pages m WHERE m.id = ?1) WHERE v <> under_row OR t <> under_template
+        UNION ALL SELECT c.id, c.kind, c.template, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END, CASE WHEN ur.tpl = 1 OR ur.t = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
-      UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
+      UPDATE pages SET under_row = ur.v, under_template = ur.t FROM ur
+      WHERE pages.id = ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
   );
   // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
   // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
