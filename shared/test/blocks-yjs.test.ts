@@ -25,6 +25,16 @@ describe('Yjs block fragment', () => {
     expect(readBlocks(doc)).toEqual([para('r', 'Yeni')]);
   });
 
+  it("a button's blocks prop survives Yjs out and back", () => {
+    const template = JSON.stringify([para('t1', 'Şablon'), { ...para('t2', 'Kod `x`'), children: [para('t3', 'iç')] }]);
+    const button: Block = { id: 'btn', type: 'button', props: { name: 'Düğme', icon: '📝', position: 'above', blocks: template }, children: [] };
+    const doc = new Y.Doc();
+    writeBlocks(doc, [para('a', 'Bir'), button], 'replace');
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
+    expect(readBlocks(other)).toEqual([para('a', 'Bir'), button]);
+  });
+
   it('reads an empty document as no blocks', () => {
     expect(readBlocks(new Y.Doc())).toEqual([]);
   });

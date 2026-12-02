@@ -1,4 +1,5 @@
 // Block[] -> ErNation markdown (see markdown.ts for the dialect).
+import { buttonTemplate } from './button';
 import { attrs, escAttr, escapeLabel, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
 import type { Block, InlineContent, TableContent } from './types';
 
@@ -152,6 +153,8 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
       let info = lang === 'text' && !p.wrap && !caption ? '' : langToken + (p.wrap ? ' wrap' : '') + (caption ? ` caption="${escAttr(caption)}"` : '');
       // A plain ```mermaid fence is a diagram; mark a code block in that language as code.
       if (info === 'mermaid') info = 'mermaid caption=""';
+      // The same for the button fence: the reader takes `ernation-button` without a caption as a button.
+      if (lang === 'ernation-button' && !caption) info += ' caption=""';
       fence(plainText(b), info, ind, out);
       return children();
     }
@@ -203,6 +206,14 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     case 'subpage': {
       const tag = b.type === 'pageLink' ? 'page-link' : 'page';
       out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeLabel(str(p.label))}</${tag}>`);
+      return children();
+    }
+    case 'button': {
+      // The template is the fence's body, written as markdown; the fence outgrows any backtick run in it.
+      const body: string[] = [];
+      writeList(buttonTemplate(b), 0, body);
+      const pos = str(p.position) === 'above' ? 'above' : 'below';
+      fence(body.join('\n'), 'ernation-button' + attrs([['name', str(p.name)], ['icon', str(p.icon)], ['position', pos]]), ind, out);
       return children();
     }
     case 'database':

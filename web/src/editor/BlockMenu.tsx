@@ -1,6 +1,6 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
-import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
+import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { errorText } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
@@ -29,6 +29,7 @@ import {
   type AnyEditor,
   type TurnIntoKey,
 } from './actions';
+import { openButtonSettings } from './blocks/button';
 import { TableMenuItems } from './blocks/table';
 import { currentPlatform, shortcutLabel } from './shortcuts';
 
@@ -184,7 +185,13 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   ];
   // Database conversions (Plan 5 Task 10): a table into a database, an inline database into a full
   // page and back, a database block outside its database's page into a linked view.
-  const extra: Action[] = editor.isEditable && host ? databaseActions(editor, block, host.pageId, t) : [];
+  const extra: Action[] =
+    editor.isEditable && host
+      ? [
+          ...databaseActions(editor, block, host.pageId, t),
+          ...(block.type === 'button' ? [{ key: 'editButton', label: t.editButton, icon: <MousePointerClick size={16} />, run: () => openButtonSettings(editor, block.id) }] : []),
+        ]
+      : [];
   const turnable = canTurnInto(block);
   const colorful = hasColors(editor, block);
   const q = normalizeForSearch(query.trim());

@@ -184,6 +184,8 @@
   --menu-bg: #ffffff;
   --input-bg: #ffffff;
   --button-hover: rgba(42, 28, 0, 0.06);
+  --button-bg: #f1f0ee; /* the button block (Düğme): resting and hovered fill under --text */
+  --button-bg-hover: #edecea;
   --toast-bg: #2c2c2b;
   --toast-text: #ffffff;
   --switch-off: #8a8782; /* off-state track, >= 3:1 against the surface (okunurluk için) */
@@ -300,6 +302,8 @@
   --menu-bg: #252525;
   --input-bg: #202020;
   --button-hover: rgba(255, 255, 255, 0.055);
+  --button-bg: #383836;
+  --button-bg-hover: #444442;
   --switch-off: #75726d;
   --toast-bg: #383836;
   --toast-text: #f0efed;

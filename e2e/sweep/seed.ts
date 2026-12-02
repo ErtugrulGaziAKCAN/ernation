@@ -22,6 +22,7 @@ export const TITLES = {
   media: 'Medya Sayfası',
   history: 'Sürüm Notları',
   historyEmpty: 'Taze Not',
+  buttonPage: 'Toplantı şablonu',
   tasks: 'Görevler',
   projects: 'Projeler',
   emptyDb: 'Boş Tablo',
@@ -68,6 +69,8 @@ export type Seed = {
   media: string;
   history: string;
   historyEmpty: string;
+  /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
+  buttonPage: string;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
   tasks: string;
   projects: string;

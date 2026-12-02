@@ -104,8 +104,8 @@ export function SuggestionList({ items, selectedIndex, onItemClick, label, empty
 }
 
 /** The rows for a slash query: grouped with headings for an empty query, best matches first otherwise. */
-export function slashEntries(editor: AnyEditor, m: ReturnType<typeof useT>, query: string): MenuEntry[] {
-  const groups = slashItems(m, readSlashUse());
+export function slashEntries(editor: AnyEditor, m: ReturnType<typeof useT>, query: string, nested = false): MenuEntry[] {
+  const groups = slashItems(m, readSlashUse(), nested);
   const items = filterSlash(groups, query);
   const titles = new Map(groups.map((g) => [g.key, g.title]));
   let group: string | null = null;
@@ -126,11 +126,11 @@ export function slashEntries(editor: AnyEditor, m: ReturnType<typeof useT>, quer
   });
 }
 
-/** "/" anywhere but inside a table cell (BlockNote's own rule). */
-export function SlashMenu() {
+/** "/" anywhere but inside a table cell (BlockNote's own rule). `nested`: a button's template editor (no sub-pages, databases, columns or buttons). */
+export function SlashMenu({ nested = false }: { nested?: boolean } = {}) {
   const editor = useBlockNoteEditor() as unknown as AnyEditor;
   const m = useT();
-  const getItems = useMemo(() => async (query: string) => slashEntries(editor, m, query), [editor, m]);
+  const getItems = useMemo(() => async (query: string) => slashEntries(editor, m, query, nested), [editor, m, nested]);
   const Menu = useMemo(
     () =>
       function SlashList(props: SuggestionMenuProps<MenuEntry>) {

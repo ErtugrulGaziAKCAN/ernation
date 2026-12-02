@@ -6,6 +6,7 @@ import {
   INLINE_SPECS,
   isBlockType,
   LAYOUT_BLOCKS,
+  MAX_BUTTON_BLOCKS_BYTES,
   MAX_DEPTH,
   MAX_TABLE_SPAN,
   MENTION_KINDS,
@@ -189,16 +190,43 @@ function block(v: unknown, parent: BlockType | null, level: number, seen: Set<st
   return out;
 }
 
+/** Block types a button's template may not hold: their ids or links would be copied with the blocks. */
+const NOT_IN_TEMPLATE: ReadonlySet<BlockType> = new Set<BlockType>(['button', 'subpage', 'database', 'columnList', 'column']);
+
+/** Why a button's template (`blocks` prop) is not acceptable, or null; `room` is how many levels it may
+ * have below the button, so an inserted copy never gets deeper than MAX_DEPTH. */
+function templateProblem(json: unknown, room: number): string | null {
+  if (typeof json !== 'string') return 'a button without blocks';
+  if (json === '') return null;
+  if (json.length > MAX_BUTTON_BLOCKS_BYTES || new TextEncoder().encode(json).length > MAX_BUTTON_BLOCKS_BYTES) return `a button's blocks are over ${MAX_BUTTON_BLOCKS_BYTES} bytes`;
+  let template: Block[] | null;
+  try {
+    template = parseBlocks(JSON.parse(json));
+  } catch {
+    template = null;
+  }
+  if (template === null) return "a button's blocks are not valid blocks";
+  const stack = [template];
+  while (stack.length > 0) {
+    for (const b of stack.pop()!) {
+      if (NOT_IN_TEMPLATE.has(b.type)) return `a ${b.type} block inside a button`;
+      if (b.children.length > 0) stack.push(b.children);
+    }
+  }
+  return structureProblem(template, room);
+}
+
 /** Why BlockNote could not hold these blocks, or null: nesting deeper than MAX_DEPTH, a column
  * outside a column list, a column list with fewer than two columns or anything but columns, an
- * empty column, a layout block inside a column, a table without rows or cells. Checked without
- * recursion, the same rules parseBlocks applies. */
-export function structureProblem(blocks: Block[]): string | null {
+ * empty column, a layout block inside a column, a table without rows or cells, and a button whose
+ * template is not valid (too big, a button, sub-page, database or column in it, too deep to insert
+ * where the button is). Checked without recursion, the same rules parseBlocks applies. */
+export function structureProblem(blocks: Block[], maxDepth = MAX_DEPTH): string | null {
   const stack: [Block[], BlockType | null, number][] = [[blocks, null, 1]];
   while (stack.length > 0) {
     const [list, parent, level] = stack.pop()!;
     for (const b of list) {
-      if (level > MAX_DEPTH) return `blocks are nested deeper than ${MAX_DEPTH} levels`;
+      if (level > maxDepth) return `blocks are nested deeper than ${MAX_DEPTH} levels`;
       if ((b.type === 'column') !== (parent === 'columnList')) return b.type === 'column' ? 'a column outside a column list' : 'a column list holds something other than columns';
       if (parent === 'column' && LAYOUT_BLOCKS.has(b.type)) return 'a column list inside a column';
       if (b.type === 'columnList' && b.children.length < 2) return 'a column list with fewer than two columns';
@@ -206,6 +234,10 @@ export function structureProblem(blocks: Block[]): string | null {
       if (b.type === 'table') {
         const tc = b.content;
         if (!tc || Array.isArray(tc) || tc.rows.length === 0 || tc.rows.some((r) => r.cells.length === 0)) return 'a table without rows or cells';
+      }
+      if (b.type === 'button') {
+        const problem = templateProblem(b.props.blocks, maxDepth - level + 1);
+        if (problem !== null) return problem;
       }
       if (b.children.length > 0) stack.push([b.children, b.type, level + 1]);
     }

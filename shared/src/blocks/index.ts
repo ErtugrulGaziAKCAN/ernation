@@ -6,6 +6,7 @@ export {
   INLINE_SPECS,
   isBlockType,
   LAYOUT_BLOCKS,
+  MAX_BUTTON_BLOCKS_BYTES,
   MAX_CONTENT_JSON_BYTES,
   MAX_DEPTH,
   MAX_MARKDOWN_CHARS,
@@ -25,3 +26,5 @@ export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { parseTag } from './markdown-inline';
 export { blocksToText } from './text';
 export { parseBlocks, parseInline, structureProblem } from './validate';
+export { buttonTemplate, cloneWithNewIds } from './button';
+export { fileRefs } from './file-refs';

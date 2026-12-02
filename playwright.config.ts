@@ -38,6 +38,8 @@ export default defineConfig({
     { name: 'editor', testMatch: /editor.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // database*.spec.ts (plan 4, P4-R26): databases, versions and duplicates, after the editor's specs.
     { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['editor'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // collab*.spec.ts (plan 6): comments, search, templates, import/export and the button block, after the database specs.
+    { name: 'collab', testMatch: /collab.*\.spec\.ts/, dependencies: ['database'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

@@ -1,6 +1,7 @@
 import {
   betweenRandom,
   blocksToMarkdown,
+  fileRefs,
   isPositionKey,
   MAX_POSITION_KEY,
   MAX_TITLE,
@@ -203,7 +204,7 @@ export async function scanMediaFiles(
   }
 }
 
-/** The (page, file) pairs of a body's media blocks' own file addresses. */
+/** The (page, file) pairs of a body's file addresses: its media blocks' and those inside button templates (`fileRefs`; F14). */
 export function mediaRefs(json: string | null): [string, string][] {
   if (!json) return [];
   let blocks: unknown;
@@ -212,18 +213,12 @@ export function mediaRefs(json: string | null): [string, string][] {
   } catch {
     return [];
   }
+  if (!Array.isArray(blocks)) return [];
   const out: [string, string][] = [];
-  const walk = (list: unknown) => {
-    if (!Array.isArray(list)) return;
-    for (const b of list as Block[]) {
-      if (!b || typeof b !== 'object') continue;
-      const url = b.props?.url;
-      const m = MEDIA.has(b.type) && typeof url === 'string' ? FILE_URL_ONE.exec(url) : null;
-      if (m) out.push([m[1]!, m[2]!]);
-      walk(b.children);
-    }
-  };
-  walk(blocks);
+  for (const url of fileRefs(blocks as Block[])) {
+    const m = FILE_URL_ONE.exec(url);
+    if (m) out.push([m[1]!, m[2]!]);
+  }
   return out;
 }
 
@@ -410,6 +405,13 @@ export function rewriteBody(
           b.props = { ...props, url: to };
           changed = true;
         }
+      } else if (b.type === 'button' && typeof props.blocks === 'string' && props.blocks.includes('/api/files/')) {
+        // A button's template is JSON text in its `blocks` prop: its files are copied like the page's (F14).
+        const template = rewriteTemplate(props.blocks, fileUrl);
+        if (template !== null) {
+          b.props = { ...props, blocks: template };
+          changed = true;
+        }
       }
       if (Array.isArray(b.children)) walk(b.children);
     }
@@ -423,6 +425,34 @@ export function rewriteBody(
     return null;
   }
   return { json: JSON.stringify(blocks), md };
+}
+
+/** A button's template JSON with its media addresses pointed at the copies; null when nothing changed or it is not readable. */
+function rewriteTemplate(json: string, fileUrl: (url: string) => string | null): string | null {
+  let template: Block[];
+  try {
+    template = JSON.parse(json) as Block[];
+    if (!Array.isArray(template)) return null;
+  } catch {
+    return null;
+  }
+  let changed = false;
+  const walk = (list: Block[]) => {
+    for (const b of list) {
+      if (!b || typeof b !== 'object') continue;
+      const url = b.props?.url;
+      if (MEDIA.has(b.type) && typeof url === 'string') {
+        const to = fileUrl(url);
+        if (to) {
+          b.props = { ...b.props, url: to };
+          changed = true;
+        }
+      }
+      if (Array.isArray(b.children)) walk(b.children);
+    }
+  };
+  walk(template);
+  return changed ? JSON.stringify(template) : null;
 }
 
 /** Statements writing rewritten bodies (chunks of WRITE_JSON; a larger body by itself, a column at a time). */
