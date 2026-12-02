@@ -83,4 +83,22 @@ describe('Ledger', () => {
     await Promise.all(Array.from({ length: 20 }, (_, i) => a.mark('p', 'extracted', { hash: `h${i}` })));
     expect((await Ledger.open(dir)).get('p')?.hash).toBe('h19');
   });
+
+  it('markMany writes several marks in one append; a mark list torn mid-write keeps the whole lines', async () => {
+    const a = await Ledger.open(dir);
+    await a.markMany([
+      { id: 'r1', stage: 'loaded', hash: 'h1' },
+      { id: 'r2', stage: 'failed', code: 'invalid_import_record' },
+    ]);
+    await a.markMany([]);
+    const lines = (await readFile(join(dir, 'ledger.jsonl'), 'utf8')).trim().split('\n');
+    expect(lines).toHaveLength(2);
+    await appendFile(join(dir, 'ledger.jsonl'), '{"t":"item","id":"r3","stage":"loaded","hash":"h3"}\n{"t":"item","id":"r4","sta');
+    const b = await Ledger.open(dir);
+    expect(b.get('r1')).toMatchObject({ stage: 'loaded', hash: 'h1' });
+    expect(b.get('r2')).toMatchObject({ stage: 'failed', code: 'invalid_import_record' });
+    expect(b.get('r3')?.stage).toBe('loaded');
+    expect(b.get('r4')).toBeUndefined();
+    await expect(b.markMany([{ id: '', stage: 'loaded' }])).rejects.toMatchObject({ code: 'ledger_bad_entry' });
+  });
 });

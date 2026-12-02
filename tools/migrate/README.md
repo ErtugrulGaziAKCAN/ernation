@@ -6,7 +6,21 @@ Notion çalışma alanını ErNation'a bir kez taşıyan yerel komut satırı ar
 npm run migrate -w tools/migrate -- <komut> --run <ad> [--target local|staging|production]
 ```
 
-Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. Bu sürüm iskelettir: komutların işi Plan 8'in sonraki görevlerinde gelir (şimdilik 69 koduyla çıkarlar).
+Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. `extract`, `load`, `delta` ve `clean` çalışır; `preflight`, `verify` ve `rehearse-sql` Plan 8'in sonraki görevlerinde gelir (şimdilik 69 koduyla çıkarlar).
+
+## Yükleme (`load`) ve fark (`delta`)
+
+`load`, okunan çalışma alanını hedefin (`--target`, adresi `migrate.config.json` içindeki `targets`) `/api/import/*` uçlarına sırayla ve parça parça gönderir: önce kişiler (`/api/import/users`; `people.json` eşlemeleri dahil), sonra teamspace'ler → veritabanları ve sayfalar (üstler önce) → şemalar (ilişkili veritabanları birlikte) → bağlı görünümler → satırlar → yorumlar → favoriler. Paylaşımlar kök kayıtlarla gider; ikinci bir paylaşım turu yoktur. Dosyalar sayfası ErNation'da oluştuktan sonra bir kez yüklenir (`map/files.json`); dosyası olan sayfa önce dosyasız, sonra dosyalarıyla bir kez daha gönderilir. 1,8 MB sınırını aşan bir sayfa gövdesi son sığan bloktan kesilir ve sonuna uyarı eklenir (`content:cut`).
+
+- **Kaldığı yerden devam:** her parçanın sonucu yanıt geldikten sonra `ledger.jsonl`'a yazılır; aynı özetle (hash) yüklenmiş kayıt yeniden gönderilmez, yarıda kalan parça yeniden gönderilir ve ErNation onu "aynı" diye yanıtlar.
+- **Ertelenen kayıtlar** bekledikleri kayıttan sonra yeniden gönderilir; beklediği her şey yerindeyken 3 kez ertelenen kayıt raporlanır. Reddedilen kayıt Notion kimliği ve koduyla `report/load-failures.json`'a ve günlüğe yazılır; yükleme sürer, aynı komut onu yeniden dener (çıkış 2).
+- **Günlük bütçe:** her parçadan önce bugünün (UTC) yazılan satırları + `batchWriteReserve` bütçeyi aşacaksa yükleme 75 koduyla durur: "Günlük D1 yazma bütçesi doldu (n); 03:00'ten (TSİ) sonra aynı komutla devam edin."
+- **Hesaplama (settle):** bütün satırlardan sonra, yalnız 00:00–07:00 (TSİ) penceresinde; dışında komut 0 ile biter ve pencereyi söyler. `--settle-now` beklemeden çalıştırır.
+- **ErNation yanıt vermezse** (429/503): 30 sn bekleyip 5 kez dener, sonra 69 ile durur. Anahtar geçersizse (401) "Anahtarı yenileyin (Ayarlar › Notion'dan taşıma)" yazar (77). Eşleşmeyen kişi varsa listeyi yazıp 65 ile durur.
+
+`delta`, son bitmiş okumadan bu yana değişenleri okur, yalnız değişen kayıtları gönderir, paylaşımı değişen kök için `share` kaydı yollar ve Notion'da artık olmayan satırları çöpe gönderir. Geçiş günü `--comments-sweep` her sayfanın yorumlarını yeniden okur.
+
+Yükleme `report/load-items.jsonl` (yüklemenin kestikleri ve düşürdükleri), `report/load-failures.json`, `map/users.json`, `map/grants.json` ve `map/settle.json` yazar; içlerinde yalnız kimlikler vardır.
 
 ## Anahtarlar
 

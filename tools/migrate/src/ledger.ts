@@ -10,6 +10,9 @@ export type Stage = 'extracted' | 'loaded' | 'failed';
 /** `read`: when the extract started reading the object (Task 7, P8-R66: freshness needs the read's minute). */
 export type Entry = { id: string; stage: Stage; at: string; hash?: string; edited?: string; read?: string; code?: string };
 
+/** One mark: an id, its stage and what the stage records. */
+export type Mark = { id: string; stage: Stage; hash?: string; edited?: string; read?: string; code?: string };
+
 type ItemLine = { t: 'item' } & Entry;
 type RowsLine = { t: 'rows'; date: string; n: number; at: string };
 
@@ -36,15 +39,28 @@ export class Ledger {
   }
 
   async mark(id: string, stage: Stage, data: { hash?: string; edited?: string; read?: string; code?: string }): Promise<void> {
-    if (typeof id !== 'string' || id === '') throw new MigrateError('ledger_bad_entry', 'Kayıt kimliği boş olamaz.');
-    if (!STAGES.includes(stage)) throw new MigrateError('ledger_bad_entry', `Bilinmeyen aşama: ${String(stage)}.`);
-    const entry: Entry = { id, stage, at: this.#now().toISOString() };
-    if (data.hash !== undefined) entry.hash = data.hash;
-    if (data.edited !== undefined) entry.edited = data.edited;
-    if (data.read !== undefined) entry.read = data.read;
-    if (data.code !== undefined) entry.code = data.code;
-    await this.#append({ t: 'item', ...entry });
-    this.#entries.set(id, entry);
+    await this.markMany([{ id, stage, ...data }]);
+  }
+
+  /**
+   * Several marks as one append and one fsync (Task 10: a batch's results). A crash mid-write leaves
+   * the earlier lines and a torn last one, which the next open cuts off: those records are sent again.
+   */
+  async markMany(list: readonly Mark[]): Promise<void> {
+    const at = this.#now().toISOString();
+    const entries = list.map(({ id, stage, ...data }) => {
+      if (typeof id !== 'string' || id === '') throw new MigrateError('ledger_bad_entry', 'Kayıt kimliği boş olamaz.');
+      if (!STAGES.includes(stage)) throw new MigrateError('ledger_bad_entry', `Bilinmeyen aşama: ${String(stage)}.`);
+      const entry: Entry = { id, stage, at };
+      if (data.hash !== undefined) entry.hash = data.hash;
+      if (data.edited !== undefined) entry.edited = data.edited;
+      if (data.read !== undefined) entry.read = data.read;
+      if (data.code !== undefined) entry.code = data.code;
+      return entry;
+    });
+    if (entries.length === 0) return;
+    await this.#append(entries.map((e): ItemLine => ({ t: 'item', ...e })));
+    for (const e of entries) this.#entries.set(e.id, e);
   }
 
   get(id: string): Entry | undefined {
@@ -71,12 +87,12 @@ export class Ledger {
     if (!Number.isInteger(n) || n < 0) throw new MigrateError('ledger_bad_entry', 'Yazılan satır sayısı sıfır veya pozitif bir tam sayı olmalı.');
     const now = this.#now();
     const date = utcDate(now);
-    await this.#append({ t: 'rows', date, n, at: now.toISOString() });
+    await this.#append([{ t: 'rows', date, n, at: now.toISOString() }]);
     this.#rows.set(date, (this.#rows.get(date) ?? 0) + n);
   }
 
-  #append(line: ItemLine | RowsLine): Promise<void> {
-    const text = `${JSON.stringify(line)}\n`;
+  #append(lines: (ItemLine | RowsLine)[]): Promise<void> {
+    const text = lines.map((line) => `${JSON.stringify(line)}\n`).join('');
     const write = this.#tail.then(async () => {
       const fh = await open(this.#path, 'a', 0o600);
       try {

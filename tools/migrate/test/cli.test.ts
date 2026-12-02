@@ -2,8 +2,15 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { EXIT_UNAVAILABLE, EXIT_USAGE, main } from '../src/cli';
+import { EXIT_USAGE, main, parseArgs } from '../src/cli';
+import { DEFAULT_CONFIG } from '../src/config';
+import { extract } from '../src/extract/walk';
+import { INVENTORY_FILE } from '../src/inventory';
+import { Ledger } from '../src/ledger';
 import { lockRun, runDir } from '../src/run-dir';
+import { FAKE_IMPORT_KEY, FAKE_ORIGIN, fakeErnation } from './fake-ernation';
+import { fakeNotion } from './fake-notion';
+import { inventory, workspace } from './fixtures/workspace';
 
 // Plan 8 Task 6: the command line. Runs live under tools/migrate/.runs (git-ignored); nothing reaches Notion.
 
@@ -40,6 +47,9 @@ describe('migrate CLI', () => {
       ['load', '--run', 'r', '--token', 'x'],
       ['load', '--run'],
       ['load', '--run', 'r', '--older-than-days', '3'],
+      ['extract', '--run', 'r', '--settle-now'],
+      ['load', '--run', 'r', '--comments-sweep'],
+      ['load', '--run', 'r', '--settle-now', 'yes'],
     ]) {
       expect(await cli(...argv), argv.join(' ')).toBe(EXIT_USAGE);
     }
@@ -65,7 +75,9 @@ describe('migrate CLI', () => {
     const old = runDir('old', base);
     await writeFile(join(old, 'extract', 'x.json'), '{}');
     await writeFile(join(old, 'report', 'r.json'), '{}');
-    expect(await cli('extract', '--run', 'new', '--target', 'staging')).toBe(EXIT_UNAVAILABLE);
+    // No inventory in the new run yet: extract stops after the cleanup.
+    expect(await cli('extract', '--run', 'new', '--target', 'staging')).toBe(1);
+    expect(err[0]).toMatch(/^inventory_missing:/);
     expect(existsSync(join(old, 'extract'))).toBe(false);
     expect(existsSync(join(old, 'report', 'r.json'))).toBe(true);
     expect(existsSync(join(base, 'new', 'extract'))).toBe(true);
@@ -98,4 +110,58 @@ describe('migrate CLI', () => {
     expect(existsSync(join(a, 'files'))).toBe(false);
     expect(out[0]).toContain('Silindi:');
   });
+
+  it('load and delta take their switches', () => {
+    expect(parseArgs(['load', '--run', 'r', '--settle-now'])).toEqual({ command: 'load', run: 'r', target: 'local', settleNow: true });
+    expect(parseArgs(['delta', '--run', 'r', '--comments-sweep', '--settle-now', '--target', 'staging'])).toEqual({
+      command: 'delta', run: 'r', target: 'staging', settleNow: true, commentsSweep: true,
+    });
+  });
+
+  it('load reads the import key from the Keychain, loads the run into the target and never prints the key', async () => {
+    const dir = runDir('r', base);
+    await seedExtract(dir);
+    const ern = fakeErnation({ accounts: [{ id: '00000000-0000-4000-8000-00000000a001', email: 'ayse@ernation.test' }, { id: '00000000-0000-4000-8000-00000000a002', email: 'bora@ernation.test' }], owner: '00000000-0000-4000-8000-00000000a001' });
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ targets: { local: FAKE_ORIGIN } }));
+    const asked: string[] = [];
+    const code = await main(['load', '--run', 'r'], {
+      out: (l) => out.push(l),
+      err: (l) => err.push(l),
+      base,
+      secret: async (service) => (asked.push(service), FAKE_IMPORT_KEY),
+      fetch: ern.fetch,
+      now: () => Date.parse('2026-11-26T11:00:00.000Z'),
+    });
+    expect(err).toEqual([]);
+    expect(code).toBe(0);
+    expect(asked).toEqual(['ernation-migrate-import']);
+    expect(ern.items.size).toBeGreaterThan(5);
+    expect([...out, ...err].join('\n')).not.toContain(FAKE_IMPORT_KEY);
+    expect(out.join('\n')).toContain('Hesaplama gece penceresinde (00:00–07:00 TSİ) çalışır.');
+  });
+
+  it('load to a target with no address stops before reading the key', async () => {
+    runDir('r', base);
+    const asked: string[] = [];
+    const code = await main(['load', '--run', 'r', '--target', 'staging'], { out: (l) => out.push(l), err: (l) => err.push(l), base, secret: async (s) => (asked.push(s), 'x') });
+    expect(code).toBe(1);
+    expect(err[0]).toMatch(/^target_missing:/);
+    expect(asked).toEqual([]);
+  });
+
+  it('delta before any finished extract is refused', async () => {
+    runDir('r', base);
+    expect(await main(['delta', '--run', 'r'], { out: (l) => out.push(l), err: (l) => err.push(l), base, secret: async () => 'x' })).toBe(1);
+    expect(err[0]).toMatch(/^delta_without_extract:/);
+  });
 });
+
+/** The invented workspace extracted into `dir` through the in-memory Notion. */
+async function seedExtract(dir: string): Promise<void> {
+  const notion = fakeNotion(workspace());
+  const inv = inventory();
+  await writeFile(join(dir, INVENTORY_FILE), JSON.stringify(inv));
+  await notion.drive(
+    extract({ client: notion.client(), ledger: await Ledger.open(dir), dir, inventory: inv, config: structuredClone(DEFAULT_CONFIG), fetchFile: notion.fetchFile, fileHosts: ['notion.test'] }),
+  );
+}

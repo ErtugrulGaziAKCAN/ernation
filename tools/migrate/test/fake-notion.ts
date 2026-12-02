@@ -68,6 +68,13 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
       );
       return json(200, list(rows, body?.start_cursor as string | undefined, body?.page_size));
     }
+    if (method === 'POST' && path === '/v1/search') {
+      // Pages (rows included) and databases, newest edit first, as `sort: last_edited_time descending` asks.
+      const all = [...[...ws.pages.values()].filter((p) => !p.in_trash), ...[...ws.databases.values()].filter((d) => !d.in_trash)].sort((a, b) =>
+        a.last_edited_time < b.last_edited_time ? 1 : a.last_edited_time > b.last_edited_time ? -1 : 0,
+      );
+      return json(200, list(all, body?.start_cursor as string | undefined, body?.page_size));
+    }
     if (method === 'GET' && (m = path.match(/^\/v1\/blocks\/([^/]+)\/children$/))) {
       const ids = ws.children.get(m[1]!);
       if (!ids) return ws.blocks.has(m[1]!) || ws.pages.has(m[1]!) ? json(200, list([], null, 100)) : notFound();
