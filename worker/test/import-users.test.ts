@@ -337,6 +337,27 @@ describe('review round 1: races, names and mapping edges', () => {
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM acl_grants WHERE principal = ?').bind(`u:${id}`).first()).toEqual({ n: 0 });
   });
 
+  it('a placeholder claim whose invite stops being live meanwhile answers invite_used; a Google sign-up then waits as pending (review 2)', async () => {
+    const id = await placeholderFor('Kaan Notion', 'kaan@ernation.test');
+    const token = await inviteToken({ email: 'kaan@ernation.test', role: 'member' });
+    const spend = () => [e.DB.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2').bind(Date.now(), 'kaan@ernation.test')];
+    await expect(joinInvite(interleaved(spend), joinInput(token, 'Kaan'))).rejects.toMatchObject({ status: 410 });
+    expect(await userById(id)).toMatchObject({ placeholder: 1, claim_email: 'kaan@ernation.test' });
+    expect(await sessionsOf(id)).toEqual([]);
+
+    // The same race on a Google sign-up with that invite: no invite any more, so a pending request.
+    const id2 = await placeholderFor('Lale Notion', 'lale@ernation.test');
+    await inviteToken({ email: 'lale@ernation.test', role: 'member' });
+    const spend2 = () => [e.DB.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2').bind(Date.now(), 'lale@ernation.test')];
+    const r = await createPendingUser(
+      interleaved(spend2),
+      { email: 'lale@ernation.test', name: 'Lale', pwSalt: null, pwHash: null, googleSub: 'sub-lale', via: 'google' },
+      '203.0.113.79',
+    );
+    expect(r).toMatchObject({ ok: true, userId: id2, status: 'pending' });
+    expect(await userById(id2)).toMatchObject({ placeholder: 0, status: 'pending', google_sub: 'sub-lale' });
+  });
+
   it('a pending sign-up that loses its placeholder to a verified claim writes nothing and answers exists (review 1)', async () => {
     const id = await placeholderFor('Hande Notion', 'hande@ernation.test');
     const changesBefore = await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<{ n: number }>();

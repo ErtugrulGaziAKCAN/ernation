@@ -114,8 +114,12 @@ async function claim(db: D1Database, hash: string, userId: string, email: string
   } catch (e) {
     const msg = String(e);
     if (msg.includes('UNIQUE')) return { ok: false, reason: msg.includes('google_sub') ? 'sub_taken' : 'taken' };
-    // Another claim took the imported row first: nothing was written, the invite stays unused.
-    if (isClaimLost(e)) return { ok: false, reason: 'taken' };
+    // The placeholder claim did not happen and nothing was written: the invite stopped being live
+    // meanwhile ('used'), or another claim took the imported row first ('taken'; the invite stays unused).
+    if (isClaimLost(e)) {
+      const stillLive = await db.prepare(`SELECT 1 AS x FROM invites WHERE ${live(1, 2, 3)}`).bind(hash, now, userId).first();
+      return { ok: false, reason: stillLive ? 'taken' : 'used' };
+    }
     throw e;
   }
   return results.at(-1)?.meta.changes === 1 ? { ok: true, userId, sessionToken: session.token } : { ok: false, reason: 'used' };
