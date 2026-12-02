@@ -28,7 +28,9 @@ import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
-import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
+import { allowReload, markUnsynced } from '../page/unsynced';
+import { acquireRoom, openFresh, releaseRoom, setRoomsOwner } from './live-rooms';
+import { noteStaleReload, shouldReloadForStale } from './room-epoch';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
@@ -84,6 +86,8 @@ const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(pre
 /** `detail` is the page's GET /api/pages/:id answer (the media and history tasks read it); `editable` comes from page-state.ts. */
 export default function PageEditor({ page, editable }: { page: TreePage; detail: PageDetail; editable: boolean }) {
   const [room, setRoom] = useState<Room | null>(null);
+  // Bumped when the room goes stale again within a minute of a reload: the page then opens without its copy.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     // The page's room from live-rooms.ts: still open if edits made here earlier wait to be delivered.
@@ -104,6 +108,27 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       // The page may be gone from this person's tree: the shell then shows "not found".
       void refreshTree();
     });
+    // The device's copy was made before the room was rolled back: it was dropped, and the page says so.
+    const offDropped = r.dropped.subscribe(() => setRoomView(page.id, { droppedOffline: r.dropped.get() }));
+    if (r.dropped.get()) setRoomView(page.id, { droppedOffline: true });
+    // The room refused this document's epoch (4410) or a hello disagreed with it: the copy is gone and
+    // its edits with it, so the page starts over. The reload bypasses the leave guard, which would
+    // otherwise ask about another page's edits; those stay in their own device copies (P8-R84 F3).
+    const reloadIfStale = () => {
+      if (!r.stale.get()) return;
+      markUnsynced(page.id, { pending: false, atRisk: false });
+      if (shouldReloadForStale(Date.now(), page.id)) {
+        noteStaleReload(Date.now(), page.id);
+        allowReload();
+        location.reload();
+      } else {
+        // Refused again right after a reload (N2): no copy this time, the room connects fresh.
+        openFresh(page.id);
+        setAttempt((n) => n + 1);
+      }
+    };
+    const offStale = r.stale.subscribe(reloadIfStale);
+    reloadIfStale(); // a room that went stale before this editor took it
     const offCustom = r.onCustom((msg) => {
       // The write right changed (level raised or lowered, page trashed or restored): the page is
       // read again, so the body, the "⋯" options and the lock buttons follow the new level.
@@ -122,12 +147,15 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       offStatus();
       offEnded();
       offCustom();
+      offDropped();
+      r.ackDropped();
+      offStale();
       releaseRoom(page.id);
       closeHistory(page.id);
       clearRoomView(page.id);
       setRoom(null);
     };
-  }, [page.id]);
+  }, [page.id, attempt]);
 
   if (!room) return null;
   return <LiveEditor key={page.id} room={room} pageId={page.id} editable={editable} />;

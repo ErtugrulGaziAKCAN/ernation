@@ -2,6 +2,8 @@ import { FRAGMENT } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
+import { deleteCopy } from '../page/unsynced';
+import { createRetry, createStale, hasNotice, judgeHello, loadCopy, noticeDropped, peekCopy, rememberEpoch, STAMP_KEY, takeNotice, takeNoticeName } from './room-epoch';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
@@ -25,6 +27,7 @@ export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
   | ({ type: 'meta' } & PageMeta)
+  | { type: 'hello'; roomsEpoch: string }
   | { type: 'sv'; id: number; sv: Map<number, number> };
 /** Why the room ended for good: the access was taken away, or the page was deleted. */
 export type RoomEnd = 'no_access' | 'deleted';
@@ -131,6 +134,8 @@ export function parseRoomMessage(text: string): RoomMessage | null {
       return null;
     }
   }
+  // The room's first message on a socket: its rooms epoch (a device copy of another epoch is dropped).
+  if (m.type === 'hello') return typeof m.roomsEpoch === 'string' ? { type: 'hello', roomsEpoch: m.roomsEpoch } : null;
   if (m.type !== 'meta') return null;
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
@@ -148,6 +153,12 @@ export type Room = {
   pending: Store<boolean>;
   /** Edits the room does not hold yet, deliverable or not. */
   unsynced: Store<boolean>;
+  /** The device's copy was made under another rooms epoch and was dropped: the editor says so. */
+  dropped: Store<boolean>;
+  /** The editor showed the notice (or left): it is not shown again. */
+  ackDropped(): void;
+  /** A copy found stale after it was open (the room was rolled back while this page was open): the page must reload. */
+  stale: Store<boolean>;
   /** Resolves once the IndexedDB copy (if any) is in the document. */
   loaded: Promise<void>;
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
@@ -313,19 +324,62 @@ function withoutUnloadListener<T>(make: () => T): T {
  * `ready` resolves (live-rooms.ts holds the copy's lock first); what the device kept merges in and
  * goes up to the room like any edit.
  */
-export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Promise<unknown> } = {}): Room {
+export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Promise<unknown>; account?: string | null } = {}): Room {
   const doc = new Y.Doc();
   let local: IndexeddbPersistence | null = null;
   let closed = false;
   const persistAs = opts.persistAs;
+  const dropped = createStore(!!persistAs && hasNotice(persistAs));
+  const stale = createStore(false);
+  // The room's hello (its rooms epoch) decides whether the device's copy may open (room-epoch.ts).
+  let gotHello: (epoch: string) => void = () => {};
+  const hello = new Promise<string | null>((resolve) => (gotHello = resolve));
+  let copyOpen = false;
+  // The epoch this document was loaded under (P8-R83): null while it holds nothing from an earlier
+  // epoch. Every connect says it in the URL (`new` for null) and the room closes a socket of
+  // another epoch with 4410; a hello is judged against it, never against the copy's shared stamp.
+  let docEpoch: string | null = null;
+  // The copy was dropped as stale before this page reloaded: its notice shows now.
+  if (persistAs && takeNoticeName(persistAs)) {
+    noticeDropped(persistAs);
+    dropped.set(true);
+  }
   const loaded =
     persistAs && typeof indexedDB !== 'undefined'
-      ? (opts.ready ?? Promise.resolve()).then(() => {
-          if (closed) return;
-          local = new IndexeddbPersistence(persistAs, doc);
-          return local.whenSynced.then(() => undefined);
-        })
+      ? (opts.ready ?? Promise.resolve()).then(() =>
+          loadCopy({
+            name: persistAs,
+            account: opts.account ?? null,
+            hello,
+            peek: () => peekCopy(persistAs),
+            drop: () => deleteCopy(persistAs),
+            notice: () => {
+              noticeDropped(persistAs);
+              dropped.set(true);
+            },
+            open: async (epoch) => {
+              if (closed) return;
+              // The copy opens under the epoch it was judged for (handed over, not read back).
+              docEpoch = epoch;
+              local = new IndexeddbPersistence(persistAs, doc);
+              copyOpen = true;
+              await local.whenSynced;
+              // The stamp lives in the copy's own database, beside its updates.
+              await local.set(STAMP_KEY, epoch).catch(() => undefined);
+            },
+          }),
+        )
       : Promise.resolve();
+  // The epoch a connect claims (P8-R83): the document's own once it has one; before that the stamp of
+  // the device copy that is still to open (a legacy copy counts '0'), read from IndexedDB before the
+  // socket connects, so a copy's content can never go up on a socket the room accepted as `new`; `new`
+  // only for a document that truly has no copy (N1).
+  const claim = async () => {
+    if (docEpoch !== null) return { epoch: docEpoch };
+    if (!persistAs || typeof indexedDB === 'undefined') return { epoch: 'new' };
+    const copy = await peekCopy(persistAs);
+    return { epoch: copy.exists ? (copy.stamp ?? '0') : 'new' };
+  };
   const provider = withoutUnloadListener(
     () =>
       new YProvider(location.host, pageId, doc, {
@@ -338,6 +392,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
+        params: claim,
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
@@ -350,10 +405,44 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     status,
     ask: (id) => provider.sendMessage(JSON.stringify({ type: 'sv?', id })),
   });
+  const goStale = createStale({
+    name: persistAs ?? null,
+    // Closed first: a copy the pending wait would open after this must not be recreated (O4).
+    disconnect: () => {
+      closed = true;
+      provider.disconnect();
+    },
+    closeLocal: async () => {
+      const l = local as IndexeddbPersistence | null;
+      local = null;
+      await l?.destroy();
+    },
+    deleteCopy: () => deleteCopy(persistAs!),
+    markStale: () => stale.set(true),
+  });
+  const retry = createRetry(provider as unknown as { shouldConnect: boolean; connect(): unknown }, () => !closed);
+  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch (back off).
+  const onClose = (e: { code?: number } | null) => {
+    if (e?.code === 4410) goStale();
+    else if (e?.code === 1011) retry.failed();
+  };
+  provider.on('connection-close', onClose as never);
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
     if (!msg) return;
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
+    if (msg.type === 'hello') {
+      retry.ok();
+      gotHello(msg.roomsEpoch);
+      rememberEpoch(opts.account ?? null, msg.roomsEpoch);
+      // The copy is open already (offline start, or the room was rolled back while this page was
+      // open) and another epoch is told: stop before the sync step; the page starts over. Before it
+      // opens the document holds only what this room sent: it belongs to the hello's epoch.
+      if (copyOpen) {
+        if (judgeHello(docEpoch, msg.roomsEpoch) === 'stale') goStale();
+      } else docEpoch ??= msg.roomsEpoch;
+      return;
+    }
     // The room drops this connection's updates while it is read-only: nothing to wait for. Refused
     // at its size cap, they could never be taken: the device's copy is not kept either (it would
     // be refused again, and the page read-only again, at every visit).
@@ -384,7 +473,13 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     pending: tracker.pending,
     unsynced: tracker.unsynced,
     loaded,
-    keepsLocal: () => tracker.unsynced.get() && !refusedFull,
+    dropped,
+    ackDropped() {
+      if (persistAs) takeNotice(persistAs);
+      dropped.set(false);
+    },
+    stale,
+    keepsLocal: () => tracker.unsynced.get() && !refusedFull && !stale.get(),
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
@@ -395,6 +490,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', provider._unloadHandler);
       provider.off('custom-message', onMessage);
+      provider.off('connection-close', onClose as never);
       tracker.stop();
       stop();
       listeners.clear();

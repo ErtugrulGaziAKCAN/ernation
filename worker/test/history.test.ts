@@ -356,7 +356,7 @@ describe('POST /api/pages/:id/history/:vid/restore', () => {
     const b = await open(page, bea);
     await until(() => a.custom.some((m) => m.type === 'too_large') && a.custom.some((m) => m.type === 'readonly'), 3000, 'the frozen state');
     // The read-only viewer was never writable: it is not told it is.
-    expect(b.custom.map((m) => m.type)).toEqual(['too_large']);
+    expect(b.custom.map((m) => m.type)).toEqual(['hello', 'too_large']);
     // REST writes are refused while frozen.
     expect(await errorOf(await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'replace', markdown: 'x' }))).toEqual({ status: 409, code: 'page_content_frozen' });
 

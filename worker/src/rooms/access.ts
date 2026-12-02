@@ -2,6 +2,12 @@ import { atLeast, LEVELS, type Level } from '@ernation/shared';
 import { rankOnPageSql } from '../acl/acl';
 
 /** The header the Worker route sets on the upgrade it forwards to a page room. */
+/**
+ * The epoch a socket's document was loaded under, as the client said it in the connect URL (`epoch=`,
+ * or `new` for an empty document): the Worker route checks its shape and forwards it here; the room
+ * compares it with `meta.rooms_epoch` (P8-R83).
+ */
+export const EPOCH_HEADER = 'x-ern-epoch';
 export const IDENTITY_HEADER = 'x-ern-identity';
 
 /**

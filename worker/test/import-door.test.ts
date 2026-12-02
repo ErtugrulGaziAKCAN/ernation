@@ -192,6 +192,8 @@ describe('close (F8)', () => {
     expect(await versionsOf()).toBe(0);
     const epochBefore = (await json(await send('GET', '/api/changes?since=0', owner))).epoch;
     const seqBefore = (await e.DB.prepare(`SELECT MAX(seq) AS s FROM changes`).first<number>('s')) ?? 0;
+    const roomsEpoch = async () => Number(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value'));
+    const roomsBefore = await roomsEpoch();
     const stateOf = async () => e.DB.prepare('SELECT state FROM import_runs WHERE id = ?').bind(run).first<string>('state');
 
     // 1. The Workspace DO step fails: 500; the run is 'closing' (D1 unlocked, keys revoked), nothing else done.
@@ -205,6 +207,7 @@ describe('close (F8)', () => {
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM import_keys WHERE run_id = ? AND revoked_at IS NULL').bind(run).first('n')).toBe(0);
     expect(await versionsOf()).toBe(0);
     expect((await json(await send('GET', '/api/changes?since=0', owner))).epoch).toBe(epochBefore);
+    expect(await roomsEpoch()).toBe(roomsBefore);
     expect(await json(await send('GET', '/api/import/status', owner))).toMatchObject({ run: { id: run, state: 'closing' } });
     // A closing run is neither re-opened nor re-keyed.
     expect(await codeOf(await send('POST', `/api/import/runs/${run}/keys`, owner, {}))).toEqual({ status: 409, code: 'import_closed' });
@@ -215,12 +218,18 @@ describe('close (F8)', () => {
     expect(await stateOf()).toBe('closing');
     expect(await versionsOf()).toBe(1);
     expect((await json(await send('GET', '/api/changes?since=0', owner))).epoch).toBe(epochBefore);
+    // The rooms epoch moves in the same batch as the change-log epoch: a failed batch bumped neither.
+    expect(await roomsEpoch()).toBe(roomsBefore);
 
     // 3. The last retry finishes: the epoch moves and the run is closed, still one baseline version.
     const res = await send('POST', `/api/import/runs/${run}/close`, owner, {});
     expect(res.status, await res.clone().text()).toBe(200);
     expect(await json(res)).toMatchObject({ run: { id: run, state: 'closed' }, databases: 1 });
     expect(await stateOf()).toBe('closed');
+    // Close bumps the rooms epoch (P8-R86), once, whatever the retries before it did; a closed run answers 409 and bumps nothing.
+    expect(await roomsEpoch()).toBe(roomsBefore + 1);
+    expect((await send('POST', `/api/import/runs/${run}/close`, owner, {})).status).toBe(409);
+    expect(await roomsEpoch()).toBe(roomsBefore + 1);
 
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run IS NOT NULL').first('n')).toBe(0);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM import_keys WHERE run_id = ? AND revoked_at IS NULL').bind(run).first('n')).toBe(0);
