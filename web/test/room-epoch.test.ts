@@ -122,15 +122,45 @@ describe('the last epoch the client saw', () => {
     expect(lastEpoch('other')).toBeNull();
   });
 
-  it('a new copy made offline before the client ever saw an epoch is never dropped', async () => {
+  it('a new copy with no epoch known yet is not opened for sync until the first hello, which stamps it (P8-R77b)', async () => {
+    vi.useFakeTimers();
     expect(lastEpoch(ACCOUNT)).toBeNull();
-    expect(await open(null, false)).toEqual(['open']);
-    expect(isStale(NAME, '9')).toBe(false);
-    // The first hello adopts: the copy is stamped with it and judged from then on.
-    expect(hearHello(NAME, ACCOUNT, '9')).toBe('ok');
+    const steps: string[] = [];
+    let hello: (e: string) => void = () => {};
+    const done = loadCopy({
+      name: NAME,
+      account: ACCOUNT,
+      hello: new Promise((r) => (hello = r)),
+      exists: async () => false,
+      drop: async () => void steps.push('drop'),
+      open: async () => void steps.push('open'),
+      notice: () => steps.push('notice'),
+    });
+    // Past the wait for the hello: still closed, nothing adopted, nothing stamped.
+    await vi.advanceTimersByTimeAsync(EPOCH_WAIT_MS * 3);
+    expect(steps).toEqual([]);
+    expect(copyEpoch(NAME)).toBe('0');
+    hello('9');
+    await done;
+    vi.useRealTimers();
+    expect(steps).toEqual(['open']);
     expect(copyEpoch(NAME)).toBe('9');
     expect(lastEpoch(ACCOUNT)).toBe('9');
     expect(hearHello(NAME, ACCOUNT, '10')).toBe('stale');
+  });
+
+  it('a new copy made offline after an epoch was seen is kept: stamped with the last seen epoch', async () => {
+    rememberEpoch(ACCOUNT, '2');
+    expect(await open(null, false)).toEqual(['open']);
+    expect(copyEpoch(NAME)).toBe('2');
+    expect(hearHello(NAME, ACCOUNT, '2')).toBe('ok');
+  });
+
+  it('a legacy copy with no stamp is dropped once the epoch is above 0, and kept at 0', async () => {
+    expect(await open('0', true)).toEqual(['open']);
+    vi.stubGlobal('localStorage', memoryStorage());
+    expect(await open('1', true)).toEqual(['drop', 'notice', 'open']);
+    expect(copyEpoch(NAME)).toBe('1');
   });
 
   it("only an unstamped copy that was there before counts as '0', whatever the client saw since", async () => {

@@ -35,14 +35,8 @@ export function dropCopyEpoch(name: string): void {
   }
 }
 
-/**
- * Whether the copy `name` was made under another epoch than the room's `hello`. A copy stamped
- * '' (made offline before this client ever saw an epoch) is never stale: the first hello adopts.
- */
-export const isStale = (name: string, hello: string): boolean => {
-  const own = copyEpoch(name);
-  return own !== '' && own !== hello;
-};
+/** Whether the copy `name` was made under another epoch than the room's `hello` (no stamp = legacy = '0'). */
+export const isStale = (name: string, hello: string): boolean => copyEpoch(name) !== hello;
 
 const lastKey = (account: string) => `ern.epoch.last.${account}`;
 
@@ -74,7 +68,7 @@ const hasStamp = (name: string): boolean => {
 
 /**
  * A hello that arrives once the copy is open: the client remembers the epoch; a copy of the same
- * epoch (or one waiting to adopt its first) is stamped with it, any other is stale.
+ * epoch is stamped with it again, any other is stale.
  */
 export function hearHello(name: string, account: string | null, epoch: string): 'ok' | 'stale' {
   const stale = isStale(name, epoch);
@@ -87,8 +81,9 @@ export function hearHello(name: string, account: string | null, epoch: string): 
  * Opens the device copy once the room's epoch is known: `hello` resolves with it (null when the
  * room cannot be reached). A copy that was there before and has another epoch is dropped first
  * (`drop` deletes it) and the notice is raised; then `open` brings the (possibly empty) copy into
- * the document. A copy that is new is stamped with the last epoch this account's client saw ('' =
- * adopt the first one, never dropped); one that was there with no stamp counts as '0' (P8-R77).
+ * the document. A copy that is new is stamped with the epoch of the hello, or offline with the last
+ * epoch this account's client saw; one that was there with no stamp is legacy and counts as '0'
+ * (P8-R77, R77b).
  */
 export async function loadCopy(o: {
   name: string;
@@ -101,15 +96,19 @@ export async function loadCopy(o: {
   notice(): void;
 }): Promise<void> {
   const had = await o.exists();
-  if (!had && !hasStamp(o.name)) storeCopyEpoch(o.name, (o.account ? lastEpoch(o.account) : null) ?? '');
+  const stamped = hasStamp(o.name);
+  const seen = o.account ? lastEpoch(o.account) : null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const epoch = await Promise.race([
+  let epoch = await Promise.race([
     o.hello,
     new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), EPOCH_WAIT_MS);
     }),
   ]);
   clearTimeout(timer);
+  // A new copy with no epoch known yet cannot be stamped: it opens (and saves) only once the first
+  // hello says which epoch it belongs to. It never adopts one at open time (P8-R77b).
+  if (epoch === null && !had && !stamped && seen === null) epoch = await o.hello;
   if (epoch !== null) {
     if (had && isStale(o.name, epoch)) {
       await o.drop();
@@ -118,6 +117,9 @@ export async function loadCopy(o: {
     }
     storeCopyEpoch(o.name, epoch);
     rememberEpoch(o.account ?? null, epoch);
+  } else if (!had && !stamped && seen !== null) {
+    // Offline: the copy belongs to the last epoch this client saw.
+    storeCopyEpoch(o.name, seen);
   }
   await o.open();
 }
