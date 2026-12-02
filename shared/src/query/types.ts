@@ -154,6 +154,13 @@ export type QueryOptions = {
   cells?: boolean;
   /** Sub-items "Kapalı" (a table's `table.sub_items` off, Plan 5 Task 5): only top-level rows, so counts, calculations and paging are of what the view shows. */
   top_level?: boolean;
+  /**
+   * A keyset listing (Notion's query, Plan 7 Task 3 review m9): every passing row in one list in
+   * the sorts' order, ties broken by id alone (no tree order, no position, no context ancestor of
+   * a passing sub-item), so the caller's keyset `(sort keys, id)` is this order and the rows are
+   * sorted once.
+   */
+  flat?: boolean;
 };
 
 /** In-view search text, in characters. */

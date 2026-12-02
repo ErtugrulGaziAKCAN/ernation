@@ -7,6 +7,8 @@ import { parseDatePoint, parseDateText, type ConvertCtx } from './convert';
 import { zonedValue, type DisplayCtx } from './display';
 import { foldCase, isObj } from './schema';
 import { READ_ONLY_TYPES, type PropertyDef } from './types';
+import { unseenHref } from '../notion/ids';
+import { maskAgentInline } from '../notion/rich-text';
 import { isTimeZone, isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
 
 /**
@@ -14,7 +16,16 @@ import { isTimeZone, isUuid, normalizeValue, parseDateValue, type ValueResult } 
  * emails; anyone else reads as `{ id, name }` (P4-R65). Without it every known person reads as
  * an email.
  */
-export type AgentCtx = DisplayCtx & { origin: string; listable?: ReadonlySet<string> };
+export type AgentCtx = DisplayCtx & {
+  origin: string;
+  listable?: ReadonlySet<string>;
+  /**
+   * Whether the reader sees page `id` (P7-R72): when given, a page mention or link of a rich text
+   * value naming one they cannot see reads as an id-less placeholder (maskAgentInline), and a url
+   * or file naming one is left out, as /v1 shows them. Hidden, template and missing pages alike.
+   */
+  visible?: (id: string) => boolean;
+};
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const pageLink = (origin: string, id: string) => `${origin}/p/${id}`;
@@ -60,7 +71,8 @@ export function toAgentValue(prop: PropertyDef, value: unknown, ctx: AgentCtx): 
     case 'title':
       return typeof value === 'string' ? value : '';
     case 'rich_text':
-      return Array.isArray(value) ? inlineToMarkdown(value as InlineContent[]) : '';
+      if (!Array.isArray(value)) return '';
+      return inlineToMarkdown(ctx.visible ? maskAgentInline(value as InlineContent[], ctx.visible, ctx.origin, ctx.locale) : (value as InlineContent[]));
     case 'number':
       return typeof value === 'number' && Number.isFinite(value) ? value : null;
     case 'select':
@@ -77,11 +89,15 @@ export function toAgentValue(prop: PropertyDef, value: unknown, ctx: AgentCtx): 
       return person(ctx, value);
     case 'files':
       return Array.isArray(value)
-        ? value.filter(isObj).map((f) => ({ name: f.name, url: typeof f.url === 'string' && f.url.startsWith('/') ? ctx.origin + f.url : f.url }))
+        ? value
+            .filter(isObj)
+            .filter((f) => !(ctx.visible && typeof f.url === 'string' && unseenHref(f.url, ctx.origin, ctx.visible)))
+            .map((f) => ({ name: f.name, url: typeof f.url === 'string' && f.url.startsWith('/') ? ctx.origin + f.url : f.url }))
         : [];
     case 'checkbox':
       return value === true;
     case 'url':
+      return typeof value === 'string' && !(ctx.visible && unseenHref(value, ctx.origin, ctx.visible)) ? value : null;
     case 'email':
     case 'phone':
       return typeof value === 'string' ? value : null;

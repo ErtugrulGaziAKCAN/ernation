@@ -134,7 +134,9 @@ const workspaceStub = {
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
+// Workers Rate Limiting (Plan 7 Task 1): every call is under the limit here.
+const API_LIMIT = { limit: async () => ({ success: true }) };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE, API_LIMIT };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -240,6 +242,35 @@ dbAnswers = {
     next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
   }),
 };
+// Plan 7 Task 3: the DO's Notion-shaped answer to POST /v1/data_sources/:id/query, 100 page objects of
+// Görevler's 12 properties (as Atlas reads them, every property), recorded from toNotionPage's shapes.
+const rich = (t) => [{ type: 'text', text: { content: t, link: null }, annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' }, plain_text: t, href: null }];
+const notionPage = (i) => {
+  const id = crypto.randomUUID();
+  const at = new Date(1_700_000_000_000 + i * 60_000).toISOString();
+  return {
+    object: 'page', id, created_time: at, last_edited_time: at, created_by: { object: 'user', id: 'x' }, last_edited_by: { object: 'user', id: 'x' },
+    cover: null, icon: null, parent: { type: 'data_source_id', data_source_id: gorevler, database_id: gorevler }, archived: false, in_trash: false, is_locked: false,
+    properties: {
+      Ad: { id: 'title', type: 'title', title: rich(`Görev ${i}: raporu gözden geçir`) },
+      Durum: { id: 'durum', type: 'status', status: { id: durum[i % 3].id, name: durum[i % 3].name, color: 'default' } },
+      Etiketler: { id: 'etiket', type: 'multi_select', multi_select: [etiket[i % 5], etiket[(i + 2) % 5]].map((o) => ({ id: o.id, name: o.name, color: o.color })) },
+      Tarih: { id: 'tarih', type: 'date', date: { start: `2026-12-0${(i % 9) + 1}`, end: null, time_zone: null } },
+      Sorumlu: { id: 'kisi', type: 'people', people: [{ object: 'user', id: 'x', name: 'Sahip' }], has_more: false },
+      Puan: { id: 'puan', type: 'number', number: i },
+      Telefon: { id: 'tel', type: 'phone_number', phone_number: '+90 555 000 00 00' },
+      Tamam: { id: 'tamam', type: 'checkbox', checkbox: i % 2 === 0 },
+      No: { id: 'no', type: 'unique_id', unique_id: { prefix: 'GOREV', number: i + 1 } },
+      Proje: { id: 'proje', type: 'relation', relation: [{ id: projeler }], has_more: false },
+      Bütçe: { id: 'butce', type: 'rollup', rollup: { type: 'number', number: 1000 + i, function: 'sum' } },
+      'İki kat': { id: 'iki', type: 'formula', formula: { type: 'number', number: 2 * i } },
+    },
+    url: `${ORIGIN}/p/${id}`, public_url: null,
+  };
+};
+dbAnswers.notion = JSON.stringify({ object: 'list', results: Array.from({ length: 100 }, (_, i) => notionPage(i)), next_cursor: 'eyJkIjoieCIsImsiOltdLCJpZCI6IngifQ', has_more: true, type: 'page_or_data_source', page_or_data_source: {} });
+const v1Headers = () => ({ authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' });
+
 // Export (Plan 6 Task 9): four page bodies of ~480 KB (420,000 characters; a 1.5 MB answer stops
 // after three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
 const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 420_000), styles: {} }], children: [] }]);
@@ -335,6 +366,17 @@ const scenarios = [
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
+  // Plan 7 Task 3: Atlas's query through /v1 (token, pageAccess with the data source lookup, one DO
+  // call whose 100 page objects pass through), and a data source read (its schema parsed and masked here).
+  ['POST /v1/data_sources/:id/query (100 rows, DO stubbed with recorded text)', () => {
+    workspaceStub.query = async () => ({ ok: true, value: dbAnswers.notion });
+    return call(`/v1/data_sources/${gorevler}/query?filter_properties=title`, {
+      method: 'POST', headers: v1Headers(),
+      body: JSON.stringify({ page_size: 100, filter: { timestamp: 'last_edited_time', last_edited_time: { on_or_after: '2026-12-01T10:03:00Z' } }, sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }] }),
+    });
+  }],
+  ['GET /v1/data_sources/:id (12 properties, a relation and a rollup)', () => call(`/v1/data_sources/${gorevler}`, { headers: v1Headers() })],
+  ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

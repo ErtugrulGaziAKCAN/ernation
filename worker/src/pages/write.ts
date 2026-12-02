@@ -164,13 +164,14 @@ const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: 
 
 /**
  * A database template's own columns and body, and every page under it (P6-R68), are the
- * database's to change (Plan 6 Task 8, P6-R65 I1, F26): `edit` on it (403 forbidden below) and the web session (403 account_session_required for
- * an access token or an AI connection). Any other page passes.
+ * database's to change (Plan 6 Task 8, P6-R65 I1, F26): `edit` on it (403 forbidden below) and the
+ * web session. For an access token or an AI connection template content does not exist (P7-R68:
+ * 404 page_not_found, as `pageAccess` already answers). Any other page passes.
  */
 export function requireTemplateWrite(me: AuthUser, access: PageAccess): void {
   if (!access.page.template && !access.page.under_template) return;
+  if (isAgent(me)) fail(404, 'page_not_found');
   if (!atLeast(access.level, 'edit')) fail(403, 'forbidden');
-  if (isAgent(me)) fail(403, 'account_session_required');
 }
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
@@ -685,7 +686,8 @@ export async function movePage(
   requireTemplateWrite(me, moving);
   const { page } = moving;
   if (page.kind === 'row') fail(400, 'rows_not_supported');
-  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(403, 'account_session_required');
+  // Into a template's tree: no such target for a token caller (P7-R68).
+  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(404, 'page_not_found');
   if (room.length) {
     const moving = (extra[5]?.results[0] as { n: number } | undefined)?.n ?? 1;
     checkTemplateRoom(extra[4], moving, (extra[6]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);

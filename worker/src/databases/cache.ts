@@ -38,6 +38,8 @@ export type DbCache = {
   uid_prefix: string | null;
   /** `databases.default_template` (Plan 6 Task 8): the template "Yeni" uses in a view with no default of its own. */
   default_template: string | null;
+  /** `databases.data_source_id` (Plan 7 Task 3): Notion's data source id when Plan 8 kept one; null when it is the database id. */
+  data_source_id: string | null;
   /** Live rows by id (trashed rows are dropped), templates (`template: true`, F10) among them: every row consumer skips those (`isRow`). */
   rows: Map<string, CachedRow>;
   /** Moves whenever the schema text changes: compiled formulas are keyed on it. */
@@ -55,7 +57,7 @@ export type DbCache = {
 
 type DbRowOut = {
   id: string; schema: string; views: string; layout: string | null; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
-  default_template: string | null;
+  default_template: string | null; data_source_id: string | null;
   acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template: number;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
@@ -409,7 +411,7 @@ export class DbCacheStore {
         ? []
         : [
             db.prepare(
-              `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix, d.default_template,
+              `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix, d.default_template, d.data_source_id,
                       p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title, p.under_template
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
@@ -451,7 +453,7 @@ export class DbCacheStore {
         if (entry) this.evict(id);
         entry = {
           id, page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
-          default_template: d.default_template, rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
+          default_template: d.default_template, data_source_id: d.data_source_id ?? null, rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);
         fresh.add(id);
@@ -461,7 +463,7 @@ export class DbCacheStore {
         const subItemsMoved = JSON.stringify(e.schema.sub_items) !== JSON.stringify(schema.sub_items);
         Object.assign(e, {
           page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
-          default_template: d.default_template, used: this.tick,
+          default_template: d.default_template, data_source_id: d.data_source_id ?? null, used: this.tick,
         });
         if (schemaMoved) e.schemaRev = ++this.revs;
         if (subItemsMoved) for (const r of e.rows.values()) r.parent_item = parentItemOf(schema, r.values);

@@ -348,7 +348,8 @@ function linkTarget(href: string): string {
 function mentionToMd(m: Mention): string {
   const { kind, id, date, label } = m.props;
   if (kind === 'date') return `<mention-date${attrs([['start', date], ['id', id || undefined], ['label', label || undefined]])}/>`;
-  return `<mention-${kind}${attrs([['id', id], ['date', date || undefined]])}>${escapeLabel(label)}</mention-${kind}>`;
+  // No id: a placeholder for a page the reader cannot see (an agent's masked value, P7-R72).
+  return `<mention-${kind}${attrs([['id', id || undefined], ['date', date || undefined]])}>${escapeLabel(label)}</mention-${kind}>`;
 }
 
 export function inlineToMarkdown(items: InlineContent[], pipe = false): string {

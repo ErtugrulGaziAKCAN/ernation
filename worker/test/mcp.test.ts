@@ -703,6 +703,44 @@ describe('databases (Plan 4 Task 8)', () => {
     expect((await ok(memberToken, 'fetch', { id: `${ORIGIN}/Birinci-${a!.id.replace(/-/g, '')}` })).id).toBe(a!.id);
   });
 
+  it('fetch and query accept collection://<data source id> and a notion.so URL (P7-R14/F7)', async () => {
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, gorevler()).run();
+    try {
+      const hex = ds.replace(/-/g, '');
+      for (const id of [`collection://${ds}`, `collection://${hex}`, `https://www.notion.so/ernation/${hex}?v=${hex}`, `collection://${gorevler()}`]) {
+        expect((await ok(memberToken, 'fetch', { id })).id, id).toBe(gorevler());
+        expect((await ok(memberToken, 'query', { database: id, page_size: 1 })).rows, id).toHaveLength(1);
+      }
+      // The notion.so link of the database id itself.
+      expect((await ok(memberToken, 'fetch', { id: `https://www.notion.so/Gorevler-${gorevler().replace(/-/g, '')}` })).id).toBe(gorevler());
+      // A data source the caller cannot see is not found, as an unknown one.
+      expect(await refused(memberToken, 'fetch', { id: `collection://${crypto.randomUUID()}` })).toBe('page_not_found');
+    } finally {
+      await env.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(gorevler()).run();
+    }
+  });
+
+  it('a direct id that misses as a page resolves as a data source id', async () => {
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, gorevler()).run();
+    try {
+      expect((await ok(memberToken, 'fetch', { id: ds })).id).toBe(gorevler());
+      expect((await ok(memberToken, 'query', { database: ds.replace(/-/g, ''), page_size: 1 })).rows).toHaveLength(1);
+      // A data source id of a database the caller cannot see is not found, as an unknown id.
+      const made = await send('POST', '/api/databases', owner, { parent: { kind: 'private', id: owner.id }, title: 'Sahibin tablosu' });
+      expect(made.status).toBe(201);
+      const secret = ((await made.json()) as { page: { id: string } }).page.id;
+      const hiddenDs = crypto.randomUUID();
+      await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(hiddenDs, secret).run();
+      expect(await refused(memberToken, 'fetch', { id: hiddenDs })).toBe('page_not_found');
+      expect(await refused(memberToken, 'query', { database: `collection://${hiddenDs}` })).toBe('page_not_found');
+      expect((await ok(ownerToken, 'fetch', { id: hiddenDs })).id).toBe(secret);
+    } finally {
+      await env.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(gorevler()).run();
+    }
+  });
+
   it('fetch a row returns properties by name, the body, edited_at and properties_edited_at', async () => {
     const [r] = await newRows(memberToken, [{ title: 'Gövdeli satır', content: '# Not\nSatır gövdesi', properties: { Puan: 5 } }]);
     const row = await ok(memberToken, 'fetch', { id: r!.id });

@@ -19,7 +19,21 @@ import { bumpDatabasesSql, STAMP_ROWS } from '../databases/bypass';
 //   - a page of an archived (or missing) teamspace is `none` for everyone.
 // An invisible page is a 404 on every route, never a 403.
 
-export type Caller = { id: string; role: Role };
+/** `via` (an AuthUser's): which credential proved the caller; absent or 'session' for the web session. */
+export type Caller = { id: string; role: Role; via?: 'session' | 'token' | 'oauth' };
+
+/**
+ * Template content and token callers (P7-R68): a template page and everything under it
+ * (`template`, `under_template`, P6-R68) do not exist for an access token or an AI connection
+ * (`/v1`, MCP, `/api` with a bearer token): every lookup by id answers as for a missing page (404,
+ * or left out), never 403. The web session keeps Plan 6's rules (owners and editors work on
+ * templates in the app). `pageAccess` applies it to every route and tool that names a page by
+ * id; SQL that lists or checks pages for such a caller adds `templateFreeSql`.
+ */
+export const hidesTemplates = (user: { via?: string }): boolean => user.via !== undefined && user.via !== 'session';
+
+/** SQL true when page alias `p` is no template content (`+`: never drives an index walk). */
+export const templateFreeSql = (p: string) => `(+${p}.template = 0 AND +${p}.under_template = 0)`;
 
 export { UUID };
 
@@ -214,6 +228,9 @@ export async function pageAccess(
   ]);
   const page = pageRes?.results[0] as PageInfo | undefined;
   if (!page) return { access: null, extra: rest };
+  // A token caller finds no template content (P7-R68): as a missing page. Writes riding in `extra`
+  // keep their own SQL guard (agentTemplateRule and the like), so none lands on one.
+  if (hidesTemplates(user) && (page.template || page.under_template)) return { access: null, extra: rest };
   const principals = principalsFrom(user, (memberRes?.results ?? []) as Membership[]);
   let grants = (grantRes?.results ?? []) as Grant[];
   let level: Level;

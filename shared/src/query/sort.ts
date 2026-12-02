@@ -9,6 +9,8 @@ import type { QueryCtx, QueryRow, Sort } from './types';
 
 /** A sort key: rank orders keys of different types (a formula can mix them); null is empty. */
 type Key = { r: number; n?: number; s?: string; a?: number[] } | null;
+/** One sort's key of a row (plain JSON: a keyset cursor carries it, Plan 7 Task 3). */
+export type SortKey = Key;
 
 const collators = new Map<string, Intl.Collator>();
 /** Text order of the viewer's locale: case- and accent-insensitive, digits as numbers. */
@@ -120,14 +122,13 @@ function compareKeys(a: NonNullable<Key>, b: NonNullable<Key>, collator: Intl.Co
   return (a.n ?? 0) - (b.n ?? 0);
 }
 
-/** The order of `sorts` over rows; rows absent from `rows` must not be compared. */
-export function rowComparator(
+/** Each row's keys for `sorts` (one per sort; null for an empty value). */
+export function sortKeysOf(
   props: ReadonlyMap<string, PropertyDef>,
   sorts: readonly Sort[],
   rows: readonly QueryRow[],
   ctx: QueryCtx,
-): (a: QueryRow, b: QueryRow) => number {
-  const collator = collatorFor(ctx.locale);
+): Map<string, SortKey[]> {
   const keys = new Map<string, Key[]>();
   const plans = sorts.map((s) => {
     const prop = 'property' in s ? props.get(s.property) ?? null : null;
@@ -142,20 +143,39 @@ export function rowComparator(
       }),
     );
   }
-  const dirs = sorts.map((s) => (s.direction === 'descending' ? -1 : 1));
-  return (a, b) => {
-    const ka = keys.get(a.id)!;
-    const kb = keys.get(b.id)!;
-    for (let i = 0; i < dirs.length; i++) {
-      const x = ka[i]!;
-      const y = kb[i]!;
-      if (x === null || y === null) {
-        if (x !== y) return x === null ? 1 : -1; // empty last, whatever the direction
-        continue;
-      }
-      const c = compareKeys(x, y, collator) * dirs[i]!;
-      if (c !== 0) return c;
+  return keys;
+}
+
+/** Two rows' keys in the order of `sorts` (empty last whatever the direction); 0 when they tie. */
+export function compareSortKeys(ka: readonly SortKey[], kb: readonly SortKey[], sorts: readonly Sort[], collator: Intl.Collator): number {
+  for (let i = 0; i < sorts.length; i++) {
+    const x = ka[i] ?? null;
+    const y = kb[i] ?? null;
+    if (x === null || y === null) {
+      if (x !== y) return x === null ? 1 : -1; // empty last, whatever the direction
+      continue;
     }
+    const c = compareKeys(x, y, collator) * (sorts[i]!.direction === 'descending' ? -1 : 1);
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
+/** The order of `sorts` over rows; rows absent from `rows` must not be compared. `byId`: ties by id alone (a keyset's order). */
+export function rowComparator(
+  props: ReadonlyMap<string, PropertyDef>,
+  sorts: readonly Sort[],
+  rows: readonly QueryRow[],
+  ctx: QueryCtx,
+  byId = false,
+): (a: QueryRow, b: QueryRow) => number {
+  const collator = collatorFor(ctx.locale);
+  const keys = sortKeysOf(props, sorts, rows, ctx);
+  return (a, b) => {
+    const c = compareSortKeys(keys.get(a.id)!, keys.get(b.id)!, sorts, collator);
+    if (c !== 0) return c;
+    // A keyset listing (`flat`): the id alone breaks ties, as its cursor does.
+    if (byId) return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     if (a.position !== b.position) return a.position < b.position ? -1 : 1;
     if (a.created_at !== b.created_at) return a.created_at - b.created_at;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;

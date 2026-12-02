@@ -120,6 +120,7 @@ export const en: Messages = {
     missing_version: 'The Notion-Version header is required.',
     unsupported_version: 'This Notion-Version is not supported; 2025-09-03 or later is required.',
     invalid_request_url: 'There is no such API address.',
+    single_data_source: 'A database can have only one data source (several sources come in stage 2).',
 
     // AI connections (MCP connector, OAuth)
     connector_only: 'This connection only works in the AI connector (/mcp).',
