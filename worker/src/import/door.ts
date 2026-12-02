@@ -78,13 +78,14 @@ export async function requireOwnerSession(c: Context<AppEnv>): Promise<AuthUser>
 /**
  * F7: every id must be an item of run `runId` (a `target_id` in its `import_items`), else 404
  * page_not_found, the answer of an unknown id: the import key never reaches anything the run did
- * not make. One D1 call; rows read: the ids' index entries.
+ * not make. One D1 call; rows read: the ids and their index entries (never the run's other items).
  */
 export async function requireRunItems(db: D1Database, runId: string, ids: string[]): Promise<void> {
   const wanted = [...new Set(ids)];
   if (wanted.length === 0) return;
   const row = await db.prepare(
-    `SELECT COUNT(DISTINCT target_id) AS n FROM import_items WHERE target_id IN (SELECT value FROM json_each(?1)) AND run_id = ?2`,
+    // `+run_id`: driven by import_items_run_kind, SQLite would read every item of the run (quota.test.ts pins it).
+    `SELECT COUNT(DISTINCT target_id) AS n FROM import_items WHERE target_id IN (SELECT value FROM json_each(?1)) AND +run_id = ?2`,
   ).bind(JSON.stringify(wanted), runId).first<{ n: number }>();
   if ((row?.n ?? 0) !== wanted.length) fail(404, 'page_not_found');
 }

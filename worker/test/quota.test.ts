@@ -1022,3 +1022,21 @@ describe('the import lock (Plan 8 Task 1, F6)', () => {
     ]);
   });
 });
+
+describe('the import key’s run-item check (Plan 8 Task 1 F7, review of Task 3)', () => {
+  it('requireRunItems reads only the asked items, not every item of the run', async () => {
+    const { requireRunItems } = await import('../src/import/door');
+    const run = crypto.randomUUID();
+    // A run with 2,000 items (the import_items_run_kind index would let SQLite walk all of them).
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+       INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
+       SELECT 'q-' || ?1 || '-' || i, 'row', 'q-' || ?1 || '-' || i, 'h', ?1, 0 FROM n`,
+    ).bind(run).run();
+    const counting = countingDb(env.DB);
+    await requireRunItems(counting.db, run, [`q-${run}-7`, `q-${run}-1500`]);
+    expect(counting.calls()).toBe(1);
+    // Two ids: their json_each elements and index entries, never the run's 2,000 items.
+    expect(counting.rowsRead()).toBeLessThanOrEqual(10);
+  });
+});
