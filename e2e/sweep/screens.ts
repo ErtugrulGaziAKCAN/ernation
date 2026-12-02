@@ -43,6 +43,8 @@ export const SHELL_ELLIPSIS = [
   '.db-table.nowrap .db-file-name',
 ];
 /** The quick find cuts a long title, path, snippet or filter choice like the sidebar does; the title's and path's tooltips hold all of it. */
+/** A page picker (Taşı, the import target): its rows' labels may be cut like the sidebar's. */
+const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
 const SEARCH_ELLIPSIS = [...SHELL_ELLIPSIS, '.search-item-title', '.search-item-path', '.search-item-snippet', '.search-chip-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
