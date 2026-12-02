@@ -1,4 +1,4 @@
-import { FRAGMENT } from '@ernation/shared';
+import { FRAGMENT, THREADS_MAP } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
@@ -146,6 +146,11 @@ export type Room = {
   doc: Y.Doc;
   provider: YProvider;
   fragment: Y.XmlFragment;
+  /**
+   * The page's comment threads (Plan 6 Task 4): BlockNote's thread store reads them; only the room
+   * writes them (REST → `threadOp`), and it closes a socket that tries (4400).
+   */
+  threads: Y.Map<unknown>;
   status: Store<RoomStatus>;
   ended: Store<RoomEnd | null>;
   /** This browser's edits the room does not hold yet, which it can still take (not while it refuses them: read-only). */
@@ -383,6 +388,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     doc,
     provider,
     fragment: doc.getXmlFragment(FRAGMENT),
+    threads: doc.getMap(THREADS_MAP),
     status,
     ended,
     pending: tracker.pending,

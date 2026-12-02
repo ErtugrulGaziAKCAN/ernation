@@ -7,9 +7,28 @@ import './editor.css';
 import { SideMenuExtension } from '@blocknote/core/extensions';
 import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
-import { EmojiPickerController, FormattingToolbarController, LinkToolbarController, SideMenuController, useCreateBlockNote } from '@blocknote/react';
+import {
+  ComponentsContext,
+  EmojiPickerController,
+  FloatingComposerController,
+  FloatingThreadController,
+  FormattingToolbarController,
+  LinkToolbarController,
+  SideMenuController,
+  useCreateBlockNote,
+} from '@blocknote/react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { PageDetail, TreePage } from '../api';
+import { api, type PageDetail, type TreePage } from '../api';
+import { bodyCommentTarget, selectBlockText, startTextComment } from '../comments/anchors';
+import { BlockComments, type BlockCommentsOpen } from '../comments/BlockComments';
+import { commentComponents } from '../comments/CommentEditor';
+import { CommentThread, focusAfterDelete, TextComposer } from '../comments/CommentThread';
+import { ReactionChips } from '../comments/ReactionChips';
+import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
+import { confirmDelete } from '../comments/feedback';
+import { CommentsExtension } from '@blocknote/core/comments';
+import type { ThreadMeta } from '@ernation/shared';
+import '../comments/comments.css';
 import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
 import { HistoryPanel } from '../history/HistoryPanel';
@@ -23,7 +42,7 @@ import { EditorSideMenu } from './BlockMenu';
 import { EditorPageContext } from './blocks/page-ref';
 import { caretRect, ConversionStatus, EditorPopups, type EditorPopup } from './EditorPopups';
 import { MediaPanel } from './MediaPanel';
-import { MentionMenus } from './mention-menus';
+import { MentionMenus, peopleList } from './mention-menus';
 import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
@@ -52,6 +71,11 @@ import { toast } from '../ui/toast';
 // Task 11 adds the presence (Presence.tsx): the other people's avatars in the topbar and at the
 // blocks their cursors are in, and this client's edit time in its awareness state.
 // The final fix wave adds subpage-sync.ts (F7: deleting a subpage block trashes its page).
+// Plan 6 Task 4 adds the comments (web/src/comments): BlockNote's comments over the room's
+// `threads` map (thread-store.ts: writes go to the thread routes), the composer and the floating
+// thread on commented text, block comments (BlockComments.tsx), text reactions (ReactionChips.tsx)
+// and the entry points (toolbar "Yorum" / "Tepki ekle", the block menu, the media toolbar, ⌘⇧M),
+// for readers with the `comment` level and up (`edit` on a template, P6-R68).
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -82,7 +106,7 @@ function renderCursor(user: CollaborationUser): HTMLElement {
 const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /** `detail` is the page's GET /api/pages/:id answer (the media and history tasks read it); `editable` comes from page-state.ts. */
-export default function PageEditor({ page, editable }: { page: TreePage; detail: PageDetail; editable: boolean }) {
+export default function PageEditor({ page, detail, editable }: { page: TreePage; detail: PageDetail; editable: boolean }) {
   const [room, setRoom] = useState<Room | null>(null);
 
   useEffect(() => {
@@ -130,10 +154,10 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
   }, [page.id]);
 
   if (!room) return null;
-  return <LiveEditor key={page.id} room={room} pageId={page.id} editable={editable} />;
+  return <LiveEditor key={page.id} room={room} pageId={page.id} editable={editable} detail={detail} />;
 }
 
-function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; editable: boolean }) {
+function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: string; editable: boolean; detail: PageDetail }) {
   const m = useT();
   const locale = useLocale();
   const theme = useResolvedTheme();
@@ -146,10 +170,35 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
 
   const me = currentUser();
   const history = useMemo(() => createHistoryStorage(pageId, { live: room.doc }), [pageId, room]);
+  // The comment threads (Plan 6 Task 4): the editor is made again only when this reader's comment right changes.
+  // P6-R68: on a template or a page under one only `edit` comments; a trashed page takes none.
+  const role = pageCommentRole(detail);
+  const created = useRef<AnyEditor | null>(null);
+  const threadStore = useMemo(() => {
+    let store: ErnThreadStore | null = null;
+    const onDeleted = (threadId: string, commentId: string | null, meta: ThreadMeta | null) =>
+      store && focusAfterDelete(store, () => created.current?.focus())(threadId, commentId, meta);
+    // The confirm window takes the pointer, which dismisses BlockNote's floating thread: the thread
+    // that was open is open again once the question is answered (focus then goes back into it).
+    const confirm = async (question: string) => {
+      const ext = created.current?.getExtension(CommentsExtension);
+      const open = ext?.store.state.selectedThreadId;
+      const yes = await confirmDelete(question);
+      if (open && ext && store?.getThreads().has(open)) ext.selectThread(open, false);
+      return yes;
+    };
+    store = new ErnThreadStore(pageId, room.threads, new ErnThreadStoreAuth(me?.id ?? '', role), api.threads, { onDeleted, confirm });
+    return store;
+  }, [pageId, room, me?.id, role]);
+  const resolveUsers = useMemo(() => makeResolveUsers(() => threadStore.getThreads(), peopleList), [threadStore]);
+  const canComment = pageCommentRole(detail, !!state.room.ended) !== 'view';
+  const canCommentNow = useRef(canComment);
+  canCommentNow.current = canComment;
+  // Block comments' popover (BlockComments.tsx): the block whose threads are open, or that takes a new one.
+  const [blockComments, setBlockComments] = useState<BlockCommentsOpen | null>(null);
   // A file dropped or pasted into the page: BlockNote makes its block and drops a failed upload's
   // error, so the hook says it (the server code's text) and takes the empty block away. The file
   // panel reports its own uploads (`panelUploads`).
-  const created = useRef<AnyEditor | null>(null);
   const upload = useCallback(
     async (file: File, blockId?: string) => {
       try {
@@ -179,8 +228,9 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       renderCursor,
       uploadFile: upload,
       history,
+      comments: { threadStore, resolveUsers },
     }),
-    [room, locale],
+    [room, locale, threadStore],
   );
   created.current = editor as unknown as AnyEditor;
   const historyOpen = useHistoryOpen(pageId) && historyAllowed(state) && synced;
@@ -206,9 +256,23 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       openDatePicker: () => setPopup({ kind: 'date', anchor: caretRect(ed) }),
       openToolbarMenu: (menu) => setPopup(menu),
       openPastedUrl: (pasted) => setPopup({ kind: 'paste', pasted, anchor: caretRect(ed), pageId: pageIdOfUrl(pasted.url, location.origin) }),
+      comments: {
+        can: () => canCommentNow.current,
+        onSelection: () => startTextComment(ed),
+        onBlock: (blockId) => {
+          const target = bodyCommentTarget(ed.document as never, ed.schema.blockSchema as never, blockId);
+          if (target === 'text' && selectBlockText(ed, blockId)) startTextComment(ed);
+          else if (target) setBlockComments({ blockId, compose: true });
+        },
+        react: (anchor) => {
+          const sel = ed.prosemirrorState.selection;
+          setPopup({ kind: 'reaction', anchor, selection: { anchor: sel.anchor, head: sel.head } });
+        },
+      },
     });
     return () => void setEditorHost(ed, null);
   }, [editor, pageId]);
+
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
 
@@ -260,6 +324,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           linkToolbar={false}
           emojiPicker={false}
           filePanel={false}
+          comments={false}
         >
           <SlashMenu />
           <MentionMenus />
@@ -267,6 +332,12 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
           <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
+          <ComponentsContext.Provider value={commentComponents}>
+            {canComment && <FloatingComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
+            <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />
+            <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
+            <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
+          </ComponentsContext.Provider>
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
         <ConversionStatus />

@@ -9,7 +9,7 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
@@ -319,6 +319,9 @@ export class PageRoom extends YServer {
         at += c.data.byteLength;
       }
       Y.applyUpdate(this.document, state, LOAD);
+      // The body as the fragment it is, once (Plan 6 Task 4, M8): the first `getXmlFragment` makes a
+      // new instance of a loaded share, so every later walk up to the root reaches this one.
+      this.document.getXmlFragment(FRAGMENT);
       this.docBytes = state.byteLength;
       this.grownBytes = 0;
       // Nothing pending may survive a load: Yjs would send it to every client in the room's state,
@@ -1228,7 +1231,11 @@ export class PageRoom extends YServer {
     const before = Y.encodeStateAsUpdate(this.document);
     const frozen = c.seedRejected;
     const clockBefore = Y.getState(this.document.store, this.document.clientID);
-    copyFragment(old, this.document, origin);
+    // The restored marks follow the threads as they are now, in the same transaction (N5).
+    this.document.transact(() => {
+      copyFragment(old, this.document, origin);
+      reconcileMarks(this.document);
+    }, origin);
     old.destroy();
     const mark = this.updates;
     const editedAt = c.lastEditAt;
@@ -1257,7 +1264,10 @@ export class PageRoom extends YServer {
       // the version of step 1) and refuse.
       const back = new Y.Doc();
       Y.applyUpdate(back, before);
-      copyFragment(back, this.document, origin);
+      this.document.transact(() => {
+        copyFragment(back, this.document, origin);
+        reconcileMarks(this.document);
+      }, origin);
       back.destroy();
       this.saveLocal();
       refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');

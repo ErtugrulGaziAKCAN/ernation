@@ -61,6 +61,10 @@ describe('editor shortcuts', () => {
     expect(mac({ key: 'P', code: 'KeyP', metaKey: true, shiftKey: true })).toEqual({ kind: 'moveTo' });
     expect(mac({ key: 'V', code: 'KeyV', metaKey: true, shiftKey: true })).toEqual({ kind: 'pastePlain' });
     expect(mac({ key: 'r', code: 'KeyR', metaKey: true })).toEqual({ kind: 'fillRight' });
+    // Plan 6 Task 4: ⌘⇧M / Ctrl+Shift+M comments on the selected text.
+    expect(mac({ key: 'M', code: 'KeyM', metaKey: true, shiftKey: true })).toEqual({ kind: 'comment' });
+    expect(other({ key: 'M', code: 'KeyM', ctrlKey: true, shiftKey: true })).toEqual({ kind: 'comment' });
+    expect(mac({ key: 'm', code: 'KeyM', metaKey: true })).toBeNull();
     expect(mac({ key: 'Escape', code: 'Escape' })).toEqual({ kind: 'selectBlock' });
     expect(mac({ key: 'Escape', code: 'Escape', shiftKey: true })).toBeNull();
   });

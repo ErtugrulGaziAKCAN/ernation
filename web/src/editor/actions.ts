@@ -39,6 +39,19 @@ export type EditorHost = {
   openToolbarMenu(menu: ToolbarMenu): void;
   /** The menu after a bare web address was pasted. */
   openPastedUrl(pasted: PastedUrl): void;
+  /** Comments (Plan 6 Task 4): the entry points of the toolbar, the block menu, the media toolbar and ⌘⇧M. */
+  comments?: CommentEntry;
+};
+
+export type CommentEntry = {
+  /** Whether this reader may comment here now (`comment` and up on a live page, `edit` on a template; P6-R68). */
+  can(): boolean;
+  /** "Yorum" on text selected inside one block: the composer opens under it. */
+  onSelection(): void;
+  /** "Yorum" on a block (block menu, a media block's toolbar): its text, or the block itself (comments/anchors.ts). */
+  onBlock(blockId: string): void;
+  /** "Tepki ekle": the emoji picker at `anchor`, for the selected text. */
+  react(anchor: DOMRect): void;
 };
 
 const hosts = new WeakMap<object, EditorHost>();

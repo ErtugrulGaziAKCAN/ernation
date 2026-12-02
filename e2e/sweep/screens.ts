@@ -89,6 +89,34 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
   await expect(page.getByTestId('editor-body')).toContainText(text);
 }
 
+/** Selects `word` in the editor's block that shows `line` (a DOM range the editor reads, as a mouse selection would). */
+async function selectInLine(page: Page, line: string, word: string) {
+  const content = page.getByTestId('editor-body').locator('.bn-inline-content', { hasText: line }).first();
+  await content.click();
+  await content.evaluate((el, w) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf(w);
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + w.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+    throw new Error(`no "${w}"`);
+  }, word);
+  await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe(word);
+}
+
+/** "Yorumlu sayfa" (Plan 6 Task 4) with its body and its comments drawn. */
+async function commentsPage(page: Page, seed: Seed) {
+  await editorPage(page, seed, 'commentsPage', 'Yorumlu toplantı');
+  await expect(page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])').first()).toBeVisible();
+  await expect(page.getByTestId('block-comment-badge')).toBeVisible();
+}
+
 /** The history page with its version history open: both seeded versions listed. */
 async function historyPanel(page: Page, { seed, m }: Ctx) {
   await editorPage(page, seed, 'history', 'İkinci sürüm');
@@ -2008,6 +2036,89 @@ export const SCREENS: Screen[] = [
       await page.keyboard.type('/');
       const menu = page.getByTestId('suggestion-menu');
       await expect(menu.getByRole('group', { name: ctx.m.editor.slash.groups.basic })).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  // ---- comments in the editor (Plan 6 Task 4) ----
+  {
+    name: 'comment-composer',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx.seed);
+      await selectInLine(page, 'Yorumlu toplantı', 'notları');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await expect(page.getByTestId('comment-composer').locator('[contenteditable="true"]')).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-thread-open',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx.seed);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread).toContainText('Perşembe uygun mu?');
+      await expect(thread.locator('.bn-comment-reaction')).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'comment-thread-resolved',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // A thread of this cell's own (a line and a word no other cell uses), resolved: it stays open, with its menu.
+      await editorPage(page, ctx.seed, 'commentsScratch', 'Çözülecek cümle');
+      const word = ctx.cell.replace(/[^a-z0-9]/gi, '');
+      await page.getByTestId('editor-body').locator('.bn-inline-content').last().click();
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type(`Hücre ${word} satırı`);
+      await selectInLine(page, `Hücre ${word}`, word);
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await page.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+      await page.keyboard.type(ctx.m.comments.resolve);
+      await page.keyboard.press('Enter');
+      const mark = page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: word });
+      await mark.click();
+      const thread = page.getByTestId('comment-thread');
+      const first = thread.locator('.bn-thread-comment').first();
+      await first.hover();
+      await first.getByRole('button', { name: ctx.m.comments.resolve }).click();
+      await expect(thread).toHaveAttribute('data-resolved', 'true');
+      await expect(thread).toContainText(ctx.m.comments.resolvedBy(OWNER.name));
+      await thread.getByRole('button', { name: ctx.m.comments.threadMenu }).click();
+      await expect(page.getByRole('menuitem', { name: ctx.m.comments.reopen })).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-block-badge',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx.seed);
+      await page.getByTestId('block-comment-badge').click();
+      await expect(page.getByTestId('block-comment-popover').getByTestId('comment-thread')).toContainText('Bu görsel kapakta kullanılsın.');
+    },
+  },
+  {
+    name: 'comment-reaction-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx.seed);
+      await selectInLine(page, 'Son satır', 'satır');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.addReaction, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.comments.addReaction }).locator('.emoji-cell').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-viewer',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx.seed);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread.locator('.bn-thread-composer')).toHaveCount(0);
       await page.mouse.move(4, 4);
     },
   },

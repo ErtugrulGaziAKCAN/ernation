@@ -746,6 +746,47 @@ test('seed the sweep workspace', async ({ browser }) => {
   const linked = (id: string) => apiIn<{ pages: unknown[] }>(owner, 'GET', `/api/pages/${id}/backlinks`).then((r) => r.pages.length);
   await expect.poll(() => linked(backlinkTarget), { timeout: 20_000 }).toBe(1);
   await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
+  // Comments (Plan 6 Task 4): "Yorumlu sayfa" with an inline thread made in the editor (the owner's
+  // comment on "toplantı", the member's reply and their 👍 on it) and an image with a block thread;
+  // the guest may view it (the viewer's screen).
+  const commentsPage = await page({ kind: 'teamspace', id: genel }, TITLES.commentsPage, '💬');
+  const commentImage = await uploadIn(owner, commentsPage, 'pano.png', 'image/png', pngBytes(320, 180, [180, 140, 90]));
+  await write(commentsPage, ['Yorumlu toplantı notları burada duruyor.', `<image src="${commentImage}" name="pano.png" caption="Proje panosu" width="320"/>`, 'Son satır.'].join('\n\n'));
+  await owner.goto(`/p/${commentsPage}`);
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const firstLine = owner.getByTestId('editor-body').locator('.bn-inline-content', { hasText: 'Yorumlu toplantı' }).first();
+  await firstLine.click();
+  await firstLine.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf('toplantı');
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + 'toplantı'.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+  });
+  await owner.locator('.ern-toolbar').getByRole('button', { name: 'Yorum', exact: true }).click();
+  await owner.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+  await owner.keyboard.type('Toplantı tarihini netleştirelim.');
+  await owner.keyboard.press('Enter');
+  const mark = owner.getByTestId('editor-body').locator('.bn-thread-mark', { hasText: 'toplantı' }).first();
+  await expect(mark).toBeVisible({ timeout: 10_000 });
+  const inlineThread = (await mark.getAttribute('data-bn-thread-id'))!;
+  const commentBody = (text: string) => [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }];
+  const threads = `/api/pages/${commentsPage}/threads`;
+  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments`, { comment: { body: commentBody('Perşembe uygun mu?') } });
+  const opened = await apiIn<{ thread: { comments: { id: string }[] } }>(owner, 'GET', `${threads}/${inlineThread}`);
+  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments/${opened.thread.comments[0]!.id}/reactions`, { emoji: '👍' });
+  const commentBlocks = JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${commentsPage}/content?format=json`)).content) as { id: string; type: string }[];
+  const imageBlock = commentBlocks.find((b) => b.type === 'image')!.id;
+  await apiIn(owner, 'POST', threads, { initialComment: { body: commentBody('Bu görsel kapakta kullanılsın.') }, metadata: { anchor: 'block', block: imageBlock } });
+  await apiIn(owner, 'PUT', `/api/pages/${commentsPage}/share`, { principal: GUEST.email, level: 'view' });
+  const commentsScratch = await page({ kind: 'teamspace', id: genel }, TITLES.commentsScratch);
+  await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
   // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
   // screens wait until the room has written both bodies back to the search index.
   const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
@@ -775,7 +816,7 @@ test('seed the sweep workspace', async ({ browser }) => {
   await expect.poll(() => apiIn<{ unread: number }>(member, 'GET', '/api/inbox/count').then((r) => r.unread)).toBe(4);
   await apiIn(owner, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, commentsPage, commentsScratch,
     backlinkTarget, backlinkSource, meetingNotes, secretPlan, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));

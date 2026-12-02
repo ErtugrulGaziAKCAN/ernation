@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type ThreadMeta, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -55,6 +55,8 @@ export type PageDetail = PageFull & {
    * count and list were not read (the mode changed from 'off' here), the list is loaded on show.
    */
   backlinks?: { mode: BacklinksMode; count?: number; first?: BacklinkPage[]; stale?: boolean };
+  /** A page under a template (P6-R68): its body and comments need `edit` too. */
+  under_template?: boolean;
   /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
   trashed_parent?: string;
 };
@@ -92,8 +94,6 @@ export type InboxItem = {
   can_reply: boolean;
 };
 export type InboxPage = { items: InboxItem[]; unread: number; next_cursor: string | null };
-/** A comment thread as the thread routes answer it (Plan 6 Task 3; Task 4 types it fully). */
-export type ThreadWire = { id: string; comments: { id: string; [key: string]: unknown }[]; [key: string]: unknown };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
@@ -109,6 +109,15 @@ export type ShareState = {
   pending?: { id: string; email: string; level: Level }[];
 };
 export type Person = { id: string; name: string; email: string; role: Role; avatar?: string | null };
+/**
+ * A comment thread as the thread routes answer it: BlockNote's ThreadData with ISO times
+ * (comments/thread-store.ts turns them into Dates).
+ */
+export type ThreadWire = {
+  id: string;
+  comments: { id: string; [key: string]: unknown }[];
+  [key: string]: unknown;
+};
 /** GET /api/users/manage rows (owner and membership admins). */
 export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; title: string; icon: string | null; level: Level }[] };
 /** GET /api/invites rows. */
@@ -555,6 +564,32 @@ export const api = {
     remove: (id: string, at: { block: string; host: string }) =>
       request<{ ok: true }>('DELETE', `/api/linked-views/${id}?block=${encodeURIComponent(at.block)}&host=${encodeURIComponent(at.host)}`),
   },
+  /**
+   * Comment threads of a page (Plan 6 Task 3, `/api/pages/:id/threads`, BlockNote's
+   * RESTYjsThreadStore paths): every write answers the thread as the room stored it (ISO times);
+   * ids are made by the caller (`crypto.randomUUID()`), so a retry finds what the first try wrote.
+   * Writes need the web session; the room applies them to the page's `threads` map.
+   */
+  threads: {
+    create: (pageId: string, input: { id: string; initialComment: { id: string; body: unknown }; metadata: ThreadMeta; reaction?: string }) =>
+      request<ThreadWire>('POST', `/api/pages/${pageId}/threads`, input),
+    addToDocument: (pageId: string, threadId: string, selection: { prosemirror: { anchor: number; head: number }; yjs: { anchor: unknown; head: unknown } }) =>
+      request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/addToDocument`, { selection }),
+    add: (pageId: string, threadId: string, input: { id: string; comment: { body: unknown } }) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/comments`, input),
+    edit: (pageId: string, threadId: string, commentId: string, body: unknown) =>
+      request<ThreadWire>('PUT', `/api/pages/${pageId}/threads/${threadId}/comments/${commentId}`, { comment: { body } }),
+    deleteComment: (pageId: string, threadId: string, commentId: string, soft: boolean) =>
+      request<ThreadWire>('DELETE', `/api/pages/${pageId}/threads/${threadId}/comments/${commentId}?soft=${soft}`),
+    deleteThread: (pageId: string, threadId: string) => request<ThreadWire>('DELETE', `/api/pages/${pageId}/threads/${threadId}`),
+    resolve: (pageId: string, threadId: string) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/resolve`),
+    unresolve: (pageId: string, threadId: string) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/unresolve`),
+    react: (pageId: string, threadId: string, commentId: string, emoji: string) =>
+      request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/comments/${commentId}/reactions`, { emoji }),
+    unreact: (pageId: string, threadId: string, commentId: string, emoji: string) =>
+      request<ThreadWire>('DELETE', `/api/pages/${pageId}/threads/${threadId}/comments/${commentId}/reactions/${encodeURIComponent(emoji)}`),
+    /** The thread from the D1 copy, with its quote (`view`; the Inbox opens a thread with it). */
+    get: (pageId: string, threadId: string) => request<{ thread: ThreadWire & { quote: string } }>('GET', `/api/pages/${pageId}/threads/${threadId}`).then((r) => r.thread),
+  },
   /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
   /**
    * The Inbox (Plan 6 Task 7; web session only): a page of items, the unread count (at most 100,
@@ -569,15 +604,6 @@ export const api = {
     /** Both answer the caller's new Inbox sequence (`inbox`). */
     read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
     archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
-  },
-  /**
-   * The comment thread routes the Inbox uses (Plan 6 Task 3, `/api/pages/:id/threads`): a reply, a
-   * resolve, and the thread itself. Task 4's `api.threads` has the same methods (and the rest).
-   */
-  threads: {
-    add: (pageId: string, threadId: string, input: { id: string; comment: { body: unknown } }) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/comments`, input),
-    resolve: (pageId: string, threadId: string) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/resolve`),
-    get: (pageId: string, threadId: string) => request<{ thread: ThreadWire & { quote: string } }>('GET', `/api/pages/${pageId}/threads/${threadId}`).then((r) => r.thread),
   },
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
@@ -620,5 +646,7 @@ export const api = {
   },
 };
 
+/** The thread routes (comments/thread-store.ts takes them as a parameter, so its tests can stand in for the server). */
+export type ThreadsApi = typeof api.threads;
 /** A cell the server could not convert (left empty) or cut (rows/import text-cell form; row and column in the call). */
 export type ImportProblem = { row: number; column: number; code: 'invalid_property_value' | 'cut' };
