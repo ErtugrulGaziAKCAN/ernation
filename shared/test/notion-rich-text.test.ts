@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InlineContent } from '../src/blocks/types';
-import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, toRichText } from '../src/notion';
+import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, mergeHiddenRefs, toRichText, type RichInline } from '../src/notion';
 import { CTX, HIDDEN_PAGE, ORIGIN, PEOPLE, ROWS } from './fixtures/notion-objects';
 
 // Plan 7 Task 2: rich text both ways. Text objects hold at most 2,000 characters (Notion's limit):
@@ -75,7 +75,8 @@ describe('toRichText', () => {
   it('a mention of a hidden page renders "Erişilemeyen sayfa" with no id or href', () => {
     const mention: InlineContent = { type: 'mention', props: { kind: 'page', id: HIDDEN_PAGE, date: '', label: 'Gizli plan' }, content: undefined };
     const tr = toRichText([mention], CTX);
-    expect(tr).toEqual([{ type: 'text', text: { content: 'Erişilemeyen sayfa', link: null }, annotations: plain, plain_text: 'Erişilemeyen sayfa', href: null }]);
+    // `$hidden`: the placeholder of the value's first hidden reference (P7-R52), never the page.
+    expect(tr).toEqual([{ type: 'text', text: { content: 'Erişilemeyen sayfa', link: null }, annotations: plain, plain_text: 'Erişilemeyen sayfa', href: null, $hidden: 0 }]);
     const en = toRichText([mention], { ...CTX, lang: 'en' });
     expect(en[0]!.plain_text).toBe('Inaccessible page');
     for (const out of [tr, en]) {
@@ -92,9 +93,26 @@ describe('toRichText', () => {
       ],
       CTX,
     );
-    expect(out[0]).toEqual({ type: 'text', text: { content: 'gizli', link: null }, annotations: plain, plain_text: 'gizli', href: null });
+    expect(out[0]).toEqual({ type: 'text', text: { content: 'gizli', link: null }, annotations: plain, plain_text: 'gizli', href: null, $hidden: 0 });
     expect(out[1]!.href).toBe(`${ORIGIN}/p/${ROWS.other}`);
     expect(JSON.stringify(out)).not.toContain(HIDDEN_PAGE);
+  });
+
+  it('a visible page link keeps its anchor, and an absolute one its origin', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `/p/${ROWS.other}#blok-1`, content: [run('çapa') as never] },
+        { type: 'link', href: `https://eski.example/p/${ROWS.other}?x=1`, content: [run('eski') as never] },
+        { type: 'link', href: `https://eski.example/p/${HIDDEN_PAGE}`, content: [run('gizli eski') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}#blok-1`, `https://eski.example/p/${ROWS.other}?x=1`, null]);
+    expect(out[2]!.$hidden).toBe(0);
+  });
+
+  it('a run with a text and a background colour reads as its text colour (Notion holds one)', () => {
+    expect(toRichText([run('iki renk', { textColor: 'red', backgroundColor: 'yellow' })], CTX)[0]!.annotations.color).toBe('red');
   });
 });
 
@@ -131,6 +149,23 @@ describe('fromRichText', () => {
     });
   });
 
+  it('lenient: mention kinds ErNation cannot hold become their text or link (Plan 8)', () => {
+    const items = [
+      { type: 'mention', mention: { type: 'link_preview', link_preview: { url: 'https://ornek.test/p' } }, plain_text: 'https://ornek.test/p' },
+      { type: 'mention', mention: { type: 'template_mention', template_mention: { type: 'template_mention_date' } }, plain_text: '@Today' },
+      { type: 'mention', mention: { type: 'custom_emoji', custom_emoji: { id: 'e1', name: 'logo' } }, plain_text: ':logo:' },
+    ];
+    expect(fromRichText(items)).toEqual({ ok: false, code: 'invalid_rich_text' });
+    expect(fromRichText(items, { lenient: true })).toEqual({
+      ok: true,
+      inline: [
+        { type: 'link', href: 'https://ornek.test/p', content: [{ type: 'text', text: 'https://ornek.test/p', styles: {} }] },
+        { type: 'text', text: '@Today', styles: {} },
+        { type: 'text', text: ':logo:', styles: {} },
+      ],
+    });
+  });
+
   it('refuses malformed items, unknown colours and script links', () => {
     for (const bad of [
       'metin',
@@ -140,9 +175,68 @@ describe('fromRichText', () => {
       [{ text: { content: 'a', link: { url: 'javascript:alert(1)' } } }],
       [{ mention: { user: { id: 'me' } } }],
       [{ mention: { link_preview: { url: 'https://ornek.test' } } }],
+      [{ text: { content: 'a', link: { url: 'https://ornek.test' } }, $hidden: 0 }],
+      [{ text: { content: 'a' }, $hidden: -1 }],
       [{}],
     ]) {
       expect(fromRichText(bad), JSON.stringify(bad)).toEqual({ ok: false, code: 'invalid_rich_text' });
     }
+  });
+});
+
+describe('hidden references survive a read and a write (P7-R52)', () => {
+  const mention = (id: string, label: string): InlineContent => ({ type: 'mention', props: { kind: 'page', id, date: '', label }, content: undefined });
+  const link = (href: string, ...texts: string[]): InlineContent => ({ type: 'link', href, content: texts.map((t) => run(t) as never) });
+  const STORED: InlineContent[] = [
+    run('Önce '),
+    mention(HIDDEN_PAGE, 'Gizli plan'),
+    run(', sonra '),
+    link(`/p/${HIDDEN_PAGE}`, 'gizli ', 'bağ'),
+    run(' ve '),
+    mention(ROWS.other, 'Diğer'),
+  ];
+  const visible = CTX.visible;
+  /** A read written back through fromRichText, as an agent echoes it. */
+  const echo = (edit: (items: Record<string, unknown>[]) => unknown[] = (x) => x) => {
+    const read = JSON.parse(JSON.stringify(toRichText(STORED, CTX))) as Record<string, unknown>[];
+    const r = fromRichText(edit(read));
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return mergeHiddenRefs(STORED, r.inline, visible);
+  };
+
+  it('a round trip keeps the hidden mention and the hidden link', () => {
+    const read = toRichText(STORED, CTX);
+    expect(JSON.stringify(read)).not.toContain(HIDDEN_PAGE);
+    expect(read.filter((o) => o.$hidden !== undefined).map((o) => [o.$hidden, o.plain_text])).toEqual([[0, 'Erişilemeyen sayfa'], [1, 'gizli '], [1, 'bağ']]);
+    expect(echo()).toEqual({ ok: true, inline: STORED });
+  });
+
+  it('editing the visible text around a placeholder is allowed', () => {
+    const out = echo((items) => [{ text: { content: 'Başta ' } }, ...items.slice(1, 5), { text: { content: ' — ve son' } }]);
+    expect(out).toEqual({ ok: true, inline: [run('Başta '), STORED[1], STORED[2], STORED[3], run(' — ve son')] });
+  });
+
+  it('deleting a placeholder is refused', () => {
+    expect(echo((items) => items.filter((o) => o.$hidden !== 0))).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    expect(echo((items) => items.filter((o) => o.$hidden !== 1))).toEqual({ ok: false, code: 'hidden_reference_changed' });
+  });
+
+  it('moving, editing or forging a placeholder is refused', () => {
+    const changed = { ok: false, code: 'hidden_reference_changed' };
+    // Moved: the link's placeholder before the mention's.
+    expect(echo((items) => [items[2], items[3], items[1], ...items.slice(4)])).toEqual(changed);
+    // Edited: the link's text, the mention's label.
+    expect(echo((items) => items.map((o) => (o.$hidden === 1 && o.plain_text === 'bağ' ? { ...o, text: { content: 'başka', link: null } } : o)))).toEqual(changed);
+    expect(echo((items) => items.map((o) => (o.$hidden === 0 ? { ...o, text: { content: 'Başka sayfa', link: null } } : o)))).toEqual(changed);
+    // Forged: a placeholder over a value that holds no hidden reference.
+    const r = fromRichText([{ text: { content: 'Erişilemeyen sayfa' }, $hidden: 0 }]);
+    expect(r.ok && mergeHiddenRefs([run('düz')], r.inline, visible)).toEqual(changed);
+  });
+
+  it('a label with its marker dropped still stands for the next hidden mention; with none left it is text', () => {
+    const items: RichInline[] = [{ type: 'hidden', n: null, text: run('Inaccessible page') as never }];
+    expect(mergeHiddenRefs([mention(HIDDEN_PAGE, 'Gizli')], items, visible)).toEqual({ ok: true, inline: [mention(HIDDEN_PAGE, 'Gizli')] });
+    expect(mergeHiddenRefs(null, items, visible)).toEqual({ ok: true, inline: [run('Inaccessible page')] });
+    expect(fromRichText([{ text: { content: 'Erişilemeyen sayfa' } }])).toEqual({ ok: true, inline: [{ type: 'hidden', n: null, text: run('Erişilemeyen sayfa') }] });
   });
 });

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { runQuery, type QueryCtx, type QueryRow } from '../src/query';
 import { fromNotionFilter, fromNotionSorts, toNotionFilter, toNotionSorts } from '../src/notion';
-import { P, PEOPLE, ROUND_TRIP_FILTERS, SCHEMA } from './fixtures/notion-objects';
+import type { PropertyDef } from '../src/database';
+import { DB, P, PEOPLE, ROUND_TRIP_FILTERS, SCHEMA } from './fixtures/notion-objects';
 
 // Plan 7 Task 2: Notion filters and sorts ↔ Plan 4's query model.
 
@@ -102,6 +103,14 @@ describe('fromNotionFilter', () => {
     expect(ok({ timestamp: 'created_time', created_time: { before: '2026-12-01' } })).toEqual({ timestamp: 'created_time', condition: 'before', value: '2026-12-01' });
   });
 
+  it('a formula sub-key takes only its own conditions, and must match the formula type when known', () => {
+    expect(fromNotionFilter(SCHEMA, { property: 'İki kat', formula: { number: { contains: 'x' } } })).toEqual({ ok: false, code: 'invalid_filter', params: { property: 'İki kat' } });
+    expect(fromNotionFilter(SCHEMA, { property: 'İki kat', formula: { string: { greater_than: 1 } } })).toMatchObject({ ok: false });
+    const types = { formulaTypes: new Map([['iki00001', 'number' as const]]) };
+    expect(fromNotionFilter(SCHEMA, { property: 'İki kat', formula: { string: { equals: 'x' } } }, types)).toMatchObject({ ok: false, code: 'invalid_filter' });
+    expect(fromNotionFilter(SCHEMA, { property: 'İki kat', formula: { number: { equals: 50 } } }, types)).toMatchObject({ ok: true });
+  });
+
   it('refuses what Notion refuses: wrong type keys, unknown properties, people me, is_empty false, two conditions', () => {
     const bad: [unknown, string | undefined][] = [
       [{ property: 'Puan', rich_text: { contains: 'x' } }, 'Puan'],
@@ -130,6 +139,18 @@ describe('toNotionFilter', () => {
     expect(toNotionFilter(SCHEMA, { property: 'oncelik1', condition: 'is_not_empty' })).toEqual({ property: 'oncelik1', select: { is_not_empty: true } });
     expect(toNotionFilter(SCHEMA, { property: 'silindi1', condition: 'is_empty' })).toEqual({ or: [] });
     expect(toNotionFilter(SCHEMA, { property: 'tarih001', condition: 'equals', value: { relative: 'today' } })).toEqual({ property: 'tarih001', date: { equals: { relative: 'today' } } });
+  });
+
+  it("a rollup quantifier's item key comes from the target property; a formula's sub-key from its type", () => {
+    const people = { id: 'kisiler2', name: 'Kişileri', type: 'rollup', config: { relation: 'bagli001', target: 'kisi0001', function: 'show_original' } } as unknown as PropertyDef;
+    const schema = { ...SCHEMA, properties: [...SCHEMA.properties, people] };
+    const f = { property: 'kisiler2', condition: 'contains', rollup: { quantifier: 'any', condition: 'contains', value: PEOPLE.ada } } as const;
+    expect(toNotionFilter(schema, f, { schemaOf: (db) => (db === DB ? schema : null) })).toEqual({ property: 'kisiler2', rollup: { any: { people: { contains: PEOPLE.ada } } } });
+    expect(toNotionFilter(schema, f)).toEqual({ property: 'kisiler2', rollup: { any: { rich_text: { contains: PEOPLE.ada } } } });
+    const roundTrip = { property: 'kisiler2', rollup: { any: { people: { contains: PEOPLE.ada } } } };
+    const back = fromNotionFilter(schema, roundTrip);
+    expect(back.ok && toNotionFilter(schema, back.filter, { schemaOf: () => schema })).toEqual(roundTrip);
+    expect(toNotionFilter(SCHEMA, { property: 'iki00001', condition: 'is_empty' }, { formulaTypes: new Map([['iki00001', 'number']]) })).toEqual({ property: 'iki00001', formula: { number: { is_empty: true } } });
   });
 });
 

@@ -10,11 +10,14 @@ import { STATUS_GROUPS, type PropertyDef, type PropertyType, type Schema, type S
 import { checkFilter, FilterInvalid, isHiddenValue, rollupKind, type FormulaTypes } from '../query/filter';
 import { checkSort, SortInvalid } from '../query/sort';
 import {
+  CHECKBOX_CONDITIONS,
   DATE_CONDITIONS,
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
   MAX_SORTS,
+  NUMBER_CONDITIONS,
+  TEXT_CONDITIONS,
   type ConditionName,
   type Filter,
   type PropertyCondition,
@@ -62,6 +65,15 @@ const TYPE_KEYS: Record<PropertyType, readonly string[]> = {
   last_edited_by: ['last_edited_by', 'people'],
 };
 const FORMULA_KEYS = ['string', 'number', 'checkbox', 'date'] as const;
+/** The conditions each formula sub-key takes (Notion's: a string formula has no greater_than). */
+const FORMULA_CONDITIONS: Record<(typeof FORMULA_KEYS)[number], readonly string[]> = {
+  string: TEXT_CONDITIONS,
+  number: NUMBER_CONDITIONS,
+  checkbox: CHECKBOX_CONDITIONS,
+  date: DATE_CONDITIONS,
+};
+/** A formula result type's sub-key. */
+const FORMULA_KEY: Record<string, (typeof FORMULA_KEYS)[number]> = { number: 'number', boolean: 'checkbox', date: 'date', text: 'string' };
 const ROLLUP_QUANTIFIERS = ['any', 'every', 'none'] as const;
 /** Item type keys inside a rollup quantifier (`rollup: { any: { <key>: {...} } }`). */
 const ITEM_KEYS: ReadonlySet<string> = new Set(['rich_text', 'title', 'number', 'checkbox', 'date', 'select', 'multi_select', 'status', 'people', 'relation', 'files', 'url', 'email', 'phone_number', 'unique_id', 'string']);
@@ -117,7 +129,7 @@ function idValue(v: unknown, refuse: () => never): unknown {
   return uuidOf(v) ?? refuse();
 }
 
-function propertyCondition(schema: Schema, raw: Record<string, unknown>): PropertyCondition {
+function propertyCondition(schema: Schema, raw: Record<string, unknown>, formulaTypes?: FormulaTypes): PropertyCondition {
   const ref = raw.property;
   const refuse = (): never => {
     throw new Refused(typeof ref === 'string' ? ref : undefined);
@@ -141,9 +153,14 @@ function propertyCondition(schema: Schema, raw: Record<string, unknown>): Proper
       return { property: prop.id, ...c, ...(c.value === undefined ? {} : { value: idValue(c.value, refuse) }) };
     }
     case 'formula': {
-      const sub = onlyKey(body);
-      if (!sub || !(FORMULA_KEYS as readonly string[]).includes(sub)) refuse();
-      return { property: prop.id, ...condition((body as Record<string, unknown>)[sub!], refuse) };
+      const sub = onlyKey(body) as (typeof FORMULA_KEYS)[number] | null;
+      if (!sub || !(FORMULA_KEYS as readonly string[]).includes(sub)) return refuse();
+      // The sub-key names the result type: its conditions only, and the formula's own type when known.
+      const t = formulaTypes?.get(prop.id);
+      if (typeof t === 'string' && FORMULA_KEY[t] && FORMULA_KEY[t] !== sub) refuse();
+      const c = condition((body as Record<string, unknown>)[sub], refuse);
+      if (!FORMULA_CONDITIONS[sub].includes(c.condition)) refuse();
+      return { property: prop.id, ...c };
     }
     case 'rollup': {
       const sub = onlyKey(body) ?? refuse();
@@ -162,13 +179,13 @@ function propertyCondition(schema: Schema, raw: Record<string, unknown>): Proper
   }
 }
 
-function walk(schema: Schema, f: unknown, depth: number): Filter {
+function walk(schema: Schema, f: unknown, depth: number, formulaTypes?: FormulaTypes): Filter {
   if (!isObj(f)) throw new Refused();
   const join = 'and' in f ? 'and' : 'or' in f ? 'or' : null;
   if (join) {
     const list = f[join];
     if (depth >= MAX_NOTION_FILTER_DEPTH || Object.keys(f).length !== 1 || !Array.isArray(list)) throw new Refused();
-    const out = list.map((x) => walk(schema, x, depth + 1));
+    const out = list.map((x) => walk(schema, x, depth + 1, formulaTypes));
     return join === 'and' ? { and: out } : { or: out };
   }
   if ('timestamp' in f) {
@@ -179,19 +196,20 @@ function walk(schema: Schema, f: unknown, depth: number): Filter {
     });
     return { timestamp: ts, ...(c as { condition: (typeof DATE_CONDITIONS)[number]; value?: unknown }) };
   }
-  return propertyCondition(schema, f);
+  return propertyCondition(schema, f, formulaTypes);
 }
 
 /**
  * A Notion filter → a Plan 4 filter over `schema`, checked as validateQuery checks one (its
  * values, the conditions each type takes, Plan 4's caps); at most two nested groups (Notion's).
+ * With `formulaTypes`, a formula condition must fit the formula's result type.
  */
-export function fromNotionFilter(schema: Schema, f: unknown): NotionFilterResult {
+export function fromNotionFilter(schema: Schema, f: unknown, opts: { formulaTypes?: FormulaTypes } = {}): NotionFilterResult {
   try {
-    const filter = walk(schema, f, 0);
+    const filter = walk(schema, f, 0, opts.formulaTypes);
     const props = new Map(schema.properties.map((p) => [p.id, p]));
     try {
-      return { ok: true, filter: checkFilter(props, filter, { depth: MAX_FILTER_DEPTH, conditions: MAX_CONDITIONS, groups: MAX_FILTER_GROUPS }) };
+      return { ok: true, filter: checkFilter(props, filter, { depth: MAX_FILTER_DEPTH, conditions: MAX_CONDITIONS, groups: MAX_FILTER_GROUPS }, opts.formulaTypes) };
     } catch (e) {
       if (!(e instanceof FilterInvalid)) throw e;
       // Named as the caller named it: the property's name.
@@ -230,16 +248,43 @@ function valueKey(condition: ConditionName, value: unknown, known?: string): str
   return 'string';
 }
 
-const FORMULA_KEY: Record<string, string> = { number: 'number', boolean: 'checkbox', date: 'date', text: 'string' };
+/** The filter key of a rollup's related values, by the target property's type. */
+function itemKey(target: PropertyDef | null | undefined): string | undefined {
+  if (!target) return undefined;
+  switch (target.type) {
+    case 'formula':
+      return undefined;
+    case 'place':
+      return 'rich_text';
+    case 'created_time':
+    case 'last_edited_time':
+      return 'date';
+    case 'created_by':
+    case 'last_edited_by':
+      return 'people';
+    default:
+      return notionType(target.type);
+  }
+}
+
+/** The property a rollup reads on the related rows, when `schemaOf` gives the related schema. */
+function rollupTarget(schema: Schema, prop: Extract<PropertyDef, { type: 'rollup' }>, schemaOf?: (db: string) => Schema | null): PropertyDef | null {
+  const relation = schema.properties.find((p) => p.id === prop.config.relation);
+  const db = relation?.type === 'relation' ? (relation.config.target as string | null) : null;
+  return db === null ? null : schemaOf?.(db)?.properties.find((p) => p.id === prop.config.target) ?? null;
+}
+
+export type ToNotionFilterOptions = { formulaTypes?: FormulaTypes; schemaOf?(dbId: string): Schema | null };
 
 /**
  * A Plan 4 filter → Notion's (a view's filter, Task 7): property ids, option and group names, a
- * masked value as `{"$hidden": n}`. A condition on a property the schema no longer has matches
- * nothing, as in Plan 4: it is written as an empty `or`.
+ * masked value as `{"$hidden": n}`. Formula sub-keys come from `opts.formulaTypes`, a rollup's
+ * item key from its target property (`opts.schemaOf`), else from the value. A condition on a
+ * property the schema no longer has matches nothing, as in Plan 4: it is written as an empty `or`.
  */
-export function toNotionFilter(schema: Schema, filter: Filter, formulaTypes?: FormulaTypes): Record<string, unknown> {
-  if ('and' in filter) return { and: filter.and.map((f) => toNotionFilter(schema, f, formulaTypes)) };
-  if ('or' in filter) return { or: filter.or.map((f) => toNotionFilter(schema, f, formulaTypes)) };
+export function toNotionFilter(schema: Schema, filter: Filter, opts: ToNotionFilterOptions = {}): Record<string, unknown> {
+  if ('and' in filter) return { and: filter.and.map((f) => toNotionFilter(schema, f, opts)) };
+  if ('or' in filter) return { or: filter.or.map((f) => toNotionFilter(schema, f, opts)) };
   if ('timestamp' in filter) return { timestamp: filter.timestamp, [filter.timestamp]: notionCondition(filter.condition, filter.value) };
   const prop = schema.properties.find((p) => p.id === filter.property);
   if (!prop) return { or: [] };
@@ -251,14 +296,14 @@ export function toNotionFilter(schema: Schema, filter: Filter, formulaTypes?: Fo
     case 'multi_select':
       return out(notionCondition(filter.condition, optionName(prop, filter.value)));
     case 'formula': {
-      const t = formulaTypes?.get(prop.id);
+      const t = opts.formulaTypes?.get(prop.id);
       const sub = valueKey(filter.condition, filter.value, typeof t === 'string' ? FORMULA_KEY[t] : undefined);
       return out({ [sub]: notionCondition(filter.condition, filter.value) });
     }
     case 'rollup': {
       if (filter.rollup) {
         const { quantifier, condition, value } = filter.rollup;
-        const item = valueKey(condition, value);
+        const item = valueKey(condition, value, itemKey(rollupTarget(schema, prop, opts.schemaOf)));
         return out({ [quantifier]: { [item === 'string' ? 'rich_text' : item]: notionCondition(condition, value) } });
       }
       return out({ [rollupKind(prop) === 'date' ? 'date' : 'number']: notionCondition(filter.condition, filter.value) });

@@ -190,8 +190,14 @@ describe('instant precision (P7-R10/F3)', () => {
     expect(kept({ property: 'teslim01', condition: 'after', value: '2026-11-30' })).toEqual(['i1', 'i2', 'i3']);
   });
 
-  it('refuses a date-time with seconds but no zone, and a zone out of range', () => {
-    for (const value of ['2026-12-01T10:00:00', '2026-12-01T10:00:00+25:00', '2026-02-30T10:00:00Z', '2026-12-01T24:00:00Z']) {
+  it('a time with seconds but no zone is UTC, and fractions past milliseconds are read (as Notion reads them)', () => {
+    expect(edited('after', '2026-12-01T10:03:00')).toEqual(['i2', 'i3']);
+    expect(edited('on_or_before', '2026-12-01T10:05:00.000999+00:00')).toEqual(['i1', 'i2']);
+    expect(edited('before', '2026-12-01T10:05:00.123456Z')).toEqual(['i1', 'i2']);
+  });
+
+  it('refuses a zone out of range and dates or times that do not exist', () => {
+    for (const value of ['2026-12-01T10:00:00+25:00', '2026-02-30T10:00:00Z', '2026-12-01T24:00:00Z', '2026-12-01T10:00:60']) {
       expect(validateQuery(FLAT_SCHEMA, { filter: { timestamp: 'last_edited_time', condition: 'after', value } }), value).toMatchObject({ ok: false, code: 'invalid_filter' });
     }
   });

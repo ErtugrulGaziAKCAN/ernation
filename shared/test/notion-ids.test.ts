@@ -24,6 +24,11 @@ describe('parseRef', () => {
     expect(parseRef('https://ekip.notion.site/Kurallar-41d12a4d760b818cb21ef9ac452e877e')).toEqual({ kind: 'id', id: ID });
   });
 
+  it("a notion.so peek link → its p= page, not the database its path names", () => {
+    const db = '0a1b2c3d4e5f60718293a4b5c6d7e8f9';
+    expect(parseRef(`https://www.notion.so/ekip/${db}?v=1a1b2c3d4e5f60718293a4b5c6d7e8f9&p=41d12a4d760b818cb21ef9ac452e877e&pm=s`)).toEqual({ kind: 'id', id: ID });
+  });
+
   it('an ErNation /p/<uuid> link of any origin → the id', () => {
     expect(parseRef(`https://ernation.example/p/${ID}`)).toEqual({ kind: 'id', id: ID });
     expect(parseRef(`http://localhost:9081/p/${ID.toUpperCase()}#blok`)).toEqual({ kind: 'id', id: ID });

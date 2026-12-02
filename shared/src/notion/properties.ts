@@ -4,6 +4,8 @@
 // relation to a database the reader cannot see arrives with `target: null` and is written without
 // any id of it, a rollup over it without its target property (P7-R12/F5).
 import { isObj } from '../database/schema';
+import { uuidOf } from './ids';
+import { bad, Invalid } from './util';
 import {
   NOTION_CURRENCIES,
   OPTION_COLORS,
@@ -48,7 +50,7 @@ function notionFormat(format: string): string {
  */
 export type NotionPropertyCtx = {
   dataSourceOf(dbId: string): string;
-  dbOf(dsId: string): string;
+  dbOf?(dsId: string): string;
   schema?: Schema;
   schemaOf?(dbId: string): Schema | null;
 };
@@ -132,10 +134,6 @@ export type PropertyInputResult = { ok: true; input: PropertyInput } | { ok: fal
  */
 export type NotionPropertyInputCtx = { dbOf?(dsId: string): string; schema?: Schema; schemaOf?(dbId: string): Schema | null };
 
-class Invalid extends Error {}
-const bad = (): never => {
-  throw new Invalid();
-};
 const str = (v: unknown): string | undefined => (v === undefined || v === null ? undefined : typeof v === 'string' ? v : bad());
 
 /** The Notion type key of an input: its `type`, else the one type key it holds. */
@@ -194,7 +192,7 @@ function configInput(type: PropertyType, raw: unknown, ctx: NotionPropertyInputC
     case 'unique_id':
       return { config: c.prefix === undefined ? {} : { prefix: c.prefix === null ? null : str(c.prefix) } };
     case 'relation': {
-      const ds = str(c.data_source_id) ?? str(c.database_id) ?? bad();
+      const ds = uuidOf(str(c.data_source_id) ?? str(c.database_id)) ?? bad();
       const target = ctx.dbOf ? ctx.dbOf(ds) : ds;
       if (c.type === 'dual_property') {
         const dual = c.dual_property === undefined ? {} : isObj(c.dual_property) ? c.dual_property : bad();

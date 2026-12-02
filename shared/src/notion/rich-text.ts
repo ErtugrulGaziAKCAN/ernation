@@ -1,15 +1,24 @@
 // Rich text in Notion's shape (Plan 7 Task 2) ↔ ErNation's inline content (Plan 3). A text object
 // holds at most 2,000 characters (UTF-16 units, as Notion counts): reads split longer runs, writes
-// over it are refused, never truncated. A reference to a page the reader cannot see reads as the
-// inaccessible-page label, with no id and no href (Plan 6 F1, P7-R12/F5).
+// over it are refused, never truncated.
+//
+// Hidden references (Plan 6 F1, P7-R12/F5, P7-R52). A mention of a page the reader cannot see reads
+// as a text object holding only the inaccessible-page label; a link to such a page keeps only its
+// text. Neither names the page. Each carries `"$hidden": n` (the n-th hidden reference of the
+// value, from 0; a documented non-Notion field, as P7-R22's filter placeholders), so a read that is
+// written back does not turn them into literal text: fromRichText marks them (HiddenRef) and
+// mergeHiddenRefs puts the stored references back where their placeholders still stand, in the
+// same order, or refuses the write when one was removed, moved or altered.
 import { BLOCK_COLORS } from '../blocks/spec';
 import type { InlineContent, Link, Mention, StyledText, Styles } from '../blocks/types';
 import type { FType } from '../database/result-types';
 import { isObj } from '../database/schema';
+import type { Schema } from '../database/types';
 import { dateKind, isScriptUrl } from '../database/values';
 import { instantOf, isoPoint } from '../database/dates';
 import { utcMinute } from '../database/display';
 import { uuidOf } from './ids';
+import { bad, Invalid, UUID_PART } from './util';
 
 export const MAX_TEXT_OBJECT_CHARS = 2000;
 export const MAX_RICH_TEXT_ITEMS = 100;
@@ -36,13 +45,18 @@ export type NotionRichText = {
   text?: { content: string; link: { url: string } | null };
   mention?: NotionMention;
   equation?: { expression: string };
+  /** A hidden reference's placeholder (see the header). */
+  $hidden?: number;
 };
 
 /**
  * What a Notion-shaped read knows of its reader. `visible(id)`: whether the reader can see page or
  * database `id`. `userName(id)`: a person's name when the reader may list them (P4-R65), else
  * null; without it no name is given. `formulaTypes`: formula property id → result type (the
- * Workspace DO's type env), the declared type of a formula whose result is an error.
+ * Workspace DO's type env), the declared type of a formula whose result is an error. `schema` (the
+ * row's own; toNotionPage sets it) and `schemaOf` (related databases the reader can see) give a
+ * rollup's target property, which types its array items. `tz` is the reader's zone; values do not
+ * convert to it: a floating date-time (zone null) reads as UTC, as the filters read it.
  */
 export type NotionCtx = {
   origin: string;
@@ -53,19 +67,28 @@ export type NotionCtx = {
   visible(id: string): boolean;
   userName?(id: string): string | null;
   formulaTypes?: ReadonlyMap<string, FType>;
+  schema?: Schema;
+  schemaOf?(dbId: string): Schema | null;
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };
-const UUID_PART = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-/** `/p/<id>`, here or on any origin. */
-const PAGE_HREF = new RegExp(`^(?:https?://[^/]+)?/p/(${UUID_PART})(?:[?#].*)?$`, 'i');
+/** `/p/<id>`, here or on any origin (one workspace can answer on several), with what follows it. */
+const PAGE_HREF = new RegExp(`^(?:https?://[^/]+)?/p/(${UUID_PART})(?:[/?#].*)?$`, 'i');
+const LABELS: ReadonlySet<string> = new Set(Object.values(INACCESSIBLE_PAGE));
 const isBlockColor = (c: unknown): c is (typeof BLOCK_COLORS)[number] => (BLOCK_COLORS as readonly unknown[]).includes(c);
 
-/** A Notion date object of a stored date point pair: days as written, wall times with their zone's offset (P5-R75). */
+/** The page id a link's href names (`/p/<id>` on any origin), or null. */
+export const pageOfHref = (href: string): string | null => PAGE_HREF.exec(href)?.[1]?.toLowerCase() ?? null;
+
+/**
+ * A Notion date object of a stored date point pair: days as written, wall times with their zone's
+ * offset (P5-R75); a floating wall time (zone null) as UTC.
+ */
 export function notionDate(start: string, end: string | null, tz: string | null): NotionDate {
   return { start: isoPoint(start, tz), end: end === null ? null : isoPoint(end, tz), time_zone: null };
 }
 
+/** Notion holds one colour per run: a run with both a text and a background colour reads as its text colour. */
 function annotationsOf(s: Styles): NotionAnnotations {
   const color: NotionColor = isBlockColor(s.textColor) ? s.textColor : isBlockColor(s.backgroundColor) ? `${s.backgroundColor}_background` : 'default';
   return { bold: !!s.bold, italic: !!s.italic, strikethrough: !!s.strike, underline: !!s.underline, code: !!s.code, color };
@@ -86,38 +109,55 @@ function pieces(text: string): string[] {
   return out;
 }
 
-function textObjects(text: string, annotations: NotionAnnotations, url: string | null): NotionRichText[] {
-  if (text === '') return [];
-  return pieces(text).map((content) => ({ type: 'text', text: { content, link: url === null ? null : { url } }, annotations, plain_text: content, href: url }));
+function textObjects(text: string, annotations: NotionAnnotations, url: string | null, hidden?: number): NotionRichText[] {
+  // A hidden reference with no text still holds its place.
+  if (text === '' && hidden === undefined) return [];
+  return pieces(text).map((content) => ({
+    type: 'text',
+    text: { content, link: url === null ? null : { url } },
+    annotations,
+    plain_text: content,
+    href: url,
+    ...(hidden === undefined ? {} : { $hidden: hidden }),
+  }));
 }
 
 /** Inline content as Notion rich text, complete (long runs split, never cut short). */
 export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichText[] {
   const origin = ctx.origin.replace(/\/+$/, '');
   const out: NotionRichText[] = [];
+  let hidden = 0;
   for (const i of inline) {
     switch (i.type) {
       case 'text':
         out.push(...textObjects(i.text, annotationsOf(i.styles), null));
         break;
       case 'link': {
-        const page = PAGE_HREF.exec(i.href)?.[1]?.toLowerCase();
-        // A link to a page the reader cannot see keeps only its text (Plan 6 F1).
-        const url = page ? (ctx.visible(page) ? `${origin}/p/${page}` : null) : i.href.startsWith('/') ? origin + i.href : i.href;
+        const page = pageOfHref(i.href);
+        if (page !== null && !ctx.visible(page)) {
+          // Only its text, never the page (Plan 6 F1); every run of it carries the same placeholder.
+          const n = hidden++;
+          const runs = i.content.length ? i.content : [{ type: 'text', text: '', styles: {} } as StyledText];
+          for (const c of runs) out.push(...textObjects(c.text, annotationsOf(c.styles), null, n));
+          break;
+        }
+        // Relative addresses become absolute here; absolute ones (and their anchors) stay as written.
+        const url = i.href.startsWith('/') ? origin + i.href : i.href;
         for (const c of i.content) out.push(...textObjects(c.text, annotationsOf(c.styles), url));
         break;
       }
       case 'mention': {
         const { kind, id, date, label } = i.props;
         if (kind === 'page') {
-          if (!ctx.visible(id)) out.push(...textObjects(INACCESSIBLE_PAGE[ctx.lang], PLAIN, null));
+          if (!ctx.visible(id)) out.push(...textObjects(INACCESSIBLE_PAGE[ctx.lang], PLAIN, null, hidden++));
           else out.push({ type: 'mention', mention: { type: 'page', page: { id } }, annotations: PLAIN, plain_text: label, href: `${origin}/p/${id}` });
         } else if (kind === 'user') {
           out.push({ type: 'mention', mention: { type: 'user', user: { object: 'user', id } }, annotations: PLAIN, plain_text: `@${label}`, href: null });
+        } else if (dateKind(date)) {
+          out.push({ type: 'mention', mention: { type: 'date', date: notionDate(date, null, null) }, annotations: PLAIN, plain_text: label || date, href: null });
         } else {
           // A malformed date reads as its text.
-          if (dateKind(date)) out.push({ type: 'mention', mention: { type: 'date', date: notionDate(date, null, null) }, annotations: PLAIN, plain_text: label || date, href: null });
-          else out.push(...textObjects(label || date, PLAIN, null));
+          out.push(...textObjects(label || date, PLAIN, null));
         }
         break;
       }
@@ -129,15 +169,22 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
   return out;
 }
 
+/**
+ * A hidden reference's placeholder as a write brings it back: `n` from its `$hidden` marker, or
+ * null for an unmarked text object that is exactly the inaccessible-page label (a client that
+ * rebuilt the object from `plain_text`). Never stored: mergeHiddenRefs resolves it.
+ */
+export type HiddenRef = { type: 'hidden'; n: number | null; text: StyledText };
+export type RichInline = InlineContent | HiddenRef;
+
 export type RichTextResult =
-  | { ok: true; inline: InlineContent[] }
+  | { ok: true; inline: RichInline[] }
   | { ok: false; code: 'text_too_long' | 'invalid_rich_text'; params?: { max: number } };
 
-class Invalid extends Error {}
+/** `lenient`: mention kinds ErNation cannot hold (link previews, templates, custom emoji) become their text or link instead of a refusal (Plan 8's import). */
+export type RichTextOptions = { lenient?: boolean };
+
 class TooLong extends Error {}
-const bad = (): never => {
-  throw new Invalid();
-};
 
 function stylesOf(a: unknown): Styles {
   if (a === undefined || a === null) return {};
@@ -169,9 +216,14 @@ function mentionDate(v: unknown): string {
   return ms === null ? bad() : utcMinute(ms);
 }
 
-function mention(m: unknown, plain: unknown): Mention {
+const MENTION_KINDS = ['user', 'page', 'database', 'date', 'link_mention', 'link_preview', 'template_mention', 'custom_emoji'] as const;
+
+/** A link's address as a write gives it: a non-empty string that runs no script. */
+const linkUrl = (url: unknown): string => (typeof url === 'string' && url.trim() !== '' && !isScriptUrl(url) ? url : bad());
+
+function mention(m: unknown, plain: unknown, opts: RichTextOptions): InlineContent {
   if (!isObj(m)) return bad();
-  const keys = ['user', 'page', 'database', 'date'].filter((k) => m[k] !== undefined);
+  const keys = MENTION_KINDS.filter((k) => m[k] !== undefined);
   const kind = typeof m.type === 'string' ? m.type : keys.length === 1 ? keys[0]! : bad();
   const label = typeof plain === 'string' ? plain : '';
   const props = (k: Mention['props']['kind'], id: string, date = '', text = label): Mention => ({ type: 'mention', props: { kind: k, id, date, label: text }, content: undefined });
@@ -186,12 +238,17 @@ function mention(m: unknown, plain: unknown): Mention {
     case 'date':
       // Notion's plain_text of a date is its English rendering: the app draws the date itself.
       return props('date', '', mentionDate(m.date), '');
-    default:
-      return bad();
+    default: {
+      if (!opts.lenient) return bad();
+      const inner = m[kind];
+      const url = isObj(inner) && typeof inner.url === 'string' && !isScriptUrl(inner.url) ? inner.url : null;
+      const run: StyledText = { type: 'text', text: label || url || '', styles: {} };
+      return url ? { type: 'link', href: url, content: [run] } : run;
+    }
   }
 }
 
-function item(raw: unknown): InlineContent {
+function item(raw: unknown, opts: RichTextOptions): RichInline {
   if (!isObj(raw)) return bad();
   const type = raw.type ?? (['text', 'mention', 'equation'] as const).find((k) => raw[k] !== undefined);
   switch (type) {
@@ -201,12 +258,18 @@ function item(raw: unknown): InlineContent {
       if (t.content.length > MAX_TEXT_OBJECT_CHARS) throw new TooLong();
       const run: StyledText = { type: 'text', text: t.content, styles: stylesOf(raw.annotations) };
       const link = t.link;
-      if (link === undefined || link === null) return run;
-      if (!isObj(link) || typeof link.url !== 'string' || link.url.trim() === '' || isScriptUrl(link.url)) return bad();
-      return { type: 'link', href: link.url, content: [run] } satisfies Link;
+      const marker = raw.$hidden;
+      if (marker !== undefined) {
+        // A placeholder carries no address: the stored one goes back in its place.
+        if (!Number.isInteger(marker) || (marker as number) < 0 || (link !== undefined && link !== null)) return bad();
+        return { type: 'hidden', n: marker as number, text: run };
+      }
+      if (link === undefined || link === null) return LABELS.has(t.content) ? { type: 'hidden', n: null, text: run } : run;
+      if (!isObj(link)) return bad();
+      return { type: 'link', href: linkUrl(link.url), content: [run] } satisfies Link;
     }
     case 'mention':
-      return mention(raw.mention, raw.plain_text);
+      return mention(raw.mention, raw.plain_text, opts);
     case 'equation': {
       const e = raw.equation;
       if (!isObj(e) || typeof e.expression !== 'string') return bad();
@@ -218,17 +281,75 @@ function item(raw: unknown): InlineContent {
 }
 
 /**
- * Notion rich text (a request's shape: `type` optional, annotations partial) → inline content. A
- * text object over 2,000 characters is refused as Notion refuses it (`text_too_long`); more than
- * 100 objects, or one ErNation cannot hold, is `invalid_rich_text`.
+ * Notion rich text (a request's shape: `type` optional, annotations partial) → inline content, with
+ * hidden-reference placeholders marked (HiddenRef; mergeHiddenRefs resolves them). A text object
+ * over 2,000 characters is refused as Notion refuses it (`text_too_long`); more than 100 objects,
+ * or one ErNation cannot hold, is `invalid_rich_text`.
  */
-export function fromRichText(input: unknown): RichTextResult {
+export function fromRichText(input: unknown, opts: RichTextOptions = {}): RichTextResult {
   if (!Array.isArray(input) || input.length > MAX_RICH_TEXT_ITEMS) return { ok: false, code: 'invalid_rich_text' };
   try {
-    return { ok: true, inline: input.map(item) };
+    return { ok: true, inline: input.map((x) => item(x, opts)) };
   } catch (e) {
     if (e instanceof TooLong) return { ok: false, code: 'text_too_long', params: { max: MAX_TEXT_OBJECT_CHARS } };
     if (e instanceof Invalid) return { ok: false, code: 'invalid_rich_text' };
     throw e;
   }
+}
+
+/** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it. */
+type StoredRef = { item: InlineContent; mention: boolean; text: string };
+
+function hiddenRefsOf(stored: unknown, visible: (id: string) => boolean): StoredRef[] {
+  if (!Array.isArray(stored)) return [];
+  const out: StoredRef[] = [];
+  for (const i of stored as InlineContent[]) {
+    if (!isObj(i)) continue;
+    if (i.type === 'mention' && i.props?.kind === 'page' && !visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
+    else if (i.type === 'link' && typeof i.href === 'string') {
+      const page = pageOfHref(i.href);
+      if (page !== null && !visible(page)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
+    }
+  }
+  return out;
+}
+
+export type MergeResult = { ok: true; inline: InlineContent[] } | { ok: false; code: 'hidden_reference_changed' };
+
+/**
+ * A written rich text value (fromRichText's) over the `stored` one (P7-R52): each placeholder takes
+ * back the stored hidden reference it stands for, in order (a mention's placeholder is the label;
+ * a link's is its text, unchanged); text around them may change freely. A placeholder removed,
+ * moved, edited or forged refuses the write (`hidden_reference_changed`). An unmarked label with
+ * no hidden mention left to stand for is plain text.
+ */
+export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[], visible: (id: string) => boolean): MergeResult {
+  const refs = hiddenRefsOf(stored, visible);
+  const out: InlineContent[] = [];
+  const refused: MergeResult = { ok: false, code: 'hidden_reference_changed' };
+  let next = 0;
+  for (let at = 0; at < incoming.length; at++) {
+    const i = incoming[at]!;
+    if (i.type !== 'hidden') {
+      out.push(i);
+      continue;
+    }
+    if (i.n === null) {
+      const ref = refs[next];
+      if (ref?.mention) {
+        out.push(ref.item);
+        next++;
+      } else out.push(i.text);
+      continue;
+    }
+    // A marked placeholder: the next stored reference, all of its runs together.
+    const ref = refs[i.n];
+    if (i.n !== next || !ref) return refused;
+    let text = i.text.text;
+    while (at + 1 < incoming.length && (incoming[at + 1] as HiddenRef).type === 'hidden' && (incoming[at + 1] as HiddenRef).n === i.n) text += (incoming[++at] as HiddenRef).text.text;
+    if (ref.mention ? !LABELS.has(text) : text !== ref.text) return refused;
+    out.push(ref.item);
+    next++;
+  }
+  return next === refs.length ? { ok: true, inline: out } : refused;
 }

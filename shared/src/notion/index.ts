@@ -8,9 +8,13 @@ export {
   INACCESSIBLE_PAGE,
   MAX_RICH_TEXT_ITEMS,
   MAX_TEXT_OBJECT_CHARS,
+  mergeHiddenRefs,
   NOTION_COLORS,
   notionDate,
+  pageOfHref,
   toRichText,
+  type HiddenRef,
+  type MergeResult,
   type NotionAnnotations,
   type NotionColor,
   type NotionCtx,
@@ -18,6 +22,8 @@ export {
   type NotionMention,
   type NotionRichText,
   type NotionUser,
+  type RichInline,
+  type RichTextOptions,
   type RichTextResult,
 } from './rich-text';
 export {
@@ -32,6 +38,15 @@ export {
   type PropertyInput,
   type PropertyInputResult,
 } from './properties';
-export { fromNotionValue, MAX_INLINE_REFS, notionFile, notionUser, toNotionValue, type NotionValueResult } from './values';
-export { toNotionPage, type NotionRowInput, type PageMeta } from './page';
-export { fromNotionFilter, fromNotionSorts, MAX_NOTION_FILTER_DEPTH, toNotionFilter, toNotionSorts, type NotionFilterResult, type NotionSortsResult } from './filters';
+export { fromNotionValue, MAX_INLINE_REFS, notionFile, notionUser, toNotionValue, type NotionValueResult, type NotionWriteCtx } from './values';
+export { rowValue, toNotionPage, type NotionRowInput, type PageMeta } from './page';
+export {
+  fromNotionFilter,
+  fromNotionSorts,
+  MAX_NOTION_FILTER_DEPTH,
+  toNotionFilter,
+  toNotionSorts,
+  type NotionFilterResult,
+  type NotionSortsResult,
+  type ToNotionFilterOptions,
+} from './filters';

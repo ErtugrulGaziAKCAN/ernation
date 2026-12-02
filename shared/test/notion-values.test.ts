@@ -1,31 +1,48 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeValue, type PropertyDef } from '../src/database';
-import { fromNotionPropertyInput, fromNotionValue, toNotionPage, toNotionProperty, toNotionValue, type NotionRowInput } from '../src/notion';
+import type { InlineContent } from '../src/blocks/types';
+import { fromNotionPropertyInput, fromNotionValue, rowValue, toNotionPage, toNotionProperty, toNotionValue, type NotionCtx, type NotionRowInput } from '../src/notion';
 import { CTX, DB, DS, EXPECTED, EXPECTED_SCHEMA, HIDDEN_DB, HIDDEN_PAGE, META, ORIGIN, P, PARENT_PAGE, PEOPLE, ROW, ROWS, SCHEMA } from './fixtures/notion-objects';
 
 // Plan 7 Task 2: property schemas, property values and page objects in Notion's shapes
 // (Notion-Version 2025-09-03), and Notion inputs back to Plan 4's normalizeValue input.
 
-/** The value toNotionPage reads for `prop` from a row (page columns, computed results, stored values). */
-function cell(prop: PropertyDef, row: NotionRowInput): unknown {
-  switch (prop.type) {
-    case 'title': return row.title;
-    case 'created_time': return row.created_at;
-    case 'last_edited_time': return row.edited_at;
-    case 'created_by': return row.created_by;
-    case 'last_edited_by': return row.edited_by;
-    case 'unique_id': return row.unique_num;
-    case 'formula':
-    case 'rollup': return row.computed[prop.id];
-    default: return row.values[prop.id];
-  }
-}
+const cell = rowValue;
+/** The reader's context with the row's own schema, as toNotionPage gives it (rollup targets). */
+const VCTX = { ...CTX, schema: SCHEMA };
 const PCTX = { dataSourceOf: CTX.dataSourceOf, dbOf: (ds: string) => (ds === DS ? DB : ds), schema: SCHEMA, schemaOf: (db: string) => (db === DB ? SCHEMA : null) };
 const vctx = { newId: () => 'yeni0001', isUser: () => true };
 
 describe('toNotionValue', () => {
   it('every type of the fixture → the expected JSON', () => {
-    for (const prop of SCHEMA.properties) expect(toNotionValue(prop, cell(prop, ROW), CTX), prop.name).toEqual(EXPECTED[prop.name]);
+    for (const prop of SCHEMA.properties) expect(toNotionValue(prop, cell(prop, ROW), VCTX), prop.name).toEqual(EXPECTED[prop.name]);
+  });
+
+  it('rollup array items keep the Notion type of their source property: titles, unique ids, selects, times', () => {
+    const rollup = (id: string, target: string) => ({ id, name: id, type: 'rollup', config: { relation: 'bagli001', target, function: 'show_original' } }) as unknown as PropertyDef;
+    const list = (...v: unknown[]) => ({ t: 'list', v });
+    const array = (prop: PropertyDef, c: unknown, ctx: NotionCtx = VCTX) => ((toNotionValue(prop, c, ctx) as { rollup: { array: unknown[] } }).rollup.array);
+    const titles = rollup('adlar001', 'title');
+    expect(array(titles, list({ t: 'text', v: 'Giriş' }, { t: 'text', v: 'Çıkış' }))).toEqual([
+      { type: 'title', title: [{ type: 'text', text: { content: 'Giriş', link: null }, annotations: expect.any(Object), plain_text: 'Giriş', href: null }] },
+      { type: 'title', title: [expect.objectContaining({ plain_text: 'Çıkış' })] },
+    ]);
+    expect(array(rollup('kimlikl1', 'kimlik01'), list({ t: 'number', v: 3 }, { t: 'number', v: 9 }))).toEqual([
+      { type: 'unique_id', unique_id: { prefix: 'GRV', number: 3 } },
+      { type: 'unique_id', unique_id: { prefix: 'GRV', number: 9 } },
+    ]);
+    expect(array(rollup('oncel002', 'oncelik1'), list({ t: 'text', v: 'Yüksek' }))).toEqual([{ type: 'select', select: { id: 'op-yuks', name: 'Yüksek', color: 'red' } }]);
+    expect(array(rollup('durum002', 'durum001'), list({ t: 'text', v: 'Yeni' }))).toEqual([{ type: 'status', status: { id: 'st-yeni', name: 'Yeni', color: 'default' } }]);
+    expect(array(rollup('etik0002', 'etiket01'), list({ t: 'text', v: 'veri' }))).toEqual([{ type: 'multi_select', multi_select: [{ id: 'tg-b', name: 'veri', color: 'blue' }] }]);
+    expect(array(rollup('adres002', 'adres001'), list({ t: 'text', v: 'https://ornek.test' }))).toEqual([{ type: 'url', url: 'https://ornek.test' }]);
+    expect(array(rollup('tel00002', 'tel00001'), list({ t: 'text', v: '+90 1' }))).toEqual([{ type: 'phone_number', phone_number: '+90 1' }]);
+    expect(array(rollup('olusma02', 'olusma01'), list({ t: 'date', v: { start: '2026-11-20T12:00', end: null, tz: 'Europe/Istanbul' } }))).toEqual([
+      { type: 'created_time', created_time: '2026-11-20T09:00:00.000Z' },
+    ]);
+    expect(array(rollup('olusan02', 'olusan01'), list({ t: 'person', v: PEOPLE.ada }))).toEqual([{ type: 'created_by', created_by: { object: 'user', id: PEOPLE.ada, name: 'Ada' } }]);
+    expect(array(rollup('bagli002', 'bagli001'), list({ t: 'page', v: ROWS.other }, { t: 'page', v: HIDDEN_PAGE }))).toEqual([{ type: 'relation', relation: [{ id: ROWS.other }] }]);
+    // Without the related schema (or over a masked relation) an item falls back to its own kind.
+    expect(array(titles, list({ t: 'text', v: 'Giriş' }), CTX)).toEqual([{ type: 'rich_text', rich_text: [expect.objectContaining({ plain_text: 'Giriş' })] }]);
   });
 
   it('empty values read as Notion empties', () => {
@@ -86,7 +103,9 @@ describe('toNotionValue', () => {
     expect(date({ start: '2026-12-01T00:30', end: null, tz: 'Europe/Istanbul' })).toEqual({ start: '2026-12-01T00:30:00.000+03:00', end: null, time_zone: null });
     expect(date({ start: '2026-12-01', end: null, tz: null })).toEqual({ start: '2026-12-01', end: null, time_zone: null });
     expect(date({ start: '2026-12-01', end: '2026-12-03', tz: null })).toEqual({ start: '2026-12-01', end: '2026-12-03', time_zone: null });
+    // A floating date-time (zone null) reads as UTC, as the filters read it (NotionCtx.tz is not applied).
     expect(date({ start: '2026-12-01T09:00', end: null, tz: null })).toEqual({ start: '2026-12-01T09:00:00.000+00:00', end: null, time_zone: null });
+    expect(date({ start: '2026-12-01T09:00', end: null, tz: null })).toEqual((toNotionValue(P.date!, { start: '2026-12-01T09:00', end: null, tz: null }, { ...CTX, tz: 'Asia/Tokyo' }) as { date: unknown }).date);
     expect(date({ start: '2026-07-01T12:00', end: '2026-07-01T13:15', tz: 'America/New_York' })).toEqual({
       start: '2026-07-01T12:00:00.000-04:00',
       end: '2026-07-01T13:15:00.000-04:00',
@@ -111,6 +130,9 @@ describe('toNotionValue', () => {
       value: { start: '2026-12-01T09:00', end: null, tz: 'Europe/Istanbul' },
     });
     expect(fromNotionValue(P.date!, { date: { start: '2026-12-01', end: '2026-12-02' } })).toEqual({ ok: true, value: { start: '2026-12-01', end: '2026-12-02', tz: null } });
+    // A time without a zone is floating; its seconds (and any fraction) are dropped, as stored points hold minutes.
+    expect(fromNotionValue(P.date!, { date: { start: '2026-12-01T09:00:59.123456' } })).toEqual({ ok: true, value: { start: '2026-12-01T09:00', end: null, tz: null } });
+    expect(fromNotionValue(P.date!, { date: { start: '2026-11-30T21:30:45.5Z' } })).toEqual({ ok: true, value: { start: '2026-11-30T21:30', end: null, tz: 'UTC' } });
     expect(fromNotionValue(P.date!, { date: null })).toEqual({ ok: true, value: null });
     for (const bad of [{ start: 'dün' }, { start: '2026-12-01', time_zone: 'Mars/Olympus' }, { start: '2026-12-01T10:00:00.000Z', end: '2026-12-02' }]) {
       expect(fromNotionValue(P.date!, { date: bad }), JSON.stringify(bad)).toMatchObject({ ok: false, code: 'invalid_property_value' });
@@ -194,6 +216,12 @@ describe('fromNotionValue', () => {
     }
   });
 
+  it('an echoed read moves a zoned value to UTC: the instant is kept, the shown zone is not (P5-R75)', () => {
+    const stored = { start: '2026-12-01T00:30', end: null, tz: 'Europe/Istanbul' };
+    const back = fromNotionValue(P.date!, toNotionValue(P.date!, stored, CTX));
+    expect(back).toEqual({ ok: true, value: { start: '2026-11-30T21:30', end: null, tz: 'UTC' } });
+  });
+
   it('a long text value is refused, never truncated', () => {
     expect(fromNotionValue(P.rich_text!, { rich_text: [{ text: { content: 'x'.repeat(2001) } }] })).toEqual({ ok: false, code: 'text_too_long', params: { max: 2000 } });
   });
@@ -235,6 +263,11 @@ describe('toNotionProperty and fromNotionPropertyInput', () => {
       ok: true,
       input: { name: 'Bağ', type: 'relation', config: { target: DB }, two_way: true, partner_name: 'Karşı' },
     });
+    expect(ok('Bağ', { relation: { data_source_id: DS.replace(/-/g, '').toUpperCase() } })).toEqual({
+      ok: true,
+      input: { name: 'Bağ', type: 'relation', config: { target: DB }, two_way: false },
+    });
+    expect(ok('Bağ', { relation: { data_source_id: 'yok' } })).toEqual({ ok: false, code: 'invalid_schema' });
     expect(ok('Bağ', { relation: { data_source_id: DS, type: 'single_property', single_property: {} } })).toEqual({
       ok: true,
       input: { name: 'Bağ', type: 'relation', config: { target: DB }, two_way: false },
@@ -340,3 +373,42 @@ describe('toNotionPage', () => {
 });
 
 const NOWISH = Date.parse('2026-12-01T00:00:00.000Z');
+
+describe('rich text values keep hidden references (P7-R52)', () => {
+  const run = (text: string): InlineContent => ({ type: 'text', text, styles: {} });
+  const STORED: InlineContent[] = [
+    run('Bkz. '),
+    { type: 'mention', props: { kind: 'page', id: HIDDEN_PAGE, date: '', label: 'Gizli plan' }, content: undefined },
+    run(' ve '),
+    { type: 'link', href: `/p/${HIDDEN_PAGE}#b`, content: [{ type: 'text', text: 'gizli bağ', styles: {} }] },
+    run(' ile '),
+    { type: 'link', href: `/p/${ROWS.other}`, content: [{ type: 'text', text: 'açık bağ', styles: {} }] },
+  ];
+  const WCTX = { stored: STORED, visible: CTX.visible, origin: ORIGIN };
+  const read = () => JSON.parse(JSON.stringify(toNotionValue(P.rich_text!, STORED, CTX))) as { rich_text: Record<string, unknown>[] };
+
+  it('a round trip keeps the hidden mention and the hidden link, and own links are paths again', () => {
+    const r = read();
+    expect(JSON.stringify(r)).not.toContain(HIDDEN_PAGE);
+    expect(fromNotionValue(P.rich_text!, r, WCTX)).toEqual({ ok: true, value: STORED });
+    const n = normalizeValue(P.rich_text!, STORED, vctx);
+    expect(n.ok).toBe(true);
+  });
+
+  it('editing the visible text around a placeholder is allowed', () => {
+    const r = read();
+    r.rich_text[0] = { text: { content: 'Bakınız: ' } };
+    r.rich_text.push({ text: { content: ' (güncel)' } });
+    expect(fromNotionValue(P.rich_text!, r, WCTX)).toEqual({ ok: true, value: [run('Bakınız: '), ...STORED.slice(1), run(' (güncel)')] });
+  });
+
+  it('deleting a placeholder is refused, and so is a placeholder with no stored value to merge over', () => {
+    const r = read();
+    const without = { rich_text: r.rich_text.filter((o) => o.$hidden !== 1) };
+    expect(fromNotionValue(P.rich_text!, without, WCTX)).toEqual({ ok: false, code: 'hidden_reference_changed', params: { property: 'Notlar' } });
+    expect(fromNotionValue(P.rich_text!, r)).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    // A plain label with nothing hidden to stand for is text, in rich text and in a title.
+    expect(fromNotionValue(P.rich_text!, { rich_text: [{ text: { content: 'Erişilemeyen sayfa' } }] })).toEqual({ ok: true, value: [run('Erişilemeyen sayfa')] });
+    expect(fromNotionValue(P.title!, { title: [{ text: { content: 'Inaccessible page' } }] })).toEqual({ ok: true, value: 'Inaccessible page' });
+  });
+});

@@ -170,6 +170,7 @@ export const ERRORS = {
   // Notion-shaped rich text (shared/src/notion)
   text_too_long: 'Bir metin parçası en çok {max} karakter olabilir.',
   invalid_rich_text: 'Zengin metin geçersiz.',
+  hidden_reference_changed: '“{property}” göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
