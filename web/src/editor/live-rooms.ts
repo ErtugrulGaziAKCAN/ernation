@@ -1,4 +1,4 @@
-import { deleteCopy, localCopyName, markUnsynced, whileUnused } from '../page/unsynced';
+import { deleteCopy, localCopyName, markUnsynced, storedUnsynced, whileUnused } from '../page/unsynced';
 import { openRoom, type Room } from './room';
 
 // The open rooms, per page (F2). A page's editor takes its room here and gives it back when it
@@ -31,9 +31,16 @@ export function acquireRoom(pageId: string): Room {
   const lock = name ? holdShared(name) : null;
   const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
   const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false };
+  // A copy the account's marker names (a window closed before the room confirmed its edits): this
+  // room takes the mark over, pending until the copy is in the document. Then the mark follows the
+  // room's own edits, so it is cleared even when the copy holds nothing the room lacks (the room
+  // had them already): that copy makes no update, and the mark would otherwise stay for good.
+  const stored = owner !== null && storedUnsynced(owner, pageId);
   const follow = () => {
-    const pending = room.pending.get() && !room.ended.get();
-    markUnsynced(pageId, { pending, atRisk: room.status.get() !== 'synced' });
+    const own = room.pending.get() && !room.ended.get();
+    const pending = own || (stored && !entry.loaded && !room.ended.get());
+    // Only the room's own edits are at risk: a copy not loaded yet stays on the device with its mark.
+    markUnsynced(pageId, { pending, atRisk: own && room.status.get() !== 'synced' });
     closeIfDone(pageId, entry);
   };
   // Until the device's copy is in the document nothing is known about its edits: the room stays.
@@ -48,6 +55,7 @@ export function acquireRoom(pageId: string): Room {
     for (const off of offs) off();
   };
   live.set(pageId, entry);
+  if (stored) follow();
   return room;
 }
 

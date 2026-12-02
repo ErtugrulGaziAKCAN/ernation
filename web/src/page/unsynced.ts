@@ -38,6 +38,12 @@ function writeMarker(uid: string, ids: Set<string>) {
   }
 }
 
+/**
+ * Whether account `uid`'s marker names page `pageId`: a window closed before the room confirmed
+ * that page's edits, so its local copy may hold some (live-rooms.ts takes the mark over).
+ */
+export const storedUnsynced = (uid: string, pageId: string) => readMarker(uid).has(pageId);
+
 /** The signed-in account (its marker and local copies). */
 export function setUnsyncedOwner(uid: string | null) {
   owner = uid;
