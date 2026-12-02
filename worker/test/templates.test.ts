@@ -886,3 +886,62 @@ describe('fix round 2 (P6-R68)', () => {
     expect((await made(copy)).title).toBe('İç şablon');
   });
 });
+
+describe('fix round 3 (copies keep template content page by page)', () => {
+  const put = (page: string, who: Who | null, markdown: string, headers: Record<string, string> = {}) =>
+    send('PUT', `/api/pages/${page}/content`, who, { mode: 'replace', markdown }, headers);
+  async function refusesOthers(page: string) {
+    expect((await pageRow(page)).under_template).toBe(1);
+    expect(await refusal(await put(page, bea, 'üye'))).toEqual({ status: 403, code: 'forbidden' });
+    const token = await mintToken(ali);
+    expect(await refusal(await put(page, null, 'ajan', { authorization: `Bearer ${token}` }))).toEqual({ status: 403, code: 'account_session_required' });
+  }
+
+  it("a database's duplicate keeps its templates' sub-pages template content", async () => {
+    const { id: db } = await newDb('Çoğaltılan şablonlu', [], [[bea, 'edit_content']]);
+    const tpl = await newTemplate(db, { title: 'Şablon' });
+    const sub = await subPage(tpl, 'Alt');
+    const deep = await subPage(sub, 'Daha alt');
+    const res = await send('POST', `/api/databases/${db}/duplicate`, ali, {});
+    expect(res.status, await res.clone().text()).toBe(201);
+    const copy = (await json(res)).page.id as string;
+    const copiedTpl = (await childrenOf(copy)).find((p) => p.template === 1)!.id as string;
+    expect((await pageRow(copiedTpl)).under_template).toBe(0);
+    const copiedSub = (await childrenOf(copiedTpl))[0].id as string;
+    expect(copiedSub).not.toBe(sub);
+    await refusesOthers(copiedSub);
+    await refusesOthers((await childrenOf(copiedSub))[0].id as string);
+    expect(deep).not.toBe((await childrenOf(copiedSub))[0].id);
+    // The copy's ordinary rows stay the member's to write.
+    const [row] = await rows(copy, [{ title: 'Sıradan' }]);
+    expect((await put(row!.id, bea, 'üye yazar')).status).toBe(200);
+  });
+
+  it('a template nested inside a copied inline database keeps its sub-pages template content', async () => {
+    const { id: db } = await newDb('İç içe şablon', [], [[bea, 'edit_content']]);
+    const [row] = await rows(db, [{ title: 'Ana satır' }]);
+    const made_ = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: row!.id }, title: 'İç tablo', inline: true, properties: [], subpage_block: false });
+    const inner = (await json(made_)).page.id as string;
+    const innerTpl = await newTemplate(inner, { title: 'İç şablon' });
+    await subPage(innerTpl, 'İç alt');
+    // A row duplicate copies the inline database with its template and the template's sub-page.
+    const dup = await send('POST', `/api/databases/${db}/rows/${row!.id}/duplicate`, ali, {});
+    expect(dup.status, await dup.clone().text()).toBe(201);
+    const rowCopy = (await json(dup)).page.id as string;
+    const innerCopy = (await childrenOf(rowCopy)).find((p) => p.kind === 'database')!.id as string;
+    expect((await pageRow(innerCopy)).under_template).toBe(0);
+    const tplCopy = (await childrenOf(innerCopy)).find((p) => p.template === 1)!.id as string;
+    await refusesOthers((await childrenOf(tplCopy))[0].id as string);
+    // The same through a template's use: an outer template holding that inline database.
+    const outer = await newTemplate(db, { title: 'Dış şablon' });
+    const made2 = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: outer }, title: 'Dış iç tablo', inline: true, properties: [], subpage_block: false });
+    const outerInner = (await json(made2)).page.id as string;
+    const nested = await newTemplate(outerInner, { title: 'Derin şablon' });
+    await subPage(nested, 'Derin alt');
+    const used = await made(db, { template: outer });
+    const usedInner = (await childrenOf(used.id)).find((p) => p.kind === 'database')!.id as string;
+    expect((await pageRow(usedInner)).under_template).toBe(0);
+    const usedNested = (await childrenOf(usedInner)).find((p) => p.template === 1)!.id as string;
+    await refusesOthers((await childrenOf(usedNested))[0].id as string);
+  });
+});

@@ -600,6 +600,22 @@ export function templateRemapStatements(
 }
 
 /**
+ * Each copied page's `under_template` (P6-R68), from what the copy already read: a page is template
+ * content when its parent is a template or is itself under one. `pages` come in depth order (their
+ * parents first); a page whose parent is not among them hangs from the copy's destination, which
+ * says `base` for it. No read.
+ */
+export function underTemplateOf(pages: SubRow[], base: (p: SubRow) => boolean): Map<string, boolean> {
+  const byId = new Map(pages.map((p) => [p.id, p]));
+  const out = new Map<string, boolean>();
+  for (const p of pages) {
+    const parent = byId.get(p.parent_id);
+    out.set(p.id, parent ? parent.template === 1 || out.get(parent.id) === true : base(p));
+  }
+  return out;
+}
+
+/**
  * The pages under copied rows or a copied template (`pages`, read by subPagesStatement or
  * templatePagesStatement; `map` holds every copied id) as one write batch copies them (P6-R65 I5):
  * sub-pages, and an inline database among them with its `databases` row (schema with self
@@ -609,7 +625,7 @@ export function templateRemapStatements(
  * rows or template, which are not in `pages`) with new ids for rewriteBody. One read batch (the
  * copied databases' schemas, the related rows the caller sees, the linked views), none when there
  * is nothing to read. `files` notes the rows' `files` values here, before its rows are read.
- * `under`: the copies land in a template's tree (P6-R68 `under_template`).
+ * `under`: the copies' destination is a template's tree (P6-R68 `under_template`); deeper pages follow `underTemplateOf`.
  */
 export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[], map: ReadonlyMap<string, string>, files: FileCopies, hosts: string[], under: boolean) {
   const dbIds = pages.filter((p) => p.kind === 'database').map((p) => p.id);
@@ -634,6 +650,8 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
   const links = (res[at]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
   const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
   const copies = dbIds.map((id) => ({ from: id, id: map.get(id)!, schema: copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!) }));
+  // A page under a template copied along (a template of an inline database) is template content too.
+  const underOf = underTemplateOf(pages, () => under);
   return {
     linkMap,
     /** The copied databases (their formulas and rollups are computed by the DO after the write). */
@@ -644,7 +662,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
     statements(mark: string, now: number): D1PreparedStatement[] {
       const entries: [string, Record<string, unknown>][] = pages.map((p) => {
         const to = map.get(p.id)!;
-        const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id), ...(under ? { ut: 1 } : {}) };
+        const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id), ...(underOf.get(p.id) ? { ut: 1 } : {}) };
         e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
         const icon = files.ref(to, p.icon);
         if (icon) e.icon = icon;
@@ -856,11 +874,14 @@ export async function duplicatePages(
   await scanMediaFiles(d1, rewrite.map((p) => ({ id: p.id, bytes: p.json_bytes })), limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
   if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<FileRow>()).results);
 
+  // Each copy's `under_template` (P6-R68): the root's from its parent, the rest from theirs (a
+  // database's templates make their sub-pages template content).
+  const underOf = underTemplateOf(sub, () => !!root.under_tpl);
   // The copies' columns that differ from their source.
   const entries: [string, Record<string, unknown>][] = [];
   for (const p of sub) {
     const to = map.get(p.id)!;
-    const e: Record<string, unknown> = { id: to, ...(root.under_tpl ? { ut: 1 } : {}) };
+    const e: Record<string, unknown> = { id: to, ...(underOf.get(p.id) ? { ut: 1 } : {}) };
     e.parent = p.id === rootId ? root.parent_id : map.get(p.parent_id);
     e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
     if (p.id === rootId) {
