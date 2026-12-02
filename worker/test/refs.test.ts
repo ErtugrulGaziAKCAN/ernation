@@ -225,6 +225,34 @@ describe('mentions in the body notify through the D1 copy', () => {
     expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.kind, n.snippet])).toEqual([[bea.id, ali.id, 'mention', 'Toplantı Bea']]);
   });
 
+  it('Task 4\'s anchor and match edits (MCP update-page insert / update) feed backlinks, mention notices and search like typing (P7-R55)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const target = await pageFor([[ali, 'view'], [bea, 'view']], 'Hedef sayfa');
+    const other = await pageFor([[ali, 'view'], [bea, 'view']], 'Öteki hedef');
+    const token = await mintToken(ali);
+    await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: '## Notlar\nİlk satır' } });
+    // insert after an anchor: a page mention and a person mention.
+    await mcpOk(token, 'update-page', {
+      id: page,
+      content: { mode: 'insert', after: '## Notlar', markdown: `Bak <mention-page id="${target}">Hedef sayfa</mention-page> ve <mention-user id="${bea.id}">Bea</mention-user> zürafa` },
+    });
+    const links = () => linksFrom(page);
+    expect(await links()).toEqual([target]);
+    const backlinks = (await json(await send('GET', `/api/pages/${target}/backlinks`, bea))) as { pages: { id: string }[] };
+    expect(backlinks.pages.map((p) => p.id)).toEqual([page]);
+    expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.kind])).toEqual([[bea.id, ali.id, 'mention']]);
+    expect(await e.DB.prepare('SELECT search_body FROM pages WHERE id = ?').bind(page).first<string>('search_body')).toContain('zurafa');
+    // An update that swaps the page mention moves the backlink; the person mentioned once is not notified again.
+    const read = (await mcpOk(token, 'fetch', { id: page })) as { content: string };
+    expect(read.content).toContain(target);
+    await mcpOk(token, 'update-page', {
+      id: page,
+      content: { mode: 'update', updates: [{ old_str: `<mention-page id="${target}">Hedef sayfa</mention-page>`, new_str: `<mention-page id="${other}">Öteki hedef</mention-page>` }] },
+    });
+    expect(await links()).toEqual([other]);
+    expect((await noticesOn(page)).length).toBe(1);
+  });
+
   it('a version restore notifies nobody of the mentions it brings back', async () => {
     const page = await pageFor([[ali, 'edit_content'], [bea, 'view'], [cem, 'view']]);
     await inRoom(page, async (inst) => {
