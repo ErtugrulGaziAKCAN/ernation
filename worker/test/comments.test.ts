@@ -762,6 +762,15 @@ describe('where comments may go', () => {
     }
   });
 
+  it('comments are not searched; the body still is (spec §12: "never indexed: comments")', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Gövdedeki benzersizkelime')] })).status).toBe(200);
+    await created(ali, page, { content: body(text('Yorumdaki yorumozelsozcuk')) });
+    const search = async (q: string) => ((await call(owner, 'POST', '/api/search', { q })).body as { results: { id: string; hit: string }[] }).results;
+    expect((await search('benzersizkelime')).map((r) => [r.id, r.hit])).toEqual([[page, 'body']]);
+    expect(await search('yorumozelsozcuk')).toEqual([]);
+  });
+
   it('a database page refuses threads with database_has_no_content', async () => {
     const { id: db } = await newDb(owner, 'Yorumsuz', [], [[ali, 'comment']]);
     expect(await create(ali, db)).toMatchObject({ status: 400, body: { code: 'database_has_no_content' } });

@@ -5,7 +5,7 @@ import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
 import { dbHelpers, json, ops as dbOps, pid, rows as dbRows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, aclInvariantViolations, type Who } from './helpers';
 
 // Database and row duplicate, and sub-item operations (Plan 4 Task 9; parity "Alt öğe
 // işlemleri"): POST /api/databases/:id/duplicate, POST /api/databases/:id/rows/:rowId/duplicate,
@@ -251,4 +251,9 @@ describe('sub-items (parity "Alt öğe işlemleri", P4-R14)', () => {
     expect((await send('POST', `/api/pages/${t.p.id}/restore`, bea, {})).status).toBe(200);
     expect((await pageRow(t.g.id)).trashed_at).toBeNull();
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

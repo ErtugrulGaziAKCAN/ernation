@@ -67,7 +67,7 @@ export const ERRORS = {
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
   connection_session_required: 'Bağlı uygulamaları yönetmek için oturum açın.',
   connection_not_found: 'Bağlı uygulama bulunamadı.',
-  search_too_short: 'Arama için en az 3 harf yazın (birden çok kelimede kelime başına en az 2).',
+  search_too_short: 'Arama için en az 3 harf yazın (birden çok kelimede kelime başına en az 2; Çince, Japonca ya da Korece bir kelimede 2).',
 
   // People and preferences
   people_session_required: 'Kişi ve hesap ayarları için oturum açın; erişim anahtarı yetmez.',

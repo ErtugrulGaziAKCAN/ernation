@@ -3,7 +3,7 @@ import { between, type Level, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import { connectLive, dbHelpers, json, ops, pid, query, refusal, rows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, newUser, send, aclInvariantViolations, type Who } from './helpers';
 import { until } from './room-client';
 
 // Row moves (Plan 5 Task 2, F23): POST /api/databases/:id/rows/move places rows after others in
@@ -334,4 +334,9 @@ describe('row moves', () => {
     expect(logged).toEqual([made[1]!, made[2]!, made[3]!].map((r) => ({ page_id: r.id, kind: 'row', actor_id: ali.id })).sort((x, y) => (x.page_id < y.page_id ? -1 : 1)));
     expect(await order(ali, db)).toEqual(['D', 'C', 'B', 'A']);
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });
