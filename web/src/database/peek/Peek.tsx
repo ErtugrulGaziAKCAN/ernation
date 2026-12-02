@@ -162,13 +162,22 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   // With its comments panel beside it, a side peek gives up the panel's width when both would not
   // fit in the page area (the panel never starts off the left edge), or takes the panel inside
   // (review round 1, finding 5). The area is the frame's parent (the page area, `.main`).
+  // Followed with one ResizeObserver on that container (a window resize, the sidebar opening,
+  // closing or being dragged; review round 2), made again only when the peek moves to another container.
   const [area, setArea] = useState(0);
+  const container = ref.current?.parentElement ?? null;
   useEffect(() => {
-    const read = () => setArea(ref.current?.parentElement?.clientWidth ?? window.innerWidth);
+    const el = ref.current?.parentElement;
+    const read = () => setArea(el?.clientWidth ?? window.innerWidth);
     read();
-    window.addEventListener('resize', read);
-    return () => window.removeEventListener('resize', read);
-  }, [commentsOpen]);
+    if (!el || typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', read);
+      return () => window.removeEventListener('resize', read);
+    }
+    const sizes = new ResizeObserver(read);
+    sizes.observe(el);
+    return () => sizes.disconnect();
+  }, [container, mode]);
   const beside = sidePeekBeside(width, area || winWidth, commentsOpen && mode === 'side', COMMENTS_PANEL_WIDTH);
   const resizeTo = (px: number, keep: boolean) => {
     const w = peekWidth(Math.max(MIN_PEEK, px), winWidth);
@@ -193,7 +202,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     const d = e.key === 'ArrowLeft' ? 32 : e.key === 'ArrowRight' ? -32 : 0;
     if (!d) return;
     e.preventDefault();
-    resizeTo(width + d, true);
+    // From the width shown (narrowed beside the comments panel), as the separator says (review round 2).
+    resizeTo(beside.width + d, true);
   };
 
   // The center peek keeps Tab inside it (it is aria-modal, as Modal).
@@ -294,7 +304,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
           aria-label={mp.resize}
           aria-valuemin={MIN_PEEK}
           aria-valuemax={Math.max(MIN_PEEK, winWidth - 240)}
-          aria-valuenow={width}
+          aria-valuenow={beside.width}
           tabIndex={0}
           data-testid="peek-resize"
           onPointerDown={onResizeDown}

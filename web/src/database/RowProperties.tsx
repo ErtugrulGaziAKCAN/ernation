@@ -163,7 +163,7 @@ function PropertyRow(props: { pageId: string; prop: PropertyDef; row: DbRow; ctx
 }
 
 /** Where a property's comment button goes (the row's editor draws it there, PropertyComments); nothing for a property that takes no comments. */
-function PropertyCommentSlot({ pageId, prop, row }: { pageId: string; prop: PropertyDef; row: DbRow }) {
+export function PropertyCommentSlot({ pageId, prop, row }: { pageId: string; prop: PropertyDef; row: DbRow }) {
   const ref = useRef<HTMLSpanElement>(null);
   const takes = propertyTakesComments(prop);
   const hasValue = hasCommentValue(row.values[prop.id]);
