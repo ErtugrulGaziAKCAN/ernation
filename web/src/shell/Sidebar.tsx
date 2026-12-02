@@ -7,7 +7,7 @@ import { currentPlatform, shortcutLabel } from '../editor/shortcuts';
 import { openSearch } from '../search/SearchDialog';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
-import { createPage, movePage } from './actions';
+import { createPage, movePage, useCreatingPage } from './actions';
 import { InboxPanel } from './InboxPanel';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
@@ -56,6 +56,7 @@ export function Sidebar(props: {
     void movePage(dragged, { kind: 'private', id: user.id });
   };
   const newPrivatePage = () => void createPage({ kind: 'private', id: user.id });
+  const newBusy = useCreatingPage({ kind: 'private', id: user.id });
 
   return (
     <nav
@@ -103,7 +104,7 @@ export function Sidebar(props: {
             </button>
           )}
           {!isGuest && (
-            <button type="button" className="icon-button" aria-label={m.sidebar.newPage} title={m.sidebar.newPage} onClick={newPrivatePage}>
+            <button type="button" className="icon-button" aria-label={m.sidebar.newPage} title={m.sidebar.newPage} aria-busy={newBusy} onClick={newPrivatePage}>
               <SquarePen size={18} />
             </button>
           )}

@@ -13,6 +13,13 @@ export const en: Messages = {
   retry: 'Try again',
   unexpected: 'Something went wrong.',
   offline: 'Can’t reach the server. Check your connection.',
+  timedOut: 'The server didn’t answer in time. Try again in a moment.',
+  pageMayExist: 'The server didn’t answer in time; the page may have been created anyway. Check the sidebar before trying again.',
+  rowMayExist: 'The server didn’t answer in time; the row may have been added anyway. Check the table before trying again.',
+  typeAhead: {
+    label: 'Typed into the field that is opening',
+    lost: (text: string) => `What you typed couldn’t be added to the new field: “${text}”`,
+  },
 
   login: {
     title: 'Log in',
@@ -781,6 +788,9 @@ export const en: Messages = {
     changeCover: 'Change cover',
     removeCover: 'Remove',
     titlePlaceholder: 'Untitled',
+    inTrash: 'This page is in Trash.',
+    parentInTrash: 'The parent page is in Trash.',
+    openParent: 'Open parent page',
   },
   editor: {
     placeholder: "Type '/' for commands",
@@ -1624,6 +1634,7 @@ export const en: Messages = {
       newPage: 'New page',
       noGroup: 'No group',
       ungrouped: 'This board isn’t grouped. Choose a property to group by.',
+      statusKept: (name: string) => `The “${name}” property was added, but the board couldn’t be.`,
       notWritable: (property: string) => `This card can’t be moved because of “${property}”.`,
       sortedNoMove: 'Cards can’t be reordered while the board is sorted.',
       hide: 'Hide',

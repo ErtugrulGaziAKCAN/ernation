@@ -13,6 +13,16 @@ export const tr = {
   retry: 'Yeniden dene',
   unexpected: 'Beklenmeyen bir hata oluştu.',
   offline: 'Sunucuya ulaşılamıyor. Bağlantınızı kontrol edin.',
+  /** A request the server did not answer in time (a page or row being made, Plan 6 Task 13). */
+  timedOut: 'Sunucu zamanında yanıt vermedi. Biraz sonra yeniden deneyin.',
+  /** A page or row create that gave up waiting: the server may still have made it (Plan 6 Task 13). */
+  pageMayExist: 'Sunucu zamanında yanıt vermedi; sayfa yine de oluşturulmuş olabilir. Yeniden denemeden önce kenar çubuğuna bakın.',
+  rowMayExist: 'Sunucu zamanında yanıt vermedi; satır yine de eklenmiş olabilir. Yeniden denemeden önce tabloya bakın.',
+  /** Keys typed while a page or a row was being made (ui/type-ahead.ts). */
+  typeAhead: {
+    label: 'Açılan alana yazılanlar',
+    lost: (text: string) => `Yazdıklarınız açılan alana eklenemedi: “${text}”`,
+  },
 
   login: {
     title: 'Giriş yap',
@@ -573,6 +583,11 @@ export const tr = {
     changeCover: 'Kapağı değiştir',
     removeCover: 'Kaldır',
     titlePlaceholder: 'Adsız',
+    /** The banner of a page in the trash (Plan 6 Task 13). */
+    inTrash: 'Bu sayfa çöp kutusunda.',
+    /** A page under a trashed page: only the top one is restored or deleted, from its own banner or the Çöp kutusu. */
+    parentInTrash: 'Bu sayfanın üst sayfası çöp kutusunda.',
+    openParent: 'Üst sayfayı aç',
   },
   /** The page body (web/src/editor). */
   editor: {
@@ -1462,6 +1477,8 @@ export const tr = {
       newPage: 'Yeni sayfa',
       noGroup: 'Grup yok',
       ungrouped: 'Bu pano gruplanmadı. Gruplamak için bir alan seçin.',
+      /** The status a new board added stays when the board itself could not be added (Plan 6 Task 13). */
+      statusKept: (name: string) => `“${name}” alanı eklendi, ama pano eklenemedi.`,
       notWritable: (property: string) => `Bu karta “${property}” alanından dolayı taşınamaz.`,
       sortedNoMove: 'Sıralama açıkken kartlar sütun içinde taşınamaz.',
       hide: 'Gizle',

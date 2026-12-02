@@ -2186,8 +2186,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { m }) => {
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
-      // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
-      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
+      // The two seeded pages, Çöp Özeti's inline database (Plan 5 Task 10) and Çöpteki Not (its sub-page went with it, Plan 6 Task 13).
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(4);
     },
   },
   {
@@ -2200,6 +2200,28 @@ export const SCREENS: Screen[] = [
       const trash = page.getByRole('dialog', { name: m.trash.title });
       await trash.getByTestId('trash-item').first().getByRole('button', { name: m.trash.deleteForever }).click();
       await expect(page.getByRole('dialog', { name: m.trash.confirmTitle })).toBeVisible();
+    },
+  },
+  {
+    // A page opened from the trash (Plan 6 Task 13): the banner with "Geri yükle" and "Kalıcı olarak sil".
+    name: 'page-in-trash',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedPage');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.inTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.trash.deleteForever })).toBeVisible();
+    },
+  },
+  {
+    // Its sub-page: only the top page is restored or deleted; the banner opens it.
+    name: 'page-in-trash-child',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedChild');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.parentInTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.page.openParent })).toBeVisible();
     },
   },
   // ---- quick find (Plan 6 Task 2): ⌘K, the sidebar's search row, the tab "+" ----

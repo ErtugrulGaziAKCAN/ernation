@@ -12,7 +12,7 @@ import type { AnyEditor } from '../actions';
 import { MediaPanel } from '../MediaPanel';
 import { listMarkers } from '../list-markers';
 import { markdownShortcuts } from '../markdown-rules';
-import { FLOATING_LAYER, SlashMenu } from '../SlashMenu';
+import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from '../SlashMenu';
 import { uploadFile } from '../uploads';
 
 // The settings of a button block (Plan 6 Task 11), a popover 420 px wide under the button: its
@@ -174,7 +174,7 @@ export function ButtonSettings({ editor, block, pageId, anchor, onClose }: { edi
               filePanel={false}
             >
               <SlashMenu nested />
-              <EmojiPickerController triggerCharacter=":" floatingUIOptions={FLOATING_LAYER} />
+              <EmojiPickerController triggerCharacter=":" floatingUIOptions={SUGGESTION_LAYER} />
               <FormattingToolbarController floatingUIOptions={FLOATING_LAYER} />
               <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
             </BlockNoteView>

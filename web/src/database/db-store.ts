@@ -22,7 +22,7 @@ import {
   type Sort,
   type ViewOp,
 } from '@ernation/shared';
-import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
+import { api, ApiError, TIMED_OUT, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
 import { completeFilter, unsavedDraft } from './filter-model';
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
@@ -1888,6 +1888,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         return created;
       } catch (e) {
         report(errorText(e));
+        // Given up waiting: the row may still have been made; the rows are read again so it shows (P6-R71 N2).
+        if (e instanceof ApiError && e.code === TIMED_OUT) void refresh().catch(() => undefined);
         return null;
       } finally {
         inFlight--;

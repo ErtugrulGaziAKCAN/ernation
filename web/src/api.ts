@@ -45,6 +45,8 @@ export type PageDetail = PageFull & {
   trashed_at: number | null;
   /** A database template's page (Plan 6 Task 8). */
   template?: boolean;
+  /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
+  trashed_parent?: string;
 };
 export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
@@ -290,7 +292,33 @@ export function retryAfterOf(v: string | null): number | null {
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+/**
+ * A create the user waits on (a page, a row: its button is busy and the keys typed meanwhile wait for
+ * its title, Plan 6 Task 13) gives up after this long, so a request that never answers never holds
+ * them: the button frees and the error says so. The server may still make it after the client gave
+ * up (the Worker does not see the abort), so the error says it may exist (`timedOut`), and the caller
+ * reads the tree or rows again rather than let a retry make a second one. The Worker takes no
+ * client-made ids for pages or rows (the Workspace DO makes a row's), so a retry cannot be made
+ * idempotent here without a new server path; P6-R71 N2 takes this fallback.
+ */
+export const CREATE_TIMEOUT_MS = 20_000;
+/** ApiError code of a request that gave up waiting (CREATE_TIMEOUT_MS), before or while its answer was read. */
+export const TIMED_OUT = 'timed_out';
+
+/**
+ * `signal`: the caller stops it on purpose ("İptal", Plan 6 Tasks 2 and 9): the abort goes up as it
+ * is. `timeoutMs`: it gives up by itself (TIMED_OUT, with `timedOut` as its message).
+ */
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  opts: { timeoutMs?: number; timedOut?: string } = {},
+): Promise<T> {
+  const timer = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+  const both = timer && signal ? AbortSignal.any([signal, timer]) : (timer ?? signal);
+  const gaveUp = () => new ApiError(0, opts.timedOut ?? messages().timedOut, TIMED_OUT);
   let res: Response;
   try {
     res = await fetch(path, {
@@ -298,17 +326,21 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      ...(signal ? { signal } : {}),
+      ...(both ? { signal: both } : {}),
     });
   } catch (e) {
     // Stopped on purpose ("İptal"): the abort goes up as it is.
     if (signal?.aborted) throw e;
+    if (timer?.aborted) throw gaveUp();
     throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
   try {
     data = await res.json();
-  } catch {
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    // Given up while the answer was being read: a timeout, never an empty success.
+    if (timer?.aborted) throw gaveUp();
     // an empty or non-JSON body: only the status speaks
   }
   if (!res.ok) {
@@ -352,7 +384,7 @@ export const api = {
   linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
+    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().pageMayExist }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
   /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
@@ -427,7 +459,8 @@ export const api = {
   importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
-  createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  createRows: (id: string, rows: NewRow[]) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, undefined, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist } : {}).then((r) => r.rows),
   // Database templates (Plan 6 Task 8): writes need the web session.
   /** The database's templates in order and its default (`view` on the database). */
   templates: (id: string) => request<{ templates: TemplateInfo[]; default_template: string | null }>('GET', `/api/databases/${id}/templates`),
@@ -438,7 +471,8 @@ export const api = {
   setDefaultTemplate: (id: string, template: string | null, view?: string) =>
     request<{ default_template?: string | null; views?: StoredView[]; views_version?: number }>('PUT', `/api/databases/${id}/default-template`, view ? { template, view } : { template }),
   /** One row made from a template ("Yeni" and every "+"). */
-  rowsFromTemplate: (id: string, body: TemplateUse) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body).then((r) => r.rows),
+  rowsFromTemplate: (id: string, body: TemplateUse) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist }).then((r) => r.rows),
   /** A template applied to an empty row page (409 row_not_empty). */
   applyTemplate: (rowId: string, template: string, tz: string) => request<{ row: DbRow }>('POST', `/api/pages/${rowId}/apply-template`, { template, tz }).then((r) => r.row),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */

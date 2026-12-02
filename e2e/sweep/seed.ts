@@ -22,6 +22,8 @@ export const TITLES = {
   media: 'Medya Sayfası',
   history: 'Sürüm Notları',
   historyEmpty: 'Taze Not',
+  trashedPage: 'Çöpteki Not',
+  trashedChild: 'Çöpteki Alt Not',
   buttonPage: 'Toplantı şablonu',
   tasks: 'Görevler',
   projects: 'Projeler',
@@ -74,6 +76,9 @@ export type Seed = {
   media: string;
   history: string;
   historyEmpty: string;
+  /** Plan 6 Task 13: "Çöpteki Not" (in Genel, in the trash) and its sub-page "Çöpteki Alt Not", trashed with it. Changed by no screen. */
+  trashedPage: string;
+  trashedChild: string;
   /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
   buttonPage: string;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
