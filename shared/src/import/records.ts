@@ -28,6 +28,13 @@ export const IMPORT_MAX_STATEMENTS = 40;
 
 /** Teamspace members, grants and schemas of one record. */
 const MAX_LIST = 100;
+/**
+ * Members, grants and schemas the DO writes per multi-row statement (P8-R82): the estimate counts
+ * one statement per chunk of them, as the DO builds them, so a 45-person teamspace or a 40-database
+ * component fits a batch.
+ */
+export const IMPORT_LIST_CHUNK = 25;
+const chunks = (n: number) => Math.ceil(n / IMPORT_LIST_CHUNK);
 const MAX_ICON = 2048;
 const MAX_COVER = 2048;
 const MAX_TEAMSPACE_NAME = 100;
@@ -354,29 +361,30 @@ export function validateImportRecord(input: unknown, opts: { bytes?: number } = 
 }
 
 /**
- * D1 statements and room calls a record may cost (F35): teamspace 2 + members, page 3 + grants,
- * database 4 + grants, schemas 1 + databases, row 3, linked_view 1, share 1 + grants, favorite 1,
- * trash 2; plus 1 room call for a page or row that already exists and whose body changed
- * (`bodyChanged`: the CLI knows it from the manifest).
+ * D1 statements and room calls a record may cost (F35): teamspace 2 + member statements, page 3 +
+ * grant statements, database 4 + grant statements, schemas 1 + schema statements, row 3,
+ * linked_view 1, share 1 + grant statements, favorite 1, trash 2, where a list of members, grants or
+ * schemas is one multi-row statement per IMPORT_LIST_CHUNK (P8-R82); plus 1 room call for a page or
+ * row that already exists and whose body changed (`bodyChanged`: the CLI knows it from the manifest).
  */
 export function estimateStatements(r: ImportRecord, opts: { bodyChanged?: boolean } = {}): number {
   const room = opts.bodyChanged && (r.kind === 'page' || r.kind === 'row') ? 1 : 0;
-  const granted = (a: ImportAcl) => (a === 'inherit' ? 0 : a.grants.length);
+  const granted = (a: ImportAcl) => (a === 'inherit' ? 0 : chunks(a.grants.length));
   switch (r.kind) {
     case 'teamspace':
-      return 2 + r.members.length;
+      return 2 + chunks(r.members.length);
     case 'page':
       return 3 + granted(r.acl) + room;
     case 'database':
       return 4 + granted(r.acl);
     case 'schemas':
-      return 1 + r.schemas.length;
+      return 1 + chunks(r.schemas.length);
     case 'row':
       return 3 + room;
     case 'linked_view':
       return 1;
     case 'share':
-      return 1 + r.grants.length;
+      return 1 + chunks(r.grants.length);
     case 'favorite':
       return 1;
     case 'trash':

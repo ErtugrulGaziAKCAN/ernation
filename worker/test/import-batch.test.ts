@@ -311,7 +311,7 @@ describe('teamspaces (F26)', () => {
     expect(await count('SELECT COUNT(*) AS n FROM teamspaces')).toBe(before);
     expect(await count('SELECT COUNT(*) AS n FROM teamspaces WHERE id = ?', notionTs)).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2', hq, bora.id)).toBe(1);
-    expect(await e.DB.prepare('SELECT target_id, kind FROM import_items WHERE source_id = ?').bind(notionTs).first()).toEqual({ target_id: hq, kind: 'teamspace' });
+    expect(await e.DB.prepare('SELECT target_id, kind FROM import_items WHERE source_id = ?').bind(notionTs).first()).toEqual({ target_id: hq, kind: 'teamspace_existing' });
     expect(await pageRow(page)).toMatchObject({ space_id: hq, acl_id: `t:${hq}`, import_run: run });
   });
 
@@ -557,9 +557,10 @@ describe('limits (F18, F29, F35, F41)', () => {
     expect((await over.json()) as Rec).toMatchObject({ code: 'import_batch_too_large', params: { max: 40 } });
   });
 
-  it('the DO stops taking new records after its wall-time cap and defers the rest', async () => {
+  it('the DO stops taking new records after its byte cap and defers the rest (F29: records and bytes, not the clock)', async () => {
+    // Date.now() does not move during the record loop on Workers: the cap counts the bytes taken.
     await runInDurableObject(workspaceStub(), (w: Workspace) => {
-      w.importWallMs = 0;
+      (w as unknown as { importTakeBytes: number }).importTakeBytes = 1;
     });
     try {
       const ids = [uuid(), uuid(), uuid()];
@@ -569,7 +570,7 @@ describe('limits (F18, F29, F35, F41)', () => {
       expect(await pageRow(ids[1]!)).toBeNull();
     } finally {
       await runInDurableObject(workspaceStub(), (w: Workspace) => {
-        w.importWallMs = 1000;
+        (w as unknown as { importTakeBytes: number }).importTakeBytes = 2_000_000;
       });
     }
   });
@@ -741,5 +742,148 @@ describe('the batch answer', () => {
     expect(a.rows_written).toBeGreaterThan(0);
     expect(a.subrequests).toBeGreaterThanOrEqual(2);
     expect(typeof a.wall_ms).toBe('number');
+  });
+});
+
+describe('review round 1', () => {
+  /** A person as the import maps them (Task 2: `users.source`), or a placeholder, a pending or a disabled account. */
+  async function person(kind: 'mapped' | 'placeholder' | 'pending' | 'disabled' | 'ordinary'): Promise<string> {
+    const id = uuid();
+    const notion = uuid();
+    const email = kind === 'placeholder' ? `notion-${notion}@placeholder.invalid` : `${kind}-${id.slice(0, 8)}@ernation.test`;
+    await e.DB.prepare(
+      `INSERT INTO users (id, email, name, role, created_at, status, disabled_at, placeholder, source) VALUES (?1, ?2, ?3, 'member', ?4, ?5, ?6, ?7, ?8)`,
+    ).bind(id, email, `Kişi ${kind}`, Date.now(), kind === 'pending' ? 'pending' : 'active', kind === 'placeholder' || kind === 'disabled' ? Date.now() : null,
+      kind === 'placeholder' ? 1 : 0, kind === 'ordinary' ? null : `notion:${notion}`).run();
+    return id;
+  }
+  const grantsOf = async (acl: string) =>
+    (await e.DB.prepare('SELECT principal, level FROM acl_grants WHERE acl_id = ? ORDER BY principal').bind(acl).all()).results;
+
+  it('F1: a teamspace mapped as existing is never rewritten: a changed existing record leaves it, a switch to new is refused 409', async () => {
+    const hq = await createTeamspace(owner, 'Yönetim', 'private');
+    const source = uuid();
+    const rec = { kind: 'teamspace', id: hq, source_id: source, mode: 'existing', name: 'Yönetim', icon: null, access: 'private', is_default: false, members: [], hash: h() };
+    expect((await batch([rec])).applied).toBe(1);
+    const row = await e.DB.prepare('SELECT * FROM teamspaces WHERE id = ?').bind(hq).first();
+    const grants = await grantsOf(`t:${hq}`);
+    const member = await person('mapped');
+    const changed = await batch([{ ...rec, name: 'Başka ad', access: 'open', members: [{ user: member, role: 'owner' }], hash: h() }]);
+    expect(changed.applied).toBe(1);
+    expect(await e.DB.prepare('SELECT * FROM teamspaces WHERE id = ?').bind(hq).first()).toEqual(row);
+    expect(await grantsOf(`t:${hq}`)).toEqual(grants);
+    // Mapped members are added, as members (never owners of a teamspace the import did not make).
+    expect(await e.DB.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2').bind(hq, member).first()).toEqual({ role: 'member' });
+    const switched = await batch([{ ...rec, mode: 'new', name: 'x', access: 'open', hash: h() }]);
+    expect(switched.results[0]).toMatchObject({ status: 'refused', code: 'import_target_exists' });
+    // A second record mapping it as new is refused as well.
+    const other = await batch([{ ...rec, source_id: uuid(), mode: 'new', name: 'x', access: 'open', hash: h() }]);
+    expect(other.results[0]).toMatchObject({ status: 'refused', code: 'import_target_exists' });
+    expect(await e.DB.prepare('SELECT * FROM teamspaces WHERE id = ?').bind(hq).first()).toEqual(row);
+    expect(await grantsOf(`t:${hq}`)).toEqual(grants);
+  });
+
+  it('F2: an option given by name resolves to its id; an unknown name refuses the batch 400 naming the record and property, and never 500s', async () => {
+    const [x, y] = [uuid(), uuid()];
+    const ok = await batch([rowRec(x, GOREVLER, 'Adıyla', { durum: { name: 'Sürüyor' } }, { position: 'b81' })]);
+    expect(ok.applied, JSON.stringify(ok.results)).toBe(1);
+    expect(JSON.parse((await pageRow(x))!.props)).toEqual({ durum: SURUYOR });
+    const res = await post(ndjson([rowRec(uuid(), GOREVLER, 'İyi', {}, { position: 'b82' }), rowRec(y, GOREVLER, 'Kötü', { durum: { name: 'Arşiv' } }, { position: 'b83' })]));
+    expect(res.status).toBe(400);
+    expect((await res.json()) as Rec).toMatchObject({ code: 'invalid_import_record', params: { record: y, property: 'Durum' } });
+    expect(await pageRow(y)).toBeNull();
+  });
+
+  it('F3: a teamspace with 45 members fits one batch (members are chunked, the estimate counts statements)', async () => {
+    const members = [];
+    for (let i = 0; i < 45; i++) members.push({ user: await person('mapped'), role: 'member' });
+    const id = uuid();
+    const a = await batch([teamspaceRec(id, { name: 'Kalabalık', members })]);
+    expect(a.results[0]?.status, JSON.stringify(a.results)).toBe('applied');
+    expect(await count('SELECT COUNT(*) AS n FROM teamspace_members WHERE teamspace_id = ?', id)).toBe(45);
+  });
+
+  it('F4: a page or row under a trashed parent is inserted trashed with its parent', async () => {
+    const [p, child, db, r] = [uuid(), uuid(), uuid(), uuid()];
+    await batch([pageRec(p, { kind: 'teamspace', id: TS }, { title: 'Arşivlenen' }), dbRec(db, { kind: 'teamspace', id: TS }, 'Arşiv tablosu', [], { position: 'b90' })]);
+    await batch([{ kind: 'trash', id: p, hash: h() }, { kind: 'trash', id: db, hash: h() }]);
+    const at = (await pageRow(p))!.trashed_at;
+    const a = await batch([pageRec(child, { kind: 'page', id: p }, { title: 'Arşivdeki çocuk' }), rowRec(r, db, 'Arşivdeki satır')]);
+    expect(a.applied).toBe(2);
+    expect((await pageRow(child))!.trashed_at).toBe(at);
+    expect((await pageRow(r))!.trashed_at).toBe((await pageRow(db))!.trashed_at);
+  });
+
+  it('F5: a body’s markdown and search text are made once, before the Workspace lock (with the line)', async () => {
+    const { parseLines } = await import('../src/import/apply');
+    const line = new TextEncoder().encode(JSON.stringify(pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph('Önce kilit dışında')] })));
+    const [parsed] = parseLines([line]);
+    expect(parsed!.body).toMatchObject({ cm: expect.stringContaining('Önce kilit dışında'), sb: expect.stringContaining('once kilit disinda') });
+  });
+
+  it('F7: people values are mapped people or placeholders; grants never go to pending or disabled accounts; unique numbers are unique', async () => {
+    const [placeholder, ordinary, pending, disabled] = [await person('placeholder'), await person('ordinary'), await person('pending'), await person('disabled')];
+    const ids = [uuid(), uuid(), uuid()];
+    const a = await batch([
+      rowRec(ids[0]!, GOREVLER, 'Yer tutucu', { kisi: [placeholder] }, { position: 'b84' }),
+      rowRec(ids[1]!, GOREVLER, 'Sıradan kişi', { kisi: [ordinary] }, { position: 'b85' }),
+      rowRec(ids[2]!, GOREVLER, 'Bilinmeyen kişi', { kisi: [uuid()] }, { position: 'b86' }),
+    ]);
+    expect(a.results.map((r) => [r.status, r.code])).toEqual([['applied', undefined], ['refused', 'invalid_import_record'], ['refused', 'invalid_import_record']]);
+    const grant = (principal: string) => pageRec(uuid(), { kind: 'teamspace', id: TS }, { acl: { grants: [{ principal: `u:${principal}`, level: 'view' }] } });
+    const g = await batch([grant(placeholder), grant(pending), grant(disabled)]);
+    expect(g.results.map((r) => r.status)).toEqual(['applied', 'refused', 'refused']);
+    // GRV-5 exists; a second one is refused, in the same batch too; a database without unique ids takes no number.
+    const dup = await batch([
+      rowRec(uuid(), GOREVLER, 'İkinci GRV-5', {}, { unique_num: 5, position: 'b87' }),
+      rowRec(uuid(), GOREVLER, 'GRV-50', {}, { unique_num: 50, position: 'b88' }),
+      rowRec(uuid(), GOREVLER, 'Yine GRV-50', {}, { unique_num: 50, position: 'b89' }),
+      rowRec(uuid(), NOTLAR, 'Numaralı not', {}, { unique_num: 1 }),
+    ]);
+    expect(dup.results.map((r) => r.status)).toEqual(['refused', 'applied', 'refused', 'refused']);
+  });
+
+  it('F8: a data_source_id equal to another item’s key is refused and that item keeps its target', async () => {
+    const db = uuid();
+    const a = await batch([dbRec(db, { kind: 'teamspace', id: TS }, 'Çakışan kaynak', [], { data_source_id: HUB, position: 'b91' })]);
+    expect(a.results[0]).toMatchObject({ status: 'refused', code: 'invalid_import_record' });
+    expect(await e.DB.prepare('SELECT kind, target_id FROM import_items WHERE source_id = ?').bind(HUB).first()).toEqual({ kind: 'page', target_id: HUB });
+    expect(await pageRow(db)).toBeNull();
+  });
+
+  it('F9: a changed record whose target is no longer the run’s is refused and its database row is untouched', async () => {
+    const db = uuid();
+    const rec = dbRec(db, { kind: 'teamspace', id: TS }, 'Elden çıkan', [], { position: 'b92' });
+    await batch([rec]);
+    await e.DB.prepare('UPDATE pages SET import_run = NULL WHERE id = ?').bind(db).run();
+    const before = await e.DB.prepare('SELECT * FROM databases WHERE page_id = ?').bind(db).first();
+    const a = await batch([{ ...rec, title: 'Değişti', next_unique_id: 99, inline: true, hash: h() }]);
+    expect(a.results[0]).toMatchObject({ status: 'refused', code: 'import_target_exists' });
+    expect(await e.DB.prepare('SELECT * FROM databases WHERE page_id = ?').bind(db).first()).toEqual(before);
+  });
+
+  it('F10: a changed parent moves the page, its inheriting subtree following its ACL', async () => {
+    const [from, to, p, child] = [uuid(), uuid(), uuid(), uuid()];
+    await batch([
+      pageRec(from, { kind: 'teamspace', id: TS }, { title: 'Eski yer' }),
+      pageRec(to, { kind: 'teamspace', id: TS }, { title: 'Yeni yer', acl: { grants: [{ principal: `u:${ayse.id}`, level: 'edit' }] } }),
+    ]);
+    const rec = pageRec(p, { kind: 'page', id: from }, { title: 'Taşınan' });
+    await batch([rec, pageRec(child, { kind: 'page', id: p }, { title: 'Taşınanın çocuğu' })]);
+    const a = await batch([{ ...rec, parent: { kind: 'page', id: to }, position: 'a3', hash: h() }]);
+    expect(a.results[0]?.status, JSON.stringify(a.results)).toBe('applied');
+    expect(await pageRow(p)).toMatchObject({ parent_id: to, parent_kind: 'page', acl_id: `c:${to}`, position: 'a3' });
+    expect(await pageRow(child)).toMatchObject({ parent_id: p, acl_id: `c:${to}` });
+    expect(await count(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ?1 AND kind = 'move'`, p)).toBe(1);
+  });
+
+  it('F11: a favorite of a page its person cannot see reports skipped and is not stored', async () => {
+    const page = uuid();
+    await batch([pageRec(page, { kind: 'private', owner: ayse.id }, { title: 'Ayşe’nin gizlisi' })]);
+    const rec = { kind: 'favorite', user: bora.id, page, position: 'a1', hash: h() };
+    const a = await batch([rec]);
+    expect(a.results[0]?.status).toBe('skipped');
+    expect(await count('SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?1 AND page_id = ?2', bora.id, page)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE source_id = ?', `favorite:${bora.id}:${page}`)).toBe(0);
   });
 });

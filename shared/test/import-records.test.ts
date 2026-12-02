@@ -137,7 +137,10 @@ describe('batches', () => {
     expect(estimateStatements(parse(page()))).toBe(3);
     expect(estimateStatements(parse(page({ acl: { grants: [{ principal: `u:${AYSE}`, level: 'edit' }] } })))).toBe(4);
     expect(estimateStatements(parse(database()))).toBe(4);
-    expect(estimateStatements(parse(schemas()))).toBe(3);
+    // Multi-row inserts count once per chunk of IMPORT_LIST_CHUNK (P8-R82): two schemas are one statement, 45 members two.
+    expect(estimateStatements(parse(schemas()))).toBe(2);
+    const members = Array.from({ length: 45 }, (_, i) => ({ user: `11111111-1111-4111-8111-${String(i).padStart(12, '0')}`, role: 'member' }));
+    expect(estimateStatements(parse({ kind: 'teamspace', id: TS, source_id: V1, mode: 'new', name: 'Takım', icon: null, access: 'open', is_default: false, members, hash: HASH }))).toBe(4);
     expect(estimateStatements(parse(linked()))).toBe(1);
     expect(estimateStatements(parse({ kind: 'trash', id: PAGE, hash: HASH }))).toBe(2);
   });

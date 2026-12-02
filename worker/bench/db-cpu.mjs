@@ -479,6 +479,8 @@ const runId = crypto.randomUUID();
 const importKey = `eri_${b64(32)}`;
 const keyHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(importKey))).toString('hex');
 sql.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).run(runId, caller.id, Date.now());
+// The owner is a Notion person the import mapped (Task 2): people values name only such people (P8-R82).
+sql.prepare(`UPDATE users SET source = ?2 WHERE id = ?1`).run(caller.id, `notion:${crypto.randomUUID()}`);
 sql.prepare(`INSERT INTO import_keys (key_hash, run_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)`).run(keyHash, runId, Date.now(), Date.now() + 86_400_000);
 const hex64 = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('hex');
 const T = 1_764_000_000_000;

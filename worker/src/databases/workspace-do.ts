@@ -3,7 +3,7 @@ import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/share
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
-import { applyImport, batchRefusal, IMPORT_WALL_MS, parseLines, readLines, type CacheNews } from '../import/apply';
+import { applyImport, batchRefusal, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
@@ -110,8 +110,12 @@ export class Workspace extends DurableObject {
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
-  /** The wall time after which an import call defers its remaining records (IMPORT_WALL_MS, F29; tests lower it). */
-  importWallMs = IMPORT_WALL_MS;
+  /**
+   * The record bytes an import call takes before it defers the rest (F29). Counted in bytes, not
+   * time (P8-R82: Workers' clock does not move while the DO computes): by default the whole batch,
+   * whose bounded cost is measured (worker/bench/db-cpu.mjs); tests and operations lower it.
+   */
+  importTakeBytes = IMPORT_MAX_BATCH_BYTES;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -1048,7 +1052,8 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/import/batch (Plan 8 Task 3, import/apply.ts): the import records of run `runId` as
    * NDJSON, the request body stream as the Worker received it (F41: the Worker never reads it). The
-   * stream is read before the lock (the team's database work waits only for the apply); more than
+   * stream is read and its lines parsed, with page bodies' markdown and search text made, before the
+   * lock (the team's database work waits only for the reads, checks and write: P8-R82); more than
    * IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS lines or IMPORT_MAX_STATEMENTS estimated statements is
    * 413 import_batch_too_large. The one write path that skips the import lock (`guardWritable`): the
    * import key is the only writer of imported content. No `reconcile`, no `noteWrites` (F9): the
@@ -1063,7 +1068,7 @@ export class Workspace extends DurableObject {
     const tooLarge = batchRefusal(lines);
     if (tooLarge) return tooLarge;
     return this.lock(async () => {
-      const r = await applyImport(this.d1, runId, lines, { started, wallMs: this.importWallMs });
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes });
       if (!r.ok) return r;
       this.learnImport(runId, r.news);
       return ok(JSON.stringify(r.answer));
@@ -1087,6 +1092,11 @@ export class Workspace extends DurableObject {
       const v = news.versions.get(id);
       if (!db || !v || v.before === null || db.version !== v.before) continue;
       for (const c of rows.written) {
+        // A row inserted under a trashed database is in the trash: no live row of the cache.
+        if (c.tr !== null) {
+          this.cache.dropRow(db, c.id);
+          continue;
+        }
         const old = db.rows.get(c.id);
         const row = rowOf(
           {

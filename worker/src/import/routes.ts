@@ -28,7 +28,10 @@ importRoutes.use('*', async (c, next) => {
 type RunRow = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at: number | null };
 
 /** The import counts by item kind (import_items.kind → the key status answers). */
-const KINDS = { user: 'users', teamspace: 'teamspaces', page: 'pages', database: 'databases', row: 'rows', thread: 'threads', file: 'files' } as const;
+/** `teamspace_existing`: an ErNation teamspace the run maps (Task 3, P8-R81), counted with the teamspaces it made. */
+const KINDS = {
+  user: 'users', teamspace: 'teamspaces', teamspace_existing: 'teamspaces', page: 'pages', database: 'databases', row: 'rows', thread: 'threads', file: 'files',
+} as const;
 
 /** A 409 whose body carries the open run too (the Settings panel shows it). */
 function openRunConflict(run: RunRow): never {
@@ -156,7 +159,7 @@ importRoutes.get('/status', async (c) => {
   const counts: Record<string, number> = Object.fromEntries(Object.values(KINDS).map((k) => [k, 0]));
   for (const r of (kinds?.results ?? []) as { kind: string; n: number }[]) {
     const k = KINDS[r.kind as keyof typeof KINDS];
-    if (k) counts[k] = r.n;
+    if (k) counts[k] = (counts[k] ?? 0) + r.n;
   }
   const t = totals?.results[0] as { locked: number; bytes: number } | undefined;
   return c.json({ run: found, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0 });
