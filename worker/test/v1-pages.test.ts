@@ -593,3 +593,128 @@ describe('the Markdown endpoints', () => {
   });
 });
 
+// Task 3 + Task 4 merge: /v1 property writes go through the Workspace DO's hiddenPlan (P7-R75), as
+// MCP's do. A token reads a url naming a page it cannot see as null, a file naming one left out and a
+// mention of one as a `$hidden` placeholder; written back, none of them deletes the hidden value, and a
+// forged placeholder or a new reference to a hidden page is refused (409) with nothing written.
+describe('hidden data on /v1 property writes (hiddenPlan, P7-R75)', () => {
+  /** A database with a url, a files and a rich text property, and a row ali wrote naming ali's private page. */
+  async function hiddenRow() {
+    const secret = await insertPage({ title: 'Gizli proje', createdBy: ali.id, privateOf: ali.id });
+    const seen = await insertPage({ title: 'Açık sayfa', createdBy: ali.id, teamspace: ts });
+    await send('POST', `/api/teamspaces/${ts}/members`, owner, { user_id: bea.id, role: 'member' });
+    const db = await newDb(ali, 'Gizli bağlar', [
+      { name: 'Bağlantı', type: 'url' },
+      { name: 'Ekler', type: 'files' },
+      { name: 'Not', type: 'rich_text' },
+    ], [[bea, 'edit_content']]);
+    const p = (name: string) => db.schema.properties.find((x) => x.name === name)!.id;
+    const [row] = await rows<{ id: string }>(ali, db.id, [{
+      title: 'Gizli satır',
+      values: {
+        [p('Bağlantı')]: `${ORIGIN}/p/${secret}`,
+        [p('Ekler')]: [{ name: 'gizli.pdf', url: `${ORIGIN}/p/${secret}` }, { name: 'açık.pdf', url: 'https://example.com/acik.pdf' }],
+        [p('Not')]: [{ type: 'text', text: 'Bak: ', styles: {} }, { type: 'mention', props: { kind: 'page', id: secret, date: '', label: 'Gizli proje' } }],
+      },
+    }]);
+    return { db: db.id, row: row!.id, secret, seen, p };
+  }
+  const propsOf = async (id: string) => (await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(id).first<string>('props'))!;
+  const rowCount = async (db: string) => (await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(db).first<number>('n'))!;
+  const placeholder = (n: number) => ({ type: 'text', text: { content: 'Erişilemeyen sayfa', link: null }, plain_text: 'Erişilemeyen sayfa', $hidden: n });
+
+  it('PATCH: a masked url, file list and text written back keep their hidden values; replacing the hidden url, a forged placeholder or a new hidden reference is refused and writes nothing', async () => {
+    const h = await hiddenRow();
+    const read = await ok(await v1('GET', `/v1/pages/${h.row}`, beaToken));
+    const text = JSON.stringify(read);
+    expect(text).not.toContain(h.secret);
+    expect(read.properties.Bağlantı.url).toBeNull();
+    expect(read.properties.Ekler.files.map((f: { name: string }) => f.name)).toEqual(['açık.pdf']);
+    expect(read.properties.Not.rich_text.map((t: { plain_text: string }) => t.plain_text).join('')).toBe('Bak: Erişilemeyen sayfa');
+    const before = await propsOf(h.row);
+
+    // Written back as read: the hidden url, file and mention all stay.
+    await ok(await v1('PATCH', `/v1/pages/${h.row}`, beaToken, { properties: { Bağlantı: read.properties.Bağlantı, Ekler: read.properties.Ekler, Not: read.properties.Not } }));
+    const kept = JSON.parse(await propsOf(h.row));
+    expect(kept[h.p('Bağlantı')]).toBe(`${ORIGIN}/p/${h.secret}`);
+    expect(kept[h.p('Ekler')].map((f: { name: string }) => f.name)).toEqual(['gizli.pdf', 'açık.pdf']);
+    expect(kept[h.p('Not')]).toEqual(JSON.parse(before)[h.p('Not')]);
+    // A new file list applies around the hidden file, which keeps its place.
+    await ok(await v1('PATCH', `/v1/pages/${h.row}`, beaToken, { properties: { Ekler: { files: [{ name: 'yeni.pdf', type: 'external', external: { url: 'https://example.com/yeni.pdf' } }] } } }));
+    expect(JSON.parse(await propsOf(h.row))[h.p('Ekler')].map((f: { name: string }) => f.name)).toEqual(['gizli.pdf', 'yeni.pdf']);
+
+    const now = await propsOf(h.row);
+    const changed = { status: 409, code: 'conflict_error', ernation_code: 'hidden_reference_changed' };
+    // Task 2's value reader refuses a url or file naming a page the writer cannot see as a bad value (P7-R52 round 3).
+    const unseen = { status: 400, code: 'validation_error', ernation_code: 'invalid_property_value' };
+    const refusals: [Record<string, unknown>, typeof changed][] = [
+      // One value field cannot keep the hidden url and take a new one (the DO's hiddenPlan).
+      [{ Bağlantı: { url: 'https://example.com/baska' } }, changed],
+      // A second placeholder that stands for nothing stored.
+      [{ Not: { rich_text: [...read.properties.Not.rich_text, placeholder(1)] } }, changed],
+      // The placeholder dropped: the hidden mention would be deleted.
+      [{ Not: { rich_text: rich('Bak: hiçbir şey') } }, changed],
+      // A new mention of the hidden page, and new references to it in a url and in a file.
+      [{ Not: { rich_text: [...read.properties.Not.rich_text, { type: 'mention', mention: { type: 'page', page: { id: h.secret } } }] } }, changed],
+      [{ Bağlantı: { url: `${ORIGIN}/p/${h.secret}?x=1` } }, unseen],
+      [{ Ekler: { files: [{ name: 'sahte.pdf', type: 'external', external: { url: `${ORIGIN}/p/${h.secret}` } }] } }, unseen],
+    ];
+    for (const [properties, want] of refusals) {
+      expect(await notionError(await v1('PATCH', `/v1/pages/${h.row}`, beaToken, { properties })), JSON.stringify(properties)).toEqual(want);
+      expect(await propsOf(h.row), JSON.stringify(properties)).toBe(now);
+    }
+    // A visible reference is written.
+    await ok(await v1('PATCH', `/v1/pages/${h.row}`, beaToken, { properties: { Not: { rich_text: [...read.properties.Not.rich_text, { type: 'mention', mention: { type: 'page', page: { id: h.seen } } }] } } }));
+    const last = JSON.parse(await propsOf(h.row))[h.p('Not')] as { type: string; props?: { id: string } }[];
+    expect(last.filter((i) => i.type === 'mention').map((i) => i.props!.id)).toEqual([h.secret, h.seen]);
+  });
+
+  it('POST: a new row refuses a forged placeholder and any reference to a page the token cannot see (409); no row is created', async () => {
+    const h = await hiddenRow();
+    const count = await rowCount(h.db);
+    const changed = { status: 409, code: 'conflict_error', ernation_code: 'hidden_reference_changed' };
+    const unseen = { status: 400, code: 'validation_error', ernation_code: 'invalid_property_value' };
+    const refusals: [Record<string, unknown>, typeof changed][] = [
+      [{ Not: { rich_text: [placeholder(0)] } }, changed],
+      [{ Not: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: h.secret } } }] } }, changed],
+      [{ Bağlantı: { url: `${ORIGIN}/p/${h.secret}` } }, unseen],
+      [{ Ekler: { files: [{ name: 'sahte.pdf', type: 'external', external: { url: `${ORIGIN}/p/${h.secret}` } }] } }, unseen],
+    ];
+    for (const [properties, want] of refusals) {
+      expect(await notionError(await v1('POST', '/v1/pages', beaToken, { parent: { data_source_id: h.db }, properties: { Ad: { title: rich('Yazılmamalı') }, ...properties } })), JSON.stringify(properties)).toEqual(want);
+      expect(await rowCount(h.db), JSON.stringify(properties)).toBe(count);
+    }
+    await ok(await v1('POST', '/v1/pages', beaToken, { parent: { data_source_id: h.db }, properties: { Ad: { title: rich('Yazılır') }, Bağlantı: { url: `${ORIGIN}/p/${h.seen}` } } }));
+    expect(await rowCount(h.db)).toBe(count + 1);
+  });
+
+  it('the DO refuses what the Worker let through: its stored-form hiddenPlan checks a /v1 write against the row as it is now', async () => {
+    // The Worker merges a /v1 text against the stored value it read; between that read and the DO's
+    // write the value may change. The DO checks the written value against the row it holds.
+    const h = await hiddenRow();
+    const ws = e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+    const by = { id: bea.id, role: 'member' as const };
+    const before = await propsOf(h.row);
+    const notion = { origin: ORIGIN };
+    const cases: Record<string, unknown>[] = [
+      // An id-less mention (a placeholder that reached the store) is forged.
+      { [h.p('Not')]: [{ type: 'mention', props: { kind: 'page', id: '', date: '', label: 'Erişilemeyen sayfa' } }] },
+      // The stored hidden mention dropped, or a second one added.
+      { [h.p('Not')]: [{ type: 'text', text: 'yok', styles: {} }] },
+      { [h.p('Not')]: [{ type: 'mention', props: { kind: 'page', id: h.secret, date: '', label: 'x' } }, { type: 'mention', props: { kind: 'page', id: h.secret, date: '', label: 'x' } }] },
+      { [h.p('Bağlantı')]: 'https://example.com/baska' },
+      // A new file naming the hidden page.
+      { [h.p('Ekler')]: [{ name: 'sahte.pdf', url: `${ORIGIN}/p/${h.secret}?y=1` }] },
+    ];
+    for (const values of cases) {
+      const r = await ws.writeValues(by, h.row, values, { notion });
+      expect(r, JSON.stringify(values)).toMatchObject({ ok: false, status: 409, code: 'hidden_reference_changed' });
+      expect(await propsOf(h.row)).toBe(before);
+    }
+    const made = await ws.createRows(by, h.db, [{ title: 'Sahte', values: { [h.p('Not')]: [{ type: 'mention', props: { kind: 'page', id: '', date: '', label: 'Erişilemeyen sayfa' } }] } }], { pages: true, notion });
+    expect(made).toMatchObject({ ok: false, status: 409, code: 'hidden_reference_changed' });
+    // A null url (as read) keeps the hidden one.
+    expect(await ws.writeValues(by, h.row, { [h.p('Bağlantı')]: null }, { notion })).toMatchObject({ ok: true });
+    expect(JSON.parse(await propsOf(h.row))[h.p('Bağlantı')]).toBe(`${ORIGIN}/p/${h.secret}`);
+  });
+});

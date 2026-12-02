@@ -143,6 +143,15 @@ export type AgentPresenter = (
  */
 export type AgentWrite = { origin: string };
 
+/**
+ * A /v1 token write (Plan 7 Task 4's POST and PATCH /v1/pages): stored values by property id, which
+ * the Worker made with `fromNotionValue` (rich text already merged with the stored hidden references,
+ * P7-R52), checked here against the row's stored values by `hiddenPlan` in its `stored` form, so a
+ * masked url or file written back never deletes hidden data and a forged placeholder or a reference
+ * to a page the writer cannot see is refused (P7-R75). `origin`: the request's.
+ */
+export type NotionWrite = { origin: string };
+
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
   d1: D1Database;
@@ -794,7 +803,7 @@ export function createRows(
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -829,10 +838,12 @@ export function createRows(
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
-    if (opts.agent) {
+    if (opts.agent || opts.notion) {
       // A new row has nothing hidden to keep: a placeholder or a reference to a page the agent
       // cannot see is refused (P7-R75), one lookup for every row of the call, none without a reference.
-      const plans = inputs.map((i) => hiddenPlan(db.schema, null, idKeyed(db.schema, i.values ?? {}), opts.agent!.origin, null));
+      const plans = inputs.map((i) =>
+        opts.agent ? hiddenPlan(db.schema, null, idKeyed(db.schema, i.values ?? {}), opts.agent.origin, null) : hiddenPlan(db.schema, null, i.values ?? {}, opts.notion!.origin, null, 'stored'),
+      );
       const seen = await seenPages(ctx, by, new Set(plans.flatMap((p) => [...p.ids])));
       for (const p of plans) {
         const r = p.apply(seen);
@@ -1043,6 +1054,10 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * `stored`: the row's values, or null for a new row (nothing hidden to keep, so any placeholder is
  * forged). `self`: the row written (its own files need no lookup). `ids` / `apply`: the pages to
  * look up first (none when no value names one), then the merged values or the refusal.
+ * `format: 'stored'` (a /v1 write, `NotionWrite`): rich text arrives as stored inline content that
+ * `fromNotionValue` already merged in the Worker; its references to pages the writer cannot see
+ * must then be exactly the stored ones, in order (none for a new row), and an id-less page mention
+ * (a placeholder that reached the store) is forged. url and files follow the same rules as above.
  */
 function hiddenPlan(
   schema: Schema,
@@ -1050,6 +1065,7 @@ function hiddenPlan(
   input: Record<string, unknown>,
   origin: string,
   self: string | null,
+  format: 'agent' | 'stored' = 'agent',
 ): { ids: Set<string>; apply: (seen: ReadonlySet<string>) => DbResult<Record<string, unknown>> } {
   const ids = new Set<string>();
   const add = (list: string[]) => {
@@ -1064,6 +1080,24 @@ function hiddenPlan(
     const v = input[p.id];
     const old = stored?.[p.id] ?? null;
     const refused = refuse(409, 'hidden_reference_changed', { property: p.name });
+    if (p.type === 'rich_text' && format === 'stored') {
+      const incoming = Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
+      if (incoming === null) continue;
+      add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
+      steps.push({
+        id: p.id,
+        run: (visible) => {
+          const placeholder = incoming.some((i) => isObj(i) && i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && !i.props.id);
+          // Each inline item naming a page the writer cannot see, as text: the written ones must be the stored ones.
+          const unseen = (list: unknown) =>
+            Array.isArray(list) ? list.filter((i) => isObj(i) && pageRefsOf([i], origin).some((id) => id !== self && !visible(id))).map((i) => JSON.stringify(i)) : [];
+          const was = unseen(old);
+          const now = unseen(incoming);
+          return placeholder || was.length !== now.length || was.some((x, k) => x !== now[k]) ? refused : null;
+        },
+      });
+      continue;
+    }
     if (p.type === 'rich_text') {
       const incoming = typeof v === 'string' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
       if (incoming === null) continue;
@@ -1125,7 +1159,7 @@ export function writeValues(
   by: Caller,
   rowId: string,
   raw: unknown,
-  opts: { ifUnchangedSince?: number; agent?: AgentWrite; template?: () => Promise<DbResult<string>> } = {},
+  opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; template?: () => Promise<DbResult<string>> } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
@@ -1172,8 +1206,8 @@ export function writeValues(
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     let input = agent ? idKeyed(db.schema, raw) : raw;
-    if (agent) {
-      const plan = hiddenPlan(db.schema, row.values, input, agent.origin, rowId);
+    if (agent || opts.notion) {
+      const plan = agent ? hiddenPlan(db.schema, row.values, input, agent.origin, rowId) : hiddenPlan(db.schema, row.values, input, opts.notion!.origin, rowId, 'stored');
       const kept = plan.apply(await seenPages(ctx, by, plan.ids));
       if (!kept.ok) return kept;
       input = kept.value;

@@ -29,7 +29,7 @@ import { v1Json, v1User } from './door';
 // whose database they cannot see has a `workspace` parent (P7-R12/F5). A database parent is named by
 // its database id or its data source id (`COALESCE(data_source_id, page_id)`, Task 3's
 // `resolveDatabase`); a row reads as the Workspace DO's Notion page object (`notionPage`, the code a
-// /v1 query's results use).
+// /v1 query's results use), and its property writes go through the DO's `hiddenPlan` (P7-R75).
 
 export const v1Pages = new Hono<AppEnv>();
 
@@ -254,7 +254,9 @@ v1Pages.post('/', async (c) => {
     if (cover !== undefined && !atLeast(level, 'edit')) fail(403, 'forbidden');
     const { title, values } = await valuesIn(db, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
     if (title !== undefined) pageTitle(title);
-    const text = unwrap(await workspace(c.env).createRows(callerOf(me), dbId, [{ title: title ?? '', ...(icon !== undefined ? { icon } : {}), values }], { pages: true }));
+    // hiddenPlan (P7-R75) in the DO: a new row keeps nothing hidden, so a placeholder or a reference
+    // to a page the writer cannot see is refused (409 hidden_reference_changed) before the row exists.
+    const text = unwrap(await workspace(c.env).createRows(callerOf(me), dbId, [{ title: title ?? '', ...(icon !== undefined ? { icon } : {}), values }], { pages: true, notion: { origin } }));
     id = (JSON.parse(text) as { rows: { id: string }[] }).rows[0]!.id;
   }
   try {
@@ -351,7 +353,9 @@ v1Pages.patch('/:id', async (c) => {
   if (rowWrite) {
     // The title property writes the row page's title (rows.ts applyValues).
     const values = { ...rowWrite.values, ...(rowWrite.title !== undefined && rowWrite.titleId ? { [rowWrite.titleId]: rowWrite.title } : {}) };
-    unwrap(await workspace(c.env).writeValues(callerOf(me), id, values, since !== undefined ? { ifUnchangedSince: since } : {}));
+    // hiddenPlan (P7-R75) in the DO, against the row's stored values: a masked url or file written
+    // back keeps the hidden one; a forged placeholder or a new hidden reference is refused, nothing written.
+    unwrap(await workspace(c.env).writeValues(callerOf(me), id, values, { ...(since !== undefined ? { ifUnchangedSince: since } : {}), notion: { origin } }));
   }
   if (body.is_locked === true) await patch({ locked: true });
   if (trashing) await trashPage(db, me, id, c.env);

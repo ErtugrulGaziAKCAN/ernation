@@ -8,7 +8,7 @@ import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
-import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
@@ -895,8 +895,11 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  /**
+   * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
+   * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
+   */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await createRows(ctx, by, dbId, rows, opts);
@@ -926,10 +929,11 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * PATCH /api/pages/:id/properties, MCP update-page (`agent`) and PATCH /v1/pages/:id (`notion`:
+   * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const { session, ...rest } = opts;
