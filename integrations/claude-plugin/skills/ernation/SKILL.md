@@ -1,6 +1,6 @@
 ---
 name: ernation
-description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties, to see teamspaces or who has access, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
+description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties, to see teamspaces or who has access, to read, write, resolve or react to comments, to see which pages link to a page, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
 ---
 
 # ErNation
@@ -13,7 +13,7 @@ Reply in the user's language (often Turkish).
 
 ## Workflow
 
-1. **Find first.** `search` by title words (Turkish letters fold, so `is agaci` finds `İş Ağacı`), then `fetch` the page to get its id, level, parents and children. Never invent ids; use the ones tools return.
+1. **Find first.** `search` by words of the title, body or row values (Turkish letters fold, so `is agaci` finds `İş Ağacı`; `title_only: true` for titles only; `filters` by creator, teamspace, a page to search in or a date range), then `fetch` the page to get its id, level, parents and children. Never invent ids; use the ones tools return.
 2. **Then act** with the matching tool:
    - create / add pages → `create-pages` (`parent`: `{type: "teamspace", id}`, `{type: "private"}` for "only me", or `{type: "page", id}`)
    - rename, icon, lock → `update-page`
@@ -23,10 +23,13 @@ Reply in the user's language (often Turkish).
    - duplicate / copy a page, database or row → `duplicate-page` (same title, right after the original; report the copy's `url`)
    - delete → `trash-page` (30 days in the trash); undo → `restore-page`
    - who has access → `get-share`; share → `share-page`; remove access → `unshare-page`; people → `list-users`
-   - teamspaces → `list-teamspaces`, `get-teamspace`; who am I → `get-self`
+   - teamspaces → `list-teamspaces`, `get-teamspace`; who am I → `get-self`; find a person by name or email → `search` with `query_type: "users"`
+   - pages linking here → `fetch` (`backlinks`)
+   - comments → `get-comments` (open discussions; `include_resolved: true` for resolved ones); comment or reply → `create-comment` (with `discussion` for a reply); edit / delete your comment → `update-comment` / `delete-comment`; resolve or reopen → `set-discussion-resolved`; react → `set-comment-reaction`
    - databases → `fetch` the database first (its `description` and `properties`: names, types, options), then `query` for rows (filter/sorts by property name, option names, emails; `next_cursor` for more; at most 1000 groups: `groups_truncated` and a `note` say when more were cut, so narrow the filter); add rows → `create-pages` with `parent: {type: "database", id}` and `properties` by name; set values → `update-page` with `properties` and `properties_if_unchanged_since` = the row's `properties_edited_at` (on `page_conflict` merge into `current_properties`); new database → `create-database`; add/rename/retype/delete properties or change the `description` → `update-database` (a relation to the same database with `relation.partner` makes a two-sided pair, e.g. "Bağımlı Olduğu" ↔ "Bunu Bekleyen"). Row IDs such as `GOREV-12` or `TCH-TST-12` work wherever an id does.
-3. **Confirm** before `trash-page` (name the page; its children go too), before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
-4. **Report** what changed with the page titles and their `url` links.
+3. **Comment only when asked**: a comment shows as the user, named with this connection, and notifies the discussion.
+4. **Confirm** before `trash-page` (name the page; its children go too), before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
+5. **Report** what changed with the page titles and their `url` links.
 
 ## Rules
 

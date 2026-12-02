@@ -49,8 +49,8 @@ function relatedOf(r: D1Result | undefined): Map<string, RelatedDb> {
   return out;
 }
 
-/** Notion's data source object of a database's row and its related databases. */
-function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, seen: (id: string) => boolean): Record<string, unknown> {
+/** Notion's data source object of a database's row and its related databases (also /v1/search's, Plan 7 Task 6); `seen`: its description's visible pages (P7-R78). */
+export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, seen: (id: string) => boolean = () => false): Record<string, unknown> {
   const db = databaseObject(c, row, seen);
   const ds = row.data_source_id ?? row.id;
   const schema = parseSchema(row.schema) ?? { properties: [], sub_items: null };

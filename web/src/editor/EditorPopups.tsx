@@ -24,13 +24,16 @@ import {
 import { BlockMenu, Swatch, turnIntoTitle } from './BlockMenu';
 import { fillBookmark } from './blocks/bookmark';
 import { isoDay } from './mention-menus';
+import { reactToText } from '../comments/anchors';
+import { EmojiPanel } from '../page/IconPicker';
 import type { PastedUrl } from './paste';
 
 // The editor's floating menus that outlive the element that opened them, drawn by PageEditor:
 // the block menu, the page pickers of "Taşı" and "Sayfaya bağlantı", the database picker of
 // "Bağlantılı görünüm", the date picker of "@",
 // the selection toolbar's Dönüştür / Bağlantı / Renk menus, a file block's Başlık / Alternatif
-// metin / Bağlantı ekle field and the menu after a pasted address.
+// metin / Bağlantı ekle field, the menu after a pasted address and the emoji picker of "Tepki ekle"
+// (Plan 6 Task 4: comments/ReactionChips.tsx draws the reactions it makes).
 // Each is our Popover (focus inside, Esc and a press outside close it); when one closes the
 // caret goes back to the text.
 
@@ -39,7 +42,9 @@ export type ToolbarMenu =
   | { kind: 'color'; anchor: DOMRect }
   | { kind: 'link'; anchor: DOMRect }
   /** A file block's Başlık, Alternatif metin or Bağlantı ekle (Task 9). */
-  | { kind: 'mediaText'; prop: 'caption' | 'alt' | 'link'; blockId: string; anchor: DOMRect };
+  | { kind: 'mediaText'; prop: 'caption' | 'alt' | 'link'; blockId: string; anchor: DOMRect }
+  /** "Tepki ekle" (Plan 6 Task 4): the emoji picker for the text selected when it opened. */
+  | { kind: 'reaction'; anchor: DOMRect; selection: { anchor: number; head: number } };
 
 export type EditorPopup =
   | { kind: 'blockMenu'; blockId: string; anchor: Anchor }
@@ -263,7 +268,7 @@ function PasteMenu({ editor, popup, m, onClose }: { editor: AnyEditor; popup: Ex
 export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEditor; pageId: string; popup: EditorPopup | null; onClose: () => void }) {
   const m = useT();
   const { model } = useTree();
-  useShownSelection(editor, popup?.kind === 'color' || popup?.kind === 'link' || popup?.kind === 'turnInto');
+  useShownSelection(editor, popup?.kind === 'color' || popup?.kind === 'link' || popup?.kind === 'turnInto' || popup?.kind === 'reaction');
   if (!popup) return null;
   const back = () => {
     onClose();
@@ -316,6 +321,19 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
       return <LinkEditor editor={editor} anchor={popup.anchor} m={m} onClose={back} />;
     case 'mediaText':
       return <MediaTextEditor editor={editor} popup={popup} m={m} onClose={back} />;
+    case 'reaction':
+      return (
+        <Popover anchor={popup.anchor} onClose={back} width={408} label={m.comments.addReaction} className="emoji-picker ern-reaction-picker">
+          <EmojiPanel
+            m={m}
+            hasIcon={false}
+            onPick={(emoji) => {
+              back();
+              if (emoji) void reactToText(editor, popup.selection, emoji);
+            }}
+          />
+        </Popover>
+      );
     case 'turnInto': {
       const first = editor.getBlock(popup.blockIds[0] ?? '') as Parameters<typeof turnIntoKeyOf>[0] | undefined;
       const current = first ? turnIntoKeyOf(first) : null;

@@ -27,6 +27,7 @@ export type EditorShortcut =
   | { kind: 'moveTo' } // ⌘⇧P
   | { kind: 'pastePlain' } // ⌘⇧V
   | { kind: 'link' } // ⌘K on selected text (else the shell's search, linkTakesKey)
+  | { kind: 'comment' } // ⌘⇧M on text selected inside one block (Plan 6 Task 4)
   | { kind: 'selectBlock' }; // Esc
 
 /** "mac" for Apple platforms (⌘ is the command key), else "other". */
@@ -75,6 +76,7 @@ export function shortcutFor(e: KeyLike, platform: Platform): EditorShortcut | nu
     if (letter === 'e') return { kind: 'inlineEquation' };
     if (letter === 'p') return { kind: 'moveTo' };
     if (letter === 'v') return { kind: 'pastePlain' };
+    if (letter === 'm') return { kind: 'comment' };
     return null;
   }
   if (letter === 'd') return { kind: 'duplicate' };

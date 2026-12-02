@@ -23,10 +23,12 @@ import {
   type Schema,
   type ValueResult,
   isObj,
+  peopleNotify,
   usableTemplateValues,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
+import { noticeStatements, snippetOf, type Notice } from '../comments/notify';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
@@ -37,7 +39,7 @@ import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
 import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
 // values, keep two-way relations symmetric and store formula and rollup results. Each call reads
@@ -85,7 +87,7 @@ const EDIT = rankOf('edit');
  */
 export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
   if (!db?.page.under_template) return null;
-  if (by.connection) return refuse(404, 'page_not_found');
+  if (noTemplatesFor(by)) return refuse(404, 'page_not_found');
   if (rank < EDIT) return refuse(403, 'forbidden');
   return null;
 }
@@ -431,6 +433,13 @@ export type Txn = {
    * the rows: `mark` is SQL true only when the batch's guard held (they must check it).
    */
   extra?: (mark: string) => D1PreparedStatement[];
+  /**
+   * People added to a people property (with `notify` other than 'none') are told: kind `assigned`
+   * (Plan 6 Task 6, F20). Set by the writers that notify (createRows but for imports, writeValues,
+   * moveRows; forms and templates through createRows); duplicates, restores, type changes and
+   * template values never set it.
+   */
+  assign?: boolean;
 };
 
 /** A working copy of a database's schema for one write: options a value creates join it once. */
@@ -803,7 +812,7 @@ export function createRows(
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed; quiet?: boolean } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -858,7 +867,8 @@ export function createRows(
     }
     const now = Date.now();
     const draft = new SchemaDraft(db);
-    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
+    // People the new rows name are told (F20), unless `quiet` (an import).
+    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}), assign: opts.quiet !== true };
     const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
     let nextNum = db.next_unique_id;
     // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
@@ -1214,7 +1224,7 @@ export function writeValues(
     }
     const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz, by) : storedValue);
     const now = Date.now();
-    const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
+    const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
     const titleChanged = applied.title !== row.title;
     if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: await shownRow(row, db) }));
@@ -1504,11 +1514,23 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   for (const [id, next] of txn.uid) {
     stmts.push(stmt(`UPDATE databases SET next_unique_id = ?5 WHERE page_id = ?6 AND next_unique_id = ?7 AND ${MARK}`, next, id, store.get(id)!.next_unique_id));
   }
-  if (txn.extra) {
-    // Ids the mark names are the DO's own UUIDs (checked): inlined, so the extra statements bind only their own values.
+  // The mark for statements that bind only their own values. Its ids are the DO's own UUIDs (checked): inlined.
+  const inlineMark = () => {
     if (!UUID.test(mainId) || !UUID.test(nonce)) throw new Error('commit: mark ids');
-    stmts.push(...txn.extra(`EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`));
+    return `EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`;
+  };
+  if (txn.extra) stmts.push(...txn.extra(inlineMark()));
+  // A row that starts with another page's body (a duplicate, a template's use) links where it does (Task 6).
+  const copied = [...txn.staged.values()].filter((s) => s.insert && s.from).map((s) => [s.row.id, s.from] as const);
+  if (copied.length) {
+    stmts.push(
+      d1.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.key, l.to_id FROM json_each(?1) j JOIN page_links l ON l.from_id = j.value WHERE ${inlineMark()}`)
+        .bind(JSON.stringify(Object.fromEntries(copied))),
+    );
   }
+  // After the grants (`extra`): a person granted and assigned in one write is notified.
+  const assigned = txn.assign ? assignedNotices(store, txn) : [];
+  if (assigned.length) stmts.push(...noticeStatements(d1, 'assigned', assigned, txn.now, inlineMark()));
   const versionsAt = stmts.length;
   stmts.push(d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
   const pagesAt = stmts.length;
@@ -1547,6 +1569,34 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   }
   applyTouched(store, rec.touched);
   return ok({ pages: (txn.pages ?? []).map((_, i) => (out[pagesAt + i]?.results[0] as { j: string } | undefined)?.j ?? 'null') });
+}
+
+/**
+ * The people each staged row gains in a people property that notifies (`notify` not 'none', F44):
+ * one `assigned` notice per row and person (the first such property), by the writer, with the
+ * row's title as the snippet. A new row gains everyone it names; a written row those its cached
+ * values lacked. Rows in the trash, and the writer themself (recipientsSql), get nothing.
+ */
+function assignedNotices(store: DbCacheStore, txn: Txn): Notice[] {
+  const out: Notice[] = [];
+  const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  for (const s of txn.staged.values()) {
+    if (s.trashed) continue;
+    const schema = txn.schemas.get(s.db) ?? store.get(s.db)?.schema;
+    if (!schema) continue;
+    const before = s.insert ? undefined : store.get(s.db)?.rows.get(s.row.id);
+    const told = new Set<string>();
+    for (const p of schema.properties) {
+      if (p.type !== 'people' || peopleNotify(p.config) === 'none') continue;
+      const had = new Set(ids(before?.values[p.id]));
+      for (const user of ids(s.row.values[p.id])) {
+        if (had.has(user) || told.has(user)) continue;
+        told.add(user);
+        out.push({ user, page: s.row.id, actor: txn.by.id, property: p.id, snippet: snippetOf(s.row.title), via: txn.by.connection?.id ?? null });
+      }
+    }
+  }
+  return out;
 }
 
 function applyTouched(store: DbCacheStore, touched: Map<string, Map<string, Set<string>>>): void {

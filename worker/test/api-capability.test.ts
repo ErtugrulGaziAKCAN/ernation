@@ -124,11 +124,12 @@ describe('the gate on /api', () => {
     expect(await res.json()).toEqual(missing('read_comments'));
   });
 
-  it('a thread write with only insert_comments passes the gate (the route then asks for the web session, F26)', async () => {
+  it('a thread write with only insert_comments passes the gate (agents write threads since Plan 7 Task 6, P7-R19)', async () => {
     const token = await tokenWith(['insert_comments']);
     const res = await as(token, 'POST', `/api/pages/${page}/threads`, { body: 'Yorum' });
-    expect(res.status).toBe(403);
-    expect(((await res.json()) as { code: string }).code).toBe('account_session_required');
+    // Past the gate: the route reads the body (no initialComment).
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe('invalid_request');
     // Without it the gate refuses first.
     const none = await as(await tokenWith(['read_content', 'read_comments']), 'POST', `/api/pages/${page}/threads`, { body: 'Yorum' });
     expect(await none.json()).toEqual(missing('insert_comments'));

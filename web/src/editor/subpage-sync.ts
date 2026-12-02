@@ -159,7 +159,7 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
       api.trashPage(id).then(
         () => {
           toast(messages().rowMenu.trashed);
-          void refreshTree();
+          void refreshTree({ masking: true });
         },
         (e: unknown) => {
           trashedHere.delete(id);
@@ -175,7 +175,7 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
       api.restorePage(id, { subpageBlock: false }).then(
         () => {
           toast(messages().trash.restored);
-          void refreshTree();
+          void refreshTree({ masking: true });
         },
         (e: unknown) => toast((e as Error).message || messages().unexpected),
       );

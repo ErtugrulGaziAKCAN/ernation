@@ -1,4 +1,4 @@
-import type { DateConfig, NumberConfig, PropertyDef, PropertyType, Schema } from '@ernation/shared';
+import { PEOPLE_NOTIFY, peopleNotify, type DateConfig, type NumberConfig, type PeopleNotify, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
@@ -17,7 +17,8 @@ import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettin
 // The property menu (Plan 4 Task 11, parity §2.10), opened from a column header by people with
 // `edit` on an unlocked database: the name ("Alan adı", saved on Enter, on leaving the field and
 // when the menu closes), the type ("Tür": the 22 types; the title's is fixed), the type's settings
-// (options, number format, date format, relation limit, rollup, formula, ID prefix) and "Alanı
+// (options, number format, date format, relation limit, rollup, formula, ID prefix, a people
+// property's "Bildirim") and "Alanı
 // sil". A type change and a delete ask first; a type change says how values convert, and a
 // relation or rollup asks for its settings in the same window. Every change is one
 // PATCH /api/databases/:id/schema with the worker's ops (schema-ops.ts); a refusal is shown in the
@@ -271,6 +272,8 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
       return <RollupMenu prop={prop} db={db} update={update} />;
     case 'unique_id':
       return <PrefixSetting prefix={prop.config.prefix} onSave={(prefix) => update({ prefix })} />;
+    case 'people':
+      return <NotifySetting value={peopleNotify(prop.config)} onChange={(notify) => update({ notify })} />;
     case 'formula':
       return (
         <button type="button" className="menu-item db-formula-open" aria-label={m.database.formula.edit} onClick={props.onFormula} data-testid="formula-open">
@@ -283,6 +286,29 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
     default:
       return null;
   }
+}
+
+/**
+ * A people property's "Bildirim" (Plan 6 Task 6, F44): who a person added to it is told by.
+ * Saved as a schema `update` op with the schema version (if_schema_version), like every setting.
+ */
+function NotifySetting({ value, onChange }: { value: PeopleNotify; onChange(next: PeopleNotify): void }) {
+  const mm = useT().database.menu;
+  const id = useId();
+  return (
+    <div className="db-settings" data-testid="people-notify">
+      <label className="db-setting" htmlFor={`${id}-notify`}>
+        <span className="field-label">{mm.notify}</span>
+        <select id={`${id}-notify`} className="text-input" value={value} onChange={(e) => onChange(e.currentTarget.value as PeopleNotify)}>
+          {PEOPLE_NOTIFY.map((v) => (
+            <option key={v} value={v}>
+              {mm.notifyChoices[v]}
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
+  );
 }
 
 function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type: 'relation' }>; db: DbEdit; update(config: object): void }) {

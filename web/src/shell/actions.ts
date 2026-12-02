@@ -109,7 +109,7 @@ export async function movePage(id: string, parent: ParentRef, after?: After) {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /**
@@ -146,7 +146,7 @@ export async function trashPage(id: string) {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /** Restore from the trash; false (with the server's message shown) when it did not happen. */
@@ -159,7 +159,7 @@ export async function restorePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 
@@ -173,7 +173,7 @@ export async function purgePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 

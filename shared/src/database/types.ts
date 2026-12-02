@@ -51,7 +51,17 @@ export type NumberConfig = {
 };
 export type SelectConfig = { options: Option[] };
 export type StatusConfig = { options: Option[]; groups: { id: StatusGroupId; option_ids: string[] }[]; default: string };
-export type PeopleConfig = { limit: 1 | null };
+/**
+ * Who a people property notifies when a person is added to it (Plan 6 Task 6, F44): 'all' (users and
+ * groups), 'users' (only users; the same as 'all' until groups exist, Aşama 2) or 'none'. Schemas
+ * stored before it have none: read as 'all' (`peopleNotify`).
+ */
+export const PEOPLE_NOTIFY = ['all', 'users', 'none'] as const;
+export type PeopleNotify = (typeof PEOPLE_NOTIFY)[number];
+export type PeopleConfig = { limit: 1 | null; notify?: PeopleNotify };
+/** A people property's `notify`, a missing one read as 'all'. */
+export const peopleNotify = (config: { notify?: unknown }): PeopleNotify =>
+  config.notify === 'users' || config.notify === 'none' ? config.notify : 'all';
 export type RelationConfig = { target: string; partner: string | null; limit: 1 | null };
 export type RollupConfig = { relation: string; target: string; function: RollupFunction };
 export type FormulaConfig = { expression: string };

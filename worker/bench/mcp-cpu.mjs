@@ -110,18 +110,19 @@ const KV = {
 // Page rooms: content writes are one RPC to the page's Durable Object, which converts the
 // markdown and copies D1 on its own CPU budget; only the Worker's side is measured here. A
 // comment-thread write (Plan 6 Task 3) is one `threadOp` RPC too, answered with the thread.
-const threadAnswer = (body) => {
+const threadAnswer = (body, op = {}) => {
   const at = new Date();
   return {
-    type: 'thread', id: crypto.randomUUID(), createdAt: at, updatedAt: at, resolved: false, metadata: { anchor: 'page' },
-    comments: [{ type: 'comment', id: crypto.randomUUID(), userId: 'x', createdAt: at, updatedAt: at, reactions: [], metadata: { author: { id: 'x', name: 'Sahip' } }, body }],
+    type: 'thread', id: op.thread_id ?? crypto.randomUUID(), createdAt: at, updatedAt: at, resolved: false, metadata: { anchor: 'page' },
+    comments: [{ type: 'comment', id: op.comment_id ?? crypto.randomUUID(), userId: 'x', createdAt: at, updatedAt: at, reactions: [], metadata: { author: { id: 'x', name: 'Sahip' } }, body }],
   };
 };
 const roomStub = {
   writeContent: async () => ({ ok: true, editedAt: Date.now() }),
   // Plan 7 Task 4: anchor / match edits plan and apply in the room (its CPU is the DO's).
   editContent: async () => ({ ok: true, edited_at: Date.now(), warnings: [] }),
-  threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
+  // The answered thread carries the op's ids (Plan 7 Task 6's routes answer the comment they wrote).
+  threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body, op) }),
 };
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
 // The Workspace DO (Plan 4 Task 8): row values and queries are one RPC each, answered with JSON
@@ -317,6 +318,29 @@ dbAnswers.csv = JSON.stringify({
   if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
   console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
 }
+// Plan 7 Task 6: a page with 50 comment threads of 4 comments each (200 comments of ~200 characters,
+// one in ten mentioning a page), read by get-comments and GET /v1/comments; a database is the data source search's.
+const commentPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Yorumlu sayfa', 'yorumlu sayfa', '', 'a3', 'x', 1, 'x', 1)`).run(commentPage, ts);
+const ownerId = sql.prepare(`SELECT id FROM users WHERE email = 'owner@bench.test'`).get().id;
+for (let t = 0; t < 50; t++) {
+  const tid = crypto.randomUUID();
+  sql.prepare(`INSERT INTO comment_threads (id, page_id, anchor, created_by, created_at, updated_at) VALUES (?1, ?2, 'page', ?3, ?4, ?4)`).run(tid, commentPage, ownerId, 1000 + t);
+  for (let c = 0; c < 4; c++) {
+    const content = [{ type: 'text', text: `Yorum ${t}.${c}: ${'gözden geçirilecek bölüm '.repeat(8)}`, styles: {} }];
+    if (c === 0 && t % 5 === 0) content.push({ type: 'mention', props: { kind: 'page', id: bodyPage, label: 'Uzun gövde', date: '' } });
+    const body = JSON.stringify([{ id: crypto.randomUUID(), type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content, children: [] }]);
+    sql.prepare(`INSERT INTO comments (id, page_id, thread_id, author_id, body, body_text, created_at) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)`)
+      .run(crypto.randomUUID(), commentPage, tid, ownerId, body, 2000 + t * 10 + c);
+  }
+}
+const v1 = (method, path, body) => call(path, {
+  method,
+  headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+  ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+});
+
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
@@ -393,6 +417,14 @@ const scenarios = [
   ['POST /api/pages/:id/threads, a 16 KB comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
     initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'uzun yorum '.repeat(1450), styles: {} }] }] }, metadata: { anchor: 'page' },
   }, { cookie }))],
+  // Plan 7 Task 6: Notion-shaped search and comments (the room stubbed for the write).
+  ['POST /v1/search "bel" page_size 100 (50 of 3,000 matches)', () => v1('POST', '/v1/search', { query: 'bel', page_size: 100 })],
+  ['POST /v1/search empty query (50 most recent of ~3,500 pages)', () => v1('POST', '/v1/search', { page_size: 100 })],
+  ['POST /v1/search filter data_source (2 databases, 12 properties)', () => v1('POST', '/v1/search', { filter: { property: 'object', value: 'data_source' } })],
+  ['GET /v1/comments (100 of 200 comments)', () => v1('GET', `/v1/comments?block_id=${commentPage}`)],
+  ['POST /v1/comments (room stubbed)', () => v1('POST', '/v1/comments', { parent: { page_id: commentPage }, rich_text: [{ type: 'text', text: { content: 'Ölçülen yorum' } }] })],
+  ['get-comments (200 comments)', () => mcp('tools/call', { name: 'get-comments', arguments: { page: commentPage } })],
+  ['search "belge 1" titles, bodies and row values (MCP, Task 6 default)', () => mcp('tools/call', { name: 'search', arguments: { query: 'belge 1' } })],
   // Plan 6 Task 9: export through the web session (an access token is refused, F26); D1 builds the JSON.
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],

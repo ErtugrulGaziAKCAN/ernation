@@ -454,11 +454,14 @@ describe('rich text values keep hidden references (P7-R52)', () => {
 describe('url and files values name only pages the writer sees', () => {
   const W = { stored: null, visible: CTX.visible, origin: ORIGIN };
   const FILE = 'f0000000-0000-4000-8000-000000000001';
+  // A malformed value, or one without the writer's view (fail closed).
   const refused = { ok: false, code: 'invalid_property_value' };
+  // A well-formed address of a page the writer cannot see: one code for hidden references (P7-R87).
+  const hidden = { ok: false, code: 'hidden_reference_changed', params: { property: 'Adres' } };
 
   it('a url to an unseen page, however spelled, is refused; others are kept as written', () => {
     for (const url of [`/p/${HIDDEN_PAGE}`, `//ernation.example/p/${HIDDEN_PAGE}`, `http://ernation.example/./p/${HIDDEN_PAGE}`, `/api/files/${HIDDEN_PAGE}/${FILE}`]) {
-      expect(fromNotionValue(P.url!, { url }, W), url).toMatchObject(refused);
+      expect(fromNotionValue(P.url!, { url }, W), url).toEqual(hidden);
     }
     expect(fromNotionValue(P.url!, { url: `/p/${ROWS.other}` }, W)).toEqual({ ok: true, value: `/p/${ROWS.other}` });
     expect(fromNotionValue(P.url!, { url: `https://github.com/p/${HIDDEN_PAGE}` }, W)).toEqual({ ok: true, value: `https://github.com/p/${HIDDEN_PAGE}` });
@@ -472,7 +475,7 @@ describe('url and files values name only pages the writer sees', () => {
     const dashless = HIDDEN_PAGE.replace(/-/g, '');
     for (const url of [`/p/${HIDDEN_PAGE}`, `https://ernation.example./p/${dashless}`, `/api/files/${HIDDEN_PAGE}/${FILE}`, `/p/${ROWS.other}?peek=${HIDDEN_PAGE}`]) {
       expect(toNotionValue(P.url!, url, CTX), url).toEqual({ id: 'adres001', type: 'url', url: null });
-      expect(fromNotionValue(P.url!, { url }, W), url).toMatchObject(refused);
+      expect(fromNotionValue(P.url!, { url }, W), url).toEqual(hidden);
       expect(JSON.stringify(toNotionValue(P.files!, [{ name: 'gizli', url }, { name: 'açık', url: 'https://ornek.test/a.png' }], CTX))).not.toMatch(new RegExp(`${HIDDEN_PAGE}|${dashless}|gizli`));
     }
     expect(toNotionValue(P.files!, [{ name: 'gizli', url: `/api/files/${HIDDEN_PAGE}/${FILE}` }, { name: 'kendi', url: `/api/files/${ROWS.self}/${FILE}` }], CTX)).toEqual({
@@ -486,10 +489,12 @@ describe('url and files values name only pages the writer sees', () => {
 
   it('a file of an unseen page, or an external address of one, is refused', () => {
     const files = (f: unknown) => fromNotionValue(P.files!, { files: [f] }, W);
-    expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);
+    const hiddenFile = { ok: false, code: 'hidden_reference_changed', params: { property: P.files!.name } };
+    expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toEqual(hiddenFile);
+    // Not an uploaded file of this workspace: malformed, not hidden.
     expect(files({ name: 'a', type: 'file', file: { url: `https://elsewhere.example/api/files/${ROWS.self}/${FILE}` } })).toMatchObject(refused);
-    expect(files({ name: 'a', type: 'external', external: { url: `/p/${HIDDEN_PAGE}` } })).toMatchObject(refused);
-    expect(files({ name: 'a', type: 'external', external: { url: `//ernation.example/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);
+    expect(files({ name: 'a', type: 'external', external: { url: `/p/${HIDDEN_PAGE}` } })).toEqual(hiddenFile);
+    expect(files({ name: 'a', type: 'external', external: { url: `//ernation.example/api/files/${HIDDEN_PAGE}/${FILE}` } })).toEqual(hiddenFile);
     expect(files({ name: 'a', type: 'file', file: { url: `http://ernation.example/api/files/${ROWS.self}/${FILE}` } })).toEqual({ ok: true, value: [{ name: 'a', url: `/api/files/${ROWS.self}/${FILE}` }] });
     expect(files({ name: 'a', type: 'external', external: { url: `${ORIGIN}/api/files/${ROWS.self}/${FILE}` } })).toEqual({ ok: true, value: [{ name: 'a', url: `/api/files/${ROWS.self}/${FILE}` }] });
     expect(fromNotionValue(P.files!, { files: [{ name: 'a', type: 'external', external: { url: 'https://ornek.test/a.png' } }] })).toMatchObject(refused);

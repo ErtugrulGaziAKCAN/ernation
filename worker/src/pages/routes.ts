@@ -7,6 +7,7 @@ import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
 import { appendCopyBlock, type DuplicateAnswer } from './duplicate';
+import { pageBacklinks } from './backlinks';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, purgePage, putFavorite, restorePage, trashPage } from './write';
 import { drainRoomPurges } from '../rooms/purge';
 import { CRON_SUBREQUESTS } from '../cron-budget';
@@ -62,6 +63,8 @@ pages.patch('/:id', async (c) => {
   const input = await jsonBody(c, PATCH_MAX_BODY);
   return jsonText(c, await patchPage(c.env.DB, me, id, input, (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
 });
+// The pages linking to this one that the reader can see (Plan 6 Task 6).
+pages.get('/:id/backlinks', async (c) => jsonText(c, await pageBacklinks(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);
 // A database template applied to an empty row (Plan 6 Task 8).
@@ -148,7 +151,7 @@ tree.get('/changes', async (c) => {
   // rows=1: the database-aware mode (Atlas's sync, P7-R8/F1): database writes included, with `ds`/`db`.
   const rows = c.req.query('rows') === '1';
   // A token caller never learns of template content (P7-R68): its entries are left out.
-  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, { rows, noTemplates: isAgent(me) }));
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, { rows, noTemplates: isAgent(me), inbox: me.inbox_seq }));
 });
 tree.put('/favorites/:pageId', async (c) => {
   const me = await requireUser(c);

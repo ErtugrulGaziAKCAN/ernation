@@ -11,6 +11,7 @@ import {
   MAX_TEXT_CHARS,
   NOTION_CURRENCIES,
   OPTION_COLORS,
+  PEOPLE_NOTIFY,
   PROPERTY_TYPES,
   ROLLUP_FUNCTIONS,
   STATUS_GROUPS,
@@ -18,6 +19,7 @@ import {
   type NumberConfig,
   type Option,
   type OptionColor,
+  type PeopleNotify,
   type PropertyDef,
   type PropertyType,
   type RelationConfig,
@@ -230,7 +232,8 @@ function config(type: PropertyType, raw: unknown, targets: ReadonlyMap<string, S
     case 'last_edited_time':
       return dateConfig(c);
     case 'people':
-      return { limit: pick(c.limit, null, (v) => v === null || v === 1) };
+      // A missing `notify` is 'all' (F44): written out, so every validated schema names it.
+      return { limit: pick(c.limit, null, (v) => v === null || v === 1), notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)) };
     case 'relation':
       return relationConfig(c, targets);
     case 'formula':
