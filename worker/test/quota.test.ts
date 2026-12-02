@@ -8,7 +8,8 @@ import { changesBody } from '../src/changes';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import type { PageRoom } from '../src/rooms/page-room';
+import { bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
 // must read a small constant number of rows, and /api/tree rows linear in the
@@ -541,6 +542,87 @@ describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §1
   }
 });
 
+describe('comment writes (Plan 6 Task 3, spec §12)', () => {
+  /** One thread write through the real Worker, with the Worker's subrequests and the room's D1 batch counted. */
+  async function measured(who: Who, page: string, method: string, path: string, body: unknown) {
+    const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page));
+    const counting = countingDb(env.DB);
+    await runInDurableObject(stub, (inst: PageRoom) => {
+      const self = inst as unknown as { env: Record<string, unknown> };
+      self.env = { ...self.env, DB: counting.db };
+    });
+    const { counted, n } = countingEnv(env as never);
+    const ctx = createExecutionContext();
+    try {
+      const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${page}/threads${path}`, {
+        method, headers: { cookie: who.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      }), counted as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status, await res.clone().text()).toBe(200);
+      return { d1: n.d1, rooms: n.rooms, read: counting.rowsRead(), written: counting.rowsWritten(), calls: counting.calls(), thread: (await res.json()) as { id: string } };
+    } finally {
+      await runInDurableObject(stub, (inst: PageRoom) => {
+        const self = inst as unknown as { env: Record<string, unknown> };
+        self.env = { ...self.env, DB: env.DB };
+      });
+    }
+  }
+  const comment = (t: string) => ({ body: [{ type: 'paragraph', content: [{ type: 'text', text: t, styles: {} }] }] });
+
+  it('a comment write is 1 D1 call and 1 RPC in the Worker (besides the session lookup); the room\'s batch reads ≤ 60 and writes ≤ 12 rows', async () => {
+    const page = await insertPage({ title: 'Yorum ölçümü', createdBy: owner.id, teamspace: genel });
+    // The room is open and warm (a first thread), as when someone comments on a page they read.
+    await send('POST', `/api/pages/${page}/threads`, member, { initialComment: comment('Isınma'), metadata: { anchor: 'page' } });
+    // A new thread by the member: the page's creator (the owner) is told.
+    const create = await measured(member, page, 'POST', '', { initialComment: comment('Yeni dizi'), metadata: { anchor: 'page' } });
+    // A reply by the owner: the member (an earlier author) is told.
+    const reply = await measured(owner, page, 'POST', `/${create.thread.id}/comments`, { comment: comment('Cevap') });
+    console.log(`comment writes: create ${JSON.stringify(create)}; reply ${JSON.stringify(reply)}`);
+    for (const m of [create, reply]) {
+      expect(m.d1).toBe(2); // the session lookup and pageAccess
+      expect(m.rooms).toBe(1); // threadOp on a plain stub
+      expect(m.calls).toBe(1); // the room's one batch
+      // Measured 2026-12-02: create 47 read / 12 written, reply 53 / 11; fix round 1 (the comment
+      // first, its notifications after it, earlier authors from D1): create 50 / 12, reply 50 / 11. The brief's 30 reads is not
+      // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
+      // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
+      // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
+      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1.
+      expect(m.read).toBeLessThanOrEqual(60);
+      expect(m.written).toBeLessThanOrEqual(12);
+    }
+  });
+
+  it('a guest\'s comment mentioning 20 people: one batch, its reads and writes recorded (each recipient costs its rank on the page)', async () => {
+    const guest = await newUser(owner, 'misafir@quota.test', 'guest');
+    const page = await insertPage({ title: 'Kalabalık yorum', createdBy: owner.id, teamspace: genel });
+    const now = Date.now();
+    const people = Array.from({ length: 20 }, () => crypto.randomUUID());
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(page),
+      env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'comment'), (?1, ?3, 'full')`).bind(`c:${page}`, `u:${guest.id}`, `u:${owner.id}`),
+      ...people.map((id, i) => env.DB.prepare(`INSERT INTO users (id, email, name, role, created_at) VALUES (?1, ?2, ?3, 'member', ?4)`).bind(id, `kisi${i}@quota.test`, `Kişi ${i}`, now)),
+      ...people.map((id) => env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'view')`).bind(`c:${page}`, `u:${id}`)),
+    ]);
+    // The room is open and warm, as when someone comments on a page they read.
+    await send('POST', `/api/pages/${page}/threads`, guest, { initialComment: comment('Isınma'), metadata: { anchor: 'page' } });
+    const content = [{ type: 'paragraph', content: people.flatMap((id, i) => [{ type: 'mention', props: { kind: 'user', id, label: `Kişi ${i}`, date: '' } }, { type: 'text', text: ' ', styles: {} }]) }];
+    const m = await measured(guest, page, 'POST', '', { initialComment: { body: content }, metadata: { anchor: 'page' } });
+    console.log(`comment with 20 mentions by a guest: ${m.read} read, ${m.written} written`);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE comment_id IS NOT NULL AND page_id = ?').bind(page).first<number>('n')).toBe(22); // 20 mentions + the creator, and the creator for the warm-up thread
+    expect([m.d1, m.rooms, m.calls]).toEqual([2, 1, 1]);
+    // Recorded 2026-12-02 (fix round 1, below); pinned at ×1.1.
+    expect(m.read).toBeLessThanOrEqual(Math.ceil(COMMENT_20.read * 1.1));
+    expect(m.written).toBeLessThanOrEqual(Math.ceil(COMMENT_20.written * 1.1));
+  });
+});
+
+/** A guest's new thread mentioning 20 people who can see the page (and its creator told): measured. */
+// Read: the mention check twice (the checks row and the thread's guard, ~95 rows each for a guest:
+// their listable set), the notifications (21 recipients × their rank on a page with 22 grants,
+// ~58 each), the inbox_seq bump (~9 a person). Written: thread 3, comment 4, 21 notifications × 4, 21 bumps.
+const COMMENT_20 = { read: 1652, written: 112 };
+
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
 // 3,507; 3,000 rows 15,023 / 15,020 / 30,013 / 21,006 / 21,007, and a planner trap read 15 M / 15 M /
@@ -553,7 +635,7 @@ const SUBTREE_500 = { share: { written: 2529, read: 7600 }, reset: { written: 25
 const SUBTREE_3000 = { share: { written: 15029, read: 45100 }, reset: { written: 15026, read: 51108 }, move: { written: 18019, read: 128637 }, trash: { written: 18012, read: 53295 }, restore: { written: 18013, read: 51141 } };
 
 describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
-  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', via: 'session' });
+  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'session' });
   /** searchPages for the member with its D1 rows counted. */
   async function measuredSearch(input: SearchInput) {
     const counting = countingDb(env.DB);

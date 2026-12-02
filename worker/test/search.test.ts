@@ -646,7 +646,7 @@ describe('search text writes (F11, migration 0022 triggers)', () => {
 });
 
 describe('MCP search on the shared module (F16)', () => {
-  const me = (who: Who, role: AuthUser['role'] = 'member'): AuthUser => ({ id: who.id, email: 'x@search.test', name: 'X', role, status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+  const me = (who: Who, role: AuthUser['role'] = 'member'): AuthUser => ({ id: who.id, email: 'x@search.test', name: 'X', role, status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
 
   /** Today's MCP search (before Plan 6), kept here as the golden reference. */
   async function before(who: Who, query: string, limit = 20) {
