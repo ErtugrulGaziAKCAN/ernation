@@ -412,12 +412,14 @@
 }
 
 /* A phone-sized window (down to 375 px, Plan 6 Task 13): as Notion's narrow settings, the list
-   becomes a strip of tabs above the section and the section's rows stack (text over its control),
-   so no hint wraps a word a line and every toolbar stays on screen. */
+   becomes a strip of tabs above the section. What the section's own width needs (rows, the People
+   toolbar, the tables) follows the section, not the window: see the container rules below. */
 @media (max-width: 600px) {
   .modal.settings-modal {
     width: calc(100vw - 16px);
     height: calc(100vh - 16px);
+    /* The visible height on mobile browsers (100vh runs under their toolbar). */
+    height: calc(100dvh - 16px);
   }
   .settings {
     flex-direction: column;
@@ -425,8 +427,10 @@
   .settings-nav {
     flex-direction: row;
     width: auto;
-    /* The window's close button sits at the strip's right end. */
-    padding: 6px 44px 6px 8px;
+    /* The window's close button sits at the strip's right end: the strip stops before it, so no
+       tab scrolls under it. */
+    margin-right: 44px;
+    padding: 6px 8px;
     overflow-x: auto;
     overflow-y: hidden;
     box-shadow: inset 0 -1px 0 var(--divider);
@@ -452,16 +456,27 @@
   .settings-content {
     padding: 16px;
   }
-  .settings-row {
-    flex-wrap: wrap;
-    row-gap: 8px;
-  }
-  .settings-row-text {
-    flex: 1 1 220px;
-  }
-  .settings-profile {
-    flex-wrap: wrap;
-  }
+}
+
+/* The section is a container (P6-R71 I4): its rows and toolbars fit its width at every window size,
+   from a 375 px phone to the full window, whatever the list beside it takes. */
+.settings-content {
+  container: settings-section / inline-size;
+}
+/* A row's control goes under its text when the text would get narrower than a line of words. */
+.settings-row {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+.settings-row-text {
+  flex: 1 1 240px;
+}
+.settings-profile {
+  flex-wrap: wrap;
+}
+/* Kişiler's toolbar (four tabs with counts, the search and "Üye ekle") needs about 800 px in one
+   line: below that the tabs get a scrolling line of their own and the search and button share the next. */
+@container settings-section (max-width: 820px) {
   .settings-people-bar {
     flex-wrap: wrap;
     padding-bottom: 8px;
@@ -482,6 +497,8 @@
     width: 100%;
     min-width: 0;
   }
+}
+@container settings-section (max-width: 520px) {
   .settings-table-head,
   .settings-table-row,
   .settings-table-head.guests,
