@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { clean, defaultBase, RUN_FOLDERS, runDir } from '../src/run-dir';
+import { clean, defaultBase, LOCK_FILE, lockRun, RUN_FOLDERS, runDir } from '../src/run-dir';
 
 // Plan 8 Task 6: the private run folder outside the repo and its automatic cleanup.
 
@@ -79,5 +79,25 @@ describe('clean', () => {
 
   it('a missing base is nothing to clean', async () => {
     expect(await clean(join(base, 'nowhere'), {})).toEqual([]);
+  });
+});
+
+describe('lockRun', () => {
+  it('a second holder is refused until the first releases', () => {
+    const dir = runDir('locked', base);
+    const release = lockRun(dir);
+    expect(() => lockRun(dir)).toThrow(expect.objectContaining({ code: 'run_locked' }));
+    release();
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+    lockRun(dir)();
+  });
+
+  it("a dead process's lock is taken over", async () => {
+    const dir = runDir('stale', base);
+    // Far above any pid macOS or Linux hands out by default.
+    await writeFile(join(dir, LOCK_FILE), '4194000');
+    const release = lockRun(dir);
+    release();
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
 });

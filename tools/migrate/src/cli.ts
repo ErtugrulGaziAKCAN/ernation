@@ -4,9 +4,10 @@
 // folder, the config, and the automatic cleanup before `extract`; the commands' work lands in
 // Tasks 7, 10, 11 and 12.
 import { realpathSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MigrateError, readConfig, TARGETS, type Target } from './config';
-import { clean, defaultBase, runDir } from './run-dir';
+import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
 
 export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'rehearse-sql', 'clean'] as const;
 export type Command = (typeof COMMANDS)[number];
@@ -51,6 +52,19 @@ export function parseArgs(argv: readonly string[]): Args | null {
   return args;
 }
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+/** The only place inside the repo a run may live: the tests' git-ignored folder. */
+const TEST_RUNS = join(REPO_ROOT, 'tools', 'migrate', '.runs');
+
+/** Run data is the team's Notion content: it never lands in the (public) repo's working tree. */
+function assertBaseOutsideRepo(base: string): void {
+  const b = resolve(base);
+  const inside = (root: string) => b === root || b.startsWith(root + sep);
+  if (inside(REPO_ROOT) && !inside(TEST_RUNS)) {
+    throw new MigrateError('run_base_in_repo', 'Çalıştırma klasörü repo içinde olamaz; Notion verisi repoya girmez.');
+  }
+}
+
 export type Io = { out: (line: string) => void; err: (line: string) => void; base?: string };
 
 export async function main(argv: readonly string[], io: Io): Promise<number> {
@@ -60,19 +74,24 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     return EXIT_USAGE;
   }
   const base = io.base ?? defaultBase();
+  let release: (() => void) | undefined;
   try {
+    assertBaseOutsideRepo(base);
     if (args.command === 'clean') {
-      if (args.run !== undefined) runDir(args.run, base);
+      if (args.run !== undefined) assertRunName(args.run);
       const removed = await clean(base, { keepRun: args.run, olderThanDays: args.olderThanDays });
       io.out(removed.length ? `Silindi:\n${removed.map((p) => `  ${p}`).join('\n')}` : 'Silinecek bir şey yok.');
       return 0;
     }
+    // Name and config are checked before anything is created.
+    assertRunName(args.run!);
+    await readConfig(join(base, args.run!));
     const dir = runDir(args.run!, base);
-    await readConfig(dir);
+    release = lockRun(dir);
     if (args.command === 'extract') {
-      // Automatic disk cleanup: only this run's raw extract and file copies are kept.
+      // Automatic disk cleanup: only this run's raw extract and file copies are kept; the owner sees what went.
       const removed = await clean(base, { keepRun: args.run });
-      if (removed.length) io.out(`Eski çalıştırmalardan ${removed.length} klasör silindi.`);
+      if (removed.length) io.out(`Eski çalıştırmaların ham okumaları silindi (raporlar kaldı):\n${removed.map((p) => `  ${p}`).join('\n')}`);
     }
     io.err(`"${args.command}" komutu bu sürümde henüz yok (Plan 8).`);
     return EXIT_UNAVAILABLE;
@@ -82,6 +101,8 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
       return 1;
     }
     throw e;
+  } finally {
+    release?.();
   }
 }
 

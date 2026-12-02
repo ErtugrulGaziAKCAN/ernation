@@ -19,7 +19,7 @@ security add-generic-password -s ernation-migrate-import -a ernation -w   # ErNa
 
 `-w` en sonda olunca `security` değeri sorar; değer kabuk geçmişine girmez. Kayıt yoksa araç `secret_missing` hatasıyla bu komutu gösterir.
 
-Notion entegrasyonu yalnız şu yetkilerle oluşturulur: *Read content*, *Read comments*, *Read user information including email addresses*. Araç da Notion'a yalnız `GET`, `POST /v1/search` ve `POST /v1/data_sources/:id/query` gönderir; başka her istek gönderilmeden `notion_write_refused` ile reddedilir. İstekler saniyede `rps` (varsayılan 2,5) ile sınırlıdır; 429'da `Retry-After` kadar beklenir, 5xx ve ağ hatalarında 1, 2, 4, 8, 16 sn arayla 6 kez denenir.
+Notion entegrasyonu yalnız şu yetkilerle oluşturulur: *Read content*, *Read comments*, *Read user information including email addresses*. Araç da Notion'a yalnız `GET`, `POST /v1/search` ve `POST /v1/data_sources/:id/query` gönderir; başka her istek gönderilmeden `notion_write_refused` ile reddedilir. İstekler saniyede `rps` (varsayılan 2,5) ile sınırlıdır; 429'da bütün istekler `Retry-After` kadar bekler; 408, 500, 502–504, 520–524, bağlantı hataları ve yanıt okunurken kopan bağlantılar 1, 2, 4, 8, 16 sn arayla 6 kez denenir, sonra `notion_unavailable`. Devamı olduğu söylenip imleci verilmeyen bir liste `notion_bad_response` ile durur; hiçbir liste sessizce yarıda kalmaz.
 
 ## Çalıştırma klasörü
 
@@ -35,7 +35,9 @@ Her çalıştırmanın verisi repo dışında, yalnız sizin okuyabileceğiniz (
   report/               karşılaştırma raporu
 ```
 
-`extract` başlarken diğer çalıştırmaların `extract/` ve `files/` klasörlerini siler (raporlar, eşlemeler ve günlükler kalır). Elle temizlik: `npm run migrate -w tools/migrate -- clean [--run <korunacak>] [--older-than-days <n>]`.
+Klasör repo içinde olamaz (`run_base_in_repo`). Bir çalıştırmayı aynı anda yalnız bir süreç kullanır: `run.lock` canlı bir süreçteyse komut `run_locked` ile durur.
+
+`extract` başlarken diğer çalıştırmaların `extract/` ve `files/` klasörlerini siler ve silinenleri listeler (raporlar, eşlemeler ve günlükler kalır; ham okuma Notion'dan yeniden yapılabilir). Elle temizlik: `npm run migrate -w tools/migrate -- clean [--run <korunacak>] [--older-than-days <n>]`.
 
 ## `migrate.config.json`
 
@@ -43,7 +45,7 @@ Her anahtar isteğe bağlıdır; bilinmeyen anahtar ya da geçersiz değer `conf
 
 | Anahtar | Varsayılan | Anlamı |
 |---|---|---|
-| `targets` | `local`: `http://localhost:8787`, `staging` ve `production` boş | Hedeflerin kök adresleri |
+| `targets` | `local`: `http://localhost:8787`, `staging` ve `production` boş | Hedeflerin kök adresleri; `https:` olmalı (`http:` yalnız localhost, 127.0.0.1, [::1]) |
 | `rps` | 2,5 | Notion'a saniyedeki istek (≤ 3) |
 | `d1WriteBudget` | boş = hesaplanır | Günlük D1 yazma bütçesi |
 | `otherWritesPerDay` | boş (30.000 varsayılır) | Hesabın son 3 gündeki en yüksek diğer günlük D1 yazması (Cloudflare panelinden) |

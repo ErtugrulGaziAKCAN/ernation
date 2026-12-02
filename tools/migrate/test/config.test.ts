@@ -59,6 +59,14 @@ describe('readConfig', () => {
     expect(writeBudget(c)).toBe(65_000);
   });
 
+  it('remote targets must be https; plain http only reaches this machine', async () => {
+    const targets = { local: 'http://127.0.0.1:8787', staging: 'http://[::1]:8799', production: 'https://ernation.example.test' };
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ targets }));
+    expect((await readConfig(dir)).targets).toEqual(targets);
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ targets: { staging: 'http://staging.example.test' } }));
+    expect(((await readConfig(dir).catch((e: unknown) => e)) as { code?: string }).code).toBe('config_invalid');
+  });
+
   it('invalid values are refused with config_invalid', async () => {
     for (const bad of [
       '{not json',
@@ -67,6 +75,8 @@ describe('readConfig', () => {
       JSON.stringify({ blockComments: 'some' }),
       JSON.stringify({ notionVersion: '2022-06-28' }),
       JSON.stringify({ targets: { production: 'ftp://x.test' } }),
+      JSON.stringify({ targets: { staging: 'http://staging.example.test' } }),
+      JSON.stringify({ targets: { production: 'http://192.168.1.10:8787' } }),
       JSON.stringify({ otherWritesPerDay: -1 }),
       JSON.stringify({ settleWindow: { from: '01:00' } }),
       JSON.stringify({ unknownKey: 1 }),

@@ -3,14 +3,16 @@
 // `notion_write_refused` before a request is made, and there is no write method to call. Requests are
 // spaced by a token bucket at `rps` (no burst), 429s wait `Retry-After`, 5xx and network failures back
 // off 1, 2, 4, 8, 16 s. The token stays in a private field and never reaches an error or a log line.
-import { uuidOf } from '@ernation/shared';
+// The ids module only: the shared barrel would load Yjs and lib0 into the CLI for one function.
+import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 
 export const NOTION_ORIGIN = 'https://api.notion.com';
 
 /** Tries per call for 5xx and network failures; the waits between them. */
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 16000] as const;
-const RETRY_STATUSES = new Set([500, 502, 503, 504]);
+/** Timeouts, server errors, and Cloudflare's edge failures in front of Notion (520–524). */
+const RETRY_STATUSES = new Set([408, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
 /** 429s in a row before a call gives up. */
 const MAX_RATE_LIMITED = 10;
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -19,7 +21,8 @@ const MAX_NOTION_MESSAGE = 300;
 
 /** `/v1/…` with path segments of letters, digits, `_` and `-`, and an optional query string. */
 const READ_PATH = /^\/v1(?:\/[A-Za-z0-9_-]+)+\/?(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
-const QUERY_PATH = /^\/v1\/data_sources\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/query$/;
+/** The data-source query, with an optional query string (`filter_properties`). */
+const QUERY_PATH = /^\/v1\/data_sources\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/query(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
 
 export type Page<T> = { results: T[]; has_more: boolean; next_cursor: string | null };
 
@@ -42,6 +45,8 @@ export class NotionClient {
   readonly #now: () => number;
   /** When the next request may start. */
   #nextSlot = 0;
+  /** No request starts before this: a 429 pauses every caller, not only the one that got it. */
+  #pausedUntil = 0;
 
   constructor(o: NotionClientOptions) {
     if (!(o.rps > 0)) throw new MigrateError('config_invalid', 'rps sıfırdan büyük olmalı.');
@@ -73,7 +78,9 @@ export class NotionClient {
     for (;;) {
       const page = await first(cursor);
       yield* page.results;
-      if (!page.has_more || !page.next_cursor) return;
+      if (!page.has_more) return;
+      // Stopping here would silently drop the rest of the list.
+      if (typeof page.next_cursor !== 'string' || page.next_cursor === '') throw new MigrateError('notion_bad_response', 'Notion devamı olduğunu söyledi ama sayfa imleci vermedi.');
       if (page.next_cursor === cursor) throw new MigrateError('notion_bad_response', 'Notion aynı sayfa imlecini iki kez döndürdü.');
       cursor = page.next_cursor;
     }
@@ -89,6 +96,11 @@ export class NotionClient {
 
     let failures = 0;
     let rateLimited = 0;
+    /** Waits before the next try of a transient failure, or ends the call once the tries are used up. */
+    const backOff = async (last: string) => {
+      if (failures >= BACKOFF_MS.length) throw unavailable(method, path, last);
+      await this.#sleep(BACKOFF_MS[failures++]!);
+    };
     for (;;) {
       await this.#slot();
       let res: Response;
@@ -100,39 +112,54 @@ export class NotionClient {
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           redirect: 'error',
         });
-      } catch {
-        // A network failure's message is not ours to repeat; only the attempt count is.
-        if (failures >= BACKOFF_MS.length) throw unavailable(method, path, 'ağ hatası');
-        await this.#sleep(BACKOFF_MS[failures++]!);
+      } catch (e) {
+        // Neither kind of error's message is repeated: it is not ours, and it could quote a header.
+        if (!isTransient(e)) throw new MigrateError('notion_request_failed', `Notion ${method} ${path} isteği gönderilemedi (${errorClass(e)}).`);
+        await backOff('ağ hatası');
         continue;
       }
       if (res.status === 429) {
-        await res.body?.cancel();
+        await discard(res);
         if (++rateLimited > MAX_RATE_LIMITED) throw new MigrateError('notion_rate_limited', `Notion ${method} ${path} için üst üste ${MAX_RATE_LIMITED} kez bekletti.`, { status: 429 });
-        await this.#sleep(retryAfterMs(res.headers.get('retry-after')));
+        this.#pausedUntil = Math.max(this.#pausedUntil, this.#now() + retryAfterMs(res.headers.get('retry-after')));
         continue;
       }
       if (RETRY_STATUSES.has(res.status)) {
-        await res.body?.cancel();
-        if (failures >= BACKOFF_MS.length) throw unavailable(method, path, `HTTP ${res.status}`);
-        await this.#sleep(BACKOFF_MS[failures++]!);
+        await discard(res);
+        await backOff(`HTTP ${res.status}`);
         continue;
       }
       if (!res.ok) throw await this.#httpError(method, path, res);
+      let text: string;
       try {
-        return (await res.json()) as T;
+        text = await res.text();
+      } catch {
+        // The connection dropped or timed out while the body streamed: a network failure like any other.
+        await backOff('yanıt okunurken ağ hatası');
+        continue;
+      }
+      try {
+        return JSON.parse(text) as T;
       } catch {
         throw new MigrateError('notion_bad_response', `Notion ${method} ${path} yanıtı JSON değil.`, { status: res.status });
       }
     }
   }
 
-  /** Waits for this request's turn: one request every 1/rps seconds, no burst. */
+  /**
+   * Waits for this request's turn: one request every 1/rps seconds, no burst, none during a 429 pause.
+   * The slot is taken only when it is due, so a pause that starts while a caller sleeps holds it too.
+   */
   async #slot(): Promise<void> {
-    const now = this.#now();
-    const at = Math.max(now, this.#nextSlot);
-    this.#nextSlot = at + this.#intervalMs;
-    if (at > now) await this.#sleep(at - now);
+    for (;;) {
+      const now = this.#now();
+      const at = Math.max(now, this.#nextSlot, this.#pausedUntil);
+      if (at <= now) {
+        this.#nextSlot = now + this.#intervalMs;
+        return;
+      }
+      await this.#sleep(at - now);
+    }
   }
 
   #headers(method: string): Record<string, string> {
@@ -182,6 +209,27 @@ function allowedUrl(method: string, path: string): string | null {
   } else return null;
   const url = new URL(NOTION_ORIGIN + path);
   return url.origin === NOTION_ORIGIN && url.pathname.startsWith('/v1/') ? url.href : null;
+}
+
+/** Undici's connection failure (`TypeError: fetch failed`) and an aborted or timed-out request. */
+function isTransient(e: unknown): boolean {
+  if (e instanceof TypeError) return e.message === 'fetch failed';
+  const name = (e as { name?: unknown } | null)?.name;
+  return name === 'AbortError' || name === 'TimeoutError';
+}
+
+function errorClass(e: unknown): string {
+  const name = (e as { name?: unknown } | null)?.name;
+  return typeof name === 'string' && /^[A-Za-z]{1,40}$/.test(name) ? name : 'bilinmeyen hata';
+}
+
+/** Lets go of a response body that will not be read; a body that already broke is no concern. */
+async function discard(res: Response): Promise<void> {
+  try {
+    await res.body?.cancel();
+  } catch {
+    // Nothing to free.
+  }
 }
 
 function unavailable(method: string, path: string, last: string): MigrateError {

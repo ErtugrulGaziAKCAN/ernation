@@ -54,6 +54,17 @@ function json(status: number, body: unknown, headers: Record<string, string> = {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
 
+/** A 200 whose body breaks after its first bytes, as a connection reset or a timeout mid-body does. */
+function brokenBody(): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"results": ['));
+      c.error(new TypeError('terminated'));
+    },
+  });
+  return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+}
+
 async function codeOf(p: Promise<unknown>): Promise<string> {
   try {
     await p;
@@ -138,21 +149,81 @@ describe('NotionClient', () => {
   it('Notion-Version 2025-09-03 and the bearer header are sent; the token never appears in an error message', async () => {
     const { client, calls, run } = harness([
       json(401, { object: 'error', code: 'unauthorized', message: `API token is invalid: ${TOKEN}` }),
-      ...Array.from({ length: 6 }, () => new TypeError(`connect failed with ${TOKEN}`)),
+      ...Array.from({ length: 6 }, () => new TypeError('fetch failed', { cause: new Error(`connect failed with ${TOKEN}`) })),
+      new TypeError(`Headers.append: "Bearer ${TOKEN}" is an invalid header value.`),
     ]);
     const errors: unknown[] = [];
     await run(client.get('/v1/users/me')).catch((e: unknown) => errors.push(e));
     await run(client.search({})).catch((e: unknown) => errors.push(e));
+    await run(client.get('/v1/users')).catch((e: unknown) => errors.push(e));
     const headers = new Headers(calls[0]!.init.headers);
     expect(headers.get('notion-version')).toBe('2025-09-03');
     expect(headers.get('authorization')).toBe(`Bearer ${TOKEN}`);
-    expect(errors).toHaveLength(2);
+    expect(errors.map((e) => (e as { code: string }).code)).toEqual(['notion_http_error', 'notion_unavailable', 'notion_request_failed']);
     for (const e of errors) {
       const err = e as Error;
       const seen = [err.message, String(err), err.stack ?? '', JSON.stringify(err), JSON.stringify((err as { cause?: unknown }).cause ?? null)];
       for (const s of seen) expect(s).not.toContain(TOKEN);
     }
     expect(JSON.stringify(client)).not.toContain(TOKEN);
+  });
+
+  it('a body that breaks mid-stream backs off and retries like a network failure', async () => {
+    const { client, calls, slept, run } = harness([brokenBody(), brokenBody(), json(200, { ok: 1 })]);
+    expect(await run(client.get('/v1/blocks/b/children'))).toEqual({ ok: 1 });
+    expect(slept).toEqual([1000, 2000]);
+    expect(calls).toHaveLength(3);
+  });
+
+  it('a body that keeps breaking ends as notion_unavailable', async () => {
+    const { client, calls, run } = harness(Array.from({ length: 6 }, () => brokenBody()));
+    expect(await codeOf(run(client.get('/v1/blocks/b/children')))).toBe('notion_unavailable');
+    expect(calls).toHaveLength(6);
+  });
+
+  it('a complete body that is not JSON is notion_bad_response, not retried', async () => {
+    const { client, calls, run } = harness([new Response('<html>', { status: 200 })]);
+    expect(await codeOf(run(client.get('/v1/pages/p')))).toBe('notion_bad_response');
+    expect(calls).toHaveLength(1);
+  });
+
+  it("Cloudflare's 520–524 and 408 are retried", async () => {
+    const { client, slept, run } = harness([json(520, {}), json(524, {}), json(408, {}), json(200, { ok: 1 })]);
+    expect(await run(client.get('/v1/pages/p'))).toEqual({ ok: 1 });
+    expect(slept).toEqual([1000, 2000, 4000]);
+  });
+
+  it('an error that is not a network failure is not retried', async () => {
+    const { client, calls, slept, run } = harness([new RangeError('bad init')]);
+    expect(await codeOf(run(client.get('/v1/pages/p')))).toBe('notion_request_failed');
+    expect(calls).toHaveLength(1);
+    expect(slept).toEqual([]);
+  });
+
+  it('a 429 pauses every caller until Retry-After has passed', async () => {
+    const { client, calls, run } = harness([json(429, {}, { 'retry-after': '5' })]);
+    await run(Promise.all(Array.from({ length: 4 }, (_, i) => client.get(`/v1/pages/p${i}`))));
+    // The first call got the 429 at t=0; nothing else starts before t=5000.
+    expect(calls[0]!.at).toBe(0);
+    for (const c of calls.slice(1)) expect(c.at).toBeGreaterThanOrEqual(5000);
+    expect(calls).toHaveLength(5);
+  });
+
+  it('a data-source query may carry filter_properties in its query string', async () => {
+    const { client, calls, run } = harness();
+    await run(client.request('POST', `/v1/data_sources/${DS}/query?filter_properties=title&filter_properties=a%3Bb`, {}));
+    expect(calls[0]!.url).toBe(`https://api.notion.com/v1/data_sources/${DS}/query?filter_properties=title&filter_properties=a%3Bb`);
+  });
+
+  it('paginate refuses has_more without a cursor instead of stopping early', async () => {
+    const { client } = harness();
+    const pages = [{ results: [1], has_more: true, next_cursor: null }];
+    const seen: number[] = [];
+    const err = await (async () => {
+      for await (const n of client.paginate<number>(async () => pages.shift()!)) seen.push(n);
+    })().catch((e: unknown) => e as { code: string });
+    expect(err).toMatchObject({ code: 'notion_bad_response' });
+    expect(seen).toEqual([1]);
   });
 
   it('paginate follows next_cursor until has_more is false', async () => {

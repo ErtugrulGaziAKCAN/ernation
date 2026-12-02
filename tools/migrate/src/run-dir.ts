@@ -1,7 +1,7 @@
 // The private run folder (Plan 8 Task 6): `~/Library/Application Support/ErNation/migrate/<run>/`,
 // outside the repo, every folder 0700. Notion data lives only here. `clean` frees the disk that old
 // runs' raw extracts and file copies take; their reports, maps and ledgers stay.
-import { chmodSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -18,11 +18,16 @@ export function defaultBase(): string {
   return join(homedir(), 'Library', 'Application Support', 'ErNation', 'migrate');
 }
 
-/** The run's folder under `base`, created (with `extract/`, `files/`, `map/`, `report/`) as 0700. */
-export function runDir(name: string, base = defaultBase()): string {
+/** Refuses a run name that could leave the base or hide; creates nothing. */
+export function assertRunName(name: string): void {
   if (!RUN_NAME.test(name) || name.includes('..')) {
     throw new MigrateError('run_name_invalid', 'Çalıştırma adı harf ya da rakamla başlamalı; yalnız harf, rakam, nokta, alt çizgi ve tire içerebilir (en çok 64).');
   }
+}
+
+/** The run's folder under `base`, created (with `extract/`, `files/`, `map/`, `report/`) as 0700. */
+export function runDir(name: string, base = defaultBase()): string {
+  assertRunName(name);
   const dir = join(base, name);
   for (const p of [base, dir, ...RUN_FOLDERS.map((f) => join(dir, f))]) {
     mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -74,4 +79,47 @@ async function lastTouched(dir: string, own: number): Promise<number> {
     newest = Math.max(newest, st.mtimeMs);
   }
   return newest;
+}
+
+export const LOCK_FILE = 'run.lock';
+
+/**
+ * Takes the run for this process: `<dir>/run.lock` holds the pid, created exclusively. A second
+ * process on the same run would interleave ledger lines and count rows written twice, so a lock held
+ * by a live process (this one included) refuses with `run_locked`; a dead process's lock is taken
+ * over. Returns the release function.
+ */
+export function lockRun(dir: string): () => void {
+  const path = join(dir, LOCK_FILE);
+  const mine = String(process.pid);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeFileSync(path, mine, { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) throw e;
+      const holder = Number(readFileSync(path, 'utf8').trim());
+      if (Number.isInteger(holder) && holder > 0 && isAlive(holder)) {
+        throw new MigrateError('run_locked', `Bu çalıştırma başka bir süreçte açık (pid ${holder}). O bitince yeniden deneyin.`);
+      }
+      unlinkSync(path);
+    }
+  }
+  return () => {
+    try {
+      if (readFileSync(path, 'utf8').trim() === mine) unlinkSync(path);
+    } catch {
+      // Already gone.
+    }
+  };
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it exists but belongs to someone else.
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }

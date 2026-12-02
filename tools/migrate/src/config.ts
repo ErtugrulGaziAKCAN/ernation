@@ -112,7 +112,9 @@ function parseConfig(raw: unknown): MigrateConfig {
         if (!isObject(v)) throw invalid('targets bir nesne olmalı');
         for (const [t, origin] of Object.entries(v)) {
           if (!(TARGETS as readonly string[]).includes(t)) throw invalid(`bilinmeyen hedef ${t}`);
-          if (typeof origin !== 'string' || (origin !== '' && !isOrigin(origin))) throw invalid(`targets.${t} bir http(s) kökü olmalı`);
+          if (typeof origin !== 'string' || (origin !== '' && !isOrigin(origin))) {
+            throw invalid(`targets.${t} bir https kökü olmalı (http yalnız localhost için)`);
+          }
           c.targets[t as Target] = origin;
         }
         break;
@@ -150,10 +152,18 @@ function parseConfig(raw: unknown): MigrateConfig {
   return c;
 }
 
+/** Hosts that may be reached over plain http: the local rehearsal's Worker on this Mac. */
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * An origin the import key and the workspace content may be sent to: `https:`, or `http:` to this
+ * machine only (never cleartext over a network).
+ */
 function isOrigin(s: string): boolean {
   try {
     const u = new URL(s);
-    return (u.protocol === 'https:' || u.protocol === 'http:') && u.origin === s;
+    if (u.origin !== s) return false;
+    return u.protocol === 'https:' || (u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname));
   } catch {
     return false;
   }

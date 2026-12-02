@@ -60,6 +60,11 @@ export class Ledger {
     return { date, rowsWritten: this.#rows.get(date) ?? 0 };
   }
 
+  /**
+   * Counts D1 rows written today. A crash between the D1 write and this line's fsync loses the count
+   * (a torn last line is dropped), so the loader counts a batch's reserve before sending it, or keeps
+   * `batchWriteReserve` of headroom (Tasks 10/11).
+   */
   async addRowsWritten(n: number): Promise<void> {
     if (!Number.isInteger(n) || n < 0) throw new MigrateError('ledger_bad_entry', 'Yazılan satır sayısı sıfır veya pozitif bir tam sayı olmalı.');
     const now = this.#now();
