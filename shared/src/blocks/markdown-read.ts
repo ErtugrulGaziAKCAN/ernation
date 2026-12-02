@@ -12,6 +12,8 @@ type Parser = {
   lines: Line[];
   i: number;
   newId: () => string;
+  /** Reading the body of an `ernation-button` fence: a button fence in it is not read further. */
+  inButton: boolean;
   numbers: Map<Block, number>;
   /** For a container's opening line: the line of its closer, or -1 when it has none. */
   closeOf: Map<number, number>;
@@ -315,6 +317,14 @@ function fenced(p: Parser, line: Line, f: string, info: string): Block {
   const text = body.join('\n');
   const trimmed = info.trim();
   if (trimmed === 'mermaid') return mk(p, 'mermaid', { source: text });
+  if (/^ernation-button(?=\s|$)/.test(trimmed) && !/(?:^|\s)caption="/.test(trimmed)) {
+    // The attributes are the button's; the body is its template. A button inside a template is kept
+    // (with no template of its own) so validation refuses the page: structureProblem, invalid_content.
+    const a: Record<string, string> = {};
+    for (const m of trimmed.matchAll(/(?:^|\s)([a-z-]+)="([^"]*)"/g)) a[m[1]!] ??= unescapeText(m[2]!);
+    const template = p.inButton ? [] : parseMarkdown(text, p.newId, true);
+    return mk(p, 'button', { name: a.name ?? '', icon: a.icon ?? '', position: a.position === 'above' ? 'above' : 'below', blocks: JSON.stringify(template) });
+  }
   const lang = /^[^\s"=]+(?=\s|$)/.exec(trimmed)?.[0];
   const props: Block['props'] = { language: lang && lang !== 'wrap' ? lang : 'text' };
   const rest = lang && props.language === lang ? trimmed.slice(lang.length) : trimmed;
@@ -567,8 +577,10 @@ function normalise(p: Parser, blocks: Block[], inColumn: boolean, level: number)
   return out;
 }
 
-export function markdownToBlocks(md: string, newId: () => string): Block[] {
+function parseMarkdown(md: string, newId: () => string, inButton: boolean): Block[] {
   const lines = md.replace(/\r\n?/g, '\n').split('\n').map(toLine);
-  const p: Parser = { lines, i: 0, newId, numbers: new Map(), closeOf: pairContainers(lines) };
+  const p: Parser = { lines, i: 0, newId, inButton, numbers: new Map(), closeOf: pairContainers(lines) };
   return normalise(p, parseChildren(p, -1, null, 1), false, 1);
 }
+
+export const markdownToBlocks = (md: string, newId: () => string): Block[] => parseMarkdown(md, newId, false);

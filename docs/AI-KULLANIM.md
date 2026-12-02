@@ -122,6 +122,8 @@ Araçların listeleri (alt sayfalar, teamspace sayfaları) kenar çubuğundaki s
 
 **Sayfanın içindeki veritabanları:** gövdede `<database id="…"/>` satır içi bir veritabanıdır (o sayfanın çocuğu olan veritabanının kendisi), `<database id="…" link="…"/>` ise başka bir veritabanının bu sayfadaki bağlantılı görünümüdür (kendi görünüm ayarlarıyla). AI bu etiketleri olduğu gibi bırakır; satırları veritabanı kimliğiyle `query` ile okur. Bir yazmada satır içi etiket yalnız veritabanının kendi sayfasında kalır (başka sayfaya yazılırsa düşer), AI'ın yazması hiçbir veritabanı ya da bağlantılı görünüm oluşturmaz; etiketi silmek yalnız bloğu kaldırır (veritabanını silmek için `trash-page`). Göremediğiniz bir veritabanının bloğu uygulamada "Erişiminiz olmayan bir veritabanı" olarak görünür.
 
+**Düğme:** gövdede `ernation-button` çiti (` ```ernation-button name="Toplantı notu" icon="📝" position="below" `) tıklayınca blok ekleyen bir düğmedir: `name` adı, `icon` simgesi, `position` (`below` altına, `above` üstüne) eklenen blokların yeridir; çitin içi eklenecek blokların markdown'ıdır ve çit, içindeki en uzun ters tırnak dizisinden uzundur. AI çiti `fetch`in verdiği gibi bırakır. Düğme; düğme, alt sayfa, veritabanı ya da sütun içeremez (yazma `invalid_content` ile reddedilir); şablon en çok 262.144 bayt olabilir.
+
 Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): ErNation'ın modeli, hangi isteğin hangi araçla yapılacağı, silmeden ve yeni kişiyle paylaşmadan önce kullanıcıya sorulması, özel sayfalara saygı.
 
 ## Sorun giderme

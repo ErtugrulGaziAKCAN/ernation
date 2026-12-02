@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { en } from '../src/i18n/en';
 import { tr } from '../src/i18n/tr';
-import { filterSlash, readSlashUse, recordSlashUse, slashItems } from '../src/editor/slash-items';
+import { filterSlash, NESTED_EXCLUDED, readSlashUse, recordSlashUse, slashItems } from '../src/editor/slash-items';
 import { memoryStorage } from './memory-storage';
 
 // The slash menu's items (parity 2.8): groups in Notion's order, titles in the interface
@@ -70,6 +70,31 @@ describe('slash items', () => {
     const colors = slashItems(en, {}).find((g) => g.key === 'colors')!;
     expect(titles(colors.items).slice(0, 5)).toEqual(['Default', 'Gray', 'Gray background', 'Brown', 'Brown background']);
     expect(colors.items).toHaveLength(19);
+  });
+
+  it('"düğme" and "button" find the item (Advanced group)', () => {
+    const trGroups = slashItems(tr, {});
+    expect(filterSlash(trGroups, 'düğme')[0]).toMatchObject({ key: 'button', group: 'advanced', title: 'Düğme' });
+    expect(filterSlash(trGroups, 'dugme')[0]?.key).toBe('button');
+    expect(filterSlash(trGroups, 'button')[0]?.key).toBe('button');
+    expect(filterSlash(trGroups, 'şablon')[0]?.key).toBe('button');
+    expect(filterSlash(slashItems(en, {}), 'button')[0]).toMatchObject({ key: 'button', title: 'Button', subtitle: 'Insert blocks with a click.' });
+    expect(filterSlash(slashItems(en, {}), 'düğme')[0]?.key).toBe('button');
+  });
+
+  it("the nested editor's items have no Sayfa, Veritabanı, linked view, column or Düğme", () => {
+    for (const m of [tr, en]) {
+      const all = filterSlash(slashItems(m, {}), '').map((i) => i.key);
+      const nested = filterSlash(slashItems(m, {}, true), '').map((i) => i.key);
+      for (const key of ['page', 'database', 'databaseInline', 'linkedView', 'columns2', 'columns3', 'columns4', 'columns5', 'button']) {
+        expect(all, key).toContain(key);
+        expect(nested, key).not.toContain(key);
+      }
+      // Everything else stays: text blocks, media, equations, colours.
+      for (const key of ['paragraph', 'heading1', 'todo', 'image', 'code', 'equation', 'color-red']) expect(nested, key).toContain(key);
+      expect(nested.filter((k) => NESTED_EXCLUDED.has(k))).toEqual([]);
+      expect(filterSlash(slashItems(m, {}, true), 'düğme')).toEqual([]);
+    }
   });
 
   it('records uses in localStorage ern.slashUse', () => {

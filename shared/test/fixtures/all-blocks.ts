@@ -15,6 +15,12 @@ const cell = (content: InlineContent[], props: Partial<TableCell['props']> = {})
   content,
 });
 
+const BUTTON_TEMPLATE: Block[] = [
+  { id: 'bt-h', type: 'heading', props: { ...COLORS, level: 2, isToggleable: false }, content: [t('Gündem')], children: [] },
+  { id: 'bt-c', type: 'checkListItem', props: { ...COLORS, checked: false }, content: [t('Karar')], children: [] },
+  { id: 'bt-k', type: 'codeBlock', props: { language: 'md', wrap: false, caption: '' }, content: [t('```js\nlet a = 1;\n```')], children: [] },
+];
+
 export const ALL_BLOCKS: Block[] = [
   { id: 'h1', type: 'heading', props: { ...COLORS, level: 1, isToggleable: false }, content: [t('Çalışma Notları')], children: [] },
   {
@@ -234,6 +240,13 @@ export const ALL_BLOCKS: Block[] = [
   { id: 'sp', type: 'subpage', props: { pageId: 'p-3', label: 'Alt sayfa' }, children: [] },
   { id: 'db', type: 'database', props: { databaseId: 'd-1', linkId: '' }, children: [] },
   { id: 'dbl', type: 'database', props: { databaseId: 'd-2', linkId: 'l-1' }, children: [] },
+  // A button: its template (a heading, a to-do and a code block that holds a backtick fence) is JSON text in `blocks`.
+  {
+    id: 'btn',
+    type: 'button',
+    props: { name: 'Toplantı "notu"', icon: '📝', position: 'above', blocks: JSON.stringify(BUTTON_TEMPLATE) },
+    children: [],
+  },
 ];
 
 /** Blocks that BlockNote 0.57's default schema plus multi-column knows: default and column blocks, text and link only.
@@ -331,7 +344,12 @@ export const BLOCKNOTE_DEFAULT_BLOCKS: Block[] = [
 type Stripped = Omit<Block, 'id' | 'children'> & { children: Stripped[] };
 
 export function stripIds(blocks: Block[]): Stripped[] {
-  return blocks.map(({ id: _id, children, ...rest }) => ({ ...rest, children: stripIds(children) }));
+  return blocks.map(({ id: _id, children, ...rest }) => ({
+    ...rest,
+    // A button's template is JSON text with ids of its own; compare it without them.
+    ...(rest.type === 'button' && typeof rest.props.blocks === 'string' ? { props: { ...rest.props, blocks: JSON.stringify(stripIds(JSON.parse(rest.props.blocks) as Block[])) } } : {}),
+    children: stripIds(children),
+  }));
 }
 
 let n = 0;

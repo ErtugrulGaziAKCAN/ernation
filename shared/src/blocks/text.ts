@@ -41,6 +41,9 @@ function blockText(b: Block, o: Opts): string {
     case 'pageLink':
     case 'subpage':
       return o.refs ? str(p.label) : '';
+    case 'button':
+      // Only the name: the template is not on the page until a click inserts it.
+      return str(p.name);
     default:
       return '';
   }
