@@ -2405,6 +2405,15 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    // Ayarlar › Notion'dan taşıma (Plan 8 Task 1): before a run, its start button (the sweep never opens one).
+    name: 'settings-import',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'import', 'settings-import');
+      await expect(win.getByTestId('import-state')).toBeVisible();
+    },
+  },
+  {
     name: 'settings-workspace',
     who: 'owner',
     open: async (page, ctx) => {

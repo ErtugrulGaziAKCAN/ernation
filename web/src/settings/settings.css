@@ -609,3 +609,28 @@
   margin-top: 2px;
   color: var(--icon-secondary);
 }
+
+/* Notion'dan taşıma (Plan 8 Task 1). */
+.settings-import-state {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--menu-text-size);
+}
+.settings-import-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-import-value {
+  color: var(--text-secondary);
+  font-size: var(--menu-text-size);
+  font-variant-numeric: tabular-nums;
+}
+.settings-import-command {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}

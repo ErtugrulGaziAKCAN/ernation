@@ -218,6 +218,14 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // The Notion import (Plan 8 Task 1: worker/src/import)
+  import_key_invalid: 'İçe aktarma anahtarı geçersiz ya da süresi dolmuş.',
+  import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
+  import_open: 'Açık bir taşıma zaten var.',
+  import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
+  import_step_pending: 'Bu taşıma adımı bu sürümde henüz yok.',
+
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',
   template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',

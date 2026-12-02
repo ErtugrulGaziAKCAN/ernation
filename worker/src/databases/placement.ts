@@ -4,6 +4,7 @@ import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { roomStub } from '../rooms/page-room';
 import { ok, refuse, type DbResult } from './result';
+import { importLocked, isImportLocked } from '../import/lock';
 import type { Caller } from './stub';
 
 // Inline ↔ full page (Plan 5 Task 10, F13; spec §4): a database under a page is shown either
@@ -21,6 +22,7 @@ const EDIT_CONTENT = rankOf('edit_content');
 type Placed = {
   kind: string; trashed_at: number | null; locked: number; r: number; title: string; inline: number;
   parent_kind: string; parent_id: string; pr: number | null; p_trashed: number | null; p_locked: number | null;
+  import_run: string | null; p_import_run: string | null;
 };
 
 /**
@@ -37,7 +39,8 @@ export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: 
       AND g.parent_kind = 'page' AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = g.parent_id AND pp.trashed_at IS NULL AND pp.locked = 0 AND ${rankOnPageSql('pp', '?2')} >= ${EDIT_CONTENT}))`;
   const res = await d1.batch([
     d1.prepare(
-      `SELECT p.kind, p.trashed_at, p.locked, p.title, ${rankOnPageSql('p', '?2')} AS r, d.inline, p.parent_kind, p.parent_id,
+      `SELECT p.kind, p.trashed_at, p.locked, p.title, p.import_run, ${rankOnPageSql('p', '?2')} AS r, d.inline, p.parent_kind, p.parent_id,
+              (SELECT pp.import_run FROM pages pp WHERE pp.id = p.parent_id AND p.parent_kind = 'page') AS p_import_run,
               (SELECT ${rankOnPageSql('pp', '?2')} FROM pages pp WHERE pp.id = p.parent_id AND p.parent_kind = 'page') AS pr,
               (SELECT pp.trashed_at FROM pages pp WHERE pp.id = p.parent_id AND p.parent_kind = 'page') AS p_trashed,
               (SELECT pp.locked FROM pages pp WHERE pp.id = p.parent_id AND p.parent_kind = 'page') AS p_locked
@@ -48,6 +51,8 @@ export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: 
   const p = res[0]?.results[0] as Placed | undefined;
   if (!p || p.r <= 0) return refuse(404, 'page_not_found');
   if (p.trashed_at !== null) return refuse(404, 'page_not_found');
+  // The database or the page whose body shows it, of the open import run (Plan 8 F6).
+  if (isImportLocked(p) || isImportLocked({ import_run: p.p_import_run })) return importLocked();
   if (p.r < EDIT) return refuse(403, 'forbidden');
   if (p.locked) return refuse(409, 'page_locked');
   if (p.parent_kind !== 'page') return refuse(400, 'not_in_page');

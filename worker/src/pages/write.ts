@@ -3,7 +3,7 @@ import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
 import {
-  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
+  aclRankSql, checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
@@ -11,6 +11,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
+import { requireNotImported } from '../import/lock';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
 // as few D1 round trips as it can (one when no position has to be computed
@@ -631,6 +632,7 @@ export async function restorePage(
 
 type PageTarget = {
   under_tpl: number;
+  import_run: string | null;
   kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null;
 };
 
@@ -658,7 +660,7 @@ export async function movePage(
   const targetStmt =
     parent.kind === 'page'
       ? db.prepare(
-          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, tp.import_run, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
                   (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
            FROM pages tp WHERE tp.id = ?1`,
         ).bind(parent.id, me.id)
@@ -684,6 +686,8 @@ export async function movePage(
   // Out of a template's tree or into one: template content, never an agent's (P6-R68).
   requireTemplateWrite(me, moving);
   const { page } = moving;
+  // Nothing moves out of a page of the open import run (Plan 8 F6) …
+  requireNotImported({ import_run: page.parent_import_run });
   if (page.kind === 'row') fail(400, 'rows_not_supported');
   if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(403, 'account_session_required');
   if (room.length) {
@@ -699,6 +703,8 @@ export async function movePage(
   if (parent.kind === 'page') {
     const t = extra[0]?.results[0] as PageTarget | undefined;
     if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
+    // … nor into one (its rank is capped at view: the lock answers first).
+    requireNotImported(t);
     if (t.r < EDIT) fail(403, 'forbidden');
     if (t.kind === 'database') fail(400, 'rows_not_supported');
     if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, 'move_cycle');
@@ -990,7 +996,7 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
   const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)
-      GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${rankOnPageSql('d', '?3')} < ${rankOf('full')})`;
+      GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${aclRankSql('d', '?3')} < ${rankOf('full')})`;
   // The subtree is walked twice at most (the check and the queueing); every later statement reads
   // the queue rows this batch wrote (queued_at = now), and only while the page itself is among them.
   const marked = `EXISTS (SELECT 1 FROM room_purge_queue mk WHERE mk.page_id = ?1 AND mk.queued_at = ?2)`;
@@ -1023,6 +1029,8 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
     ...purgeStatements(db, set, [id, now], now),
   ]);
   if (!access || access.level !== 'full') fail(404, 'page_not_found');
+  // A page of the open import run is never deleted (Plan 8 F25): the batch's guard (hasFullSql) held it already.
+  requireNotImported(access.page);
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   const check = extra[1]?.results[0] as { n: number; live: number; blocked: number } | undefined;

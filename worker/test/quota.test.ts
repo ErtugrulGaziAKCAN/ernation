@@ -927,3 +927,56 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     expect(doCalls).toBe(1);
   });
 });
+
+describe('the import lock (Plan 8 Task 1, F6)', () => {
+  /** Rows read by `init` on `path` through the real Worker (session lookup included), with its status. */
+  async function measured(path: string, init: RequestInit) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(ORIGIN + path, { ...init, headers: { cookie: owner.cookie, ...(init.headers as Record<string, string>) } }), { ...env, DB: counting.db } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    res.webSocket?.accept();
+    res.webSocket?.close();
+    return { status: res.status, rows: counting.rowsRead(), calls: counting.calls() };
+  }
+  const patch = (id: string, title: string) =>
+    measured(`/api/pages/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+  const upgrade = (id: string) => measured(`/api/rooms/${id}`, { headers: { upgrade: 'websocket' } });
+
+  it('the lock check adds no D1 row read to a page write or a room upgrade', async () => {
+    const ordinary = await insertPage({ title: 'Sıradan', createdBy: owner.id, teamspace: genel });
+    const imported = await insertPage({ title: 'Taşınan', createdBy: owner.id, teamspace: genel });
+    const run = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).bind(run, owner.id, Date.now()),
+      env.DB.prepare('UPDATE pages SET import_run = ?1 WHERE id = ?2').bind(run, imported),
+    ]);
+    const write = await patch(ordinary, 'Yeni ad');
+    const refused = await patch(imported, 'Yeni ad');
+    expect([write.status, refused.status]).toEqual([200, 409]);
+    // `import_run` is a column of the page row the access check reads anyway: the same requests read
+    // the same rows before the lock existed (measured on the base of Plan 8 Task 1 with a fresh
+    // workspace: a title write 58 rows, an upgrade 12, a recheck 14, before and after). Here: a write
+    // stays at 2 D1 calls, a refused one reads no more than a write, an imported page's upgrade and
+    // recheck read what an ordinary page's do.
+    expect(write.calls).toBe(2);
+    expect(refused.rows).toBeLessThanOrEqual(write.rows);
+    expect(refused.calls).toBe(write.calls);
+    const open = await upgrade(ordinary);
+    const view = await upgrade(imported);
+    expect([open.status, view.status]).toEqual([101, 101]);
+    expect(view.rows).toBe(open.rows);
+    // A room's access recheck: the same statement for both.
+    const hash = (await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(owner.id).first<string>('token_hash'))!;
+    const recheck = async (id: string) => {
+      const counting = countingDb(env.DB);
+      const { checkRoomAccess } = await import('../src/rooms/access');
+      const access = await checkRoomAccess(counting.db, id, { kind: 'session', hash });
+      return { level: access?.level, rows: counting.rowsRead() };
+    };
+    const [a, b] = [await recheck(ordinary), await recheck(imported)];
+    expect([a.level, b.level]).toEqual(['full', 'view']);
+    expect(b.rows).toBe(a.rows);
+    console.log(`import lock: page write ${write.rows} rows / ${write.calls} calls, refused ${refused.rows}; room upgrade ${open.rows}; recheck ${a.rows}`);
+  });
+});

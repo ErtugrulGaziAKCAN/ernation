@@ -4,6 +4,7 @@ import type { AppEnv } from '../env';
 import { fail, UUID, type Role } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { bumpDatabasesSql, STAMP_ROWS } from '../databases/bypass';
+import { importCapSql, requireNotImported } from '../import/lock';
 
 // The permission engine (spec §7). Every page carries an acl_id:
 //   t:<teamspace>  pages inheriting from a teamspace,
@@ -16,7 +17,10 @@ import { bumpDatabasesSql, STAMP_ROWS } from '../databases/bypass';
 //     inherits the implicit p:<owner> ACL it is `none` for everyone else, whatever
 //     rows acl_grants holds (the workspace owner included). Its owner may share it
 //     with people (R13): it then gets a c: ACL where only u: grants count;
-//   - a page of an archived (or missing) teamspace is `none` for everyone.
+//   - a page of an archived (or missing) teamspace is `none` for everyone;
+//   - a page, database or row of the open Notion import run (`pages.import_run`, Plan 8 F6) is at
+//     most `view` in SQL (`rankOnPageSql`, `hasFullSql`), and `checkLevel` refuses anything above
+//     `view` on it with 409 import_locked: it is read-only for everyone until the run closes.
 // An invisible page is a 404 on every route, never a 403.
 
 export type Caller = { id: string; role: Role };
@@ -40,6 +44,8 @@ export type PageRow = {
   template?: number;
   /** A page under a template page (P6-R68): template content, written as the template is. */
   under_template?: number;
+  /** The open Notion import run that created it (Plan 8): read-only until that run closes. */
+  import_run: string | null;
 };
 
 /** The page's row plus what the share menu needs about its teamspace, parent and ACL source. */
@@ -49,6 +55,8 @@ export type PageInfo = PageRow & {
   ts_archived_at: number | null;
   ts_exists: number;
   parent_acl_id: string | null;
+  /** The parent page's import run (Plan 8): nothing moves out of an imported parent. */
+  parent_import_run: string | null;
   src_id: string | null;
   src_title: string | null;
 };
@@ -77,7 +85,8 @@ export function principalMatchSql(col: string, uid: string): string {
  * With `change` (SQL for a principal and a level about to be written), it is
  * true when `uid` still has `full` after that grant is replaced: a write
  * guarded by it cannot take the caller's own `full` away, even when two
- * requests race. Trashed pages count only with `allowTrashed`.
+ * requests race. Trashed pages count only with `allowTrashed`. A page of the open import run is
+ * never `full` (Plan 8 F6).
  */
 export function hasFullSql(page: string, uid: string, opts: { change?: { principal: string; level: string }; allowTrashed?: boolean } = {}): string {
   const match = (col: string) => `CASE WHEN fp.space_kind = 'private' THEN ${col} = 'u:' || ${uid} ELSE ${principalMatchSql(col, uid)} END`;
@@ -88,6 +97,7 @@ export function hasFullSql(page: string, uid: string, opts: { change?: { princip
   return `EXISTS (SELECT 1 FROM pages fp LEFT JOIN teamspaces ft ON fp.space_kind = 'teamspace' AND ft.id = fp.space_id
     WHERE fp.id = ${page} ${opts.allowTrashed ? '' : 'AND fp.trashed_at IS NULL'}
       AND EXISTS (SELECT 1 FROM users fu WHERE fu.id = ${uid} AND fu.disabled_at IS NULL)
+      AND fp.import_run IS NULL
       AND ((fp.space_kind = 'private' AND fp.space_id = ${uid})
         OR (((fp.space_kind = 'private' AND substr(fp.acl_id, 1, 2) = 'c:')
              OR (fp.space_kind = 'teamspace' AND ft.id IS NOT NULL AND ft.archived_at IS NULL))
@@ -192,9 +202,9 @@ export async function pageAccess(
   }
   const [pageRes, grantRes, memberRes, ...rest] = await db.batch<Record<string, unknown>>([
     db.prepare(
-      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at, p.template, p.under_template,
+      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at, p.template, p.under_template, p.import_run,
               t.name AS ts_name, t.access AS ts_access, t.archived_at AS ts_archived_at, (t.id IS NOT NULL) AS ts_exists,
-              pp.acl_id AS parent_acl_id, src.id AS src_id, src.title AS src_title
+              pp.acl_id AS parent_acl_id, pp.import_run AS parent_import_run, src.id AS src_id, src.title AS src_title
        FROM pages p
        LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
        LEFT JOIN pages pp ON p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id
@@ -294,9 +304,23 @@ export function myPrincipalsSql(uid: string): string {
 /**
  * The rank of user `uid` on the page row aliased `p` (trashed or not): the
  * per-row form of `myAclsSql` and of `pageAccess`, for write guards and lists
- * of a few pages. A disabled user has rank 0.
+ * of a few pages. A disabled user has rank 0. A page of the open import run is
+ * at most `view` (1): every write guard over this rank refuses it (Plan 8 F6).
  */
 export function rankOnPageSql(p: string, uid: string): string {
+  return importCapSql(p, rankOnPageUncappedSql(p, uid));
+}
+
+/**
+ * `rankOnPageSql` without the import cap, over a row aliased `p` that carries only `acl_id`,
+ * `space_kind` and `space_id` (a set of ACLs, not pages: the rank is the same for every page of an
+ * ACL). Its callers check the import lock on the pages themselves.
+ */
+export function aclRankSql(p: string, uid: string): string {
+  return rankOnPageUncappedSql(p, uid);
+}
+
+function rankOnPageUncappedSql(p: string, uid: string): string {
   const max = (where: string) => `COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = ${p}.acl_id AND ${where}), 0)`;
   return `(CASE
     WHEN NOT EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL) THEN 0
@@ -334,9 +358,13 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
   return r.results.map((x) => x.acl_id);
 }
 
-/** 404 when the level is `none` (invisible), 403 when visible but below `need`. */
+/**
+ * 404 when the level is `none` (invisible), 409 import_locked for anything above `view` on a page
+ * of the open import run (Plan 8 F6), 403 when visible but below `need`.
+ */
 export function checkLevel(access: PageAccess | null, need: Level): PageAccess {
   if (!access || access.level === 'none') fail(404, 'page_not_found');
+  if (need !== 'view' && need !== 'none') requireNotImported(access.page);
   if (!atLeast(access.level, need)) fail(403, 'forbidden');
   return access;
 }

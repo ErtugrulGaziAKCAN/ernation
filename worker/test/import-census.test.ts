@@ -1,0 +1,236 @@
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { app } from '../src/app';
+import { sha256Hex } from '../src/auth/crypto';
+import type { DbResult } from '../src/databases/result';
+import type { Caller } from '../src/databases/stub';
+import { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { checkRoomAccess } from '../src/rooms/access';
+import { json } from './db-helpers';
+import { bootstrapOwner, ORIGIN, send, type Who } from './helpers';
+import { codeOf, importFixture, LOCKED, stampImported, workspaceStub, type ImportFixture } from './import-helpers';
+
+// The route census of the import lock (Plan 8 Task 1, F6, Review Focus 5): every write route of the
+// app and every public write method of the Workspace DO, fired at the import fixture (P, D, R),
+// must answer 409 import_locked (403 restricted_resource on /v1). A route or method that is in none
+// of the lists below fails the suite with its name: a new write path is either refused by the lock
+// (through requireLive / checkLevel, guardWritable or checkRoomAccess) or listed here with the
+// reason it never writes imported content. Ruling: "every new write path goes through one of the
+// three choke points" (AGENTS.md).
+
+const e = env as unknown as Env;
+let owner: Who;
+let fx: ImportFixture;
+let linkOnP: string;
+let caller: Caller;
+const random = () => crypto.randomUUID();
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@sayim.test');
+  caller = { id: owner.id, role: 'owner' };
+  fx = await importFixture(owner, 'Takım', { stamp: false });
+  const link = await send('POST', '/api/linked-views', owner, { host: fx.P, block: 'blok-p', database: fx.D });
+  expect(link.status).toBe(201);
+  linkOnP = (await json(link)).link.id;
+  await stampImported(fx);
+});
+
+type Fire = () => Promise<Response>;
+const raw = (method: string, path: string, body: BodyInit, headers: Record<string, string>) =>
+  SELF.fetch(ORIGIN + path, { method, headers: { cookie: owner.cookie, ...headers }, body });
+
+/** Every write route that can reach a page, database or row: how to fire it at the fixture. */
+const WRITES: Record<string, Fire> = {
+  'POST /api/pages': () => send('POST', '/api/pages', owner, { parent: { kind: 'page', id: fx.P }, title: 'Alt' }),
+  'PATCH /api/pages/:id': () => send('PATCH', `/api/pages/${fx.P}`, owner, { title: 'x' }),
+  'DELETE /api/pages/:id': () => send('DELETE', `/api/pages/${fx.P}`, owner),
+  'PUT /api/pages/:id/content': () => send('PUT', `/api/pages/${fx.P}/content`, owner, { mode: 'append', markdown: 'x' }),
+  'PATCH /api/pages/:id/properties': () => send('PATCH', `/api/pages/${fx.R}/properties`, owner, { values: { [fx.puan]: 1 } }),
+  'POST /api/pages/:id/move': () => send('POST', `/api/pages/${fx.P}/move`, owner, { parent: { kind: 'teamspace', id: fx.teamspace } }),
+  'POST /api/pages/:id/restore': () => send('POST', `/api/pages/${fx.P}/restore`, owner, {}),
+  'POST /api/pages/:id/duplicate': () => send('POST', `/api/pages/${fx.P}/duplicate`, owner, {}),
+  'POST /api/pages/:id/apply-template': () => send('POST', `/api/pages/${fx.R}/apply-template`, owner, { template: random(), tz: 'Europe/Istanbul' }),
+  'POST /api/pages/:id/history/:vid/restore': () => send('POST', `/api/pages/${fx.P}/history/${random()}/restore`, owner, {}),
+  'PUT /api/pages/:id/share': () => send('PUT', `/api/pages/${fx.P}/share`, owner, { principal: 'w', level: 'edit' }),
+  'DELETE /api/pages/:id/share/:principal': () => send('DELETE', `/api/pages/${fx.P}/share/w`, owner),
+  'POST /api/pages/:id/share/reset': () => send('POST', `/api/pages/${fx.P}/share/reset`, owner, {}),
+  'POST /api/pages/:id/threads': () =>
+    send('POST', `/api/pages/${fx.P}/threads`, owner, { initialComment: { body: [{ type: 'paragraph', content: [] }] }, metadata: { anchor: 'page' } }),
+  'POST /api/pages/:id/threads/:t/addToDocument': () =>
+    send('POST', `/api/pages/${fx.P}/threads/${random()}/addToDocument`, owner, { selection: { yjs: { anchor: 1, head: 2 } } }),
+  'POST /api/pages/:id/threads/:t/comments': () => send('POST', `/api/pages/${fx.P}/threads/${random()}/comments`, owner, { comment: { body: [] } }),
+  'PUT /api/pages/:id/threads/:t/comments/:c': () => send('PUT', `/api/pages/${fx.P}/threads/${random()}/comments/${random()}`, owner, { comment: { body: [] } }),
+  'DELETE /api/pages/:id/threads/:t/comments/:c': () => send('DELETE', `/api/pages/${fx.P}/threads/${random()}/comments/${random()}`, owner),
+  'DELETE /api/pages/:id/threads/:t': () => send('DELETE', `/api/pages/${fx.P}/threads/${random()}`, owner),
+  'POST /api/pages/:id/threads/:t/resolve': () => send('POST', `/api/pages/${fx.P}/threads/${random()}/resolve`, owner, {}),
+  'POST /api/pages/:id/threads/:t/unresolve': () => send('POST', `/api/pages/${fx.P}/threads/${random()}/unresolve`, owner, {}),
+  'POST /api/pages/:id/threads/:t/comments/:c/reactions': () =>
+    send('POST', `/api/pages/${fx.P}/threads/${random()}/comments/${random()}/reactions`, owner, { emoji: '👍' }),
+  'DELETE /api/pages/:id/threads/:t/comments/:c/reactions/:emoji': () =>
+    send('DELETE', `/api/pages/${fx.P}/threads/${random()}/comments/${random()}/reactions/${encodeURIComponent('👍')}`, owner),
+  'DELETE /api/trash/:id': () => send('DELETE', `/api/trash/${fx.P}`, owner),
+  'POST /api/files': () => raw('POST', `/api/files?page=${fx.P}&name=a.txt`, 'abc', { 'content-type': 'text/plain' }),
+  'POST /api/files/copy': () => send('POST', '/api/files/copy', owner, { url: `/api/files/${fx.Q}/${fx.file}`, page: fx.P }),
+  'POST /api/databases': () => send('POST', '/api/databases', owner, { parent: { kind: 'page', id: fx.P }, title: 'Alt tablo' }),
+  'POST /api/databases/:id/duplicate': () => send('POST', `/api/databases/${fx.D}/duplicate`, owner, {}),
+  'POST /api/databases/:id/forms/:viewId/responses': () => send('POST', `/api/databases/${fx.D}/forms/${fx.view}/responses`, owner, { answers: {} }),
+  'POST /api/databases/:id/placement': () => send('POST', `/api/databases/${fx.D}/placement`, owner, { inline: true }),
+  'POST /api/databases/:id/rows': () => send('POST', `/api/databases/${fx.D}/rows`, owner, { rows: [{ title: 'x' }] }),
+  'POST /api/databases/:id/rows/:rowId/duplicate': () => send('POST', `/api/databases/${fx.D}/rows/${fx.R}/duplicate`, owner, {}),
+  'POST /api/databases/:id/rows/from-template': () => send('POST', `/api/databases/${fx.D}/rows/from-template`, owner, { tz: 'Europe/Istanbul' }),
+  'POST /api/databases/:id/rows/import': () => send('POST', `/api/databases/${fx.D}/rows/import`, owner, { rows: [{ title: 'x' }] }),
+  'POST /api/databases/:id/rows/move': () => send('POST', `/api/databases/${fx.D}/rows/move`, owner, { moves: [{ id: fx.R, after: null }] }),
+  'POST /api/databases/:id/templates': () => send('POST', `/api/databases/${fx.D}/templates`, owner, {}),
+  'PUT /api/databases/:id/default-template': () => send('PUT', `/api/databases/${fx.D}/default-template`, owner, { template: null }),
+  'PATCH /api/databases/:id/schema': () => send('PATCH', `/api/databases/${fx.D}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Yeni', type: 'rich_text' } }] }),
+  'PATCH /api/databases/:id/views': () => send('PATCH', `/api/databases/${fx.D}/views`, owner, { ops: [{ op: 'add', view: { type: 'board', name: 'Pano' } }] }),
+  'PATCH /api/databases/:id/layout': () => send('PATCH', `/api/databases/${fx.D}/layout`, owner, { layout: {} }),
+  'POST /api/linked-views': () => send('POST', '/api/linked-views', owner, { host: fx.P, block: 'blok-yeni', database: fx.E }),
+  'PATCH /api/linked-views/:id': () => send('PATCH', `/api/linked-views/${linkOnP}`, owner, { ops: [{ op: 'add', view: { type: 'list', name: 'L' } }] }),
+  'DELETE /api/linked-views/:id': () => send('DELETE', `/api/linked-views/${linkOnP}?block=blok-p&host=${fx.P}`, owner),
+  // A guest invited to a page is a share of it.
+  'POST /auth/invite': () => send('POST', '/auth/invite', owner, { email: 'misafir@sayim.test', role: 'guest', page_id: fx.P, level: 'view' }),
+};
+
+/** Writes that never reach imported content, each with its reason. */
+const NOT_CONTENT: Record<string, string> = {
+  'PUT /api/favorites/:pageId': 'a person’s own sidebar, allowed on imported pages (P8-R2)',
+  'DELETE /api/favorites/:pageId': 'a person’s own sidebar',
+  'POST /api/pages/previews': 'a read sent as POST',
+  'POST /api/search': 'a read sent as POST',
+  'POST /api/databases/:id/query': 'a read sent as POST',
+  'POST /api/databases/:id/rows/read': 'a read sent as POST',
+  'POST /api/databases/:id/export': 'a read (CSV) sent as POST',
+  'POST /api/export/pages': 'a read (export) sent as POST',
+  'POST /api/export/plan': 'a read (export) sent as POST',
+  'POST /api/export/visible': 'a read (export) sent as POST',
+  'POST /api/tokens': 'credentials',
+  'DELETE /api/tokens/:id': 'credentials',
+  'DELETE /api/connections/:id': 'credentials',
+  'PATCH /api/users/:id': 'people',
+  'DELETE /api/invites/:id': 'people',
+  'POST /api/signups/:id/approve': 'people',
+  'POST /api/signups/:id/reject': 'people',
+  'PATCH /api/workspace': 'workspace settings',
+  'POST /api/teamspaces': 'teamspaces',
+  'PATCH /api/teamspaces/:id': 'teamspaces',
+  'POST /api/teamspaces/:id/archive': 'teamspaces',
+  'POST /api/teamspaces/:id/restore': 'teamspaces',
+  'POST /api/teamspaces/:id/join': 'teamspaces',
+  'POST /api/teamspaces/:id/members': 'teamspaces',
+  'DELETE /api/teamspaces/:id/members/:userId': 'teamspaces',
+  'POST /api/import/runs': 'the import itself (owner session)',
+  'POST /api/import/runs/:id/keys': 'the import itself (owner session)',
+  'POST /api/import/runs/:id/close': 'the import itself (owner session)',
+  'POST /api/import/settle/:dbId': 'the import key’s own (run items only, F7)',
+  'POST /auth/desktop/cancel': 'sign-in',
+  'POST /auth/desktop/redeem': 'sign-in',
+  'POST /auth/join': 'sign-in',
+  'POST /auth/login': 'sign-in',
+  'POST /auth/logout': 'sign-in',
+  'POST /auth/logout-all': 'sign-in',
+  'POST /auth/password': 'sign-in',
+  'POST /auth/password/remove': 'sign-in',
+  'POST /auth/reset': 'sign-in',
+  'POST /auth/signup': 'sign-in',
+  'POST /authorize': 'OAuth consent',
+};
+
+/** GET routes that write: the live editor's socket (its write right comes from checkRoomAccess). */
+const GET_WRITES: Record<string, () => Promise<void>> = {
+  'GET /api/rooms/:id': async () => {
+    const hash = await sha256Hex(/^ern_session=(.*)$/.exec(owner.cookie)![1]!);
+    expect((await checkRoomAccess(e.DB, fx.P, { kind: 'session', hash }))?.level, 'a room on P').toBe('view');
+    expect((await checkRoomAccess(e.DB, fx.R, { kind: 'session', hash }))?.level, 'a room on R').toBe('view');
+  },
+};
+
+describe('the route census', () => {
+  it('every write route and DO write method refuses an imported fixture', async () => {
+    const routes = new Set<string>();
+    for (const r of app.routes) if (r.method !== 'ALL') routes.add(`${r.method} ${r.path}`);
+    const unknown: string[] = [];
+    const notRefused: string[] = [];
+    for (const route of [...routes].sort()) {
+      const [method, path] = route.split(' ') as [string, string];
+      if (method === 'GET' || method === 'HEAD') {
+        if (GET_WRITES[route]) await GET_WRITES[route]!();
+        continue;
+      }
+      if (NOT_CONTENT[route]) continue;
+      const fire = WRITES[route];
+      if (!fire) {
+        unknown.push(route);
+        continue;
+      }
+      const got = await codeOf(await fire());
+      const want = path === '/v1' || path.startsWith('/v1/') ? { status: 403, code: 'import_locked' } : LOCKED;
+      if (got.status !== want.status || got.code !== want.code) notRefused.push(`${route} → ${got.status} ${got.code}`);
+    }
+    expect(unknown, 'routes the census does not know: refuse imported content through the lock, or list them with a reason').toEqual([]);
+    expect(notRefused, 'write routes that do not refuse imported content').toEqual([]);
+    // Every route the lists name still exists (a renamed route must be listed again).
+    for (const route of [...Object.keys(WRITES), ...Object.keys(NOT_CONTENT), ...Object.keys(GET_WRITES)]) expect(routes.has(route), route).toBe(true);
+  });
+
+  it('every public write method of the Workspace DO refuses the fixture', async () => {
+    const vid = random();
+    // The DO's write methods, fired at P, D and R as a caller with every right on them.
+    const writes: Record<string, (w: Workspace) => Promise<DbResult<unknown>>> = {
+      updateSchema: (w) => w.updateSchema(caller, fx.D, [{ op: 'add', property: { name: 'Yeni', type: 'rich_text' } }]),
+      updateViews: (w) => w.updateViews(caller, { db: fx.D }, [{ op: 'add', view: { type: 'board', name: 'Pano' } }]),
+      setLayout: (w) => w.setLayout(caller, fx.D, {}),
+      createLinkedView: (w) => w.createLinkedView(caller, { host: fx.P, block: 'blok-do', database: fx.E }),
+      deleteLinkedView: (w) => w.deleteLinkedView(caller, linkOnP, { block: 'blok-p', host: fx.P }),
+      inline: (w) => w.inline(caller, fx.D, true),
+      importRows: (w) => w.importRows(caller, fx.D, [{ title: 'x' }]),
+      restore: (w) => w.restore(caller, fx.D, vid),
+      duplicatePages: (w) => w.duplicatePages(caller, fx.P),
+      duplicateRow: (w) => w.duplicateRow(caller, fx.D, fx.R),
+      createTemplate: (w) => w.createTemplate(caller, fx.D, {}),
+      setDefaultTemplate: (w) => w.setDefaultTemplate(caller, fx.D, { template: null }),
+      createFromTemplate: (w) => w.createFromTemplate(caller, fx.D, { tz: 'Europe/Istanbul' }),
+      applyTemplate: (w) => w.applyTemplate(caller, fx.R, { template: random(), tz: 'Europe/Istanbul' }),
+      trashRow: (w) => w.trashRow(caller, fx.R),
+      restoreRow: (w) => w.restoreRow(caller, fx.R),
+      createRows: (w) => w.createRows(caller, fx.D, [{ title: 'x' }]),
+      submitForm: (w) => w.submitForm(caller, fx.D, fx.view, {}),
+      writeValues: (w) => w.writeValues(caller, fx.R, { [fx.puan]: 1 }),
+      moveRows: (w) => w.moveRows(caller, fx.D, [{ id: fx.R, after: null }]),
+    };
+    /** Methods that write nothing a person asked for, with the reason. */
+    const others: Record<string, string> = {
+      constructor: 'the class',
+      fetch: 'a live database socket (reads)',
+      webSocketMessage: 'sockets',
+      webSocketClose: 'sockets',
+      ensure: 'a cache read',
+      query: 'a read',
+      exportCsv: 'a read',
+      rows: 'a read',
+      listTemplates: 'a read',
+      versionPreview: 'a read',
+      alarm: 'the system: versions, recomputes, backfill',
+      startBackfill: 'the system: search backfill',
+      backfill: 'the system: search backfill',
+      purgedRows: 'the system: rows deleted for good leave relations',
+      touched: 'the system: recompute after a bypass write',
+      importClose: 'the import’s close',
+      // Inside the class only (`private`): every one runs within a public method above.
+      importRefusal: 'private', formRefusal: 'private', noteForm: 'private', duplicateRefusal: 'private', noteDuplicate: 'private',
+      countingCtx: 'private', recomputeAfter: 'private', d1: 'private', rowsCtx: 'private', liveMax: 'private', dependantTypes: 'private',
+      announce: 'private', timing: 'private', noteWrites: 'private', schedule: 'private', lock: 'private', markPending: 'private',
+      rearmPending: 'private', backfillStep: 'private', snapshotsDue: 'private', copyOpts: 'private', afterWrite: 'private',
+      afterBypass: 'private', runCleanup: 'private',
+    };
+    const unknown = Object.getOwnPropertyNames(Workspace.prototype).filter((m) => !(m in writes) && !(m in others));
+    expect(unknown, 'Workspace methods the census does not know').toEqual([]);
+    const notRefused: string[] = [];
+    for (const [name, call] of Object.entries(writes)) {
+      const r = await runInDurableObject(workspaceStub(), (w: Workspace) => call(w));
+      if (r.ok || r.status !== 409 || r.code !== 'import_locked') notRefused.push(`${name} → ${r.ok ? 'ok' : `${r.status} ${r.code}`}`);
+    }
+    expect(notRefused, 'Workspace write methods that do not refuse imported content').toEqual([]);
+  });
+});

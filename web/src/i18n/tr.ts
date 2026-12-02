@@ -104,6 +104,8 @@ export const tr = {
   },
 
   sidebar: {
+    /** The badge of a page the open Notion import made (Plan 8 Task 1). */
+    importing: 'Taşınıyor',
     workspaceMenu: 'Çalışma alanı menüsü',
     newPage: 'Yeni sayfa',
     search: 'Ara',
@@ -167,6 +169,30 @@ export const tr = {
       workspace: 'Genel',
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
+      import: "Notion'dan taşıma",
+    },
+    /** Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only). */
+    importer: {
+      hint: "Notion çalışma alanını taşıma aracı (tools/migrate) bu anahtarla yükler. Taşıma bir kez yapılır; Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur.",
+      none: 'Taşıma başlatılmadı.',
+      open: 'Taşıma sürüyor.',
+      closed: 'Taşıma tamamlandı.',
+      start: 'Taşımayı başlat',
+      startConfirm: "Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur; çalışma alanının geri kalanı kullanılabilir.",
+      key: 'İçe aktarma anahtarı',
+      keyOnce: 'Bu anahtarı şimdi kopyalayın; bir daha gösterilmez. {date} tarihine kadar geçerli.',
+      keyHint: "Anahtarı Anahtar Zinciri'ne kaydet: {command}",
+      copyKey: 'Anahtarı kopyala',
+      keyCopied: 'Anahtar kopyalandı.',
+      newKey: 'Yeni anahtar',
+      newKeyDone: 'Yeni anahtar oluşturuldu; eskisi artık çalışmıyor.',
+      finish: 'Taşımayı bitir',
+      finishConfirm: "Bitirince Notion'dan gelen sayfalar düzenlenebilir olur ve içe aktarma bir daha açılamaz.",
+      finished: "Taşıma bitti; Notion'dan gelen sayfalar artık düzenlenebilir.",
+      counts: 'Taşınanlar',
+      kinds: { users: 'Kişi', teamspaces: "Teamspace", pages: 'Sayfa', databases: 'Veritabanı', rows: 'Satır', threads: 'Yorum dizisi', files: 'Dosya' },
+      locked: 'Salt okunur sayfa',
+      bytes: 'Dosya boyutu',
     },
     // Hesabım
     profile: 'Profil',
@@ -615,6 +641,8 @@ export const tr = {
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',
     locked: 'Bu sayfa kilitli.',
+    /** A page, database or row the open Notion import made (Plan 8 Task 1). */
+    imported: "Bu sayfa Notion'dan taşınıyor; taşıma bitene kadar salt okunur.",
     unlockForMe: 'Bana aç',
     unlockForEveryone: 'Herkese aç',
     /** The lock banner of a database page (Plan 5 Task 9, F32). */

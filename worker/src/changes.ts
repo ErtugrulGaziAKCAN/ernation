@@ -127,3 +127,11 @@ export async function changesBody(db: D1Database, userId: string, since: number)
   const seq = more ? r.last! : Math.max(r.top, since);
   return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"changes":${r.rows}}`;
 }
+
+/**
+ * A new change-log epoch (a random v4 UUID, as migration 0001 made the first): every client and the
+ * Web Atlas read their tree from scratch once, at their next /api/changes poll (the epoch it answers
+ * differs from theirs). Used where a change reaches more pages than the log can name, such as the
+ * close of the Notion import (Plan 8 F8); it writes no change row.
+ */
+export const bumpEpoch = (db: D1Database) => db.prepare(`UPDATE meta SET value = ?1 WHERE key = 'epoch'`).bind(crypto.randomUUID());

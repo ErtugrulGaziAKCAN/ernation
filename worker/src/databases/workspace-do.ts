@@ -990,6 +990,45 @@ export class Workspace extends DurableObject {
   }
 
   /**
+   * The close of Notion import run `runId` (Plan 8 Task 1, F8), after its D1 batch cleared
+   * `pages.import_run`: the marker leaves this cache (every cached database and row of the run), the
+   * open tables of the run's databases hear of it, and each imported database gets one baseline
+   * version (history `format = 'database'`, F9: the import wrote none while it ran), credited to the
+   * run's owner. The run's databases come from `import_items` (D1 no longer marks them). Rooms learn
+   * at their next access recheck (ROOM_RECHECK_MS). Answers how many databases and versions.
+   */
+  importClose(runId: string): Promise<{ databases: number; versions: number }> {
+    return this.lock(async () => {
+      for (const db of this.cache.all()) {
+        if (db.page.import_run === runId) db.page.import_run = null;
+        for (const row of db.rows.values()) if (row.import_run === runId) delete row.import_run;
+      }
+      const found = await this.d1
+        .prepare(`SELECT i.target_id AS id, r.created_by AS owner FROM import_items i JOIN import_runs r ON r.id = i.run_id WHERE i.run_id = ?1 AND i.kind = 'database'`)
+        .bind(runId)
+        .all<{ id: string; owner: string }>();
+      const ids = found.results.map((r) => r.id);
+      if (ids.length === 0) return { databases: 0, versions: 0 };
+      const ctx = this.rowsCtx();
+      const owner = found.results[0]!.owner;
+      const sql = this.ctx.storage.sql;
+      const done = await writeSnapshots(ctx, sql, ids.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
+      let versions = 0;
+      for (const [id, v] of done) {
+        if (v === null) continue;
+        markSnapshotted(sql, id, v);
+        versions++;
+      }
+      for (const id of ids) {
+        const v = this.cache.get(id)?.version;
+        if (v !== undefined) notify(this.ctx, id, 'changed', v);
+      }
+      this.cache.trim(new Set());
+      return { databases: ids.length, versions };
+    });
+  }
+
+  /**
    * A write bypassed the DO on a row of `dbId` (title, icon, trash, restore): bring the cache up to
    * date and recompute what read the row (P4-R4). `by`: whom the 'computed' change rows name. Open
    * sockets of the database hear of it (the bypass write moved its version).

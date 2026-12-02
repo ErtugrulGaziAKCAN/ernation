@@ -25,6 +25,8 @@ export type TreePage = {
   space_kind: 'teamspace' | 'private';
   space_id: string | null;
   level: Level;
+  /** Made by the open Notion import (Plan 8): read-only (`level` at most view) until the move ends. */
+  imported?: boolean;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
 export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; max_file_mb?: number; pending_signups?: number | null };
@@ -54,6 +56,18 @@ export type Changes = { epoch: string; seq: number; more: boolean; changes: { se
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
+
+/** The Notion import run (Plan 8): opened once, closed for good at cutover. */
+export type ImportRun = { id: string; state: 'open' | 'closed'; created_at: number; closed_at?: number | null };
+/** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
+export type ImportStatus = {
+  run: ImportRun | null;
+  counts: { users: number; teamspaces: number; pages: number; databases: number; rows: number; threads: number; files: number };
+  files_bytes: number;
+  locked_pages: number;
+};
+/** A new import key: shown once (the server keeps only its SHA-256). */
+export type ImportKey = { key: string; key_expires_at: number };
 
 /** GET /api/pages/:id/share; `teamspace` and `pending` only for callers with full access. */
 export type ShareState = {
@@ -110,6 +124,8 @@ export type DatabaseInfo = {
   inline?: boolean; layout?: unknown; views_version?: number;
   /** In the trash (a trashed database stays readable). */
   trashed?: boolean;
+  /** Made by the open Notion import (Plan 8): read-only until the move ends. */
+  imported?: boolean;
   /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
   in_page?: boolean;
   /**
@@ -428,6 +444,10 @@ export const api = {
   workspaceUsage: () => request<WorkspaceUsage>('GET', '/api/workspace/usage'),
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
+  importStatus: () => request<ImportStatus>('GET', '/api/import/status'),
+  openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
+  newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
+  closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),

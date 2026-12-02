@@ -103,6 +103,7 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
               'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
                 AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
               'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
+              'imported', json(CASE WHEN p.import_run IS NULL THEN 'false' ELSE 'true' END),
               'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
               'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,

@@ -25,6 +25,7 @@ import {
 import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
+import { importLocked, isImportLocked } from '../import/lock';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -73,12 +74,12 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
   d1.prepare(
-    `SELECT d.id, d.trashed_at, d.locked, ${rankOnPageSql('d', '?2')} AS r FROM pages d WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1 AND kind = 'row') AND d.kind = 'database'`,
+    `SELECT d.id, d.trashed_at, d.locked, d.import_run, ${rankOnPageSql('d', '?2')} AS r FROM pages d WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1 AND kind = 'row') AND d.kind = 'database'`,
   ).bind(rowId, by.id);
 
 /**
@@ -99,8 +100,10 @@ export async function duplicateRow(
   const access = a as Access | null;
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id || (opts.dbId !== undefined && opts.dbId !== access.parent_id)) return refuse(404, 'page_not_found');
-  const dbAccess = others[0]?.results[0] as { id: string; trashed_at: number | null; locked: number; r: number } | undefined;
+  const dbAccess = others[0]?.results[0] as { id: string; trashed_at: number | null; locked: number; r: number; import_run: string | null } | undefined;
   if (!dbAccess || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
+  // A row of the open import run's database, or a copy into it (Plan 8 F6).
+  if (isImportLocked(access) || isImportLocked(dbAccess)) return importLocked();
   if (dbAccess.r < EDIT_CONTENT) return refuse(dbAccess.r > 0 ? 403 : 404, dbAccess.r > 0 ? 'forbidden' : 'page_not_found');
   const shards = (others[1]?.results ?? []) as { shard: number; bytes: number; full_bytes: number | null }[];
   const dbId = access.parent_id;
@@ -293,6 +296,7 @@ function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof 
   if (!access || access.r <= 0) return refuse(404, 'page_not_found');
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+  if (isImportLocked(access)) return importLocked();
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
   // A template is the database's (Plan 6 Task 8): `edit` on it to trash or restore one.
   if (access.template && access.r < EDIT) return refuse(403, 'forbidden');
@@ -302,7 +306,7 @@ function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof 
 
 /** The access row of `rowId` (the caller's rank on it). */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {

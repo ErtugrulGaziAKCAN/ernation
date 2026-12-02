@@ -18,11 +18,13 @@ import { normalizeLayout, type FullView, type RowLayout } from '@ernation/shared
 /** A row as the cache holds it: the query engine's row plus what reads and writes check. */
 /** `locked`: the row page's lock (1), read with ROW_COLUMNS; rows made in the DO start unlocked (absent). */
 /** `cover`: the row page's cover (F12), read with ROW_COLUMNS; rows made in the DO start without one (absent). */
-export type CachedRow = QueryRow & { acl_id: string; icon: string | null; cover?: string | null; props_edited_at: number | null; dbv: number; locked?: number };
+/** `import_run`: the open Notion import run that created the row (Plan 8 F6; absent otherwise): read-only until it closes. */
+export type CachedRow = QueryRow & { acl_id: string; icon: string | null; cover?: string | null; props_edited_at: number | null; dbv: number; locked?: number; import_run?: string };
 
 export type DbCache = {
   id: string;
-  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template?: number };
+  /** `import_run`: the open Notion import run that created the database (Plan 8 F6), read with every `ensure`. */
+  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template?: number; import_run: string | null };
   schema: Schema;
   /** The stored views as D1 holds them (a Plan 4 view lacks Plan 5's fields until a view write normalizes it). */
   views: FullView[];
@@ -57,6 +59,7 @@ type DbRowOut = {
   id: string; schema: string; views: string; layout: string | null; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
   default_template: string | null;
   acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template: number;
+  import_run: string | null;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
 export type PageRowOut = {
@@ -64,6 +67,7 @@ export type PageRowOut = {
   unique_num: number | null; props: string | null; computed: string | null; acl_id: string; props_edited_at: number | null; trashed_at: number | null; dbv: number;
   locked?: number;
   template?: number;
+  import_run?: string | null;
 };
 
 /** The cache's memory budget (estimated): the rest of the DO's 128 MB is the regex cache, compiled formulas and request work. */
@@ -135,6 +139,7 @@ export function rowOf(r: PageRowOut, schema: Schema): CachedRow {
     ...(r.cover ? { cover: r.cover } : {}),
     ...(r.locked ? { locked: 1 } : {}),
     ...(r.template ? { template: true as const } : {}),
+    ...(r.import_run ? { import_run: r.import_run } : {}),
   };
 }
 
@@ -144,7 +149,9 @@ export const isRow = (r: { template?: true }): boolean => !r.template;
 // `locked` changes go through PATCH /api/pages/:id, which also sets edited_at: rows_version_au catches them up;
 // `cover` is in that trigger's column list itself (0019, F12). `template` (0025) never changes on a
 // page once written (a template stays one; its copies are written with 0).
-export const ROW_COLUMNS = `id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked, template`;
+// `import_run` (Plan 8) is set only by the import, which stamps `dbv`; the close clears it in D1 and in
+// this cache (Workspace.importClose), so it never needs a trigger.
+export const ROW_COLUMNS = `id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked, template, import_run`;
 
 /** The relation targets of a schema (a self relation included). */
 export function targetsOfSchema(schema: Schema): Set<string> {
@@ -410,7 +417,7 @@ export class DbCacheStore {
         : [
             db.prepare(
               `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix, d.default_template,
-                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title, p.under_template
+                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title, p.under_template, p.import_run
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
             ...ids.map((id, i) =>
@@ -491,7 +498,10 @@ export class DbCacheStore {
 }
 
 function pageOf(d: DbRowOut): DbCache['page'] {
-  return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title, under_template: d.under_template };
+  return {
+    acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title, under_template: d.under_template,
+    import_run: d.import_run ?? null,
+  };
 }
 
 /**

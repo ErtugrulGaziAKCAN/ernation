@@ -1,0 +1,239 @@
+import { Hono, type Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
+import { randomToken, sha256Hex } from '../auth/crypto';
+import { errorBody, fail, jsonBody, requireJson, UUID } from '../auth/http';
+import { bumpEpoch } from '../changes';
+import { workspace } from '../databases/stub';
+import type { AppEnv } from '../env';
+import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
+
+// /api/import (Plan 8 Task 1, spec §11): one import run, resumable over days and closed for good
+// at cutover (P8-R3). The owner's web session opens it (with its first key), makes new keys and
+// closes it; the `tools/migrate` CLI reads with an import key, only the run's own items (F7).
+// Opening a run locks nothing by itself: only what the run writes (Tasks 3–4, through
+// Workspace.importBatch) carries `pages.import_run` and is read-only until close (import/lock.ts).
+// Every answer is `Cache-Control: no-store` (a key is a secret).
+
+export const importRoutes = new Hono<AppEnv>();
+
+importRoutes.use('*', async (c, next) => {
+  await next();
+  c.header('Cache-Control', 'no-store');
+});
+
+type RunRow = { id: string; state: 'open' | 'closed'; created_at: number; closed_at: number | null };
+
+/** The import counts by item kind (import_items.kind → the key status answers). */
+const KINDS = { user: 'users', teamspace: 'teamspaces', page: 'pages', database: 'databases', row: 'rows', thread: 'threads', file: 'files' } as const;
+
+/** A 409 whose body carries the open run too (the Settings panel shows it). */
+function openRunConflict(run: RunRow): never {
+  throw new HTTPException(409, {
+    res: new Response(JSON.stringify({ ...errorBody('import_open'), run: { id: run.id, state: run.state, created_at: run.created_at } }), {
+      status: 409,
+      headers: { 'content-type': 'application/json; charset=UTF-8' },
+    }),
+  });
+}
+
+/**
+ * A new key for run `runId`: its secret (shown once) and the statement storing its SHA-256 while
+ * the run is open and `ownerId` is still the enabled owner (checked in the same statement).
+ */
+async function newKey(db: D1Database, runId: string, ownerId: string, now: number) {
+  const key = `${IMPORT_KEY_PREFIX}${randomToken()}`;
+  const expiresAt = now + IMPORT_KEY_MS;
+  const stmt = db
+    .prepare(`INSERT INTO import_keys (key_hash, run_id, created_at, expires_at) SELECT ?1, ?2, ?3, ?4 WHERE ${OPEN_RUN('?2', '?5')}`)
+    .bind(await sha256Hex(key), runId, now, expiresAt, ownerId);
+  return { key, expiresAt, stmt };
+}
+
+/** SQL true while ?<run> is open and ?<owner> is still the enabled owner. */
+const OPEN_RUN = (run: string, owner: string) =>
+  `EXISTS (SELECT 1 FROM import_runs WHERE id = ${run} AND state = 'open')
+   AND EXISTS (SELECT 1 FROM users WHERE id = ${owner} AND role = 'owner' AND disabled_at IS NULL)`;
+
+/** A small JSON body (CSRF: a cross-site form cannot send application/json). */
+const body = (c: Context<AppEnv>) => {
+  requireJson(c);
+  return jsonBody(c, 1024);
+};
+
+/**
+ * POST /api/import/runs (the owner's web session): the run, opened once, and its first key (shown
+ * once). An open run → 409 import_open with it; a closed one → 409 import_closed (spec §11 "bir
+ * kez"). One D1 call.
+ */
+importRoutes.post('/runs', async (c) => {
+  const me = await requireOwnerSession(c);
+  await body(c);
+  const db = c.env.DB;
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const { key, expiresAt, stmt } = await newKey(db, id, me.id, now);
+  const [ins, , existing] = await db.batch([
+    db.prepare(
+      `INSERT INTO import_runs (id, source, state, created_by, created_at)
+       SELECT ?1, 'notion', 'open', ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM import_runs)
+         AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`,
+    ).bind(id, me.id, now),
+    stmt,
+    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id <> ?1 ORDER BY created_at DESC LIMIT 1`).bind(id),
+  ]);
+  if (!ins?.meta.changes) {
+    const run = existing?.results[0] as RunRow | undefined;
+    if (run?.state === 'open') openRunConflict(run);
+    if (run?.state === 'closed') fail(409, 'import_closed');
+    fail(403, 'forbidden');
+  }
+  return c.json({ run: { id, state: 'open', created_at: now }, key, key_expires_at: expiresAt }, 201);
+});
+
+/** The run `id` names (404 not_found when there is none), for the owner's routes. */
+function runId(c: Context<AppEnv>): string {
+  const id = c.req.param('id') ?? '';
+  if (!UUID.test(id)) fail(404, 'not_found');
+  return id;
+}
+
+/** 409 import_closed for a closed run, 404 not_found for an unknown one (after a guarded write changed nothing). */
+async function refuseRun(db: D1Database, id: string): Promise<never> {
+  const run = await db.prepare('SELECT state FROM import_runs WHERE id = ?').bind(id).first<{ state: string }>();
+  if (run?.state === 'closed') fail(409, 'import_closed');
+  fail(404, 'not_found');
+}
+
+/** POST /api/import/runs/:id/keys (the owner's web session): a new key; the run's older keys are revoked. One D1 call. */
+importRoutes.post('/runs/:id/keys', async (c) => {
+  const me = await requireOwnerSession(c);
+  await body(c);
+  const id = runId(c);
+  const db = c.env.DB;
+  const now = Date.now();
+  const { key, expiresAt, stmt } = await newKey(db, id, me.id, now);
+  const [, ins] = await db.batch([
+    db.prepare(`UPDATE import_keys SET revoked_at = ?1 WHERE run_id = ?2 AND revoked_at IS NULL AND ${OPEN_RUN('?2', '?3')}`).bind(now, id, me.id),
+    stmt,
+  ]);
+  if (!ins?.meta.changes) await refuseRun(db, id);
+  return c.json({ key, key_expires_at: expiresAt }, 201);
+});
+
+/**
+ * GET /api/import/status (the owner's web session, or the import key: its own run): the run (null
+ * before one is opened), the run's items by kind, the bytes of its files and the pages it holds
+ * read-only now. One D1 call; rows read grow with the run's items, never with the rest.
+ */
+importRoutes.get('/status', async (c) => {
+  let run: string | null = null;
+  if (importBearer(c.req.header('authorization')) !== null) {
+    run = (await requireImportKey(c)).runId;
+  } else {
+    await requireOwnerSession(c);
+  }
+  const db = c.env.DB;
+  const pick = run === null ? `(SELECT id FROM import_runs ORDER BY created_at DESC LIMIT 1)` : '?1';
+  const binds = run === null ? [] : [run];
+  const [runRes, kinds, totals] = await db.batch([
+    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id = ${pick}`).bind(...binds),
+    db.prepare(`SELECT kind, COUNT(*) AS n FROM import_items WHERE run_id = ${pick} GROUP BY kind`).bind(...binds),
+    db.prepare(
+      `SELECT (SELECT COUNT(*) FROM pages WHERE import_run = ${pick}) AS locked,
+              (SELECT COALESCE(SUM(f.size), 0) FROM import_files f JOIN import_items i ON i.target_id = f.page_id AND i.run_id = ${pick}) AS bytes`,
+    ).bind(...binds),
+  ]);
+  const found = (runRes?.results[0] as RunRow | undefined) ?? null;
+  const counts: Record<string, number> = Object.fromEntries(Object.values(KINDS).map((k) => [k, 0]));
+  for (const r of (kinds?.results ?? []) as { kind: string; n: number }[]) {
+    const k = KINDS[r.kind as keyof typeof KINDS];
+    if (k) counts[k] = r.n;
+  }
+  const t = totals?.results[0] as { locked: number; bytes: number } | undefined;
+  return c.json({ run: found, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0 });
+});
+
+/**
+ * POST /api/import/runs/:id/close (the owner's web session), in this order (F8): (1) one D1 batch
+ * clears `import_run` on the run's pages (about 2 rows written each: the row and its index entry),
+ * revokes its keys and closes it for good; (2) the Workspace DO clears the marker in its cache, tells
+ * the open tables and writes one baseline version per imported database (F9); open rooms learn at
+ * their next access recheck (ROOM_RECHECK_MS); (3) the change-log epoch moves, so every client and
+ * the Web Atlas read their tree again once. No `workspace` change row (F10).
+ */
+importRoutes.post('/runs/:id/close', async (c) => {
+  const me = await requireOwnerSession(c);
+  await body(c);
+  const id = runId(c);
+  const db = c.env.DB;
+  const now = Date.now();
+  const open = OPEN_RUN('?1', '?2');
+  const [pages, , closed] = await db.batch([
+    db.prepare(`UPDATE pages SET import_run = NULL WHERE import_run = ?1 AND ${open}`).bind(id, me.id),
+    db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${open}`).bind(id, me.id, now),
+    db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?3 WHERE id = ?1 AND ${open}`).bind(id, me.id, now),
+  ]);
+  if (!closed?.meta.changes) await refuseRun(db, id);
+  const out = await workspace(c.env).importClose(id);
+  await bumpEpoch(db).run();
+  return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
+});
+
+// --- the import key's reads (F7: run items only) ------------------------------------------------
+
+/** The run of the request's import key. */
+const keyRun = (c: Context<AppEnv>): Promise<ImportCaller> => requireImportKey(c);
+
+/** At most this many items per manifest page. */
+const MANIFEST_PAGE = 1000;
+
+/**
+ * GET /api/import/manifest?cursor= (import key): the run's items by Notion id, 1,000 a page, as D1
+ * builds them (`{ items: [{ source_id, kind, target_id, hash }], next }`). Task 4 adds each item's
+ * content counts.
+ */
+importRoutes.get('/manifest', async (c) => {
+  const { runId: run } = await keyRun(c);
+  const cursor = c.req.query('cursor') ?? '';
+  const row = await c.env.DB.prepare(
+    `WITH page AS MATERIALIZED (SELECT source_id, kind, target_id, hash FROM import_items WHERE run_id = ?1 AND source_id > ?2 ORDER BY source_id LIMIT ?3)
+     SELECT json_group_array(json_object('source_id', source_id, 'kind', kind, 'target_id', target_id, 'hash', hash) ORDER BY source_id) AS items,
+            CASE WHEN COUNT(*) = ?3 THEN MAX(source_id) END AS next FROM page`,
+  ).bind(run, cursor, MANIFEST_PAGE).first<{ items: string; next: string | null }>();
+  return c.body(`{"items":${row?.items ?? '[]'},"next":${JSON.stringify(row?.next ?? null)}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+/** A database of the run (F7), else 404 page_not_found. */
+async function runDatabase(c: Context<AppEnv>): Promise<{ run: string; db: string }> {
+  const { runId: run } = await keyRun(c);
+  const dbId = c.req.param('dbId') ?? '';
+  if (!UUID.test(dbId)) fail(404, 'page_not_found');
+  await requireRunItems(c.env.DB, run, [dbId]);
+  return { run, db: dbId };
+}
+
+/**
+ * GET /api/import/values/:dbId?cursor= (import key, a database of the run): its rows' stored values,
+ * 200 a page, as D1 builds them. Task 4 moves this read into the Workspace DO (computed values at a
+ * reference time, content counts).
+ */
+importRoutes.get('/values/:dbId', async (c) => {
+  const { db } = await runDatabase(c);
+  const cursor = c.req.query('cursor') ?? '';
+  const row = await c.env.DB.prepare(
+    `WITH page AS MATERIALIZED (
+       SELECT id, title, props, computed, unique_num, created_by, created_at, edited_by, edited_at, trashed_at FROM pages
+       WHERE parent_id = ?1 AND kind = 'row' AND id > ?2 ORDER BY id LIMIT 200)
+     SELECT json_group_array(json_object('id', id, 'title', title, 'values', json(COALESCE(props, '{}')), 'computed', json(COALESCE(computed, '{}')),
+              'unique_num', unique_num, 'created_by', created_by, 'created_at', created_at, 'edited_by', edited_by, 'edited_at', edited_at,
+              'trashed', json(CASE WHEN trashed_at IS NULL THEN 'false' ELSE 'true' END)) ORDER BY id) AS rows,
+            CASE WHEN COUNT(*) = 200 THEN MAX(id) END AS next FROM page`,
+  ).bind(db, cursor).first<{ rows: string; next: string | null }>();
+  return c.body(`{"rows":${row?.rows ?? '[]'},"next":${JSON.stringify(row?.next ?? null)}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+/** POST /api/import/settle/:dbId (import key, a database of the run): the door of Task 4's settle; nothing to settle before its batches. */
+importRoutes.post('/settle/:dbId', async (c) => {
+  await runDatabase(c);
+  fail(501, 'import_step_pending');
+});

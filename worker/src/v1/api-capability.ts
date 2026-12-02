@@ -129,6 +129,16 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/inbox/count', READ],
   ['POST', '/api/inbox/read', WRITE],
   ['POST', '/api/inbox/archive', WRITE],
+  // The Notion import (Plan 8 Task 1): runs and keys need the owner's web session (an access token
+  // gets 403 import_session_required after these rows); the data routes take only an import key,
+  // never a token (401 import_key_invalid), so their rows never open them to one.
+  ['POST', '/api/import/runs', WRITE],
+  ['POST', '/api/import/runs/:id/keys', WRITE],
+  ['POST', '/api/import/runs/:id/close', WRITE],
+  ['GET', '/api/import/status', READ],
+  ['GET', '/api/import/manifest', READ],
+  ['GET', '/api/import/values/:dbId', READ],
+  ['POST', '/api/import/settle/:dbId', WRITE],
 ];
 
 /** A route as an anchored pattern over the decoded path. */

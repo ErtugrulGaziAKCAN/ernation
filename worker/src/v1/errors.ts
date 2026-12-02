@@ -40,13 +40,23 @@ const BY_STATUS: Record<number, NotionErrorCode> = {
   503: 'service_unavailable',
 };
 
+/**
+ * ErNation codes whose Notion answer does not follow their HTTP status (P7-R45): the import lock
+ * (Plan 8 F36) is 409 on ErNation's own API, which would read as Notion's `conflict_error`; to a
+ * Notion client it is a resource it may not change now, `restricted_resource` with HTTP 403.
+ */
+const BY_CODE: Record<string, { status: number; code: NotionErrorCode }> = {
+  import_locked: { status: 403, code: 'restricted_resource' },
+};
+
 /** The Turkish text of `code` with its params filled; a code this build does not know reads as unexpected. */
 const messageOf = (code: string, params?: ErrorParams) => (Object.hasOwn(ERRORS, code) ? errorMessage(code as ErrorCode, params) : errorMessage('unexpected'));
 
 /** Notion's error object for an ErNation error (`status` and code `code`, its text filled from `params`). */
 export function toNotionError(status: number, code: string, params?: ErrorParams): NotionError {
-  const notion = OWN_CODES.has(code) ? (code as NotionErrorCode) : (BY_STATUS[status] ?? 'internal_server_error');
-  return { object: 'error', status, code: notion, message: messageOf(code, params), request_id: crypto.randomUUID(), ernation_code: code };
+  const override = Object.hasOwn(BY_CODE, code) ? BY_CODE[code]! : null;
+  const notion = override?.code ?? (OWN_CODES.has(code) ? (code as NotionErrorCode) : (BY_STATUS[status] ?? 'internal_server_error'));
+  return { object: 'error', status: override?.status ?? status, code: notion, message: messageOf(code, params), request_id: crypto.randomUUID(), ernation_code: code };
 }
 
 /** The headers every /v1 answer carries. */
@@ -54,8 +64,9 @@ export const V1_HEADERS = { 'notion-version': NOTION_VERSION, 'cache-control': '
 
 /** A /v1 error response: Notion's error object with the /v1 headers (and `headers`, such as Retry-After). */
 export function notionErrorResponse(status: number, code: string, params?: ErrorParams, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(toNotionError(status, code, params)), {
-    status,
+  const error = toNotionError(status, code, params);
+  return new Response(JSON.stringify(error), {
+    status: error.status,
     headers: { 'content-type': 'application/json; charset=UTF-8', ...V1_HEADERS, ...headers },
   });
 }

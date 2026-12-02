@@ -11,6 +11,7 @@ import { ok, refuse, type DbResult } from './result';
 import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
+import { importLocked, isImportLocked } from '../import/lock';
 import { idsOf, unseenStatement } from './views';
 
 // Database versions (spec §4, Plan 4 Task 9; P4-R15, P4-R16, P4-R18, P4-R44). A version of a
@@ -258,8 +259,8 @@ function rowRanksStatement(d1: D1Database, by: Caller, dbId: string, withProps =
 type RankedRow = { id: string; trashed_at: number | null; acl_id: string; locked: number; r: number; props?: string | null };
 
 const accessStatement = (d1: D1Database, by: Caller, id: string) =>
-  d1.prepare(`SELECT p.kind, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(id, by.id);
-type Access = { kind: string; trashed_at: number | null; locked: number; r: number };
+  d1.prepare(`SELECT p.kind, p.trashed_at, p.locked, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(id, by.id);
+type Access = { kind: string; trashed_at: number | null; locked: number; import_run: string | null; r: number };
 
 /**
  * GET /api/pages/:id/history/:vid of a database (`edit`, P4-R16): `{ schema, views, rows: [{ id,
@@ -379,6 +380,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const access = res[0]?.results[0] as Access | undefined;
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'database') return refuse(400, 'not_a_database');
+  if (isImportLocked(access)) return importLocked();
   if (access.r < EDIT) return refuse(403, 'forbidden');
   if (access.locked) return refuse(409, 'page_locked');
   if (needEdges) store.setEdges((res[3]?.results ?? []) as { src: string; type: string; dst: string | null }[]);

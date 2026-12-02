@@ -120,14 +120,16 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
               )}
               <PageTitle page={page} editable={editable} />
             </div>
-            {isDatabase && detail && locked && <LockBanner page={detail} database />}
+            {isDatabase && detail && page.imported && <LockBanner page={detail} imported />}
+            {isDatabase && detail && locked && !page.imported && <LockBanner page={detail} database />}
             {isDatabase ? (
               <DatabaseView db={page.id} />
             ) : (
               <>
                 {page.kind === 'row' && <RowProperties page={page} />}
                 <div className="page-body" data-testid="page-body">
-                  {detail && locked && !state.unlocked && <LockBanner page={detail} />}
+                  {detail && page.imported && <LockBanner page={detail} imported />}
+                  {detail && locked && !state.unlocked && !page.imported && <LockBanner page={detail} />}
                   {page.kind === 'row' && detail && !detail.template && page.parent_id && state.room.empty === true && bodyEditable(page, state) && (
                     <EmptyRowTemplates rowId={page.id} dbId={page.parent_id} />
                   )}

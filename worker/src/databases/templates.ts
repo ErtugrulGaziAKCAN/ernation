@@ -59,6 +59,7 @@ import {
   type RowsCtx,
   type Txn,
 } from './rows';
+import { importLocked, isImportLocked } from '../import/lock';
 import type { Caller } from './stub';
 
 // Database templates (Plan 6 Task 8, parity §2.15; spec §4), inside the Workspace DO's lock. A
@@ -105,6 +106,8 @@ async function databaseFor(ctx: RowsCtx, by: Caller, dbId: string, min: number) 
   const { access, ensured, comp } = await read(ctx, by, dbId, [dbId], []);
   if (!access || access.r <= 0 || access.trashed_at !== null) return stop(refuse(404, 'page_not_found'));
   if (access.kind !== 'database') return stop(refuse(400, 'not_a_database'));
+  // A write on a database of the open import run (Plan 8 F6); listing its templates is a read.
+  if (min > VIEW && isImportLocked(access)) return stop(importLocked());
   if (access.r < min) return stop(refuse(403, 'forbidden'));
   const full = await complete(ctx, ensured, comp, [dbId]);
   const db = ctx.store.get(dbId);
@@ -407,6 +410,7 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, tplId, cached ? [cached.db.id] : [], others);
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'row' || !access.parent_id || !access.template) return refuse(404, 'page_not_found');
+    if (isImportLocked(access)) return importLocked();
     if (access.r < EDIT) return refuse(403, 'forbidden');
     if (access.locked) return refuse(409, 'page_locked');
     const dbId = access.parent_id;
@@ -537,6 +541,7 @@ export function applyTemplate(
     ]);
     if (!access || access.r <= 0 || access.trashed_at !== null || access.template) return refuse(404, 'page_not_found');
     if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+    if (isImportLocked(access)) return importLocked();
     if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
     if (access.locked) return refuse(409, 'page_locked');
     const body0 = others[0]?.results[0] as { content_json: string | null; body_at: number } | undefined;
