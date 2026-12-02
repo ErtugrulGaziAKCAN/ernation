@@ -19,7 +19,7 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
-import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
+import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
 import { createDatabase } from '../databases/routes';
@@ -403,7 +403,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   name: 'fetch',
   title: 'Open a page',
   description:
-    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
+    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
   inputSchema: z.object({
     id: PAGE_ID,
     content_offset: z
@@ -540,7 +540,8 @@ const createTool: ToolDef<z.ZodObject<{
     // The caller just created these pages (edit on the parent, unlocked): their bodies go straight to their rooms.
     const writes = rows.flatMap((p, i) => {
       const markdown = pages[i]?.content;
-      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown }, ctx.me.id)] : [];
+      // A new page has no child database yet: an inline database tag in its body names none of its own (F13).
+      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown) }, ctx.me.id)] : [];
     });
     // Whatever a body write fails with, the pages it made are reported.
     const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -664,7 +665,7 @@ const queryTool: ToolDef<z.ZodObject<{
   name: 'query',
   title: 'Query a database',
   description:
-    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match. Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
+    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match; with `group_by` at most 1000 groups (`groups_truncated`, `groups_total` and a `note` when more were cut). Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
   inputSchema: z.object({
     database: PAGE_ID,
     filter: z
@@ -719,7 +720,7 @@ const PROPERTY_FIELDS = {
   relation: z
     .object({ database: PAGE_ID, two_way: z.boolean().optional(), limit: z.literal(1).nullable().optional() })
     .optional()
-    .describe('relation: the related database; two_way adds the other side there. / İlişki.'),
+    .describe('relation: the related database; two_way adds the other side there (in change_type, false removes it and its values). / İlişki.'),
   rollup: z
     .object({ relation: PROPERTY_NAME, property: PROPERTY_NAME, function: z.enum(ROLLUP_FUNCTIONS) })
     .optional()
@@ -831,8 +832,9 @@ function opOf(st: SchemaState, c: Change, ids: Ids): Record<string, unknown> {
   if ('rename' in c) return { op: 'update', id: propByName(st.schema, c.rename.property).id, name: c.rename.name };
   if ('change_type' in c) {
     const { property, ...rest } = c.change_type;
-    const { type, config } = propertyInput(st, rest, ids);
-    return { op: 'change_type', id: propByName(st.schema, property).id, type, config };
+    const { type, config, two_way } = propertyInput(st, rest, ids);
+    // relation.two_way: true makes the other side there (filled from the links), false removes it and its values (Task 9b).
+    return { op: 'change_type', id: propByName(st.schema, property).id, type, config, ...(two_way !== undefined ? { two_way } : {}) };
   }
   if ('delete' in c) return { op: 'delete', id: propByName(st.schema, c.delete).id };
   if ('add_options' in c) {

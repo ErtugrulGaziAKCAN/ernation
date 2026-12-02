@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { emailEntry, touchedBytes } from '../src/databases/cache';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
+import { dbHelpers, json, ops, pid, query as dbQuery, queryRaw, refusal, rows as dbRows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
 
 // Database queries, row reads and unique-ID addresses (Plan 4 Task 7): every read of row values
@@ -31,15 +32,8 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Sorgu alanı', 'closed');
 });
 
-/** A teamspace page with its own ACL: exactly the given people at the given levels. */
-async function pageFor(grants: [Who, Level][], title = 'Üst sayfa'): Promise<string> {
-  const id = await insertPage({ title, createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace. */
+const { pageFor, newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 /** Gives page `id` its own ACL with exactly these grants (a row shared with fewer people). */
 async function ownAcl(id: string, grants: [Who, Level][]): Promise<void> {
   await e.DB.batch([
@@ -51,43 +45,8 @@ async function ownAcl(id: string, grants: [Who, Level][]): Promise<void> {
 type RowOut = { id: string; title: string; level: Level; position: string; unique_id: string | null; values: Record<string, any>; group?: string; sub_group?: string };
 type Answer = { version: number; total: number; rows: RowOut[]; groups?: { key: string; count: number }[]; next_cursor: string | null };
 
-const json = async (res: Response) => (await res.json()) as any;
-async function refusal(res: Response) {
-  const body = (await res.json()) as { code: string; params?: Record<string, unknown> };
-  return { status: res.status, code: body.code, ...(body.params ? { params: body.params } : {}) };
-}
-async function newDb(who: Who, title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; schema: Schema }> {
-  const parent = await pageFor([[who, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', who, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema };
-}
-async function ops(who: Who, db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, who, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => {
-  const p = s.properties.find((x) => x.name === name);
-  if (!p) throw new Error(`no property ${name}`);
-  return p.id;
-};
-async function rows(who: Who, db: string, list: unknown[]): Promise<RowOut[]> {
-  const out: RowOut[] = [];
-  for (let i = 0; i < list.length; i += 20) {
-    const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: list.slice(i, i + 20) });
-    expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-    out.push(...((await json(res)).rows as RowOut[]));
-  }
-  return out;
-}
-const queryRaw = (who: Who, db: string, body: Record<string, unknown> = {}) => send('POST', `/api/databases/${db}/query`, who, body);
-async function query(who: Who, db: string, body: Record<string, unknown> = {}): Promise<Answer> {
-  const res = await queryRaw(who, db, body);
-  expect(res.status, await res.clone().text()).toBe(200);
-  return (await json(res)) as Answer;
-}
+const rows = (who: Who, db: string, list: unknown[]) => dbRows<RowOut>(who, db, list);
+const query = (who: Who, db: string, body: Record<string, unknown> = {}) => dbQuery<Answer>(who, db, body);
 const workspaceStub = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
 const b64url = (s: string) => btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const tz = 'Europe/Istanbul';

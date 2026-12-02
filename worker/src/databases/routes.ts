@@ -1,4 +1,4 @@
-import { validateSchema, type PropertyType, type Schema } from '@ernation/shared';
+import { defaultView, embeddedView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -11,8 +11,10 @@ import { createPages, requireLive } from '../pages/write';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
-import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
+import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
+import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
+import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
 
 // Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
@@ -36,10 +38,16 @@ const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => 
  * POST /api/databases: a database page where `parent` says (a page, a teamspace or the caller's
  * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
  * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
- * rollups and formulas go through the schema route) and one table view. Two D1 calls.
+ * rollups and formulas go through the schema route) and one table view. `inline: true` (only under
+ * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10), its table view
+ * loading 25 rows (`load_limit`, P5-R83); it starts with no rows either way. Two D1 calls.
  */
 export async function createDatabase(db: D1Database, me: AuthUser, input: Record<string, unknown>): Promise<{ text: string; page: { id: string; title: string } | null }> {
   const props = input.properties ?? [];
+  // An inline database (Plan 5 Task 10, F14) lives inside a page's body: only under a page.
+  const inline = input.inline ?? false;
+  if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  if (inline && (input.parent as { kind?: unknown } | undefined)?.kind !== 'page') fail(400, 'not_in_page');
   if (!Array.isArray(props) || props.length > MAX_START_PROPERTIES) fail(400, 'invalid_schema');
   for (const p of props) {
     if (!p || typeof p !== 'object' || LINKED_TYPES.has((p as { type?: PropertyType }).type as PropertyType)) fail(400, 'invalid_schema');
@@ -55,7 +63,9 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
   if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
   const schema = checked.schema;
   const uid = schema.properties.find((p) => p.type === 'unique_id');
-  const views = [defaultView()];
+  // An inline database's first view loads 25 rows before "Daha fazla yükle" (P5-R83, review I1).
+  const first = defaultView('table', schema, { id: crypto.randomUUID(), name: '' });
+  const views = [inline ? embeddedView(first) : first];
   let page: string;
   try {
     [page] = (await createPages(db, me, input.parent, [{ title: input.title, icon: input.icon }], input.after, {
@@ -64,6 +74,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
         schema: JSON.stringify(schema),
         views: JSON.stringify(views),
         uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
+        inline,
       },
     })) as [string];
   } catch (e) {
@@ -75,33 +86,99 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
 }
 
 /**
- * GET /api/databases/:id: `{database: {id, title, icon, level, locked, schema, views, version, schema_version}}`,
- * JSON built by D1 in the batch that reads the access (`view`; a trashed database stays readable,
- * as GET /api/pages/:id). One D1 call.
+ * The statements of a database's read (`databaseBody`, `linkedViewBody`), to ride in a
+ * `pageAccess` batch over ?1 (the database) and ?2 (the caller): its JSON built by D1 (`in_page`:
+ * whether its parent is page `host`, a database block's host, Plan 5 Task 10), the related
+ * databases the caller cannot see (P4-R83 m1), the page ids its views name that the caller
+ * cannot see (F6), and, only when it has a formula and a relation, its schema and its relation
+ * targets' schemas: the browser knows only this schema, so a formula reading another database is
+ * typed here (`formula_types`, Plan 5 Task 13; the types view writes check against, views.ts).
  */
-export async function databaseBody(db: D1Database, me: AuthUser, id: string): Promise<string> {
-  const { access, extra } = await pageAccess(db, me, id, [
+export function databaseStatements(db: D1Database, me: AuthUser, id: string, host: string | null = null): D1PreparedStatement[] {
+  return [
     db.prepare(
       `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
-              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version, 'schema_version', d.schema_version) AS j
+              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'inline', json(CASE WHEN d.inline THEN 'true' ELSE 'false' END),
+              'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
+                AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
+              'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
+              'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
+              'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
-    ).bind(id, me.id),
+    ).bind(id, me.id, host),
     // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
     db.prepare(
       `SELECT DISTINCT x.value ->> '$.config.target' AS t FROM databases d, json_each(d.schema, '$.properties') x
        WHERE d.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' <> ?1
          AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.id = x.value ->> '$.config.target' AND ${rankOnPageSql('tp', '?2')} > 0)`,
     ).bind(id, me.id),
-  ]);
+    // Page ids in the saved views the caller cannot see (F6): nearly always none.
+    db.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', me.role)).bind(id, me.id),
+    // Formulas that may read another database (a formula and a relation in the schema text: no
+    // walk of its properties, one row read): nearly always no row answered.
+    db.prepare(
+      `SELECT y.page_id AS id, y.schema AS own,
+              (SELECT json_group_array(json_object('id', d.page_id, 'schema', json(d.schema))) FROM databases d
+               WHERE d.page_id IN (SELECT x.value ->> '$.config.target' FROM json_each(y.schema, '$.properties') x WHERE x.value ->> '$.type' = 'relation')) AS targets
+       FROM databases y WHERE y.page_id = ?1
+         AND instr(y.schema, '"type":"formula"') > 0 AND instr(y.schema, '"type":"relation"') > 0`,
+    ).bind(id),
+  ];
+}
+
+/** A result type as the browser gets it: a page result names no database (a related one may be hidden from the caller). */
+function shownType(t: FType): FType {
+  if (typeof t === 'string') return t;
+  return 'page' in t ? { page: '' } : { list: shownType(t.list) };
+}
+
+/** The `formula_types` of a database's read: each formula's result type with its relation targets' schemas; null when there is nothing to type. */
+function formulaTypesJson(row: { id: string; own: string; targets: string | null }): string | null {
+  const id = row.id;
+  try {
+    const own = JSON.parse(row.own) as Schema;
+    const schemas = new Map<string, Schema>();
+    for (const t of JSON.parse(row.targets ?? '[]') as { id: string; schema: Schema }[]) schemas.set(t.id, t.schema);
+    schemas.set(id, own);
+    return JSON.stringify(Object.fromEntries([...formulaTypes(id, schemas)].map(([p, t]) => [p, shownType(t)])));
+  } catch {
+    // A broken schema: the browser types its formulas itself, as before.
+    return null;
+  }
+}
+
+/** The database's JSON text from `databaseStatements`' results, masked for the caller; null when it is no database. */
+export function databaseJson(results: D1Result[]): string | null {
+  const j = (results[0]?.results[0] as { j: string } | undefined)?.j;
+  if (!j) return null;
+  const hidden = new Set(((results[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
+  const unseen = new Set(((results[2]?.results ?? []) as { id: string }[]).map((r) => r.id));
+  const typed = results[3]?.results[0] as { id: string; own: string; targets: string | null } | undefined;
+  const types = typed ? formulaTypesJson(typed) : null;
+  // Nearly always none of these: D1's JSON passes through untouched.
+  let out = j;
+  if (hidden.size || unseen.size) {
+    const d = JSON.parse(j) as { schema: Schema; views: FullView[] };
+    if (hidden.size) d.schema = hideTargets(d.schema, (t) => hidden.has(t));
+    if (unseen.size) d.views = maskHiddenIds(d.views, unseen);
+    out = JSON.stringify(d);
+  }
+  // The object's closing brace makes room for the types; its views are never re-encoded for them.
+  return types ? `${out.slice(0, -1)},"formula_types":${types}}` : out;
+}
+
+/**
+ * GET /api/databases/:id[?host=<page>]: `{database: {id, title, icon, level, locked, inline,
+ * in_page (its parent is `host`), trashed, schema, views, layout, version, schema_version,
+ * views_version}}`, JSON built by D1 in the batch that reads the access
+ * (`view`; a trashed database stays readable, as GET /api/pages/:id). One D1 call.
+ */
+export async function databaseBody(db: D1Database, me: AuthUser, id: string, host: string | null = null): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, databaseStatements(db, me, id, host));
   checkLevel(access, 'view');
-  const j = (extra[0]?.results[0] as { j: string } | undefined)?.j;
+  const j = databaseJson(extra);
   if (!j) fail(400, 'not_a_database');
-  const hidden = new Set(((extra[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
-  // Nearly always none: D1's JSON passes through untouched.
-  if (hidden.size === 0) return `{"database":${j}}`;
-  const d = JSON.parse(j) as { schema: Schema };
-  d.schema = hideTargets(d.schema, (t) => hidden.has(t));
-  return `{"database":${JSON.stringify(d)}}`;
+  return `{"database":${j}}`;
 }
 
 /** Mounted at /api/databases. */
@@ -116,12 +193,60 @@ databases.post('/', async (c) => {
   const { text, page } = await createDatabase(c.env.DB, me, fields);
   const parent = fields.parent as { kind?: unknown; id?: unknown };
   if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && page) {
-    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: page.id, title: page.title }], me.id));
+    // An inline database's block is a `database` block (its ref block), not a subpage block.
+    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: page.id, title: page.title, inline: fields.inline === true }], me.id));
   }
   return jsonText(c, text, 201);
 });
 
-databases.get('/:id', async (c) => jsonText(c, await databaseBody(c.env.DB, await requireUser(c), c.req.param('id'))));
+/**
+ * POST /api/databases/:id/placement {inline}: an inline database becomes a full page (its block
+ * in the parent's body a subpage block) or back (placement.ts; `edit` on the database and
+ * `edit_content` on its parent page; not under a page → 400 not_in_page) → `{ inline }`. One DO call.
+ */
+databases.post('/:id/placement', async (c) => {
+  const me = await requireUser(c);
+  const { inline } = await body(c);
+  const id = c.req.param('id');
+  if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return c.json(unwrap(await workspace(c.env).inline(callerOf(me), id, inline)));
+});
+
+/**
+ * POST /api/databases/:id/rows/import {rows}: up to IMPORT_MAX_ROWS rows `{ title, values? }` at
+ * the end of the database, in order (import-rows.ts; a table turned into a database, F14) → 201
+ * `{ created }`. A body over IMPORT_BODY_BYTES or more rows → 413 import_too_large. The DO checks
+ * `edit_content` and the person's hourly rows-written budget (429 import_limited). One DO call.
+ */
+databases.post('/:id/rows/import', async (c) => {
+  const me = await requireUser(c);
+  requireJson(c);
+  const id = c.req.param('id');
+  const tooLarge = () => fail(413, 'import_too_large', { params: { max: IMPORT_MAX_ROWS } });
+  if (Number(c.req.header('content-length') ?? 0) > IMPORT_BODY_BYTES) tooLarge();
+  const text = await c.req.text();
+  if (new TextEncoder().encode(text).byteLength > IMPORT_BODY_BYTES) tooLarge();
+  let input: unknown;
+  try {
+    input = JSON.parse(text);
+  } catch {
+    fail(400, 'invalid_request');
+  }
+  const rows = (input as { rows?: unknown } | null)?.rows;
+  if (!Array.isArray(rows)) fail(400, 'invalid_request');
+  if (rows.length > IMPORT_MAX_ROWS) tooLarge();
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).importRows(callerOf(me), id, rows)), 201);
+});
+
+databases.get('/:id', async (c) => {
+  const me = await requireUser(c);
+  // ?host=<page>: `in_page` says whether the database is that page's child (a database block's host);
+  // false for a page the caller cannot see, so it never tells a hidden parent apart (review M6).
+  const host = c.req.query('host') ?? null;
+  return jsonText(c, await databaseBody(c.env.DB, me, c.req.param('id'), host !== null && UUID.test(host) ? host : null));
+});
 
 databases.patch('/:id/schema', async (c) => {
   const me = await requireUser(c);
@@ -132,6 +257,50 @@ databases.patch('/:id/schema', async (c) => {
   const want = input.if_schema_version;
   if (want !== undefined && (typeof want !== 'number' || !Number.isSafeInteger(want) || want < 0)) fail(400, 'invalid_request');
   return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops, want as number | undefined)));
+});
+
+/**
+ * PATCH /api/databases/:id/views {ops}: up to 20 view operations (shared applyViewOps; `edit` on
+ * the database, unlocked; the DO checks) → `{ views, views_version }`. One DO call.
+ */
+databases.patch('/:id/views', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).updateViews(callerOf(me), { db: id }, input.ops)));
+});
+
+/** The layout route's bodies: at most 32 KB (a layout names property ids and section names only). */
+const MAX_LAYOUT_BODY = 32_768;
+
+/**
+ * PATCH /api/databases/:id/layout {layout}: the row page layout (spec §4, Plan 5 Task 9; `edit` on
+ * the database, unlocked; the DO checks and normalizes) → `{ layout, views_version }`. One DO call.
+ */
+databases.patch('/:id/layout', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  requireJson(c);
+  const input = await jsonBody(c, MAX_LAYOUT_BODY);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).setLayout(callerOf(me), id, input.layout)));
+});
+
+/**
+ * POST /api/databases/:id/rows/read {ids}: up to 100 rows of this database by id, each checked by
+ * its own visibility in the DO (`readRows`), so a reader who sees related rows but not their
+ * database still gets them, with `database.title` null (F19). Ids the reader cannot see, unknown
+ * ones and rows of another database are left out alike; none left → 404 page_not_found. The
+ * Worker checks nothing itself: one DO call.
+ */
+databases.post('/:id/rows/read', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  const opt = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
+  return jsonText(c, unwrap(await workspace(c.env).rows(callerOf(me), input.ids, { tz: opt('tz'), locale: opt('locale'), db: id })));
 });
 
 /**
@@ -185,16 +354,55 @@ databases.post('/:id/rows', async (c) => {
 });
 
 /**
+ * POST /api/databases/:id/forms/:viewId/responses {answers}: a form view's answers as a new row
+ * (forms.ts; `view` on the database is enough, the DO checks) → 201 `{ row: { id } }`. One DO call;
+ * 429 form_rate_limited with Retry-After past a person's form limits.
+ */
+databases.post('/:id/forms/:viewId/responses', async (c) => {
+  const me = await requireUser(c);
+  const { id, viewId } = c.req.param();
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).submitForm(callerOf(me), id, viewId, input.answers)), 201);
+});
+
+/**
+ * POST /api/databases/:id/rows/move {moves}: up to 50 row moves (moves.ts; `view` on the database
+ * here, `edit_content` on every moved row in the DO, all or none) → {rows}. The Worker checks the
+ * access in one D1 call and makes one DO call.
+ */
+databases.post('/:id/rows/move', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = requireLive(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).moveRows(callerOf(me), id, input.moves)));
+});
+
+/**
  * POST /api/databases/:id/query (`view`; body ≤ 64 KB, Workspace.query's input): the DO's JSON
- * text, passed through. The Worker checks the access in one D1 call and makes one DO call.
+ * text, passed through. The Worker checks the access in one D1 call and makes one DO call. With
+ * `link` (a linked view block showing this database, F24) the same batch reads the link: one of
+ * another database, or a host the caller cannot see, answers 404 page_not_found, naming neither.
  */
 databases.post('/:id/query', async (c) => {
   const me = await requireUser(c);
   const id = c.req.param('id');
   const input = await body(c);
-  const { access } = await pageAccess(c.env.DB, me, id);
+  const link = input.link ?? null;
+  if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
+  const linkStmt = link === null ? [] : [
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
+  ];
+  const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
   const { page, level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
+  if (link !== null) {
+    const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
+    if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
+  }
   return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
 });
 
@@ -237,7 +445,7 @@ resolve.get('/:ref', async (c) => {
 });
 
 /**
- * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema }, row }` (`view`
+ * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema, layout }, row }` (`view`
  * on the row; the DO checks it): the row's values as the caller sees them, volatile formulas in
  * `tz`. One DO call.
  */

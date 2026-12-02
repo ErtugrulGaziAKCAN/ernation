@@ -205,6 +205,10 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
       out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeLabel(str(p.label))}</${tag}>`);
       return children();
     }
+    case 'database':
+      // An inline database (its own block) or a linked view of one (F32): no text of its own.
+      out.push(`${ind}<database${attrs([['id', str(p.databaseId)], ['link', str(p.linkId) || undefined]])}/>`);
+      return children();
     default:
       if (MEDIA.has(b.type)) out.push(ind + mediaTag(b));
       return children();

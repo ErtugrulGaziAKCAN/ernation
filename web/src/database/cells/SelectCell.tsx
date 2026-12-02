@@ -25,18 +25,23 @@ export function chosenOf(value: unknown, multi: boolean): Item[] {
   return isItem(value) ? [value] : [];
 }
 
-export function SelectCell({ prop, value, ...props }: EditProps & { prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>; value: unknown }) {
+export function SelectCell({ prop, value, fixed = false, ...props }: EditProps & { prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>; value: unknown; fixed?: boolean }) {
   const m = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
     <>
       <CellButton view={props.view} place={props.place} label={props.label} open={!!anchor} onOpen={(el) => setAnchor(anchor ? null : el)} />
-      {anchor && <OptionPicker prop={prop} value={value} label={props.label} anchor={anchor} onWrite={props.onWrite} onClose={() => setAnchor(null)} m={m} />}
+      {anchor && <OptionPicker prop={prop} value={value} label={props.label} anchor={anchor} onWrite={props.onWrite} onClose={() => setAnchor(null)} m={m} fixed={fixed} />}
     </>
   );
 }
 
-function OptionPicker({
+/**
+ * The option picker of a cell; a filter rule (Task 4) reuses it with `single` (one option, then
+ * closed, even for a multi_select), `fixed` (no "Oluştur") and `extra` choices listed first (a
+ * status's groups).
+ */
+export function OptionPicker({
   prop,
   value,
   label,
@@ -44,6 +49,9 @@ function OptionPicker({
   onWrite,
   onClose,
   m,
+  single = false,
+  fixed = false,
+  extra = [],
 }: {
   prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>;
   value: unknown;
@@ -52,8 +60,11 @@ function OptionPicker({
   onWrite(v: unknown): void;
   onClose(): void;
   m: ReturnType<typeof useT>;
+  single?: boolean;
+  fixed?: boolean;
+  extra?: readonly Option[];
 }) {
-  const multi = prop.type === 'multi_select';
+  const multi = prop.type === 'multi_select' && !single;
   // What the cell holds now (the store's latest value, this window's writes in flight included):
   // every change applies to it, never to a copy taken when the picker opened (another person's
   // tag added meanwhile stays).
@@ -61,14 +72,14 @@ function OptionPicker({
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const listId = useId();
-  const options = prop.config.options;
+  const options = useMemo(() => (extra.length ? [...extra, ...prop.config.options] : prop.config.options), [extra, prop.config.options]);
   const q = normalizeForSearch(query.trim());
   const picks: Pick[] = useMemo(() => {
     const list: Pick[] = options.filter((o) => !q || normalizeForSearch(o.name).includes(q)).map((option) => ({ kind: 'option', option }));
     const name = query.trim().replace(/,/g, '\uff0c');
-    if (prop.type !== 'status' && name && !options.some((o) => o.name === name) && !chosen.some((c) => typeof c !== 'string' && c.name === name)) list.push({ kind: 'create', name });
+    if (prop.type !== 'status' && !fixed && name && !options.some((o) => o.name === name) && !chosen.some((c) => typeof c !== 'string' && c.name === name)) list.push({ kind: 'create', name });
     return list;
-  }, [options, q, query, prop.type, chosen]);
+  }, [options, q, query, prop.type, fixed, chosen]);
   const at = Math.min(active, Math.max(picks.length - 1, 0));
 
   const nameOf = (c: Item) => (typeof c === 'string' ? (options.find((o) => o.id === c)?.name ?? '') : c.name);

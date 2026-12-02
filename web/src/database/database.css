@@ -12,7 +12,7 @@
   line-height: var(--db-text-line);
 }
 
-/* ---------- Toolbar: the view and "Yeni" ---------- */
+/* ---------- Toolbar: the views and "Yeni" (views/views.css) ---------- */
 
 .db-toolbar {
   display: flex;
@@ -23,17 +23,6 @@
   margin-bottom: 0;
   border-bottom: 1px solid var(--table-line);
 }
-.db-view-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  align-self: stretch;
-  padding: 0 4px;
-  border-bottom: 2px solid var(--text);
-  margin-bottom: -1px;
-  color: var(--text);
-  font-weight: var(--db-header-weight);
-}
 .primary-button.db-new {
   height: var(--control-height-small);
   padding: 0 10px;
@@ -43,10 +32,11 @@
 /* ---------- Table ---------- */
 
 .db-scroll {
-  /* Columns after the title (Table.tsx sets it): the table and the rows under it are as wide as the columns. */
-  --db-cols: 0;
-  --db-table-width: calc(var(--db-title-col-width) + var(--db-cols) * var(--db-col-width) + var(--db-add-col-width));
+  /* The columns' width (Table.tsx sets it from the view's widths): the rows under the table are as wide. */
+  --db-table-width: calc(var(--db-gutter-width) + var(--db-title-col-width) + var(--db-add-col-width));
+  position: relative;
   overflow-x: auto;
+  margin-left: calc(-1 * var(--db-gutter-width));
   padding-bottom: 8px;
 }
 .db-table {
@@ -191,6 +181,14 @@ th.db-td {
 .db-title-cell:focus-within .db-open-row {
   visibility: visible;
 }
+/* The row's "⋯" beside "Aç": an icon only; kept shown while its menu is open (re-review N5). */
+.db-row-menu {
+  gap: 0;
+  padding: 0 4px;
+}
+.db-row-menu[aria-expanded='true'] {
+  visibility: visible;
+}
 .db-td-number .db-cell-button,
 .db-td-number .db-cell-static,
 .db-td-number .db-cell-input {
@@ -239,7 +237,8 @@ th.db-td {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: var(--db-table-width);
+  width: calc(var(--db-table-width) - var(--db-gutter-width));
+  margin-left: var(--db-gutter-width);
   height: var(--db-row-height);
   padding: 0 8px;
   border-bottom: 1px solid var(--table-line);
@@ -253,6 +252,7 @@ th.db-td {
   align-items: center;
   height: var(--control-height-small);
   margin-top: 8px;
+  margin-left: var(--db-gutter-width);
   padding: 0 10px;
   border-radius: var(--radius-control);
   color: var(--text-secondary);
@@ -269,6 +269,332 @@ th.db-td {
   margin: 0;
   padding: 12px 8px;
   color: var(--text-tertiary);
+}
+
+/* ---------- The full table (Plan 5 Task 5) ---------- */
+
+/* The table's width is its columns' (Table.tsx sets it); "Yeni" and the calculations follow it. */
+.db-scroll > .db-table {
+  max-width: none;
+}
+.db-scroll > .db-empty-note {
+  padding-left: calc(var(--db-gutter-width) + 8px);
+}
+.db-tr > .db-td,
+.db-tr > th.db-td {
+  background: var(--bg);
+}
+/* The row handle's gutter: outside the grid lines, the handle shows on the row's hover. */
+.db-gutter {
+  border: none !important;
+  background: var(--bg);
+  padding: 0;
+  vertical-align: top;
+}
+.db-row-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  margin: 4px 0 0 2px;
+  border-radius: var(--radius-tag);
+  color: var(--icon-secondary);
+  cursor: grab;
+  visibility: hidden;
+}
+.db-tr:hover .db-row-handle,
+.db-tr:focus-within .db-row-handle {
+  visibility: visible;
+}
+.db-row-handle:hover {
+  background: var(--button-hover);
+}
+.db-tr.menu-open .db-row-handle {
+  visibility: visible;
+}
+.db-row-handle[draggable='false'] {
+  cursor: pointer;
+}
+/* A row's "⋯" (RowActions.tsx, P5-R83 I3): on a card or a list line, drawn only on hover, while
+   the card or line holds the focus (Tab reaches it from the card) and while its menu is open, so it
+   never lies over the card's link otherwise. */
+.db-row-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-tag);
+  color: var(--icon-secondary);
+  background: var(--bg);
+}
+.db-row-more:hover {
+  background: var(--button-hover);
+}
+.db-row-more[aria-expanded='true'],
+.board-card:hover > .db-row-more,
+.board-card:focus-within > .db-row-more,
+.gallery-item:hover > .db-row-more,
+.gallery-item:focus-within > .db-row-more,
+.db-list-row:hover > .db-row-more,
+.db-list-row:focus-within > .db-row-more {
+  display: inline-flex;
+}
+.board-card-more,
+.gallery-card-more {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  box-shadow: var(--board-card-shadow);
+}
+.gallery-item {
+  position: relative;
+}
+@media (hover: none) {
+  .db-row-more {
+    display: inline-flex;
+  }
+}
+.db-tr.drop-before > td:not(.db-gutter),
+.db-tr.drop-before > th {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.db-tr.drop-after > td:not(.db-gutter),
+.db-tr.drop-after > th {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+/* Frozen columns stay while the table scrolls sideways (Table.tsx places them); the last casts a line. */
+.db-frozen {
+  background: var(--bg);
+}
+.db-frozen.last {
+  box-shadow: 1px 0 0 var(--table-line);
+}
+.db-table.no-vlines .db-th,
+.db-table.no-vlines .db-td {
+  border-right: none;
+}
+/* A header: its edge resizes the column, dragging it moves the column. */
+.db-th {
+  position: relative;
+}
+.db-th.db-frozen {
+  position: sticky;
+}
+.db-col-resize {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  z-index: 2;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  touch-action: none;
+}
+.db-col-resize:hover,
+.db-col-resize:active {
+  background: var(--accent);
+}
+.db-th.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.db-th.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+/* Wrap off (Notion's default): one line per cell, cut with an ellipsis; every row is one height. */
+.db-table.nowrap .db-td .db-cell-button,
+.db-table.nowrap .db-td .db-cell-static {
+  height: var(--db-row-height);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.db-table.nowrap .db-td .db-text {
+  white-space: nowrap;
+}
+.db-table.nowrap .db-td :is(.db-tags, .db-people, .db-pages, .db-files) {
+  flex-wrap: nowrap;
+}
+.db-table.nowrap .db-td .db-tag {
+  flex: none;
+}
+.db-table.nowrap .db-td :is(.db-page-title, .db-person-name, .db-file-name) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* A column its menu wraps ("Sütunu kaydır") wraps while the table's wrap is off. */
+.db-table.nowrap .db-td.wraps .db-cell-button,
+.db-table.nowrap .db-td.wraps .db-cell-static {
+  height: auto;
+  overflow: visible;
+  white-space: normal;
+}
+.db-table.nowrap .db-td.wraps .db-text {
+  white-space: pre-wrap;
+}
+.db-table.nowrap .db-td.wraps :is(.db-tags, .db-people, .db-pages, .db-files) {
+  flex-wrap: wrap;
+}
+.db-table.nowrap .db-td.wraps :is(.db-page-title, .db-person-name, .db-file-name) {
+  overflow: visible;
+  white-space: normal;
+}
+/* Rows not loaded yet: a faint bar of a row's height. */
+.db-placeholder-cell {
+  height: var(--db-row-height);
+  padding: 0 8px;
+  border-bottom: 1px solid var(--table-line);
+}
+.db-skeleton {
+  display: block;
+  width: 30%;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--button-hover);
+}
+.db-spacer > td {
+  padding: 0;
+  border: none;
+}
+/* Groups: a header with its toggle, name and count; its end holds "Yeni" and its calculations. */
+.db-tgroup-cell {
+  padding: 0;
+  text-align: left;
+  font-weight: inherit;
+}
+.db-tgroup-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--db-group-height);
+  padding: 8px 0 4px var(--db-gutter-width);
+}
+.db-tgroup-row.level-1 .db-tgroup-head {
+  padding-left: calc(var(--db-gutter-width) + 24px);
+}
+.db-tgroup-toggle,
+.db-subitem-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-tag);
+  color: var(--icon-secondary);
+}
+.db-tgroup-toggle:hover,
+.db-subitem-toggle:hover {
+  background: var(--button-hover);
+}
+.db-tgroup-name {
+  font-weight: var(--db-header-weight);
+  overflow-wrap: anywhere;
+}
+.db-tgroup-count {
+  color: var(--text-tertiary);
+}
+.db-tgroup-hide {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-tag);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  visibility: hidden;
+}
+.db-tgroup-row:hover .db-tgroup-hide,
+.db-tgroup-hide:focus-visible {
+  visibility: visible;
+}
+.db-tgroup-hide:hover {
+  background: var(--button-hover);
+}
+.db-tgroup-gap > td {
+  height: 12px;
+  padding: 0;
+  border: none;
+}
+.db-tgroup-add-cell {
+  padding: 0 0 0 var(--db-gutter-width);
+}
+.db-add-row.in-group {
+  width: 100%;
+  margin-left: 0;
+  border-bottom: 1px solid var(--table-line);
+}
+/* The calculation row: each column's function and value, "Hesapla" shown on the row's hover. */
+.db-calc-cell {
+  height: var(--db-calc-height);
+  vertical-align: middle;
+}
+.db-calc-row > .db-td {
+  border-bottom: none;
+}
+.db-calc-row > .db-td:not(.db-gutter):not(.db-td-add) {
+  border-right-color: transparent;
+}
+.db-calc {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  width: 100%;
+  min-height: var(--db-calc-height);
+  padding: 0 8px;
+  color: var(--text);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+button.db-calc:hover,
+button.db-calc[aria-expanded='true'] {
+  background: var(--button-hover);
+}
+.db-calc-name {
+  color: var(--text-tertiary);
+  font-size: var(--ui-small);
+}
+.db-calc.unset .db-calc-name {
+  visibility: hidden;
+}
+.db-calc-row:hover .db-calc.unset .db-calc-name,
+.db-calc.unset:focus-visible .db-calc-name {
+  visibility: visible;
+}
+/* Sub-items: indented under their parent, with a disclosure triangle. */
+.db-title-cell > .db-subitem-toggle,
+.db-subitem-space {
+  margin: 5px 0 0 4px;
+}
+.db-subitem-space {
+  display: inline-block;
+  flex: none;
+  width: 22px;
+}
+/* Receives a paste meant for the focused cell (a button gets none), never seen or pointed at. */
+.db-paste-sink {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  resize: none;
+}
+.db-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* ---------- Values ---------- */
@@ -975,4 +1301,240 @@ th.db-td {
 .db-option.disabled {
   opacity: 0.4;
   cursor: default;
+}
+
+/* ---------- A database inside a page's body (Plan 5 Task 10) ---------- */
+
+.db-view.db-embedded {
+  margin-top: 0;
+  padding-bottom: 8px;
+}
+.db-embed-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+}
+.db-embed-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  text-decoration: none;
+}
+a.db-embed-title:hover,
+.db-embed-source:hover {
+  text-decoration: underline;
+}
+.db-embed-source {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.db-embed-note {
+  margin: 0;
+  padding: 10px 8px;
+  border-radius: var(--radius-block);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+.db-embed-placeholder {
+  min-height: 120px;
+}
+.db-embed-elsewhere {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 4px 0;
+}
+.db-embed-elsewhere .db-embed-note {
+  flex: 1 1 220px;
+}
+
+/* ---------- Row page layout, relation tables, database settings (Plan 5 Task 9) ---------- */
+
+.row-pinned {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px var(--db-pinned-gap);
+  margin: 4px 0 8px;
+  font-size: var(--db-text-size);
+  line-height: var(--db-text-line);
+}
+.row-pinned-prop {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+.row-pinned-prop .row-prop-name {
+  width: auto;
+  font-size: var(--ui-small);
+}
+.row-section + .row-section {
+  margin-top: var(--db-section-gap);
+}
+.row-section-name {
+  margin: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: 600;
+  line-height: 20px;
+}
+.row-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  min-height: var(--control-height-small);
+  margin-top: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.row-more:hover {
+  background: var(--button-hover);
+}
+.row-hidden {
+  margin-top: 4px;
+}
+.row-prop-table {
+  flex-wrap: wrap;
+}
+.db-relation-view {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 0;
+}
+.db-relation-scroll {
+  max-height: var(--db-relation-table-max);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.db-relation-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.db-relation-table th,
+.db-relation-table td {
+  padding: var(--db-cell-padding);
+  border-bottom: 1px solid var(--divider);
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+.db-relation-table thead th {
+  color: var(--text-secondary);
+  font-weight: var(--db-header-weight);
+}
+.db-relation-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.db-relation-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.db-relation-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-height-small);
+  color: var(--text-secondary);
+}
+.db-layout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px 16px;
+  overflow-y: auto;
+}
+.db-layout-note {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.db-layout-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-layout-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 2px 0;
+}
+.db-layout-name {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.db-layout-pin.active {
+  color: var(--accent);
+}
+.db-layout-row .db-layout-select {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 180px;
+  height: var(--control-height-small);
+}
+.db-layout-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+.db-layout-section {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-layout-section-name {
+  flex: 1;
+  min-width: 0;
+}
+.db-layout-add {
+  align-self: flex-start;
+}
+.db-fields-name {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-fields-name:hover {
+  background: var(--button-hover);
 }

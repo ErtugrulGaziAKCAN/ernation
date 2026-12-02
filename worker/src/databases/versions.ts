@@ -1,4 +1,4 @@
-import { normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, type PropertyDef, type Schema } from '@ernation/shared';
+import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, type PropertyDef, type Schema } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
@@ -11,6 +11,7 @@ import { ok, refuse, type DbResult } from './result';
 import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
+import { idsOf, unseenStatement } from './views';
 
 // Database versions (spec §4, Plan 4 Task 9; P4-R15, P4-R16, P4-R18, P4-R44). A version of a
 // database is a `history` row with `format = 'database'`: gzip JSON of its schema, its views and its
@@ -265,7 +266,10 @@ type Access = { kind: string; trashed_at: number | null; locked: number; r: numb
  * title }], row_count }`. Rows the reader cannot see now are left out (a purged row that had its own
  * permissions too: they are gone), and rows deleted for good from the trash (tombstones,
  * `purged_rows`, PR8-R1 c); `row_count` counts the rows shown, never the hidden ones (P4-R79).
- * One D1 call.
+ * The views' ids the reader may not see (a page they cannot see, a person they may not list, an
+ * id of nothing) read `{ "$hidden": n }` (F6, P5-R43, P5-R61); a restore writes the stored ones.
+ * One D1 call; a second, bounded by the ids the snapshot's views hold (each looked up by id), only
+ * when they hold any (review N3). The snapshot is gzip in D1, so its ids are known only after the first.
  */
 export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -288,7 +292,10 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
   };
   // The count is of the rows the reader may see too: it never tells how many are hidden (P4-R79).
   const shown = snap.rows.filter(seen);
-  return ok(JSON.stringify({ schema: snap.schema, views: snap.views, rows: shown.map((r) => ({ id: r.id, title: r.title })), row_count: shown.length }));
+  const candidates = hiddenPageIds(snap.views);
+  const unseen = candidates.length ? idsOf(await unseenStatement(ctx.d1, candidates, by).all()) : new Set<string>();
+  const views = maskHiddenIds(snap.views, unseen);
+  return ok(JSON.stringify({ schema: snap.schema, views, rows: shown.map((r) => ({ id: r.id, title: r.title })), row_count: shown.length }));
 }
 
 // --- restore ----------------------------------------------------------------------------------------
@@ -491,7 +498,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
       // `version = ?6`: the version this restore read; the `restore` row's snapshot names the one
       // after it, so a write that moved the database meanwhile refuses the batch (409) rather than
       // leave that row off by one (P4-R75 N3).
-      `UPDATE databases SET version = version + 1, schema = ?2, views = ?3, synced = json_set(synced, '$.w', ?4)
+      `UPDATE databases SET version = version + 1, schema = ?2, views_version = views_version + (views IS NOT ?3), views = ?3, synced = json_set(synced, '$.w', ?4)
        WHERE page_id = ?1 AND version = ?6 AND EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0
          AND ${rankOnPageSql('g', '?5')} >= ${EDIT})`,
     ).bind(dbId, JSON.stringify(schema), JSON.stringify(snap.views), nonce, by.id, db.version),

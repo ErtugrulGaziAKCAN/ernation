@@ -1,0 +1,287 @@
+/* The form view (Plan 5 Task 8): the builder and the form people fill, one centred column. Colours from theme.css's tokens only. */
+.form-view {
+  min-width: 0;
+  padding: 8px 0 24px;
+}
+.form-bar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+.form-builder,
+.form-fill {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+}
+.form-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 4px;
+}
+.form-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--h2-size);
+  line-height: var(--h2-line);
+  font-weight: var(--heading-weight);
+  overflow-wrap: anywhere;
+}
+.form-description,
+.form-question-description {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--small-body-size);
+  line-height: var(--small-body-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.form-title-input,
+.form-description-input,
+.form-label-input,
+.form-question-description-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.form-title-input {
+  font-size: var(--h2-size);
+  line-height: var(--h2-line);
+  font-weight: var(--heading-weight);
+}
+.form-description-input,
+.form-question-description-input {
+  resize: vertical;
+  color: var(--text-secondary);
+  font-size: var(--small-body-size);
+  line-height: var(--small-body-line);
+}
+.form-label-input {
+  font-size: var(--body-size);
+  line-height: var(--body-line);
+  font-weight: 500;
+}
+.form-title-input:hover,
+.form-description-input:hover,
+.form-label-input:hover,
+.form-question-description-input:hover {
+  background: var(--bg-hover);
+}
+.form-title-input:focus,
+.form-description-input:focus,
+.form-label-input:focus,
+.form-question-description-input:focus {
+  border-color: var(--accent);
+  background: var(--input-bg);
+}
+.form-title-input::placeholder,
+.form-description-input::placeholder,
+.form-label-input::placeholder,
+.form-question-description-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+/* The builder's question cards. */
+.form-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.form-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-block);
+  background: var(--bg);
+}
+.form-card.drop-before::before,
+.form-card.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+}
+.form-card.drop-before::before {
+  top: -5px;
+}
+.form-card.drop-after::after {
+  bottom: -5px;
+}
+.form-card-head,
+.form-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--control-height-small);
+}
+.form-card-foot {
+  padding: 0 6px;
+}
+.form-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-tag);
+  color: var(--text-tertiary);
+  cursor: grab;
+}
+.form-handle:hover {
+  background: var(--bg-hover);
+}
+.form-card-prop {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.form-card-prop span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.form-required-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  white-space: nowrap;
+}
+.form-required-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.form-show-when,
+.form-condition {
+  min-height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-tag);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.form-show-when:hover:not(:disabled),
+.form-condition:hover {
+  background: var(--bg-hover);
+}
+.form-show-when:disabled {
+  color: var(--text-tertiary);
+}
+.form-condition {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.form-condition-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 4px 0;
+  border: 0;
+}
+.form-condition-answers legend {
+  padding: 0 8px 4px;
+}
+.form-add {
+  align-self: flex-start;
+}
+.form-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.form-settings textarea.text-input {
+  height: auto;
+  padding: 6px 10px;
+  resize: vertical;
+}
+
+/* The form people fill. */
+.form-question {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-block);
+  background: var(--bg);
+}
+.form-question.invalid {
+  border-color: var(--danger);
+}
+.form-question-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+.form-question-label {
+  color: var(--text);
+  font-size: var(--body-size);
+  line-height: var(--body-line);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.form-required {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.form-answer {
+  min-height: var(--control-height);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.form-answer .db-cell-button,
+.form-answer .db-cell-static {
+  width: 100%;
+  min-height: calc(var(--control-height) - 2px);
+}
+.form-actions {
+  display: flex;
+  justify-content: flex-start;
+}
+.form-done {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 48px 16px;
+  text-align: center;
+}
+.form-done p {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--body-size);
+  line-height: var(--body-line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type Schema } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -88,9 +88,35 @@ export type TeamspacePatch = Partial<{ name: string; icon: string | null; descri
 
 /** A database view (Plan 4 Task 5); Plan 4's table reads only `id` and `name` ('' is the default view). */
 export type DbView = { id: string; name: string; type: string };
+/**
+ * A view as the server stores it (Plan 5): a FullView once a view write normalized it; a view
+ * written by Plan 4 keeps Plan 4's fields only (the server does not upgrade stored sets), so every
+ * reader runs it through `normalizeView` (db-store.ts) before using any other field.
+ */
+export type StoredView = DbView & Partial<FullView>;
 /** The `database` object of GET /api/databases/:id. */
-/** `version` moves with every row write; `schema_version` only when the schema changes (the base of a schema edit, P4-R82). */
-export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number; schema_version: number };
+/**
+ * `version` moves with every row write; `schema_version` only when the schema changes (the base of a
+ * schema edit, P4-R82); `views_version` with every view write (Plan 5, F7). `inline`, `layout` and
+ * `views_version` are Plan 5's: the server always sends them; they are optional only for Plan 4's
+ * test fixtures.
+ */
+export type DatabaseInfo = {
+  id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
+  inline?: boolean; layout?: unknown; views_version?: number;
+  /** In the trash (a trashed database stays readable). */
+  trashed?: boolean;
+  /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
+  in_page?: boolean;
+  /**
+   * Result types of this database's formulas as the server types them with its relation targets'
+   * schemas (only when it has a formula and a relation; Plan 5 Task 13): the browser alone knows
+   * only this schema (db-store `formulaTypesOf`).
+   */
+  formula_types?: Record<string, FType>;
+};
+/** A linked view block's own view set (GET /api/linked-views/:id). */
+export type LinkedViews = { id: string; host: string; block: string; database: string; views: StoredView[] };
 /**
  * A row as the API shows it (`format: 'ids'`): stored values and Computed results by property id
  * (title, unique ID, times and authors are the row's own fields). A relation list may end with
@@ -109,30 +135,102 @@ export type DbRow = {
   edited_at: number;
   edited_by: string;
   props_edited_at: number | null;
+  /** The row page's cover (F12: board and gallery card previews); absent from old fixtures. */
+  cover?: string | null;
   /** The row page is locked: its values are not written here. */
   locked: boolean;
   values: Record<string, unknown>;
 };
-/**
- * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
- * which the reader can see (also rows of a database they cannot open, P4-R76).
- */
 /** GET /api/pages/:id/history/:vid of a database. */
 export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
-export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null; titles?: Record<string, string> };
+/**
+ * A group of a query's answer: its rows' calculations and, with `per_group`, where its next rows
+ * start (Plan 5 Task 2); with `cells`, its rows split by sub-group (a stacked chart, Task 7).
+ */
+export type QueryGroup = {
+  key: string;
+  value?: unknown;
+  count: number;
+  calculations?: Record<string, Computed>;
+  next_cursor?: string | null;
+  cells?: { key: string; count: number; calculations?: Record<string, Computed> }[];
+};
+/**
+ * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows and the page
+ * group keys name, all of which the reader can see (also rows of a database they cannot open, P4-R76). `calculations`: over
+ * every row the filter and search keep, not only the page; `people`: names of the people the answer
+ * names that the reader cannot list (never their emails, F29).
+ */
+export type QueryResult = {
+  version: number;
+  total: number;
+  rows: (DbRow & { group?: string; sub_group?: string; context?: true })[];
+  next_cursor: string | null;
+  titles?: Record<string, string>;
+  calculations?: Record<string, Computed>;
+  people?: Record<string, string>;
+  groups?: QueryGroup[];
+  sub_groups?: QueryGroup[];
+  groups_truncated?: true;
+  /** With `groups_truncated`: the number of groups before the cut. */
+  groups_total?: number;
+  sub_groups_truncated?: true;
+  sub_groups_total?: number;
+  /** With a group cap's cut: the entries listed (the pages page over these; `total` counts every match). */
+  entries_listed?: number;
+};
 export type QueryBody = {
   view_id?: string | null;
+  /** A linked view block showing this database: `view_id` then names a view of its set. */
+  link?: string;
   cursor?: string | null;
   page_size?: number;
+  /** Up to 500 ids, answered in one call. */
   ids?: string[];
   filter?: unknown;
+  /** A personal draft's sorts in place of the view's (the server's QUERY_PARTS). */
+  sorts?: unknown;
   properties?: string[];
   tz?: string;
   locale?: 'tr' | 'en';
   week_start?: 'monday' | 'sunday';
+  /** In-view search, at most 200 characters (trimmed). */
+  search?: string;
+  /** Property id ('title' too) → function; the view's when left out. */
+  calculations?: Record<string, CalcFunction>;
+  /**
+   * At most this many rows of each group (1..100), in group order, each group with its next_cursor;
+   * the server answers at most 200 groups (`groups_truncated`) and 500 rows, fewer a group when needed.
+   */
+  per_group?: number;
+  /** One group's rows (with `cursor`: its next ones). */
+  group?: string;
+  /** Charts: at most 200 groups and 50 sub-groups. */
+  max_groups?: number;
+  max_sub_groups?: number;
+  /** With a sub-group: each group's `cells` (a stacked chart). */
+  cells?: boolean;
+  /** The view's grouping replaced (null: none; a calendar reads its rows ungrouped). */
+  group_by?: unknown;
+  sub_group_by?: unknown;
+  /** A calendar's window (Plan 5 Task 13): the rows whose date overlaps `from`…`to` (ISO days, ≤ 62), up to 500 in one call. */
+  range?: { property: string; from: string; to: string };
+  /** Only the rows whose calendar date property (the view's) is empty: "Tarihsiz". */
+  no_date?: true;
 };
-/** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
-export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };
+/**
+ * GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only
+ * the row); `layout`: the database's row page layout (Plan 5 Task 9; normalize with `normalizeLayout`).
+ */
+export type RowProperties = {
+  database: { id: string; title: string | null; schema: Schema; layout?: unknown };
+  row: DbRow;
+  titles?: Record<string, string>;
+  /** Relation property → its database, for relations whose database the schema leaves unnamed but which hold rows the reader sees (F19). */
+  relation_targets?: Record<string, string>;
+};
+/** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
+export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };
 export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
@@ -291,11 +389,23 @@ export const api = {
 
   // Databases (Plan 4 Tasks 5–7).
   /** A full-page database under `parent`; `subpage_block: false` when the caller writes the parent's block itself. */
-  createDatabase: (parent: ParentRef, opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/databases', { parent, ...opts }).then((r) => r.page),
-  database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
+  createDatabase: (
+    parent: ParentRef,
+    opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean; inline?: boolean; properties?: { name: string; type: string }[] } = {},
+  ) => request<{ page: PageFull; database: { schema: Schema } }>('POST', '/api/databases', { parent, ...opts }).then((r) => ({ ...r.page, schema: r.database.schema })),
+  /** A database's schema and views; `host`: a page whose database block reads it (`in_page` says whether it is that page's child). */
+  database: (id: string, opts: { host?: string } = {}) =>
+    request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}${opts.host ? `?host=${encodeURIComponent(opts.host)}` : ''}`).then((r) => r.database),
+  /** An inline database becomes a full page or back (POST /api/databases/:id/placement; Plan 5 Task 10). */
+  placeDatabase: (id: string, inline: boolean) => request<{ inline: boolean }>('POST', `/api/databases/${id}/placement`, { inline }),
+  /** Up to 200 rows at the end of a database (a table turned into one; 413 import_too_large, 429 import_limited). */
+  importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
+    request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
+  submitForm: (id: string, viewId: string, answers: Record<string, unknown>) =>
+    request<{ row: { id: string } }>('POST', `/api/databases/${id}/forms/${encodeURIComponent(viewId)}/responses`, { answers }).then((r) => r.row),
   /**
    * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
    * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
@@ -311,6 +421,26 @@ export const api = {
   /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
   restoreDbVersion: (id: string, vid: string) =>
     request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
+  /** View operations (PATCH /api/databases/:id/views, `edit`): the new set and its views_version. */
+  updateViews: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; views_version: number }>('PATCH', `/api/databases/${id}/views`, { ops }),
+  /** Moves rows (a board card, a dragged table row): new positions and group values; refused whole (POST /api/databases/:id/rows/move). */
+  moveRows: (id: string, moves: RowMove[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/move`, { moves }),
+  /** Linked view blocks (Plan 5 Task 1): one block's own view set of a database. */
+  linkedViews: {
+    get: (id: string, database: string) =>
+      request<{ link: LinkedViews; database: DatabaseInfo }>('GET', `/api/linked-views/${id}?database=${encodeURIComponent(database)}`),
+    create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
+    update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
+    /** A linked view block deleted in the editor soft-deletes its own row: only the row of that block on that page (P5-R77). */
+    remove: (id: string, at: { block: string; host: string }) =>
+      request<{ ok: true }>('DELETE', `/api/linked-views/${id}?block=${encodeURIComponent(at.block)}&host=${encodeURIComponent(at.host)}`),
+  },
+  /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
+  pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
+  /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
+  setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),
+  /** Up to 100 rows of a database by id, each as its own visibility allows (a relation table on a row page, F19); 404 when none is visible. */
+  readRows: (id: string, ids: string[], opts: { tz?: string; locale?: 'tr' | 'en' } = {}) => request<RowsRead>('POST', `/api/databases/${id}/rows/read`, { ids, ...opts }),
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
   /**

@@ -1,22 +1,38 @@
 import {
+  calcAllowed,
   createTypeEnv,
+  cursorJson,
   encodeCursor,
   foldCase,
+  groupSlice,
   isObj,
   MAX_FILTER_DEPTH,
+  DEFAULT_MAX_GROUPS,
+  MAX_GROUPS,
   MAX_NAME_CHARS,
+  MAX_PER_GROUP,
+  MAX_PAGE_SIZE,
+  MAX_RANGE_PAGE_SIZE,
+  MAX_SEARCH_CHARS,
+  MAX_SUB_GROUPS,
+  normalizeStoredViews,
+  pagePerGroup,
   pageIdOf,
   runQuery,
   toAgentValue,
   validateQuery,
   type AgentCtx,
+  type CalcFunction,
   type Computed,
+  type FullView,
   type Level,
   type PropertyDef,
   type FType,
   type Group,
   type Query,
   type QueryEntry,
+  type QueryOptions,
+  type QueryResult,
   type QueryRow,
   type TypeEnv,
   type Schema,
@@ -29,8 +45,8 @@ import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
 import { hideTargets } from './schema-mask';
 import { isZone } from './compute';
-import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
-import type { ActorView, View } from './schema-ops';
+import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
+import type { ActorView } from './schema-ops';
 import type { Caller } from './stub';
 
 // Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
@@ -52,9 +68,12 @@ import type { Caller } from './stub';
 const SYSTEM = { id: 'system' };
 
 /** Rows a query answers at most per page. */
-export const MAX_PAGE_SIZE = 100;
-/** Row ids a query may restrict itself to, and rows one read may ask for. */
-const MAX_IDS = 1000;
+/** The shared cap (the web store asks no more, P5-R83 round 4). */
+export { MAX_PAGE_SIZE };
+/** Row ids a query may restrict itself to, all answered in one call (F4); rows one read may ask for. */
+const MAX_IDS = 500;
+/** A cursor's text: a board column's carries its group key, which may be a long text value. */
+const MAX_CURSOR_CHARS = 100_000;
 const MAX_READ_IDS = 100;
 
 const RESTRICTED: Computed = { t: 'error', code: 'restricted' };
@@ -84,6 +103,12 @@ export class Visibility {
   private readonly people = new Map<string, boolean>();
   /** Every person the reader may list, when the read has the whole set (an agent's): nothing is then asked. */
   private everyone: ReadonlySet<string> | null = null;
+  /**
+   * The active accounts as the DO last read them (a member's or admin's listable set): enough to
+   * name a person in the answer's `people` (F29, names only), never to show an email (`masks` reads
+   * only this read's own answers, P4-R67).
+   */
+  private named: ReadonlySet<string> | null = null;
 
   /** `self`: the reader, who may always list themselves (list-users' set): their own email needs no lookup (P4-R69 I1). */
   constructor(
@@ -157,6 +182,22 @@ export class Visibility {
     const res = await d1.batch([...(need.length ? [this.statement(d1, by, need)] : []), ...(who.length ? [this.peopleStatement(d1, by, who)] : [])]);
     if (need.length) this.take(need, res[0]);
     if (who.length) this.takePeople(who, res[need.length ? 1 : 0]);
+  }
+
+  /** Names people from the active accounts the DO holds (a member's or admin's listable set; never a guest's). */
+  nameFrom(active: ReadonlySet<string>): void {
+    this.named = active;
+  }
+
+  /** The people a read only names (not their emails) that still need asking: none once named from the active accounts. */
+  unnamed(ids: Iterable<string>): string[] {
+    return this.named ? [] : [...ids];
+  }
+
+  /** Whether the reader may list person `id` (asked about in this read, the whole listable set known, or the active accounts): the answer names them. */
+  listable(id: string): boolean {
+    if (this.everyone) return this.everyone.has(id);
+    return this.people.get(id) ?? (this.named ? this.named.has(id) : false);
   }
 
   /** A touched-set entry the reader may not see: a hidden row, or the email of a person they may not list. */
@@ -236,6 +277,26 @@ function relatedTitles(schema: Schema, rows: { values: Record<string, unknown> }
       const t = titles.get(id);
       if (t !== undefined) out[id] = t;
     }
+  }
+  return out;
+}
+
+/**
+ * The databases of relations the reader's schema leaves unnamed (they cannot see the database) that
+ * still hold a related row the reader sees in `rows` (Plan 5 Task 9, F19): property id → database
+ * id, so a row page can read those rows (POST /api/databases/:id/rows/read). Nothing new leaks: the
+ * reader learns that id by opening the related row (its read names its database). Null when none.
+ */
+function seenTargets(store: DbCacheStore, full: Schema, masked: Schema, rows: { values: Record<string, unknown> }[]): Record<string, string> | null {
+  let out: Record<string, string> | null = null;
+  for (const p of full.properties) {
+    if (p.type !== 'relation') continue;
+    const m = masked.properties.find((x) => x.id === p.id);
+    if (m?.type !== 'relation' || m.config.target === p.config.target) continue;
+    // Only a row the reader sees that the cache holds as one of that database's (a stale id left by
+    // a retarget or an import never names a database, review m1).
+    const target = p.config.target;
+    if (rows.some((r) => strings(r.values[p.id]).some((id) => store.findRow(id)?.db.id === target))) (out ??= {})[p.id] = target;
   }
   return out;
 }
@@ -399,7 +460,7 @@ export async function presentAgentRows(
   const stale = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   const need = vis.missing(aclsOf(ctx.store, schema, rows));
   const stmts = [
-    ...(stale ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []),
+    ...(stale ? [ctx.d1.prepare(USERS_SQL)] : []),
     ...(need.length ? [vis.statement(ctx.d1, by, need)] : []),
     ...(listable ? [] : [listableStatement(ctx.d1, by)]),
   ];
@@ -457,7 +518,7 @@ function readBatch(
   return {
     stmts: [
       ...(needEdges ? [store.edgesStatement(d1)] : []),
-      ...(users ? [d1.prepare('SELECT id, name, email FROM users')] : []),
+      ...(users ? [d1.prepare(USERS_SQL)] : []),
       ...(asked.length ? [vis.statement(d1, by, asked)] : []),
       ...(who.length ? [vis.peopleStatement(d1, by, who)] : []),
       ...ens.stmts,
@@ -566,16 +627,16 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
 
 // --- query input ---------------------------------------------------------------------------------
 
-/** The cursor's offset (shared `encodeCursor`: base64url JSON `{ d: database, o: offset, v: version }`, P4-R33); refused when malformed, of another database, or negative. */
-function decodeCursor(raw: unknown, dbId: string): number {
-  if (typeof raw !== 'string' || raw.length > 400 || !/^[A-Za-z0-9_-]*$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
-  let c: unknown;
-  try {
-    c = JSON.parse(atob(raw.replace(/-/g, '+').replace(/_/g, '/')));
-  } catch {
-    return stop(refuse(400, 'invalid_cursor'));
-  }
+/**
+ * The cursor's offset (shared `encodeCursor`: base64url JSON `{ d: database, o: offset, v: version,
+ * g?: group }`, P4-R33, F23); refused when malformed, of another database, negative, or of
+ * another group than `group` (a plain cursor for a group, a column's cursor without it).
+ */
+function decodeCursor(raw: unknown, dbId: string, group: string | undefined): number {
+  if (typeof raw !== 'string' || raw.length > MAX_CURSOR_CHARS || !/^[A-Za-z0-9_-]*$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
+  const c = cursorJson(raw);
   if (!isObj(c) || c.d !== dbId || !Number.isSafeInteger(c.o) || (c.o as number) < 0 || !Number.isSafeInteger(c.v)) return stop(refuse(400, 'invalid_cursor'));
+  if (c.g !== group) return stop(refuse(400, 'invalid_cursor'));
   return c.o as number;
 }
 
@@ -727,15 +788,35 @@ function projectionOf(schema: Schema, raw: unknown, byName: boolean): Set<string
 
 const QUERY_PARTS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items'] as const;
 
-/** The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the input's when it has that key. */
-function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean, users: NamedValues): Record<string, unknown> {
+/**
+ * The view a query runs (`view_id`): one of the database's views, or with `link` one of that linked
+ * block's (`linkViews`, the stored set read with the query). Stored sets are normalized here against
+ * the current schema (a Plan 4 view gains Plan 5's defaults; schema ops never prune a link's set, so
+ * a property deleted since is pruned on read). An id of no view of that set → invalid_request.
+ */
+function viewOf(db: DbCache, raw: Record<string, unknown>, linkViews: unknown, types: ReadonlyMap<string, FType>): FullView | null {
+  if (raw.view_id === undefined || raw.view_id === null) return null;
+  const set = linkViews !== undefined ? linkViews : db.views;
+  const found = Array.isArray(set) ? set.find((v) => isObj(v) && v.id === raw.view_id) : undefined;
+  const view = found === undefined ? undefined : normalizeStoredViews(db.schema, [found], types)[0];
+  return view ?? stop(refuse(400, 'invalid_request'));
+}
+
+/**
+ * The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the
+ * input's when it has that key; a calendar's window (`range`) as the input gives it, and `no_date:
+ * true` as the view's calendar date property (Plan 5 Task 13; no view or no date property →
+ * invalid_range).
+ */
+function queryOf(db: DbCache, view: FullView | null, raw: Record<string, unknown>, byName: boolean, users: NamedValues): Record<string, unknown> {
   const q: Record<string, unknown> = {};
-  if (raw.view_id !== undefined && raw.view_id !== null) {
-    const view = db.views.find((v: View) => v.id === raw.view_id);
-    if (!view) return stop(refuse(400, 'invalid_request'));
-    for (const k of QUERY_PARTS) q[k] = view[k];
-  }
+  if (view) for (const k of QUERY_PARTS) q[k] = view[k];
   for (const k of QUERY_PARTS) if (Object.hasOwn(raw, k)) q[k] = raw[k];
+  if (raw.range !== undefined && raw.range !== null) q.range = raw.range;
+  if (raw.no_date !== undefined && raw.no_date !== null) {
+    const property = view?.calendar.date_property;
+    q.no_date = raw.no_date === true && property ? { property } : stop(refuse(400, 'invalid_range'));
+  }
   if (byName) {
     if (Object.hasOwn(raw, 'filter')) q.filter = filterByName(db.schema, raw.filter, users);
     if (Object.hasOwn(raw, 'sorts')) q.sorts = sortsByName(db.schema, raw.sorts);
@@ -745,11 +826,55 @@ function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean, use
   return q;
 }
 
-/** Validates a query's own fields before anything is read. */
-function pagingOf(raw: Record<string, unknown>, dbId: string): { size: number; offset: number; ids: Set<string> | null; byName: boolean } {
+/** The calculations to run: the input's (property id → function, each fitting its property) or the view's. */
+function calculationsOf(schema: Schema, raw: Record<string, unknown>, view: FullView | null, types: ReadonlyMap<string, FType>): Record<string, CalcFunction> {
+  if (!Object.hasOwn(raw, 'calculations') || raw.calculations === null) return view?.calculations ?? {};
+  const c = raw.calculations;
+  if (!isObj(c) || Object.keys(c).length > schema.properties.length) return stop(refuse(400, 'invalid_request'));
+  const props = new Map(schema.properties.map((p) => [p.id, p]));
+  for (const [id, fn] of Object.entries(c)) if (!calcAllowed(props.get(id), fn, types, { column: true })) return stop(refuse(400, 'invalid_request'));
+  return c as Record<string, CalcFunction>;
+}
+
+/** The view's group settings, while the query groups by the view's own property (another one's keys do not apply). */
+function settingsOf(view: FullView | null, q: Query): Pick<QueryOptions, 'group_settings' | 'sub_group_settings'> {
+  if (!view) return {};
+  return {
+    ...(q.group_by && view.group_by?.property === q.group_by.property ? { group_settings: view.group_settings } : {}),
+    ...(q.sub_group_by && view.sub_group_by?.property === q.sub_group_by.property ? { sub_group_settings: view.sub_group_settings } : {}),
+  };
+}
+
+type Paging = {
+  size: number;
+  offset: number;
+  ids: Set<string> | null;
+  byName: boolean;
+  /** One board column's rows (F23), and at most this many rows of each group. */
+  group: string | undefined;
+  perGroup: number | undefined;
+  maxGroups: number | undefined;
+  maxSubGroups: number | undefined;
+  /** Each group split by sub-group (a stacked chart, Plan 5 Task 7). */
+  cells: boolean;
+  search: string | undefined;
+  link: string | undefined;
+};
+
+/** An optional whole number in 1..max (invalid_request otherwise). */
+function count(v: unknown, max: number): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  return Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= max ? (v as number) : stop(refuse(400, 'invalid_request'));
+}
+
+/** Validates a query's own fields before anything is read. A calendar window (`range`) may answer up to 500 rows in one call (F4). */
+function pagingOf(raw: Record<string, unknown>, dbId: string): Paging {
   const size = raw.page_size ?? MAX_PAGE_SIZE;
-  if (!Number.isSafeInteger(size) || (size as number) < 1 || (size as number) > MAX_PAGE_SIZE) return stop(refuse(400, 'invalid_request'));
-  const offset = raw.cursor === undefined || raw.cursor === null ? 0 : decodeCursor(raw.cursor, dbId);
+  const max = raw.range !== undefined && raw.range !== null ? MAX_RANGE_PAGE_SIZE : MAX_PAGE_SIZE;
+  if (!Number.isSafeInteger(size) || (size as number) < 1 || (size as number) > max) return stop(refuse(400, 'invalid_request'));
+  if (raw.group !== undefined && raw.group !== null && typeof raw.group !== 'string') return stop(refuse(400, 'invalid_request'));
+  const group = typeof raw.group === 'string' ? raw.group : undefined;
+  const offset = raw.cursor === undefined || raw.cursor === null ? 0 : decodeCursor(raw.cursor, dbId, group);
   let ids: Set<string> | null = null;
   if (raw.ids !== undefined && raw.ids !== null) {
     if (!Array.isArray(raw.ids) || raw.ids.length > MAX_IDS || raw.ids.some((x) => typeof x !== 'string')) return stop(refuse(400, 'invalid_request'));
@@ -759,7 +884,47 @@ function pagingOf(raw: Record<string, unknown>, dbId: string): { size: number; o
   if (typeof byName !== 'boolean') return stop(refuse(400, 'invalid_request'));
   if (raw.view_id !== undefined && raw.view_id !== null && typeof raw.view_id !== 'string') return stop(refuse(400, 'invalid_request'));
   if (raw.week_start !== undefined && raw.week_start !== 'monday' && raw.week_start !== 'sunday') return stop(refuse(400, 'invalid_request'));
-  return { size: size as number, offset, ids, byName };
+  const perGroup = count(raw.per_group, MAX_PER_GROUP);
+  if (perGroup !== undefined && group !== undefined) return stop(refuse(400, 'invalid_request'));
+  let search: string | undefined;
+  if (raw.search !== undefined && raw.search !== null) {
+    if (typeof raw.search !== 'string') return stop(refuse(400, 'invalid_request'));
+    const t = raw.search.trim();
+    if ([...t].length > MAX_SEARCH_CHARS) return stop(refuse(400, 'invalid_search'));
+    if (t !== '') search = t;
+  }
+  const link = raw.link === undefined || raw.link === null ? undefined : typeof raw.link === 'string' && UUID.test(raw.link) ? raw.link : stop(refuse(404, 'page_not_found'));
+  const cells = raw.cells ?? false;
+  if (typeof cells !== 'boolean') return stop(refuse(400, 'invalid_request'));
+  return {
+    size: size as number, offset, ids, byName, group, perGroup, search, link, cells,
+    // A per-group read is capped like a chart (P5-R84): MAX_GROUPS groups unless it asks fewer, and
+    // MAX_PER_GROUP_ROWS entries in all (pagePerGroup). Any other grouped read answers at most
+    // DEFAULT_MAX_GROUPS groups and MAX_SUB_GROUPS sub-groups (swimlanes) unless it asks fewer (P5-R85).
+    maxGroups: count(raw.max_groups, MAX_GROUPS) ?? (perGroup !== undefined ? MAX_GROUPS : DEFAULT_MAX_GROUPS),
+    maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS) ?? MAX_SUB_GROUPS,
+  };
+}
+
+/** Person ids a shown row's values name (people, authors, computed people) of `schema`'s person-valued properties. */
+function personIdsOf(schema: Schema, rows: Iterable<{ values: Record<string, unknown>; computed: Record<string, Computed>; created_by: string; edited_by: string }>): Set<string> {
+  const out = new Set<string>();
+  const props = schema.properties.filter((p) => ['people', 'created_by', 'last_edited_by', 'formula', 'rollup'].includes(p.type));
+  if (props.length === 0) return out;
+  const fromComputed = (c: unknown): void => {
+    if (!isObj(c)) return;
+    if (c.t === 'person' && typeof c.v === 'string') out.add(c.v);
+    else if (c.t === 'list' && Array.isArray(c.v)) c.v.forEach(fromComputed);
+  };
+  for (const r of rows) {
+    for (const p of props) {
+      if (p.type === 'people') for (const id of strings(r.values[p.id])) out.add(id);
+      else if (p.type === 'created_by') out.add(r.created_by);
+      else if (p.type === 'last_edited_by') out.add(r.edited_by);
+      else fromComputed(r.computed[p.id]);
+    }
+  }
+  return out;
 }
 
 function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
@@ -771,11 +936,18 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
 
 // --- query ---------------------------------------------------------------------------------------
 
+
 /**
  * POST /api/databases/:id/query (Workspace.query): the rows of `dbId` the reader can see,
- * filtered, sorted and grouped (the view's settings under the input's own), a page of them from
- * the cursor's offset. `access.level`: the reader's level on the database, from the Worker's
- * access check. Answers `{ version, total, rows, groups?, sub_groups?, next_cursor }`.
+ * filtered, searched, sorted and grouped (the view's settings under the input's own; with `link`,
+ * the view comes from that linked block's set), a page of them from the cursor's offset, or with
+ * `per_group` the first rows of every group, or with `group` one group's next rows (F23).
+ * `access.level`: the reader's level on the database, from the Worker's access check (which also
+ * checked the link, F24). Answers `{ version, total, rows, titles, calculations, people, groups?,
+ * sub_groups?, groups_truncated?, groups_total?, sub_groups_truncated?, sub_groups_total?, next_cursor }`;
+ * a `per_group` read answers at most MAX_GROUPS groups and MAX_PER_GROUP_ROWS rows (P5-R84), any
+ * other at most DEFAULT_MAX_GROUPS groups; sub-groups at most MAX_SUB_GROUPS (P5-R85); the calculations run over
+ * every kept row and per group, all on the reader's masked rows (F5).
  */
 export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
   return catching(async () => {
@@ -787,18 +959,40 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const weekStart = (input.week_start ?? 'monday') as WeekStart;
     const { store, computer } = ctx;
     const vis = new Visibility(store, by.id);
+    // A member's or admin's listable set is every active account, which the DO reads with the account
+    // names (USERS_TTL_MS): the people the answer names need no lookup (Task 5 review M1). A guest's
+    // set follows the grants of the pages they see, so a guest's are asked.
+    if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
     // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
     const before = store.get(dbId);
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
-    // So do the people whose emails those rows' values read (P4-R67), unless the reader is an agent, which reads its whole listable set.
+    // So do the people whose emails those rows' values read (P4-R67), and those the rows name (the
+    // answer names, by name, the ones the reader may not list, F29), unless the reader is an agent,
+    // which reads its whole listable set.
     const agent = common.format === 'agent';
-    const knownPeople = before && !agent ? emailsReadOf(store, before.rows.values()) : [];
+    // The emails are always asked (a disabled account's email hides at once, P4-R67); the people the
+    // answer only names, unless the active accounts name them.
+    const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unnamed(personIdsOf(before.schema, before.rows.values()))] : [];
     // An agent's filter values (emails, row addresses) are looked up in the same batch.
     const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
+    // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
+    const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
     // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
-    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre: [...named.stmts, ...(agent ? [listableStatement(ctx.d1, by)] : [])] });
-    const values = named.read(pre);
-    const listable = agent ? listableOf(ctx, pre[named.stmts.length]) : undefined;
+    const pre = [...named.stmts, ...linkStmt, ...(agent ? [listableStatement(ctx.d1, by)] : [])];
+    const loaded = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre });
+    const { ensured, comp } = loaded;
+    const values = named.read(loaded.pre);
+    let linkViews: unknown;
+    if (paging.link) {
+      const l = loaded.pre[named.stmts.length]?.results[0] as { views: string } | undefined;
+      if (!l) return refuse(404, 'page_not_found');
+      try {
+        linkViews = JSON.parse(l.views);
+      } catch {
+        linkViews = [];
+      }
+    }
+    const listable = agent ? listableOf(ctx, loaded.pre[named.stmts.length + linkStmt.length]) : undefined;
     if (listable) vis.listAll(listable);
     const db = store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
@@ -806,16 +1000,31 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     computer.touchAll(comp);
     vis.vouch(db.page.acl_id, rank);
 
-    const check = validateQuery(db.schema, queryOf(db, input, paging.byName, values), computer.formulaTypes(dbId));
+    const types = computer.formulaTypes(dbId);
+    const view = viewOf(db, input, linkViews, types);
+    const check = validateQuery(db.schema, queryOf(db, view, input, paging.byName, values), types);
     if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
+    const q = check.query as Query;
     const project = projectionOf(db.schema, input.properties, paging.byName);
+    const opts: QueryOptions = {
+      ...settingsOf(view, q),
+      calculations: calculationsOf(db.schema, input, view, types),
+      ...(paging.search !== undefined ? { search: paging.search } : {}),
+      ...(paging.maxGroups !== undefined ? { max_groups: paging.maxGroups } : {}),
+      ...(paging.maxSubGroups !== undefined ? { max_sub_groups: paging.maxSubGroups } : {}),
+      ...(paging.cells ? { cells: true } : {}),
+      // A table whose sub-items are off shows the top-level rows only: its counts and pages too (review M9).
+      // Only a table view draws sub-items (a board, calendar or chart that was a table keeps its rows; re-review M-r3).
+      ...(view?.type === 'table' && view.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
+    };
 
     const now = Date.now();
     const candidates = [...db.rows.values()].filter((r) => !paging.ids || paging.ids.has(r.id));
     const volatile = computer.volatileProps(dbId);
     const overrides = new Map<string, Override>();
     if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
-    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), emailsReadOf(store, candidates, overrides));
+    const people = agent ? [] : personIdsOf(db.schema, candidates.map((r) => (overrides.has(r.id) ? { ...r, computed: { ...r.computed, ...overrides.get(r.id)!.computed } } : r)));
+    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...vis.unnamed(people)]);
 
     const shown = new Map<string, Shown>();
     const rows: QueryRow[] = [];
@@ -827,30 +1036,60 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     }
     const pagesRead = db.schema.properties.some((p) => p.type === 'relation' || p.type === 'formula' || p.type === 'rollup');
     const titles = pagesRead || common.format === 'agent' ? titlesOf(store, vis, comp) : new Map<string, string>();
-    const result = runQuery(db.schema, rows, check.query as Query, {
+    const result = runQuery(db.schema, rows, q, {
       now, tz: common.tz, week_start: weekStart, locale: common.locale, me: by.id, users: computer.users, titles,
-    });
-    const total = result.entries.length;
-    const page = result.entries.slice(paging.offset, paging.offset + paging.size);
+    }, opts);
+    // `total` counts every match: a cap on groups cuts what is listed (and paged), not the count (re-review server N1).
+    const listed = result.entries.length;
+    const total = result.entries_total ?? listed;
+    // The page: every group's first rows, one group's rows from the cursor, or the rows from the cursor.
+    let page: QueryEntry[];
+    let groupList = result.groups;
+    let next: string | null;
+    if (paging.perGroup !== undefined && result.groups) {
+      const p = pagePerGroup(result, paging.perGroup, (key, offset) => encodeCursor(dbId, offset, db.version, key));
+      page = p.entries;
+      groupList = p.groups;
+      next = null;
+    } else {
+      // An ids read answers every entry of the rows it names (up to MAX_IDS rows) in one call (F4):
+      // a row in two groups is two entries (P5-R63, Task 5 review I2).
+      const size = paging.ids ? Math.max(paging.size, result.entries.length) : paging.size;
+      const slice = paging.group !== undefined ? groupSlice(result, paging.group, paging.offset, size) : { entries: result.entries.slice(paging.offset, paging.offset + size), more: paging.offset + size < listed };
+      page = slice.entries;
+      next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
+    }
     const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
-    const q = check.query as Query;
-    let types: TypeEnv | null = null;
+    let typeEnv: TypeEnv | null = null;
+    const kindOf = (prop: PropertyDef | undefined): KeyKind => {
+      if (!prop) return 'plain';
+      if (prop.type === 'people' || prop.type === 'created_by' || prop.type === 'last_edited_by') return 'person';
+      if (prop.type === 'relation') return 'page';
+      if (prop.type !== 'formula' && prop.type !== 'rollup') return 'plain';
+      // The result type, from the schemas the DO holds (built only when a computed property is grouped).
+      typeEnv ??= createTypeEnv(dbId, new Map([...comp].flatMap((id) => (store.get(id) ? [[id, store.get(id)!.schema] as const] : []))));
+      return kindOfResult(typeEnv.propType(dbId, prop));
+    };
     const keyOf = (g: Query['group_by']) => {
       const prop = g ? db.schema.properties.find((p) => p.id === g.property) : undefined;
       if (common.format !== 'agent') return (key: string) => ({ key, value: undefined as unknown });
-      let kind: KeyKind = 'plain';
-      if (prop && (prop.type === 'formula' || prop.type === 'rollup')) {
-        // The result type, from the schemas the DO holds (built only when a computed property is grouped).
-        types ??= createTypeEnv(dbId, new Map([...comp].flatMap((id) => (store.get(id) ? [[id, store.get(id)!.schema] as const] : []))));
-        kind = kindOfResult(types.propType(dbId, prop));
-      }
+      const kind = kindOf(prop);
       return (key: string, value?: unknown) => agentGroupKey(prop, kind, key, value, actx);
     };
     const groupKey = keyOf(q.group_by);
     const subKey = keyOf(q.sub_group_by);
+    // A cell's key is a sub-group's (its value with it: an agent reads the sub-group's form).
+    const subValues = new Map((result.sub_groups ?? []).map((g) => [g.key, g.value]));
     const groupsOut = (list: Group[] | undefined, k: typeof groupKey) =>
-      list && (common.format === 'agent' ? list.map((g) => ({ ...k(g.key, g.value), count: g.count })) : list);
+      list &&
+      (common.format === 'agent'
+        ? list.map(({ key, value, cells, ...rest }) => ({
+            ...k(key, value),
+            ...rest,
+            ...(cells ? { cells: cells.map(({ key: c, ...more }) => ({ key: subKey(c, subValues.get(c)).key, ...more })) } : {}),
+          }))
+        : list);
     const out = page.map((e: QueryEntry) => {
       const s = shown.get(e.row.id)!;
       const level = levelOf(vis.rank(s.row.acl_id));
@@ -860,20 +1099,86 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       if (e.context) row.context = true;
       return row;
     });
-    const next = paging.offset + paging.size < total ? encodeCursor(dbId, paging.offset + paging.size, db.version) : null;
-    const groups = groupsOut(result.groups, groupKey);
+    const groups = groupsOut(groupList, groupKey);
     const subGroups = groupsOut(result.sub_groups, subKey);
+    // An agent is told in words that groups were cut (P5-R85), beside the flags.
+    const cut = [
+      ...(result.groups_truncated ? [`Only the first ${result.groups!.length} of ${result.groups_total} groups are listed.`] : []),
+      ...(result.sub_groups_truncated ? [`Only the first ${result.sub_groups!.length} of ${result.sub_groups_total} sub-groups are listed.`] : []),
+    ];
+    const note = common.format === 'agent' && cut.length ? { note: `${cut.join(' ')} Their rows are left out; filter the query to reach the others.` } : {};
     return ok(
       JSON.stringify({
         version: db.version, total, rows: out,
+        // A cap cut the listing: the entries listed, which the pages page over (round 4 M1).
+        ...(result.entries_total !== undefined ? { entries_listed: listed } : {}),
         // The related pages' titles (API shape): rows of databases the reader cannot open included.
-        ...(common.format === 'ids' ? { titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles) } : {}),
+        ...(common.format === 'ids'
+          ? {
+              titles: { ...relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles), ...groupTitles(db.schema, result, q, kindOf, titles) },
+              calculations: result.calculations ?? {},
+              people: unlistedNames(db.schema, page, result, q, kindOf, vis, computer.users),
+            }
+          : {}),
         ...(groups ? { groups } : {}),
         ...(subGroups ? { sub_groups: subGroups } : {}),
+        ...(result.groups_truncated ? { groups_truncated: true, groups_total: result.groups_total } : {}),
+        ...(result.sub_groups_truncated ? { sub_groups_truncated: true, sub_groups_total: result.sub_groups_total } : {}),
+        ...note,
         next_cursor: next,
       }),
     );
   });
+}
+
+/**
+ * The titles of the pages a query's group and sub-group keys name (a relation, or a formula or
+ * rollup with a page result): a chart's or a board's labels, whatever rows the page holds. A page
+ * the reader cannot see never makes a group (group.ts), so every key here is one they may read.
+ */
+function groupTitles(
+  schema: Schema,
+  result: QueryResult,
+  q: Query,
+  kindOf: (p: PropertyDef | undefined) => 'person' | 'page' | 'plain',
+  titles: ReadonlyMap<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [g, list] of [[q.group_by, result.groups], [q.sub_group_by, result.sub_groups]] as const) {
+    if (!g || !list || kindOf(schema.properties.find((p) => p.id === g.property)) !== 'page') continue;
+    for (const x of list) {
+      const t = titles.get(x.key);
+      if (t !== undefined) out[x.key] = t;
+    }
+  }
+  return out;
+}
+
+/**
+ * Names of the people a query's answer names that the reader may not list (F29, P4-R65): person
+ * group keys (people, author and person-valued computed groupings) and the person values of the
+ * rows on the page. Names only, never emails; an account the DO does not know is left out.
+ */
+function unlistedNames(
+  schema: Schema,
+  page: QueryEntry[],
+  result: QueryResult,
+  q: Query,
+  kindOf: (p: PropertyDef | undefined) => 'person' | 'page' | 'plain',
+  vis: Visibility,
+  users: ReadonlyMap<string, { name: string }>,
+): Record<string, string> {
+  const ids = personIdsOf(schema, page.map((e) => e.row));
+  for (const [g, list] of [[q.group_by, result.groups], [q.sub_group_by, result.sub_groups]] as const) {
+    if (!g || !list || kindOf(schema.properties.find((p) => p.id === g.property)) !== 'person') continue;
+    for (const x of list) if (x.key !== '') ids.add(x.key);
+  }
+  const out: Record<string, string> = {};
+  for (const id of ids) {
+    const u = users.get(id);
+    if (u && !vis.listable(id)) out[id] = u.name;
+  }
+  return out;
 }
 
 // --- row reads -----------------------------------------------------------------------------------
@@ -882,15 +1187,17 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
  * Workspace.rows: rows by id with their values as the reader sees them; the DO checks the reader's
  * access itself (`myAclsSql` on each row's ACL). Rows outside the cache (in the trash) are read
  * from D1 and their computed values evaluated now. Every row must belong to one database (the
- * first one found); others are left out. With `one`: `{ database: { id, title, schema }, row }`
- * and 404 when the row is not visible, else `{ database: { id, title, schema }, rows }`; `title`
- * is null for a reader who sees the row but not the database.
+ * first one found, or `db` when given); others are left out. With `one`: `{ database: { id, title,
+ * schema, layout }, row }` and 404 when the row is not visible, else `{ database: { id, title,
+ * schema, layout }, rows }`; `title` is null for a reader who sees the row but not the database.
+ * `layout`: the row page layout (Plan 5 Task 9, F18), the same for every reader of a row;
+ * `relation_targets` (`seenTargets`): the hidden databases of relations holding rows they see.
  */
 export function readRows(
   ctx: RowsCtx,
   by: Caller,
   ids: unknown,
-  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean },
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string },
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
@@ -899,7 +1206,9 @@ export function readRows(
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
     const vis = new Visibility(store, by.id);
-    const cached = wanted.flatMap((id) => store.findRow(id) ?? []);
+    // `db` (rows/read, F19): rows of other databases are never loaded, read or computed (review I1).
+    const ours = (dbId: string | null | undefined) => opts.db === undefined || dbId === opts.db;
+    const cached = wanted.flatMap((id) => store.findRow(id) ?? []).filter((c) => ours(c.db.id));
     // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
     // catch-up then drops it from the cache.
     const agent = common.format === 'agent';
@@ -917,7 +1226,7 @@ export function readRows(
       more: (res) => {
         found = (res[0]?.results ?? []) as typeof found;
         if (agent) listable = listableOf(ctx, res[1]);
-        return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
+        return found.filter((r) => r.kind === 'row' && r.parent_id && ours(r.parent_id)).map((r) => r.parent_id!);
       },
     });
     if (listable) vis.listAll(listable);
@@ -930,6 +1239,7 @@ export function readRows(
     let notRow = false;
     for (const id of wanted) {
       const f = store.findRow(id);
+      if (f && !ours(f.db.id)) continue;
       if (f) {
         const vol = computer.volatileProps(f.db.id);
         picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: common.tz, only: vol }) } : {}) });
@@ -938,7 +1248,7 @@ export function readRows(
       const r = found.find((x) => x.id === id);
       const db = r?.parent_id ? store.get(r.parent_id) : undefined;
       if (r && r.kind !== 'row') notRow = true;
-      if (!r || r.kind !== 'row' || !db) continue;
+      if (!r || r.kind !== 'row' || !db || !ours(db.id)) continue;
       const row = rowOf(r, db.schema);
       picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
     }
@@ -978,8 +1288,11 @@ export function readRows(
         return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
       });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
-    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: schemaFor(store, vis, db.schema) };
-    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles) } : {};
+    const schema = schemaFor(store, vis, db.schema);
+    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
+    const shown = out as { values: Record<string, unknown> }[];
+    const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
+    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, shown, titles), ...(targets ? { relation_targets: targets } : {}) } : {};
     return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
   });
 }

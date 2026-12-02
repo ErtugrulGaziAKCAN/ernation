@@ -1,10 +1,11 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
-import type { Level, Schema } from '@ernation/shared';
+import type { Schema } from '@ernation/shared';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { dbHelpers, json, ops as dbOps, pid, rows as dbRows } from './db-helpers';
+import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 
 // Database and row duplicate, and sub-item operations (Plan 4 Task 9; parity "Alt öğe
 // işlemleri"): POST /api/databases/:id/duplicate, POST /api/databases/:id/rows/:rowId/duplicate,
@@ -28,36 +29,16 @@ const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
 // The hourly duplicate limit (P4-R73 I4) is page-duplicate.test.ts's: every test here starts with none made.
 beforeEach(() => runInDurableObject(ws(), (_inst: Workspace, state) => void state.storage.sql.exec('DELETE FROM duplicate_log')));
 
-async function pageFor(grants: [Who, Level][]): Promise<string> {
-  const id = await insertPage({ title: 'Üst', createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
-const json = async (res: Response) => (await res.json()) as any;
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace; ali makes the databases. */
+const fixtures = dbHelpers(() => ({ owner, teamspace: ts, parentTitle: 'Üst' }));
+const pageFor = fixtures.pageFor;
 async function refusal(res: Response) {
   const body = (await res.json()) as { code: string };
   return { status: res.status, code: body.code };
 }
-async function newDb(parent: string, title: string, properties: unknown[] = []): Promise<{ id: string; schema: Schema }> {
-  const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title, properties, subpage_block: false });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema };
-}
-async function ops(db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => s.properties.find((x) => x.name === name)!.id;
-async function rows(db: string, list: unknown[]): Promise<{ id: string; title: string; unique_id: string | null; position: string }[]> {
-  const res = await send('POST', `/api/databases/${db}/rows`, ali, { rows: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  return (await json(res)).rows;
-}
+const newDb = (parent: string, title: string, properties: unknown[] = []) => fixtures.newDb(ali, title, properties, [], { parent, subpageBlock: false });
+const ops = (db: string, list: unknown[]) => dbOps(ali, db, list);
+const rows = (db: string, list: unknown[]) => dbRows<{ id: string; title: string; unique_id: string | null; position: string }>(ali, db, list);
 async function write(row: string, values: Record<string, unknown>) {
   const res = await send('PATCH', `/api/pages/${row}/properties`, ali, { values });
   expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);

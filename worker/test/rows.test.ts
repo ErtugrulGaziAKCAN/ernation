@@ -5,6 +5,7 @@ import { DbCacheStore, MAX_CACHE_BYTES } from '../src/databases/cache';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import worker from '../src/index';
+import { dbHelpers, json, ops, pid, refusal, rows as dbRows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { call, initialize } from './mcp-helpers';
 import { until } from './room-client';
@@ -28,52 +29,15 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Satır alanı', 'closed');
 });
 
-/** A teamspace page with its own ACL: exactly the given people at the given levels. */
-async function pageFor(grants: [Who, Level][], title = 'Üst sayfa'): Promise<string> {
-  const id = await insertPage({ title, createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace. */
+const { pageFor, newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 
 type RowOut = {
   id: string; title: string; icon: string | null; level: Level; position: string; parent_item: string | null; unique_id: string | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; props_edited_at: number | null; values: Record<string, any>;
 };
 
-async function json(res: Response) {
-  return (await res.json()) as any;
-}
-async function refusal(res: Response) {
-  const body = (await res.json()) as { code: string; params?: Record<string, unknown> };
-  return { status: res.status, code: body.code, ...(body.params ? { params: body.params } : {}) };
-}
-
-/** A database under a fresh page: `who` gets full there, the others the given levels. */
-async function newDb(who: Who, title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; schema: Schema }> {
-  const parent = await pageFor([[who, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', who, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema };
-}
-async function ops(who: Who, db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, who, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => {
-  const p = s.properties.find((x) => x.name === name);
-  if (!p) throw new Error(`no property ${name}`);
-  return p.id;
-};
-async function rows(who: Who, db: string, list: unknown[]): Promise<RowOut[]> {
-  const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  return (await json(res)).rows as RowOut[];
-}
+const rows = (who: Who, db: string, list: unknown[]) => dbRows<RowOut>(who, db, list);
 const writeRaw = (who: Who, row: string, values: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   send('PATCH', `/api/pages/${row}/properties`, who, { values, ...extra });
 async function write(who: Who, row: string, values: Record<string, unknown>): Promise<RowOut> {
@@ -573,11 +537,26 @@ describe('computed values', () => {
     await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Uzak')]?.v === 1);
   });
 
-  it('write-time formulas use the workspace time zone: 22:30 UTC is the next day in Istanbul (P4-R60 M4)', async () => {
+  it('REST takes one strict date format: an offset or Z is refused, as written values only (P5-R79)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Katı tarih', [{ name: 'Tarih', type: 'date' }]);
+    const tarih = pid(schema, 'Tarih');
+    for (const start of ['2026-12-01T10:00Z', '2026-12-01T10:00+03:00', '2026-12-01T10:00:00']) {
+      const res = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'r', values: { [tarih]: { start, end: null, tz: null } } }] });
+      expect(await refusal(res), start).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Tarih' } });
+    }
+    expect((await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'r', values: { [tarih]: { start: '2026-12-01T10:00', end: null, tz: 'UTC' } } }] })).status).toBe(201);
+  });
+
+  it('write-time formulas use the workspace time zone: 22:30 UTC is the next day in Istanbul (P4-R60 M4); a floating date-time reads as written (P5-R75)', async () => {
     const { id: db, schema } = await newDb(ali, 'Saat dilimi', [{ name: 'Tarih', type: 'date' }]);
-    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'formatDate(prop("Tarih"), "YYYY-MM-DD HH:mm")' } } }]);
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'formatDate(prop("Tarih"), "YYYY-MM-DD HH:mm")' } } },
+      { op: 'add', property: { name: 'Anı', type: 'formula', config: { expression: 'parseDate("2026-11-29T22:30Z")' } } },
+    ]);
     const [row] = await rows(ali, db, [{ title: 'r', values: { [pid(schema, 'Tarih')]: { start: '2026-11-29T22:30', end: null, tz: null } } }]);
-    expect(row!.values[pid(s, 'Gün')]).toEqual({ t: 'text', v: '2026-11-30 01:30' });
+    expect(row!.values[pid(s, 'Gün')]).toEqual({ t: 'text', v: '2026-11-29 22:30' });
+    // An instant a formula makes keeps the workspace's zone.
+    expect(row!.values[pid(s, 'Anı')]).toEqual({ t: 'date', v: { start: '2026-11-30T01:30', end: null, tz: 'Europe/Istanbul' } });
   });
 
   it('a formula over a retyped property stores a type error and the write succeeds', async () => {
@@ -812,5 +791,30 @@ describe('the recompute retries', () => {
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
     expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 10 });
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toBeUndefined();
+  });
+});
+
+describe('the database lock and new options (final review M1, P5-R69)', () => {
+  it('a locked database takes values but no new option: row creates and value writes → 409 page_locked, nothing written', async () => {
+    const { id: db, schema } = await newDb(ali, 'Kilitli seçenek', [{ name: 'Etiket', type: 'select', config: { options: [{ name: 'Mavi' }] } }]);
+    const etiket = pid(schema, 'Etiket');
+    const mavi = (schema.properties.find((p) => p.id === etiket) as { config: { options: { id: string }[] } }).config.options[0]!.id;
+    const [row] = await rows(ali, db, [{ title: 'A' }]);
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: true })).status).toBe(200);
+    const schemaBefore = await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema');
+    const before = await stored(row!.id);
+    // A new option is a schema change: refused on both paths, for full access too.
+    expect(await refusal(await writeRaw(ali, row!.id, { [etiket]: { name: 'Sarı' } }))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await refusal(await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'B', values: { [etiket]: { name: 'Yeşil' } } }] }))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await stored(row!.id)).toEqual(before);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(db).first<number>('n')).toBe(1);
+    expect(await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema')).toBe(schemaBefore);
+    // Existing options, and other values, still write.
+    expect((await write(ali, row!.id, { [etiket]: mavi })).values[etiket]).toBe(mavi);
+    expect((await rows(ali, db, [{ title: 'C', values: { [etiket]: { name: 'Mavi' } } }]))[0]!.values[etiket]).toBe(mavi);
+    // Unlocked again: the option is made.
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: false })).status).toBe(200);
+    const made = await write(ali, row!.id, { [etiket]: { name: 'Sarı' } });
+    expect(made.values[etiket]).not.toBe(mavi);
   });
 });

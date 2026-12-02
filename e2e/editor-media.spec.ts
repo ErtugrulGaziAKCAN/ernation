@@ -3,7 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pdfBytes, pngBytes, wavBytes } from './fixtures/media';
-import { apiIn, createWatch, OWNER, signInViaUi, uploadIn } from './helpers';
+import { apiIn, createWatch, OWNER, signInViaUi, stateDir, uploadIn } from './helpers';
+
+const PORT = process.env.E2E_PORT ?? '8799';
 
 /** A 480×320 picture, wider than a handle drag and narrower than the page column. */
 const PNG = pngBytes(480, 320, [64, 128, 192]);
@@ -59,7 +61,7 @@ function backdateTrash(pageId: string, days: number) {
   const at = Date.now() - days * 86_400_000;
   const run = spawnSync(
     join(root, 'node_modules', '.bin', 'wrangler'),
-    ['d1', 'execute', 'DB', '--local', '--persist-to', join(root, 'e2e', '.state', 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'), '--command', `UPDATE pages SET trashed_at = ${at} WHERE id = '${pageId}'`],
+    ['d1', 'execute', 'DB', '--local', '--persist-to', join(stateDir(), 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'), '--command', `UPDATE pages SET trashed_at = ${at} WHERE id = '${pageId}'`],
     { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1' } },
   );
   if (run.status !== 0) throw new Error(`wrangler d1 execute: ${run.stderr}`);
@@ -349,10 +351,10 @@ test('bookmark from a pasted URL against a local test page', async () => {
   expect(previews).toBe(1);
 
   // A local address: the Worker refuses it (422), and the card shows the bare address.
-  await pasteUrl('http://localhost:8799/gizlilik');
-  const bare = bodyOf(owner).getByTestId('bookmark-card').filter({ hasText: 'localhost:8799/gizlilik' });
+  await pasteUrl(`http://localhost:${PORT}/gizlilik`);
+  const bare = bodyOf(owner).getByTestId('bookmark-card').filter({ hasText: `localhost:${PORT}/gizlilik` });
   await expect(bare).toBeVisible();
-  await expect(bare).toHaveAttribute('href', 'http://localhost:8799/gizlilik');
+  await expect(bare).toHaveAttribute('href', `http://localhost:${PORT}/gizlilik`);
   await expect(bare.locator('img')).toHaveCount(0);
 
   // The slash item: an empty bookmark asks for the address.

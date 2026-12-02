@@ -9,10 +9,13 @@ import type { Page } from '@playwright/test';
 //   An ellipsis is intentional only where the screen allows it (`allowEllipsis`
 //   selectors, screens.ts); those are listed as notes, any other one fails.
 // - overlap: two interactive elements whose boxes intersect where one covers
-//   the other at its centre (or by more than 30 % of the smaller one).
+//   the other at its centre (or by more than 30 % of the smaller one). A card's
+//   own row menu button ("⋯", `data-row-more`) over its card is by design.
 // - reachable: every visible, enabled button / link / control is the topmost
 //   element at its centre (elementFromPoint), unless an overlay opened after it
-//   (a popover or a modal: [data-layer]) covers it on purpose.
+//   (a popover or a modal: [data-layer]) covers it on purpose. A control its own
+//   scroller has moved under a sticky part of that scroller (a table's frozen
+//   columns, Plan 5 Task 5) is scrolled out of view, as one scrolled past an edge.
 // - axe: @axe-core/playwright with the rules in AXE_RULES; zero violations.
 
 /**
@@ -297,6 +300,25 @@ export async function domFindings(
       const lines = [...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
       return style(el).display === 'inline' && lines.length > 1 ? lines : [el.getBoundingClientRect()];
     };
+    /** The sticky part `el` sits in (itself or an ancestor with position: sticky), and the scroller it sticks in. */
+    const stickyOf = (el: Element): { part: Element; scroller: Element } | null => {
+      for (let a: Element | null = el; a && a !== document.documentElement; a = a.parentElement) {
+        if (style(a).position !== 'sticky') continue;
+        for (let p = a.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+          const ps = style(p);
+          if (scrolls(ps.overflowX) || scrolls(ps.overflowY)) return { part: a, scroller: p };
+        }
+        return null;
+      }
+      return null;
+    };
+    /** `el` scrolled under a sticky part of its own scroller (`over` is in that part, `el` is not). */
+    const scrolledUnder = (el: Element, over: Element) => {
+      const s = stickyOf(over);
+      return !!s && !s.part.contains(el) && s.scroller.contains(el) && stickyOf(el)?.part !== s.part;
+    };
+    /** `menu` is the "⋯" of the card `card` belongs to (both in one card item, P5-R83 I3). */
+    const ownMenu = (menu: Element, card: Element) => menu.hasAttribute('data-row-more') && !!menu.parentElement && menu.parentElement.contains(card);
     const rects = new Map(controls.map((el) => [el, boxesOf(el).map((r) => visibleRect(el, r))] as const));
     const reportedPairs = new Set<string>();
     const pairKey = (a: Element, b: Element) => [describe(a), describe(b)].sort().join(' | ');
@@ -329,6 +351,10 @@ export async function domFindings(
         counted.underOverlay++;
         continue;
       }
+      if (scrolledUnder(el, hit)) {
+        counted.offscreen++;
+        continue;
+      }
       const other = hit.closest(INTERACTIVE);
       if (other && !other.contains(el)) {
         const key = pairKey(el, other);
@@ -345,6 +371,11 @@ export async function domFindings(
         const a = controls[i]!;
         const b = controls[j]!;
         if (a.contains(b) || b.contains(a) || layerOf(a) !== layerOf(b)) continue;
+        // A card's own "⋯" (a row's menu, drawn on hover or focus) sits over its card on purpose,
+        // as in Notion; it must still be on top (the reachable check), and over no other control.
+        if (ownMenu(a, b) || ownMenu(b, a)) continue;
+        // A control scrolled under a frozen part of its scroller is out of view there, not on top of it.
+        if (scrolledUnder(a, b) || scrolledUnder(b, a)) continue;
         // The visible parts only: a row scrolled under the sidebar's top part is not on top of it.
         // Line by line for controls broken over lines.
         type Box = ReturnType<typeof visibleRect>;

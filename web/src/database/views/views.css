@@ -1,0 +1,487 @@
+/* The view bar of a database (Plan 5 Task 3): tabs on the left, search, "⋯" and "Yeni" on the
+   right. Sizes from theme.css; tab text is text-secondary on bg (the shown tab: text), hover
+   bg-hover: pairs contrast-lib.ts already checks. */
+
+.db-view-bar {
+  align-items: stretch;
+}
+.db-tabs {
+  display: flex;
+  flex: 1;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+.db-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+.db-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  max-width: 220px;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.db-tab.active {
+  border-bottom-color: var(--text);
+}
+.db-tab-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--control-height-small);
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-weight: var(--db-header-weight);
+}
+.db-tab.active .db-tab-button {
+  color: var(--text);
+}
+.db-tab-button:hover,
+.db-tab-more:hover,
+.db-tool:hover {
+  background: var(--bg-hover);
+}
+.db-tab-button svg,
+.db-tab-button .emoji {
+  flex: none;
+}
+.db-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.db-tab-menu.icon-button {
+  width: 22px;
+  height: 22px;
+}
+.db-tab.drop-before::before,
+.db-tab.drop-after::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--drop-line);
+}
+.db-tab.drop-before::before {
+  left: -2px;
+}
+.db-tab.drop-after::after {
+  right: -2px;
+}
+.db-tab-more {
+  flex: none;
+  align-self: center;
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.db-tab-add.icon-button {
+  align-self: center;
+}
+.db-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+}
+
+/* ---------- Search ---------- */
+
+.db-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-small);
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  color: var(--icon-secondary);
+}
+.db-search-icon {
+  flex: none;
+}
+.db-search-input {
+  width: 180px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.db-search-input::placeholder {
+  color: var(--text-tertiary);
+}
+.db-search-box:focus-within {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.db-search-count {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  white-space: nowrap;
+}
+.db-search-clear.icon-button {
+  width: 22px;
+  height: 22px;
+}
+
+/* ---------- Menus ---------- */
+
+.db-view-types {
+  display: flex;
+  flex-direction: column;
+}
+.db-props-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-right: 4px;
+}
+.db-props-all {
+  color: var(--link);
+  font-size: var(--ui-small);
+}
+.db-props-all:hover {
+  text-decoration: underline;
+}
+.db-props-list {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.db-props-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 0 0 2px;
+  border-radius: var(--radius-control);
+}
+.db-props-row:hover {
+  background: var(--bg-hover);
+}
+.db-props-row .db-prop-name {
+  flex: 1;
+  min-width: 0;
+}
+.db-props-handle {
+  display: flex;
+  flex: none;
+  padding: 2px 0;
+  border-radius: var(--radius-control);
+  color: var(--icon-secondary);
+  cursor: grab;
+}
+.db-props-row.drop-before::before,
+.db-props-row.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  background: var(--drop-line);
+}
+.db-props-row.drop-before::before {
+  top: -1px;
+}
+.db-props-row.drop-after::after {
+  bottom: -1px;
+}
+.db-search-empty {
+  padding: 12px 8px;
+  color: var(--text-tertiary);
+}
+
+/* ---------- Filters, sorts and groups (Plan 5 Task 4) ----------
+   Chips are text on bg (hover bg-hover), muted chips text-tertiary on bg, a masked value
+   text-secondary on bg-hover; nested groups of the advanced editor are boxed with --border.
+   Pairs contrast-lib.ts already checks. */
+
+.db-tool.active {
+  color: var(--link);
+}
+.db-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--table-line);
+}
+.db-chip-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text);
+  font-size: var(--ui-small);
+}
+.db-chip-button:hover {
+  background: var(--bg-hover);
+}
+.db-chip-button.muted {
+  color: var(--text-tertiary);
+}
+.db-chip-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-chip-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+}
+.db-chip-add,
+.db-filter-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.db-chip-add:hover,
+.db-filter-add:hover:not(:disabled) {
+  color: var(--text);
+}
+.db-filter-add:disabled {
+  color: var(--text-tertiary);
+  cursor: default;
+}
+.db-draft-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.db-draft-bar .link-button {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.db-draft-note {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.primary-button.db-draft-save {
+  height: var(--control-height-small);
+}
+
+/* One rule: in a chip's popover, and as a row of the advanced editor. */
+.db-rule {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-rule-popover {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 4px;
+}
+.db-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-rule-head .db-prop-name {
+  flex: 1;
+  min-width: 0;
+}
+.db-rule-row {
+  flex: 1;
+  flex-wrap: wrap;
+}
+.db-rule-select.text-input {
+  width: auto;
+  min-width: 0;
+  max-width: 180px;
+  height: var(--control-height-small);
+  padding: 0 4px;
+}
+.db-rule-input.text-input {
+  width: 100%;
+  min-width: 0;
+  height: var(--control-height-small);
+}
+/* A value keeps 120 px: in a narrow (nested) row it wraps under the condition. */
+.db-rule-value {
+  flex: 1;
+  min-width: 120px;
+}
+.db-rule-day,
+.db-rule-range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.db-rule-pick {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: var(--control-height-small);
+  padding: 2px 6px;
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  text-align: left;
+}
+.db-rule-pick:hover {
+  background: var(--bg-hover);
+}
+.db-rule-hidden {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--db-tag-height);
+  padding: 0 6px;
+  border-radius: var(--radius-tag);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+.db-rule-more.icon-button {
+  flex: none;
+  width: 24px;
+  height: 24px;
+}
+
+/* The advanced editor: "Nerede / Ve / Veya" rows, nested groups boxed. */
+.db-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.db-filter-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.db-filter-lead {
+  display: flex;
+  align-items: center;
+  flex: none;
+  width: 72px;
+  min-height: var(--control-height-small);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+.db-filter-lead .db-rule-select.text-input {
+  width: 100%;
+}
+.db-filter-nested {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.db-filter-nested > .db-filter-group {
+  flex: 1;
+}
+.db-filter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 4px 0 0;
+}
+.db-filter-advanced {
+  max-width: calc(100vw - 16px);
+}
+.db-menu-scroll {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+/* Sorts. */
+.db-sort-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-sort-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-sort-row.drop-target::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  background: var(--drop-line);
+}
+.db-sort-name {
+  flex: 1;
+}
+
+/* Groups. */
+.db-group-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 8px;
+}
+.db-group-range {
+  display: flex;
+  flex-direction: column;
+}
+.db-group-range .text-input {
+  width: 110px;
+  height: var(--control-height-small);
+}
+.db-group-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-control);
+}
+.db-group-row:hover {
+  background: var(--bg-hover);
+}
+.db-group-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-group-remove {
+  margin: 4px 8px;
+  color: var(--danger-text);
+  font-size: var(--ui-small);
+}

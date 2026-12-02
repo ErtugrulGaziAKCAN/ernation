@@ -11,13 +11,15 @@ import type { PropertyDef } from '@ernation/shared';
 // - M5: a field being typed in counts as a draft and is saved when it goes away with the page.
 // - I1: a list picker applies each change to the cell's current value, not a copy from its opening.
 // - M6: the grid's arrows move between the cells' controls.
+// - Plan 5 Task 5 (F20): Tab and Shift+Tab walk cell to cell across rows, ⌘/Ctrl+↑/↓ go to the first
+//   or last row, Space on the title opens the row, elsewhere its editor.
 
 vi.mock('../src/ui/toast', () => ({ toast: () => undefined, Toasts: () => null }));
 
 const { TextCell } = await import('../src/database/cells/TextCell');
 const { SelectCell } = await import('../src/database/cells/SelectCell');
 const { DraftContext } = await import('../src/database/db-store');
-const { gridMove } = await import('../src/database/Table');
+const { gridMove, keyAction } = await import('../src/database/Table');
 
 let root: Root | null = null;
 let host: HTMLElement;
@@ -151,5 +153,72 @@ describe('grid keyboard (M6)', () => {
     expect(gridMove(body, at('a1'), 'Home')?.id).toBe('t1');
     expect(gridMove(body, at('a1'), 'End')?.id).toBe('b1');
     expect(gridMove(body, at('a1'), 'Enter')).toBeNull();
+  });
+});
+
+describe('grid keyboard (Plan 5 Task 5, F20)', () => {
+  const grid = () => {
+    const body = document.createElement('tbody');
+    body.innerHTML = `
+      <tr data-row="r1"><th scope="row" data-property="title"><button data-nav id="t1" data-testid="db-cell-value"></button><button data-nav id="o1"></button></th><td data-property="a"><button data-nav id="a1" data-testid="db-cell-value"></button></td><td data-property="b"><div data-nav id="b1" data-testid="db-cell-value"></div></td></tr>
+      <tr data-row="r2"><th scope="row" data-property="title"><button data-nav id="t2" data-testid="db-cell-value"></button><button data-nav id="o2"></button></th><td data-property="a"><button data-nav id="a2" data-testid="db-cell-value"></button></td><td data-property="b"><div data-nav id="b2" data-testid="db-cell-value"></div></td></tr>
+      <tr data-row="r3"><th scope="row" data-property="title"><button data-nav id="t3" data-testid="db-cell-value"></button><button data-nav id="o3"></button></th><td data-property="a"><button data-nav id="a3" data-testid="db-cell-value"></button></td><td data-property="b"><div data-nav id="b3" data-testid="db-cell-value"></div></td></tr>`;
+    document.body.append(body);
+    return { body, at: (id: string) => body.querySelector<HTMLElement>(`#${id}`)! };
+  };
+
+  it('Tab on the last column goes to the next row\u2019s first control', () => {
+    const { body, at } = grid();
+    expect(gridMove(body, at('a1'), 'Tab')?.id).toBe('b1');
+    expect(gridMove(body, at('b1'), 'Tab')?.id).toBe('t2');
+    expect(gridMove(body, at('b3'), 'Tab')).toBeNull();
+  });
+
+  it('Shift+Tab on the first cell goes to the previous row\u2019s last control', () => {
+    const { body, at } = grid();
+    expect(gridMove(body, at('t2'), 'Tab', { shift: true })?.id).toBe('b1');
+    expect(gridMove(body, at('b2'), 'Tab', { shift: true })?.id).toBe('a2');
+    expect(gridMove(body, at('t1'), 'Tab', { shift: true })).toBeNull();
+  });
+
+  it('Cmd+ArrowDown goes to the last row', () => {
+    const { body, at } = grid();
+    expect(gridMove(body, at('a1'), 'ArrowDown', { mod: true })?.id).toBe('a3');
+    expect(gridMove(body, at('o3'), 'ArrowUp', { mod: true })?.id).toBe('o1');
+    // Plan 4's arrows, Home and End are unchanged.
+    expect(gridMove(body, at('a1'), 'ArrowDown')?.id).toBe('a2');
+    expect(gridMove(body, at('a2'), 'Home')?.id).toBe('t2');
+  });
+
+  it('a cell with two controls is still walked control by control', () => {
+    const { body, at } = grid();
+    expect(gridMove(body, at('t1'), 'Tab')?.id).toBe('o1');
+    expect(gridMove(body, at('o1'), 'Tab')?.id).toBe('a1');
+    expect(gridMove(body, at('a1'), 'Tab', { shift: true })?.id).toBe('o1');
+    expect(gridMove(body, at('t2'), 'ArrowRight')?.id).toBe('o2');
+  });
+
+  it('Space on the title cell returns the open action; Space on another cell opens its editor', () => {
+    const { at } = grid();
+    const k = (key: string, mods: Partial<{ metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }> = {}) => ({
+      key, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods,
+    });
+    expect(keyAction(at('t1'), k(' '), 'mac')).toBe('open');
+    expect(keyAction(at('a1'), k(' '), 'mac')).toBe('edit');
+    // "Aç" is a button of its own: Space presses it.
+    expect(keyAction(at('o1'), k(' '), 'mac')).toBeNull();
+    expect(keyAction(at('a1'), k('Enter'), 'mac')).toBe('edit');
+    // A character starts editing with it; Backspace clears, but never the title.
+    expect(keyAction(at('a1'), k('x'), 'mac')).toBe('type');
+    expect(keyAction(at('a1'), k('Backspace'), 'mac')).toBe('clear');
+    expect(keyAction(at('t1'), k('Delete'), 'mac')).toBeNull();
+    // ⌘C on a Mac, Ctrl+C elsewhere copies; Esc leaves the selection.
+    expect(keyAction(at('b1'), k('c', { metaKey: true }), 'mac')).toBe('copy');
+    expect(keyAction(at('b1'), k('c', { ctrlKey: true }), 'other')).toBe('copy');
+    expect(keyAction(at('b1'), k('c', { ctrlKey: true }), 'mac')).toBeNull();
+    expect(keyAction(at('a1'), k('Escape'), 'mac')).toBe('leave');
+    // A read-only cell has no editor to open or type into.
+    expect(keyAction(at('b1'), k(' '), 'mac')).toBeNull();
+    expect(keyAction(at('b1'), k('x'), 'mac')).toBeNull();
   });
 });

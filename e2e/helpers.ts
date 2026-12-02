@@ -2,6 +2,9 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** The run's state folder (E2E_STATE, relative to the repo root; default e2e/.state), so parallel runs never share one. */
+export const stateDir = () => (process.env.E2E_STATE ? join(__dirname, '..', process.env.E2E_STATE) : join(__dirname, '.state'));
+
 // Shared by the e2e specs: the people of the run, API calls from inside a
 // page, sign-in / join through the UI, sidebar locators and the watch on
 // console errors and ≥ 400 answers.
@@ -10,7 +13,7 @@ export const OWNER = { email: 'sahip@ernation.test', name: 'Sahip Kişi', passwo
 export const MEMBER = { email: 'uye@ernation.test', name: 'Üye Kişi', password: 'e2e-sifre-uye-1' };
 export const SHOTS = process.env.SHOTS_DIR;
 
-export const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(__dirname, '.state', '.dev.vars'), 'utf8'))![1]!.trim();
+export const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(stateDir(), '.dev.vars'), 'utf8'))![1]!.trim();
 
 /** A JSON API call from inside the page, so it carries the page's session cookie. */
 export async function apiIn<T>(page: Page, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
@@ -107,6 +110,33 @@ export async function comeBack(page: Page) {
   });
 }
 
+/**
+ * Resolves once `page` has had no HTTP request in flight and sent none for `ms` (the live sockets do
+ * not count): the window in which a request that should not happen would have shown, measured on
+ * the page instead of a fixed sleep (P5-R83 M9).
+ */
+export async function networkQuiet(page: Page, ms = 750, timeout = 15_000): Promise<void> {
+  let inflight = 0;
+  let last = Date.now();
+  const sent = () => ((inflight += 1), (last = Date.now()));
+  const done = () => ((inflight = Math.max(0, inflight - 1)), (last = Date.now()));
+  page.on('request', sent);
+  page.on('requestfinished', done);
+  page.on('requestfailed', done);
+  try {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (inflight === 0 && Date.now() - last >= ms) return;
+      await page.waitForTimeout(50);
+    }
+    throw new Error(`the network never went quiet for ${ms} ms`);
+  } finally {
+    page.off('request', sent);
+    page.off('requestfinished', done);
+    page.off('requestfailed', done);
+  }
+}
+
 export const sidebar = (page: Page) => page.getByTestId('sidebar');
 const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
 /** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */
@@ -130,4 +160,19 @@ export async function typeTitle(page: Page, title: string) {
   await page.keyboard.insertText(title);
   await saved;
   await expect(row(page, title).first()).toBeVisible();
+}
+
+/**
+ * A "Büyük tablo" database of `n` rows "Satır 1…n" under `parent`, made as `who` through
+ * POST …/rows, 20 rows a call (Plan 5 Task 5: the virtual table's large fixture). Its id.
+ */
+export async function seedLargeDatabase(who: Page, parent: { kind: string; id: string }, n: number): Promise<string> {
+  const db = (await apiIn<{ page: { id: string } }>(who, 'POST', '/api/databases', { parent, title: 'Büyük tablo', properties: [{ name: 'Sayı', type: 'number' }] })).page.id;
+  const props = (await apiIn<{ database: { schema: { properties: { id: string; name: string }[] } } }>(who, 'GET', `/api/databases/${db}`)).database.schema.properties;
+  const sayi = props.find((p) => p.name === 'Sayı')!.id;
+  for (let i = 0; i < n; i += 20) {
+    const rows = Array.from({ length: Math.min(20, n - i) }, (_, k) => ({ title: `Satır ${i + k + 1}`, values: { [sayi]: i + k + 1 } }));
+    await apiIn(who, 'POST', `/api/databases/${db}/rows`, { rows });
+  }
+  return db;
 }

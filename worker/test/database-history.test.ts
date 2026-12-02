@@ -8,7 +8,8 @@ import { HEX_CHUNK_BYTES, RESTORES_PER_HOUR } from '../src/history/routes';
 import { purgeTrash } from '../src/pages/write';
 import { drainRoomPurges } from '../src/rooms/purge';
 import { room } from '../src/rooms/page-room';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { dbHelpers, json, ops as dbOps, pid, rows as dbRows } from './db-helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { FRAGMENT } from '@ernation/shared';
 import * as Y from 'yjs';
@@ -34,36 +35,15 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Veritabanı geçmişi', 'closed');
 });
 
-async function pageFor(grants: [Who, Level][]): Promise<string> {
-  const id = await insertPage({ title: 'Üst', createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
-const json = async (res: Response) => (await res.json()) as any;
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace; ali makes the databases. */
+const fixtures = dbHelpers(() => ({ owner, teamspace: ts, parentTitle: 'Üst' }));
+const pageFor = fixtures.pageFor;
+const newDb = (title: string, properties: unknown[] = [], others: [Who, Level][] = []) => fixtures.newDb(ali, title, properties, others);
+const ops = (db: string, list: unknown[]) => dbOps(ali, db, list);
+const rows = (db: string, list: unknown[], who: Who = ali) => dbRows<{ id: string; title: string }>(who, db, list);
 async function refusal(res: Response) {
   const body = (await res.json()) as { code: string };
   return { status: res.status, code: body.code };
-}
-async function newDb(title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; schema: Schema; parent: string }> {
-  const parent = await pageFor([[ali, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema, parent };
-}
-async function ops(db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => s.properties.find((x) => x.name === name)!.id;
-async function rows(db: string, list: unknown[], who: Who = ali): Promise<{ id: string; title: string }[]> {
-  const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  return (await json(res)).rows;
 }
 async function write(row: string, values: Record<string, unknown>) {
   const res = await send('PATCH', `/api/pages/${row}/properties`, ali, { values });
@@ -188,6 +168,91 @@ describe('database history routes (P4-R16)', () => {
     expect(JSON.parse(raw)).toMatchObject({ rows: [{ title: 'Açık' }], row_count: 1 });
     const owner = JSON.parse(await (await send('GET', `/api/pages/${db}/history/${v!.id}`, ali)).text()) as { row_count: number };
     expect(owner.row_count).toBe(2);
+  });
+
+  it("the preview masks its views' ids of hidden rows; a restore writes the stored ids back (Task 1 fix round 2)", async () => {
+    const own = (id: string) =>
+      e.DB.batch([
+        e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
+        e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full')`).bind(`c:${id}`, `u:${ali.id}`),
+      ]);
+    const { id: other, parent } = await newDb('Dış veritabanı', [], [[can, 'edit']]);
+    const [outOpen, outSecret] = await rows(other, [{ title: 'Dış açık' }, { title: 'Dış gizli başlık' }]);
+    const { id: db } = await fixtures.newDb(ali, 'Süzgeçli geçmiş', [], [], { parent });
+    let s = await ops(db, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: db } } }]);
+    s = await ops(db, [{ op: 'add', property: { name: 'Dış', type: 'relation', config: { target: other } } }]);
+    const [open_, secret] = await rows(db, [{ title: 'Açık satır' }, { title: 'Gizli satır başlığı' }]);
+    await own(secret!.id);
+    await own(outSecret!.id);
+    const [bagli, dis] = [pid(s, 'Bağlı'), pid(s, 'Dış')];
+    const filter = { or: [
+      { property: bagli, condition: 'contains', value: secret!.id },
+      { property: bagli, condition: 'contains', value: open_!.id },
+      { property: dis, condition: 'contains', value: outSecret!.id },
+      { property: dis, condition: 'contains', value: outOpen!.id },
+    ] };
+    const [view] = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    const saved = await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter } }] });
+    expect(saved.status).toBe(200);
+    await write(open_!.id, { [bagli]: [secret!.id] });
+    await snapshotNow();
+    const [v] = await versions(db, can);
+    // can edits the database but sees neither hidden row: their ids and titles stay out of the preview.
+    const res = await send('GET', `/api/pages/${db}/history/${v!.id}`, can);
+    const raw = await res.text();
+    expect(res.status, raw).toBe(200);
+    for (const hidden of [secret!.id, outSecret!.id, 'Gizli satır başlığı', 'Dış gizli başlık']) expect(raw).not.toContain(hidden);
+    expect(JSON.parse(raw).views[0].filter).toEqual({ or: [
+      { property: bagli, condition: 'contains', value: { $hidden: 0 } }, filter.or[1], { property: dis, condition: 'contains', value: { $hidden: 1 } }, filter.or[3],
+    ] });
+    // The owner's preview shows the stored ids.
+    expect(JSON.parse(await (await send('GET', `/api/pages/${db}/history/${v!.id}`, ali)).text()).views[0].filter).toEqual(filter);
+    // The view changes; can restores the version: the stored ids come back, not the masked ones.
+    expect((await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter: null } }] })).status).toBe(200);
+    await write(open_!.id, { [bagli]: [] });
+    const restored = await restore(db, v!.id, can);
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    const stored = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    expect(stored[0].filter).toEqual(filter);
+  });
+
+  it('a version preview reads a bounded number of rows: one call without ids in its views, a second by id with them (review N3)', async () => {
+    const { id: other, parent } = await newDb('Büyük hedef', [], [[can, 'edit']]);
+    // A related database of 300 rows: the preview never walks it.
+    const outRows = await rows(other, Array.from({ length: 300 }, (_, i) => ({ title: `Hedef ${i}` })));
+    const { id: db } = await fixtures.newDb(ali, 'Ölçülen önizleme', [], [], { parent });
+    const s = await ops(db, [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target: other } } }]);
+    const [row] = await rows(db, [{ title: 'Satır' }]);
+    await write(row!.id, { [pid(s, 'Hedef')]: [outRows[0]!.id] });
+    await snapshotNow();
+    const [plain] = await versions(db, can);
+    const [view] = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    const filter = { or: [{ property: pid(s, 'Hedef'), condition: 'contains', value: outRows[1]!.id }, { property: pid(s, 'Hedef'), condition: 'contains', value: crypto.randomUUID() }] };
+    expect((await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter } }] })).status).toBe(200);
+    await write(row!.id, { [pid(s, 'Hedef')]: [] });
+    await snapshotNow();
+    const [withIds] = await versions(db, can);
+    expect(withIds!.id).not.toBe(plain!.id);
+    const measure = (vid: string) =>
+      runInDurableObject(ws(), async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const counted = countingDb(real.DB);
+        holder.env = { ...real, DB: counted.db };
+        try {
+          const r = await inst.versionPreview({ id: can.id, role: can.role }, db, vid);
+          return { ok: r.ok, calls: counted.calls(), read: counted.rowsRead() };
+        } finally {
+          holder.env = real;
+        }
+      });
+    // Measured (spec §12): without ids one call (26 rows read alone, more as the reader's ACLs grow
+    // with this file's other tests); with 2 ids a second call looks each up by id (+9). Never the
+    // related database's 300 rows.
+    const [p, w] = [await measure(plain!.id), await measure(withIds!.id)];
+    expect([p.ok, p.calls, w.ok, w.calls]).toEqual([true, 1, true, 2]);
+    expect(p.read).toBeLessThanOrEqual(60);
+    expect(w.read - p.read).toBeLessThanOrEqual(12);
   });
 
   it('history list, version and restore of a database need edit (edit_content → 403 on each)', async () => {

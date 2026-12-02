@@ -1,4 +1,4 @@
-import { MAX_MARKDOWN_CHARS, type Block } from '@ernation/shared';
+import { MAX_MARKDOWN_CHARS, parseTag, type Block } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { checkLevel, pageAccess, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
@@ -16,7 +16,24 @@ import { roomStub, type WriteContentResult } from '../rooms/page-room';
 /** PUT /api/pages/:id/content takes at most this many bytes of JSON. */
 export const MAX_CONTENT_BODY = 1_048_576;
 
-export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number };
+export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number; foreignRefs?: string[] };
+
+/**
+ * The databases named by inline database tags (`<database id="…"/>`, no `link`) in ErNation
+ * markdown: each one's block is that database itself (F13), so a write may hold it only in the
+ * database's parent page (`writeContentWithPage` checks which; the rest are dropped, never created).
+ * Tags are read as the markdown parser reads them (`parseTag`: any case, either quote; final review M4).
+ */
+export function refTagIds(markdown: string): string[] {
+  if (!/<database/i.test(markdown)) return [];
+  const ids = new Set<string>();
+  for (const m of markdown.matchAll(/<database\b/gi)) {
+    const tag = parseTag(markdown, m.index);
+    if (!tag || tag.name !== 'database' || tag.attrs.link) continue;
+    if (tag.attrs.id) ids.add(tag.attrs.id);
+  }
+  return [...ids].slice(0, 500);
+}
 
 /**
  * A refused replace or append: the content changed after `ifUnchangedSince` (409 `page_conflict`).
@@ -108,6 +125,7 @@ export async function writeRoomContent(env: Env, pageId: string, input: ContentI
     actor,
     ...(input.markdown !== undefined ? { markdown: input.markdown } : { blocks: input.blocks }),
     ...(input.ifUnchangedSince !== undefined ? { ifUnchangedSince: input.ifUnchangedSince } : {}),
+    ...(input.foreignRefs?.length ? { foreignRefs: input.foreignRefs } : {}),
   });
   if (!r.ok) refusal(r);
   return { edited_at: r.editedAt };
@@ -121,17 +139,31 @@ export async function writeContentWithPage(
   input: ContentInput,
 ): Promise<{ edited_at: number; page: PageInfo; level: string }> {
   const checked = checkContentInput(input as unknown as Record<string, unknown>);
-  const { access } = await pageAccess(env.DB, me, pageId);
+  // Inline database tags in markdown (an agent's write): in the same batch, which of their databases
+  // are this page's children (F13). Only markdown is filtered: `blocks` come from the app's own
+  // editor actions, and a foreign ref block there only shows the "linked view" prompt (review M4).
+  const refs = typeof checked.markdown === 'string' ? refTagIds(checked.markdown) : [];
+  const { access, extra } = await pageAccess(
+    env.DB,
+    me,
+    pageId,
+    refs.length
+      ? [env.DB.prepare(`SELECT id FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND parent_id = ?2 AND parent_kind = 'page' AND kind = 'database'`).bind(JSON.stringify(refs), pageId)]
+      : [],
+  );
   const { page, level } = requireLive(access, 'edit_content');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
   if (page.locked) fail(409, 'page_locked');
-  return { ...(await writeRoomContent(env, page.id, checked, me.id)), page, level };
+  const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));
+  const foreignRefs = refs.filter((id) => !children.has(id));
+  return { ...(await writeRoomContent(env, page.id, { ...checked, foreignRefs }, me.id)), page, level };
 }
 
 /**
  * Replace or append a page's content (PUT /api/pages/:id/content, MCP update-page): a live page
  * and `edit_content` (404 / 403), not locked (409 `page_locked`; the room itself ignores the
- * lock, so editors keep their session), not a database (400). One D1 batch, one room call.
+ * lock, so editors keep their session), not a database (400). An inline database tag of a
+ * database that is not this page's child is dropped (F13). One D1 batch, one room call.
  */
 export async function writeContent(env: Env, me: AuthUser, pageId: string, input: ContentInput): Promise<{ edited_at: number }> {
   const { edited_at } = await writeContentWithPage(env, me, pageId, input);
@@ -193,12 +225,12 @@ const errorKind = (e: unknown) => (e instanceof HTTPException ? `http ${e.status
  * in one room call (run from `waitUntil`). The child's create already wrote its `changes` row;
  * this content append writes none. A failure is logged and never fails the create.
  */
-export async function appendSubpages(env: Env, parentId: string, children: { id: string; title: string }[], actor: string): Promise<void> {
+export async function appendSubpages(env: Env, parentId: string, children: { id: string; title: string; inline?: boolean }[], actor: string): Promise<void> {
   if (children.length === 0) return;
+  // An inline database's ref block is a `database` block with no link (Plan 5 Task 10, F13).
   const blocks = children.map((c) => ({
     id: crypto.randomUUID(),
-    type: 'subpage',
-    props: { pageId: c.id, label: c.title },
+    ...(c.inline ? { type: 'database', props: { databaseId: c.id, linkId: '' } } : { type: 'subpage', props: { pageId: c.id, label: c.title } }),
     children: [],
   })) as unknown as Block[];
   try {
@@ -215,8 +247,8 @@ export type PageParent = { kind: string; id: string | null };
 const LINKED_KINDS: ReadonlySet<string> = new Set(['page', 'database']);
 
 /**
- * A page or a full-page database moved (sidebar drag, "Taşı", MCP move-pages, REST move; F7): as in Notion, its subpage
- * block moves along. The old parent page's room removes every block of it and the new parent
+ * A page or a database moved (sidebar drag, "Taşı", MCP move-pages, REST move; F7): as in Notion, its subpage
+ * block moves along (an inline database's `database` block, Plan 5 Task 10: one D1 read says which). The old parent page's room removes every block of it and the new parent
  * page's room appends one unless it already has one ("Taşı" or a paste may have put it there).
  * Through the rooms (connected editors see it live; D1 is copied at once), from `waitUntil`; a
  * change inside the same parent touches nothing. These are server writes, so an editor never
@@ -233,8 +265,21 @@ export async function relinkSubpage(
   if (from.kind === to.kind && from.id === to.id) return;
   const work: Promise<void>[] = [];
   if (from.kind === 'page' && from.id) work.push(subpageWrite(env, from.id, 'unlink_subpage', moved, actor));
-  if (to.kind === 'page' && to.id) work.push(subpageWrite(env, to.id, 'link_subpage', moved, actor));
+  if (to.kind === 'page' && to.id) {
+    const inline = moved.kind === 'database' && (await isInline(env, moved.id));
+    work.push(subpageWrite(env, to.id, 'link_subpage', { ...moved, inline }, actor));
+  }
   await Promise.all(work);
+}
+
+/** Whether database `id` is inline (its ref block is a `database` block): one D1 read, false when it cannot be read. */
+async function isInline(env: Env, id: string): Promise<boolean> {
+  try {
+    return (await env.DB.prepare('SELECT inline FROM databases WHERE page_id = ?1').bind(id).first<number>('inline')) === 1;
+  } catch (e) {
+    console.warn('SUBPAGE_INLINE_READ_FAILED', id, errorKind(e));
+    return false;
+  }
 }
 
 /**
@@ -243,12 +288,14 @@ export async function relinkSubpage(
  */
 export async function relinkRestored(env: Env, page: { id: string; title: string; kind: string; parent: PageParent }, actor: string): Promise<void> {
   if (!LINKED_KINDS.has(page.kind) || page.parent.kind !== 'page' || !page.parent.id) return;
-  await subpageWrite(env, page.parent.id, 'link_subpage', page, actor);
+  const inline = page.kind === 'database' && (await isInline(env, page.id));
+  await subpageWrite(env, page.parent.id, 'link_subpage', { ...page, inline }, actor);
 }
 
-async function subpageWrite(env: Env, parentId: string, mode: 'link_subpage' | 'unlink_subpage', page: { id: string; title: string }, actor: string): Promise<void> {
+async function subpageWrite(env: Env, parentId: string, mode: 'link_subpage' | 'unlink_subpage', page: { id: string; title: string; inline?: boolean }, actor: string): Promise<void> {
   try {
-    const r = await roomStub(env, parentId).writeContent({ pageId: parentId, mode, subpage: { pageId: page.id, label: page.title }, actor });
+    const subpage = { pageId: page.id, label: page.title, ...(page.inline ? { as: 'database' as const } : {}) };
+    const r = await roomStub(env, parentId).writeContent({ pageId: parentId, mode, subpage, actor });
     if (!r.ok) console.warn('SUBPAGE_RELINK_REFUSED', parentId, mode, r.code);
   } catch (e) {
     console.warn('SUBPAGE_RELINK_FAILED', parentId, mode, errorKind(e));

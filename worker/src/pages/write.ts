@@ -22,6 +22,7 @@ import { pageDetailJson, pageJson } from './tree';
 const MAX_ICON = 100;
 const MAX_COVER = 2048;
 const EDIT = rankOf('edit');
+const FULL = rankOf('full');
 
 type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
@@ -215,7 +216,8 @@ export async function createPage(env: Env, db: D1Database, me: AuthUser, body: R
  * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
  */
 /** A database page's `databases` row, inserted in the page's own batch (POST /api/databases). */
-export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null };
+/** `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5). */
+export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean };
 
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
@@ -308,8 +310,10 @@ export async function createPages(
   });
   if (database) {
     stmts.push(
-      db.prepare(`INSERT INTO databases (page_id, schema, views, uid_prefix) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`)
-        .bind(ids[0], database.schema, database.views, database.uid_prefix),
+      db.prepare(
+        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version)
+         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
+      ).bind(ids[0], database.schema, database.views, database.uid_prefix, database.inline ? 1 : 0),
     );
   }
   stmts.push(bumpSeq(db));
@@ -327,7 +331,8 @@ export type PageMetaOut = { cover: string | null; locked: boolean; font: string;
 const FONTS = new Set(['default', 'serif', 'mono']);
 
 /**
- * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`;
+ * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`
+ * (a database's `locked` needs `full`, P5-R71);
  * a locked page takes only unlocking and the view options (with or without other fields). One D1
  * call. The view options are not in the tree: a body of only those writes no `changes` row and
  * leaves meta.seq alone (spec §17). After a change to the cover, the lock or an option, `onMeta`
@@ -370,8 +375,11 @@ export async function patchPage(
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
   const unlocking = body.locked === false;
+  // A database's lock needs full access (Plan 5 Task 9, P5-R71): it freezes the schema and views
+  // `edit` may otherwise change. Pages and rows keep Plan 3's rule (`edit` locks them).
+  const lockRule = body.locked !== undefined ? ` AND (pages.kind <> 'database' OR ${rankOnPageSql('pages', '?2')} >= ${FULL})` : '';
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
-    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}`;
   const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
   const { access, extra } = await pageAccess(
     db,
@@ -387,7 +395,8 @@ export async function patchPage(
       ]
       : [update, pageDetailSelect(db, id, me.id)],
   );
-  const { page } = requireLive(access, 'edit');
+  const { page, level } = requireLive(access, 'edit');
+  if (body.locked !== undefined && page.kind === 'database' && level !== 'full') fail(403, 'forbidden');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
   const text = pageBody(extra[logged ? 3 : 1]);
@@ -671,6 +680,10 @@ export async function movePage(
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
   );
+  // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
+  // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
+  // subpage block, not an inline database's.
+  if (page.kind === 'database' && parentKind !== 'page') stmts.push(prep(db, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
   if (enteringPrivate) {
     stmts.push(
       prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at
@@ -765,7 +778,8 @@ export type PurgedRow = { id: string; db: string };
  * first one reads the database rows among them (PurgedRow, for the relation cleanup the caller
  * asks of the Workspace DO); then their room storage and file chunks are queued in
  * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
- * database schemas (with their tombstones, `purged_rows`), comments, notifications, history and
+ * database schemas (with their tombstones, `purged_rows`), the linked views they host or show
+ * (Plan 5: `linked_views` rows whose host or database goes), comments, notifications, history and
  * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
@@ -779,6 +793,7 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
     s(`DELETE FROM favorites WHERE page_id IN (${set})`),
     s(`DELETE FROM purged_rows WHERE database_id IN (${set})`),
     s(`DELETE FROM databases WHERE page_id IN (${set})`),
+    s(`DELETE FROM linked_views WHERE host_id IN (${set}) OR database_id IN (${set})`),
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
     s(`DELETE FROM history WHERE page_id IN (${set})`),

@@ -243,6 +243,33 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(r.body.changes).toEqual([]);
     expect(r.rows).toBeLessThanOrEqual(5);
   });
+
+  it('a warm query with search, 3 calculations and a group over 500 rows reads ≤ 30 rows', async () => {
+    const s = await ops(database, [
+      { op: 'add', property: { name: 'Kova', type: 'select', config: { options: [{ name: 'Bir', color: 'red' }, { name: 'İki', color: 'blue' }] } } },
+      { op: 'add', property: { name: 'Ölçü', type: 'number' } },
+      { op: 'add', property: { name: 'Ağırlık', type: 'number' } },
+    ]);
+    const body = {
+      ...input, search: 'görev 1', per_group: 25,
+      calculations: { title: 'count', [pid(s, 'Ölçü')]: 'sum', [pid(s, 'Ağırlık')]: 'max' },
+      group_by: { property: pid(s, 'Kova') },
+    };
+    // Warm the cache first (the schema change may have left catch-up work).
+    expect((await inDo((inst) => inst.query(caller(), database, body, { level: 'edit' }))).value.ok).toBe(true);
+    const warm = await inDo((inst) => inst.query(caller(), database, body, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    const answer = JSON.parse((warm.value as { value: string }).value) as { total: number; calculations: Record<string, { v: number }>; groups: { key: string; count: number }[] };
+    // "Görev 1", "Görev 10"–"19", "Görev 100"–"199": all in the empty Kova group.
+    expect(answer.total).toBe(111);
+    expect(answer.calculations.title).toEqual({ t: 'number', v: 111 });
+    expect(answer.groups.find((g) => g.key === '')?.count).toBe(111);
+    // Measured (spec §12): the same 5 rows as a plain warm query, 1 D1 call: search, calculations
+    // and groups run in the DO on the rows it holds.
+    expect(warm.read).toBeLessThanOrEqual(30);
+    expect(warm.calls).toBe(1);
+    expect(warm.written).toBe(0);
+  });
 });
 
 describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
@@ -310,6 +337,60 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(((await res.json()) as { rows: unknown[] }).rows).toHaveLength(20);
     expect(counting.calls()).toBe(2);
     expect(doCalls).toBe(1);
+  });
+
+  it('moving 50 rows is 2 D1 calls in the Worker and 1 DO call; rows written ≤ 50 × 7 + 2 (brief: 50 × 6)', async () => {
+    const ids = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL ORDER BY id LIMIT 101`).bind(database).all<{ id: string }>()).results.map((r) => r.id);
+    const moves = (list: string[]) => list.map((id, i) => ({ id, after: i === 0 ? ids[100]! : list[i - 1]! }));
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const ns = new Proxy(env.WORKSPACE, {
+      get(target, prop) {
+        if (prop === 'get') {
+          return (id: DurableObjectId) => new Proxy(target.get(id), {
+            get(stub, m) {
+              const v = Reflect.get(stub, m);
+              return typeof v === 'function' ? (...args: unknown[]) => (doCalls++, Reflect.apply(v as (...a: unknown[]) => unknown, stub, args)) : v;
+            },
+          });
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/rows/move`, {
+        method: 'POST', headers: { cookie: owner.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ moves: moves(ids.slice(0, 50)) }),
+      }),
+      { ...env, DB: counting.db, WORKSPACE: ns } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(((await res.json()) as { rows: unknown[] }).rows).toHaveLength(50);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+    // In the DO (warm): one read batch, one write batch guarded per row.
+    const caller = { id: owner.id, role: owner.role };
+    const inside = await inDo((inst) => inst.moveRows(caller, database, moves(ids.slice(50, 100))));
+    expect(inside.value.ok).toBe(true);
+    const one = await inDo((inst) => inst.moveRows(caller, database, moves(ids.slice(0, 1))));
+    expect(one.value.ok).toBe(true);
+    // Measured (spec §12): 50 rows 352 written, 1,112 read; 1 row 9 written, 83 read; 2 D1 calls
+    // each. A moved row writes 7: the row, its position and `pages_rows_dbv` index entries (each an
+    // old entry out and a new one in) and its 'row' change with that log's indexes; the database
+    // row and the log's sequence are written once. The brief's 50 × 6 would need a moved row
+    // without its change row or its version stamp (the 0018 trigger would then write more; P5-R48).
+    // Reads (P5-R49 M3; before, 1,863 / 99): the moved rows read once per statement with the rank
+    // once per distinct (ACL, space): the read batch 264, the write guard 265; then the rows'
+    // UPDATE 202 and the 50 change rows 356, both per moved row; `after` rows need no lookup.
+    expect(inside.calls).toBe(2);
+    expect(one.calls).toBe(2);
+    expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
+    expect(one.written).toBeLessThanOrEqual(9);
+    expect(inside.read).toBeLessThanOrEqual(1150);
+    expect(one.read).toBeLessThanOrEqual(90);
   });
 
   it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {

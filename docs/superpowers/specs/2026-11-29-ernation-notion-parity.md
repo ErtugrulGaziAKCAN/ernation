@@ -740,8 +740,9 @@ Düzeltme turu 1: ikincil metin üçüncülden görünür biçimde güçlü kals
 | Kapak yüksekliği | Görüntü alanının %30'u | topluluk |
 | Sayfa simgesi | Emoji 78 px, görsel 124 px; kapağın yarısına biner | topluluk |
 | İç içe girinti | ~24 px / seviye | topluluk |
-| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px | topluluk (Plan 5'te ölçülecek) |
-| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px | topluluk (Plan 5'te ölçülecek) |
+| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px (bizde 33 px satır ve başlık, 6 px 8 px dolgu) | topluluk, ölçülemedi (Plan 5 Task 5: oturum yok) |
+| Tablo hesap satırı / grup başlığı | ~33 px / ~40 px (bizde 33 px ve 40 px) | topluluk, ölçülemedi (Plan 5 Task 5) |
+| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px; kartlar ve sütunlar arası 8 px (bizde `--board-col-*`, `--board-card-radius`, `--board-gap`) | topluluk, ölçülemedi (Plan 5 Task 6: oturum yok) |
 | Galeri kartı | En az 260 px sütun (küçük 180, büyük 320); boşluk 16 px | topluluk |
 | Yan peek paneli | Pencerenin ~yarısı, en az ~480 px | tahmin |
 | Slash menüsü | ~324 px genişlik, en çok ~330 px yükseklik | tahmin |

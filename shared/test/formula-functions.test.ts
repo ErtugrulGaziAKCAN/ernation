@@ -191,12 +191,14 @@ describe('formula functions', () => {
       ['hour(now())', n(12)],
       ['dateBetween(now(), today(), "hours")', n(12)],
       ['minute(now())', n(0)],
-      ['fromTimestamp(0)', { t: 'date', v: { start: '1970-01-01T00:00', end: null, tz: null } }],
+      // Instants keep the formula's zone (P5-R75), never a zone-less UTC time.
+      ['fromTimestamp(0)', { t: 'date', v: { start: '1970-01-01T02:00', end: null, tz: 'Europe/Istanbul' } }],
+      ['now()', { t: 'date', v: { start: '2026-11-30T12:00', end: null, tz: 'Europe/Istanbul' } }],
       ['timestamp(now())', n(Date.UTC(2026, 10, 30, 9))],
       ['parseDate("x")', EMPTY],
       // Offsets run to ±14:00 with minutes under 60; times must exist.
-      ['parseDate("2026-12-01T10:30+14:00")', { t: 'date', v: { start: '2026-11-30T20:30', end: null, tz: null } }],
-      ['parseDate("2026-12-01T10:30-03:30")', { t: 'date', v: { start: '2026-12-01T14:00', end: null, tz: null } }],
+      ['parseDate("2026-12-01T10:30+14:00")', { t: 'date', v: { start: '2026-11-30T23:30', end: null, tz: 'Europe/Istanbul' } }],
+      ['parseDate("2026-12-01T10:30-03:30")', { t: 'date', v: { start: '2026-12-01T17:00', end: null, tz: 'Europe/Istanbul' } }],
       ['parseDate("2026-12-01T10:30+14:30")', EMPTY],
       ['parseDate("2026-12-01T10:30+99:99")', EMPTY],
       ['parseDate("2026-12-01T10:30+01:60")', EMPTY],

@@ -97,7 +97,7 @@
   --slash-menu-width: 324px;
   --slash-menu-max-height: 330px;
 
-  /* Databases (Plan 4 Task 10; parity §3.1 and "32–36 px / 5–8 px", measured in Plan 5) */
+  /* Databases (Plan 4 Task 10; parity §3.1 and §3.3 "32–36 px / 5–8 px": topluluk, ölçülemedi in Plan 5 Task 5) */
   --db-text-size: 14px;
   --db-text-line: 21px;
   --db-header-weight: 500;
@@ -109,6 +109,46 @@
   --db-tag-height: 20px;
   --db-tag-padding: 0 6px;
   --db-prop-name-width: 160px; /* row page, tahmin */
+  /* The full table (Plan 5 Task 5): a group header, the row handle's gutter, the calculation row. */
+  --db-group-height: 40px; /* tahmin */
+  --db-gutter-width: 24px; /* tahmin: the narrow page padding, so it never leaves the page */
+  --db-calc-height: 33px; /* topluluk */
+  /* The gallery (Plan 5 Task 12; parity §3.3, topluluk, ölçülemedi): a card's least width by size, the
+     gap between cards, the card radius; the preview is 60 % of the card's width (O). Tags keep Plan
+     4's --<c>-ink on --<c>-bg3 (F30). */
+  --gallery-card-min-small: 180px;
+  --gallery-card-min-medium: 260px;
+  --gallery-card-min-large: 320px;
+  --gallery-gap: 16px;
+  --gallery-card-radius: 8px;
+  --gallery-preview-ratio: 0.6;
+  /* Boards (Plan 5 Task 6; parity §3.3 "Pano sütunu": topluluk, ölçülemedi): a column's width by
+     card size, a card's corner and the gap between cards and columns; a card's preview area. */
+  --board-col-small: 180px;
+  --board-col-medium: 260px;
+  --board-col-large: 320px;
+  --board-card-radius: 8px;
+  --board-gap: 8px;
+  --board-preview-height: 120px; /* tahmin */
+  --board-preview-height-large: 160px; /* tahmin */
+  /* The list view (Plan 5 Task 6): a row's height (as the table's). */
+  --list-row-height: 34px; /* tahmin */
+  /* The peek (Plan 5 Task 9): the side panel is half the window, at least 480 px (parity §3.3, tahmin); the center one a window 970 px wide, 48 px from the top (O). */
+  --peek-side-share: 50vw;
+  --peek-min-width: 480px; /* tahmin */
+  --peek-page-min: 240px; /* the page left beside a side peek, O */
+  --peek-center-width: 970px; /* O */
+  --peek-center-gutter: 96px; /* the window narrower than this: 48 px each side, O */
+  --peek-center-top: 48px; /* O */
+  --peek-header-height: 44px; /* as the topbar */
+  --peek-resize-width: 8px; /* the grab strip on the side peek's edge, tahmin */
+  --peek-shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), -4px 0 16px rgba(15, 15, 15, 0.08);
+  --peek-backdrop: rgba(15, 15, 15, 0.4);
+  --peek-padding-x: 48px; /* the row page inside a peek, tahmin */
+  /* The row page layout (Plan 5 Task 9): pinned properties under the title, section headings. */
+  --db-pinned-gap: 16px; /* tahmin */
+  --db-section-gap: 12px; /* tahmin */
+  --db-relation-table-max: 320px; /* a relation shown as a table scrolls past this, tahmin */
 
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
@@ -151,6 +191,10 @@
   --danger-text: #c33d33; /* error text; --danger stays the fill under white text */
   --link: #1d6fbf; /* link text; --accent stays the fill and ring */
   --code-bg: rgba(33, 27, 23, 0.05);
+  --gallery-card-bg: #ffffff;
+  --gallery-card-hover: #f9f8f7;
+  --gallery-preview-bg: #f7f6f5;
+  --gallery-card-edge: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 2px 4px rgba(15, 15, 15, 0.06);
 
   /* 3.2 Colour families: text, background, tertiary background (light) */
   --gray-text: #6f6c67;
@@ -196,6 +240,43 @@
   /* An option tag of the "default" colour (parity 2.10): a neutral fill, the body text. */
   --default-bg3: #ebeae7;
   --default-ink: #2c2c2b;
+  /* A coloured board column of the default colour (or of a group with none): Notion's grey (F30). */
+  --default-bg: var(--gray-bg);
+  /* A board card (Plan 5 Task 6): white with a hairline and a soft shadow on the page. */
+  --board-card-bg: var(--bg);
+  --board-card-shadow: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 2px 4px rgba(15, 15, 15, 0.08);
+  --board-card-lift: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 6px 18px rgba(15, 15, 15, 0.2);
+
+  /* Charts (Plan 5 Task 7, F30): axis lines, grid lines, axis and data labels, and one series colour
+     per option colour: the colour's -text, which reaches 3:1 on --bg in both themes. The default
+     colour (and the empty group) is Notion's grey (P5-R57). They name other tokens, so the dark
+     theme follows on its own. */
+  --chart-axis: var(--icon-secondary);
+  --chart-grid: var(--divider);
+  --chart-label: var(--text-secondary);
+  --chart-default: var(--gray-text);
+  --chart-gray: var(--gray-text);
+  --chart-brown: var(--brown-text);
+  --chart-orange: var(--orange-text);
+  --chart-yellow: var(--yellow-text);
+  --chart-green: var(--green-text);
+  --chart-blue: var(--blue-text);
+  --chart-purple: var(--purple-text);
+  --chart-pink: var(--pink-text);
+  --chart-red: var(--red-text);
+
+  /* The calendar (Plan 5 Task 13): a month's day cell is at least 120 px high, a week's day the
+     full column; event bars are 22 px, Plan 4's tag (--<c>-ink on --<c>-bg3, F30); today's number
+     sits on --blue-text. Days of the neighbouring months read tertiary. */
+  --cal-day-min: 120px;
+  --cal-week-min: 60vh; /* tahmin: the column down to the fold */
+  --cal-head: 30px; /* a day's number row, tahmin */
+  --cal-bar: 22px;
+  --cal-bar-gap: 2px;
+  --cal-today: var(--blue-text);
+  --cal-today-text: var(--bg);
+  --cal-outside: var(--text-tertiary);
+  --cal-panel-width: 260px; /* the Tarihsiz panel, tahmin */
 }
 :root[data-theme='dark'] {
   color-scheme: dark;
@@ -223,8 +304,14 @@
   --toast-bg: #383836;
   --toast-text: #f0efed;
   --code-bg: rgba(255, 255, 255, 0.055);
+  --gallery-card-bg: #252525;
+  --gallery-card-hover: #2c2c2b;
+  --gallery-preview-bg: #2c2c2b;
+  --gallery-card-edge: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 2px 4px rgba(0, 0, 0, 0.3);
   --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
   --modal-backdrop: rgba(0, 0, 0, 0.6);
+  --peek-shadow: 0 0 0 1px rgba(255, 255, 255, 0.094), -4px 0 16px rgba(0, 0, 0, 0.4);
+  --peek-backdrop: rgba(0, 0, 0, 0.5);
 
   --gray-text: #a2a09c;
   --gray-bg: #383836;
@@ -268,6 +355,9 @@
   --teal-ink: #aadde7;
   --default-bg3: #383836;
   --default-ink: #f0efed;
+  --board-card-bg: var(--menu-bg);
+  --board-card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --board-card-lift: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 6px 18px rgba(0, 0, 0, 0.5);
   --danger-text: #df8b85;
   --link: #61a4e7;
 }

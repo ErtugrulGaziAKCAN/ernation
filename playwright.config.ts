@@ -12,7 +12,7 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 5_000 },
   reporter: process.env.CI ? [['list'], ['html', { open: 'never', outputFolder: 'e2e/.report' }]] : 'list',
-  outputDir: 'e2e/.results',
+  outputDir: process.env.E2E_OUTPUT ?? 'e2e/.results',
   use: {
     baseURL: `http://localhost:${port}`,
     trace: 'retain-on-failure',

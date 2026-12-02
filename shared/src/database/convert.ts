@@ -2,7 +2,7 @@
 // §5 lists Notion's as unverified). The DO calls this once per row with the same ctx, so options
 // created for one row are reused by the next (ctx.optionsByName grows).
 import { clip, foldCase, isObj, nameOf } from './schema';
-import { displayText, utcMinute, utcMs, type DisplayCtx } from './display';
+import { displayText, utcMs, zonedValue, type DisplayCtx } from './display';
 import { MAX_LIST, MAX_OPTIONS, MAX_TEXT_CHARS, READ_ONLY_TYPES, type DateValue, type Option, type OptionColor, type PropertyDef, type PropertyType } from './types';
 import { dateKind, isScriptUrl, parseDateValue, validCalendar } from './values';
 
@@ -18,6 +18,11 @@ export type ConvertCtx = {
   optionsByName: Map<string, Option>;
   /** Page id → title (relation → text), only titles the writer can see. */
   titles: ReadonlyMap<string, string>;
+  /**
+   * The zone instants are kept in (P5-R75): a created or edited time turned into a date, a date
+   * written with Z or an offset. The workspace's (WORKSPACE_TZ); UTC when not given.
+   */
+  tz?: string;
 };
 type Value = { value: unknown; newOptions?: Option[] };
 /** A converted value, or the refusal for the title property (never retyped). */
@@ -34,7 +39,7 @@ function englishCtx(ctx: ConvertCtx): DisplayCtx {
     users = new Map(ctx.users.map((u) => [u.id, { name: u.name, email: u.email }]));
     displayCtxs.set(ctx.users, users);
   }
-  return { locale: 'en', tz: 'UTC', now: 0, users, titles: ctx.titles };
+  return { locale: 'en', tz: ctx.tz ?? 'UTC', now: 0, users, titles: ctx.titles };
 }
 
 /** The value as English text; a date as its stored `start` or `start → end`. */
@@ -64,10 +69,11 @@ const DMY = /^(\d{1,2})([./])(\d{1,2})\2(\d{4})$/;
 const pad = (n: number, w = 2) => String(n).padStart(w, '0');
 
 /**
- * An ISO date or date-time (seconds dropped; a Z or ±hh:mm offset turned into UTC, `zoned`),
- * `D.M.YYYY` or `D/M/YYYY`; null for anything else.
+ * An ISO date or date-time (seconds dropped), `D.M.YYYY` or `D/M/YYYY`; null for anything else. A
+ * Z or ±hh:mm offset names an instant: its wall time in zone `tz` (`zoned`, P5-R75: the value then
+ * carries `tz`, never a zone-less UTC time).
  */
-export function parseDatePoint(t: string): { value: string; zoned: boolean } | null {
+export function parseDatePoint(t: string, tz = 'UTC'): { value: string; zoned: boolean } | null {
   if (dateKind(t) === 'date') return { value: t, zoned: false };
   let m = ISO_TIME.exec(t);
   if (m) {
@@ -75,11 +81,10 @@ export function parseDatePoint(t: string): { value: string; zoned: boolean } | n
     if (!validCalendar(y, mo, d, h, mi)) return null;
     const zone = m[7];
     if (!zone) return { value: `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`, zoned: false };
-    if (zone === 'Z') return { value: `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`, zoned: true };
     const sign = zone[0] === '-' ? -1 : 1;
     const digits = zone.slice(1).replace(':', '');
-    const offset = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2)));
-    return { value: utcMinute(utcMs(y, mo, d, h, mi) - offset * 60_000), zoned: true };
+    const offset = zone === 'Z' ? 0 : sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2)));
+    return { value: zonedValue(utcMs(y, mo, d, h, mi) - offset * 60_000, tz).start, zoned: true };
   }
   m = DMY.exec(t);
   if (m) {
@@ -89,16 +94,25 @@ export function parseDatePoint(t: string): { value: string; zoned: boolean } | n
   return null;
 }
 
-/** A date, a date-time or "start → end" as text → a date value (UTC wall time); else null. */
-export function parseDateText(text: string): DateValue | null {
+/**
+ * A date, a date-time or "start → end" as text → a date value; else null. A point with Z or an
+ * offset is kept in zone `tz` and the value carries it (P5-R75); without one it is floating.
+ */
+export function parseDateText(text: string, tz = 'UTC'): DateValue | null {
   const [a, b, ...rest] = text.trim().split(/\s*→\s*/);
   if (rest.length > 0 || !a) return null;
-  const start = parseDatePoint(a)?.value;
-  if (!start) return null;
-  if (b === undefined) return { start, end: null, tz: null };
-  const end = parseDatePoint(b)?.value;
-  return end && dateKind(end) === dateKind(start) && end >= start ? { start, end, tz: null } : null;
+  const s = parseDatePoint(a, tz);
+  if (!s) return null;
+  const start = s.value;
+  if (b === undefined) return { start, end: null, tz: s.zoned ? zoneOf(tz) : null };
+  const e = parseDatePoint(b, tz);
+  const end = e?.value;
+  const zone = s.zoned || e?.zoned ? zoneOf(tz) : null;
+  return end && dateKind(end) === dateKind(start) && end >= start ? { start, end, tz: zone } : null;
 }
+
+/** The zone a zoned value carries: `tz` as zonedValue keeps it (UTC for a zone Intl does not know). */
+const zoneOf = (tz: string) => zonedValue(0, tz).tz;
 
 /** Distinct names in a comma-separated text, first seen first (names follow cleanName's rules, cut to 200). */
 const splitNames = (text: string) => [...new Set(text.split(',').map(nameOf).filter((s) => s !== ''))];
@@ -197,10 +211,10 @@ function convert(from: PropertyDef, to: PropertyDef, value: unknown, ctx: Conver
       return toOptions(to, from, value, ctx);
     case 'date':
       if ((from.type === 'created_time' || from.type === 'last_edited_time') && typeof value === 'number' && Number.isFinite(value)) {
-        return { value: { start: utcMinute(value), end: null, tz: null } };
+        return { value: zonedValue(value, ctx.tz ?? 'UTC') };
       }
       if (computed?.t === 'date') return { value: parseDateValue(computed.v) };
-      return { value: parseDateText(textOf(from, value, ctx)) };
+      return { value: parseDateText(textOf(from, value, ctx), ctx.tz) };
     case 'people':
       return { value: toPeople(to, from, value, ctx) };
     default:

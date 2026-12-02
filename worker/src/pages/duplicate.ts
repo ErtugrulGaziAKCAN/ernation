@@ -32,9 +32,13 @@ import { teamspaceWriteSql } from './write';
 //   them (its grants are copied to `c:<new id>`); the rest inherit the copy's place. History,
 //   comments and favorites are not copied.
 // - bodies are copied D1-side (`INSERT … SELECT … FROM json_each(?map)`); only bodies holding a
-//   subpage block or a file URL are read here (in reads of at most 20 MB, 50 MB in all) and written
-//   back: subpage blocks point at the copied children, file URLs at the copied files; page links
-//   and mentions keep pointing at the originals. The root's room is flushed first (one DO call).
+//   subpage or database block or a file URL are read here (in reads of at most 20 MB, 50 MB in all)
+//   and written back: subpage blocks point at the copied children, inline databases' blocks at the
+//   copied databases, file URLs at the copied files; page links and mentions keep pointing at the
+//   originals. The root's room is flushed first (one DO call).
+// - a copied body's linked view blocks get their own copies of their `linked_views` rows (new ids,
+//   in the main write batch; their settings count in DUPLICATE_BODY_BYTES, their rows in the
+//   rows-written budget), so the copy's settings are its own (Plan 5 Task 10, F16).
 // - every file a copied page uses (media blocks, `files` values, `file:` icons and covers) is
 //   copied under its new page (`copyFiles`): one `Files.copyMany` per used source shard, a copy
 //   staying in its source shard while that has room; files whose shard is full stream to the first
@@ -92,8 +96,8 @@ const MEDIA = new Set(['image', 'video', 'audio', 'file', 'pdf']);
 const BODY_SQL = `COALESCE(length(CAST(p.content_json AS BLOB)), 0) AS json_bytes,
   COALESCE(length(CAST(p.content_json AS BLOB)), 0) + COALESCE(length(CAST(p.content_md AS BLOB)), 0) + length(CAST(p.content_text AS BLOB))
     + COALESCE(length(CAST(p.search_body AS BLOB)), 0) AS body_bytes`;
-/** SQL true when page `p`'s body may need rewriting in a copy: it holds a subpage block or a file address. */
-const REWRITE_SQL = (p: string) => `(${p}.content_json LIKE '%"subpage"%' OR ${p}.content_json LIKE '%/api/files/%')`;
+/** SQL true when page `p`'s body may need rewriting in a copy: it holds a subpage or database block, or a file address. */
+const REWRITE_SQL = (p: string) => `(${p}.content_json LIKE '%"subpage"%' OR ${p}.content_json LIKE '%"database"%' OR ${p}.content_json LIKE '%/api/files/%')`;
 
 // --- files ------------------------------------------------------------------------------------------
 
@@ -366,10 +370,17 @@ export function filesFitSql(copies: FileCopy[]): string {
 // --- bodies -----------------------------------------------------------------------------------------
 
 /**
- * A body's blocks with subpage blocks pointing at copied children and media addresses at copied
- * files (page links and mentions stay); null when nothing changed or it is not readable.
+ * A body's blocks with subpage blocks pointing at copied children, database blocks at copied
+ * databases (an inline database's block) and copied links (`linkMap`: a linked view block's own
+ * copy, F16), and media addresses at copied files (page links and mentions stay); null when
+ * nothing changed or it is not readable.
  */
-export function rewriteBody(json: string | null, pageMap: ReadonlyMap<string, string>, fileUrl: (url: string) => string | null): { json: string; md: string } | null {
+export function rewriteBody(
+  json: string | null,
+  pageMap: ReadonlyMap<string, string>,
+  fileUrl: (url: string) => string | null,
+  linkMap: ReadonlyMap<string, string> = new Map(),
+): { json: string; md: string } | null {
   if (!json) return null;
   let blocks: Block[];
   try {
@@ -386,6 +397,13 @@ export function rewriteBody(json: string | null, pageMap: ReadonlyMap<string, st
       if (b.type === 'subpage' && typeof props.pageId === 'string' && pageMap.has(props.pageId)) {
         b.props = { ...props, pageId: pageMap.get(props.pageId)! };
         changed = true;
+      } else if (b.type === 'database') {
+        const db = typeof props.databaseId === 'string' ? pageMap.get(props.databaseId) : undefined;
+        const link = typeof props.linkId === 'string' && props.linkId ? linkMap.get(props.linkId) : undefined;
+        if (db || link) {
+          b.props = { ...props, ...(db ? { databaseId: db } : {}), ...(link ? { linkId: link } : {}) };
+          changed = true;
+        }
       } else if (MEDIA.has(b.type) && typeof props.url === 'string') {
         const to = fileUrl(props.url);
         if (to) {
@@ -470,7 +488,10 @@ export type SubRow = {
   id: string; parent_id: string; parent_kind: string; kind: 'page' | 'database' | 'row'; acl_id: string; perm_custom: number;
   icon: string | null; cover: string | null; props: string | null; rewrite: number; json_bytes: number; body_bytes: number; depth: number;
 };
-type RootRow = { id: string; kind: string; parent_id: string; parent_kind: string; trashed_at: number | null; r: number; can: number; prev: string | null; next: string | null; title: string };
+type RootRow = {
+  id: string; kind: string; parent_id: string; parent_kind: string; trashed_at: number | null; r: number; can: number; prev: string | null; next: string | null; title: string;
+  inline: number | null;
+};
 
 /** SQL true while user ?2 may add a page next to page `r` (its parent's rules in createPages: P4-R7). */
 const siblingRightSql = (r: string) => `(CASE ${r}.parent_kind
@@ -489,6 +510,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
   return [
     d1.prepare(
       `SELECT r.id, r.kind, r.parent_id, r.parent_kind, r.trashed_at, r.title, ${rankOnPageSql('r', '?2')} AS r, ${siblingRightSql('r')} AS can,
+         (SELECT d.inline FROM databases d WHERE d.page_id = r.id) AS inline,
          a.position AS prev, (SELECT MIN(s.position) FROM pages s WHERE s.parent_id = r.parent_id AND s.trashed_at IS NULL AND s.position > a.position) AS next
        FROM pages r LEFT JOIN pages a ON a.id = COALESCE(?3, r.id) AND a.parent_id = r.parent_id AND a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0
        WHERE r.id = ?1`,
@@ -591,16 +613,16 @@ export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id
  * What Workspace.duplicatePages answers (JSON): the copy, and where it is; `rewrite_incomplete`
  * when some copied bodies still point at the original's sub-pages and files (P4-R83 m4).
  */
-export type DuplicateAnswer = { page: { id: string; title: string; kind: string }; parent: { kind: string; id: string }; rewrite_incomplete?: true };
+export type DuplicateAnswer = { page: { id: string; title: string; kind: string }; parent: { kind: string; id: string }; inline?: true; rewrite_incomplete?: true };
 
-/** A copy under a page shows in that page's body as a subpage block (run after the response), as a new page does. */
+/** A copy under a page shows in that page's body as a subpage block (an inline database's: a database block; run after the response), as a new page does. */
 export function appendCopyBlock(env: Env, later: (p: Promise<unknown>) => void, out: DuplicateAnswer, actor: string): void {
   if (out.parent.kind === 'page' && (out.page.kind === 'page' || out.page.kind === 'database')) {
-    later(appendSubpages(env, out.parent.id, [{ id: out.page.id, title: out.page.title }], actor));
+    later(appendSubpages(env, out.parent.id, [{ id: out.page.id, title: out.page.title, inline: out.inline === true }], actor));
   }
 }
 
-export type DuplicateOut = { page: string; kind: string; parent: { kind: string; id: string }; databases: string[]; incomplete: boolean };
+export type DuplicateOut = { page: string; kind: string; parent: { kind: string; id: string }; databases: string[]; incomplete: boolean; inline?: boolean };
 
 /**
  * Workspace.duplicatePages: a copy of page or database `rootId` (see the header). `title`: another
@@ -670,7 +692,14 @@ export async function duplicatePages(
       `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row'`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
+    // The linked views of the copied bodies (F16): each copy gets its own, with a new id.
+    d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
+      .bind(JSON.stringify(sub.filter((p) => p.kind !== 'database').map((p) => p.id))),
   ]);
+  const links = (second[3]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  // Their settings count with the bodies (DUPLICATE_BODY_BYTES).
+  if (sub.reduce((n, p) => n + p.body_bytes, 0) + links.reduce((n, l) => n + l.bytes, 0) > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
+  const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
   const schemas = new Map(((second[0]?.results ?? []) as { page_id: string; schema: string }[]).map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(((second[1]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const shards = (second[2]?.results ?? []) as ShardRow[];
@@ -727,9 +756,23 @@ export async function duplicatePages(
     for (const chunk of chunks(dbs)) {
       stmts.push(
         d1.prepare(
-          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced)
-           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}' FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${MARK}`,
+          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version)
+           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version
+           FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${MARK}`,
         ).bind(chunk),
+      );
+    }
+  }
+  if (links.length) {
+    // Each copied host's linked views, with new ids; a link of a database copied along shows the copy.
+    const list = links.map((l) => [l.id, { id: linkMap.get(l.id)!, host: map.get(l.host_id)!, ...(map.has(l.database_id) ? { db: map.get(l.database_id) } : {}) }] as [string, unknown]);
+    for (const chunk of chunks(list)) {
+      stmts.push(
+        d1.prepare(
+          `INSERT INTO linked_views (id, host_id, block_id, database_id, views, version, created_by, created_at, edited_at)
+           SELECT j.value ->> '$.id', j.value ->> '$.host', l.block_id, COALESCE(j.value ->> '$.db', l.database_id), l.views, 0, ?2, ?3, ?3
+           FROM json_each(?1) j JOIN linked_views l ON l.id = j.key WHERE ${MARK}`,
+        ).bind(chunk, by.id, now),
       );
     }
   }
@@ -770,8 +813,8 @@ export async function duplicatePages(
   }
   // Written: bodies follow (chunked, P4-R73 I3), then the DO computes the new databases'
   // formulas and rollups (a failure there is a pending recompute, never a refusal: P4-R73 I2).
-  const complete = await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
+  const complete = await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url), linkMap), limits.readBytes, opts.stats);
   const newDbs = dbIds.map((id) => map.get(id)!);
   for (const id of dbIds) store.setTargets(map.get(id)!, copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!));
-  return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs, incomplete: !complete });
+  return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs, incomplete: !complete, inline: root.inline === 1 });
 }

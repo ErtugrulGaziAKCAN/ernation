@@ -1,25 +1,37 @@
-import { useEffect, useMemo } from 'react';
-import { api, type RowProperties as RowRead, type TreePage } from '../api';
+import { layoutSections, normalizeLayout, type PropertyDef } from '@ernation/shared';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api, type DbRow, type RowProperties as RowRead, type TreePage } from '../api';
 import { getLocale, useT } from '../i18n';
 import { usePageState } from '../page/page-state';
+import type { CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
 import { rememberTitles } from './cells/RelationCell';
 import { useCellCtx } from './DatabaseView';
-import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
-import { liveConnect } from './live';
+import { createDbStore, DraftContext, useDbState, viewerZone, type DbStore } from './db-store';
+import { liveFor } from './live';
+import { RelationView } from './RelationView';
 import { PropertyName, rowEditable } from './Table';
 import './database.css';
 
-// A database row's page (Plan 4 Task 10): its properties as a plain list above the body (the
-// title is the page's own), each value edited as in the table; an empty one reads "Boş". The
-// values come from GET /api/pages/:id/properties (a reader who sees only the row still gets them)
-// and stay fresh through the database's live notices when the reader can see the database.
+// A database row's page (Plan 4 Task 10): its properties above the body (the title is the page's
+// own), each value edited as in the table; an empty one reads "Boş". The values come from GET
+// /api/pages/:id/properties (a reader who sees only the row still gets them) and stay fresh through
+// the database's live notices when the reader can see the database.
+// Plan 5 Task 9: the database's row page layout comes with them (F18): pinned properties in the
+// header, under the title; then the sections (the first, unnamed one holds the properties in no
+// section), a relation set to "table" as a table of its rows (RelationView); properties hidden
+// always or when empty fold under "{n} alan daha". A `views` notice (a layout write) reads it again.
 
 export function RowProperties({ page }: { page: TreePage }) {
   const m = useT();
+  const ml = m.database.rowLayout;
   const ctx = useCellCtx();
   const detail = usePageState(page.id).detail;
   const dbId = page.parent_id ?? '';
+  const [more, setMore] = useState(false);
+  /** The hidden databases of relations holding rows the reader sees (the last read's `relation_targets`, F19). */
+  const targets = useRef<Record<string, string>>({});
   const store = useMemo(() => {
     // GET …/properties answers both the schema and the row: one read serves the pair the store asks for.
     let stash: RowRead | null = null;
@@ -27,22 +39,35 @@ export function RowProperties({ page }: { page: TreePage }) {
     // Related pages' titles come with the row (P4-R76).
     const read = () =>
       api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r));
-    return createDbStore(dbId, {
+    let made: DbStore | null = null;
+    made = createDbStore(dbId, {
       database: async () => {
         stash = await read();
         seesDatabase = stash.database.title !== null;
+        targets.current = stash.relation_targets ?? {};
         const { database, row } = stash;
-        return { id: database.id, title: database.title ?? '', icon: null, level: row.level, locked: false, schema: database.schema, views: [], version: 0, schema_version: 0 };
+        return {
+          id: database.id, title: database.title ?? '', icon: null, level: row.level, locked: false, schema: database.schema, views: [], version: 0, schema_version: 0,
+          layout: database.layout ?? {},
+        };
       },
       query: async () => {
         const r = stash ?? (await read());
         stash = null;
         return { version: 0, total: 1, rows: [r.row], next_cursor: null };
       },
-      // Notices need `view` on the database; a reader of this row alone reads it on every open.
-      connect: (onMessage) => (seesDatabase ? liveConnect(dbId)(onMessage) : () => {}),
+      // Notices need `view` on the database; a reader of this row alone reads it on every open. A
+      // row page shows no views, so the store leaves `views` notices: here they mean the layout moved.
+      connect: (onMessage) =>
+        seesDatabase
+          ? liveFor(dbId, (msg) => {
+              if (msg.t === 'views') void made?.refresh({ schema: true });
+              onMessage(msg);
+            })
+          : () => {},
       now: Date.now,
     });
+    return made;
   }, [page.id, dbId]);
   useEffect(() => {
     store.start();
@@ -50,23 +75,75 @@ export function RowProperties({ page }: { page: TreePage }) {
   }, [store]);
   const state = useDbState(store);
   const row = state.rows.find((r) => r.id === page.id);
-  const props = state.info?.schema.properties.filter((p) => p.type !== 'title') ?? [];
-  if (!row || !props.length) return null;
+  const schema = state.info?.schema;
+  const props = schema?.properties.filter((p) => p.type !== 'title') ?? [];
+  if (!row || !schema || !props.length) return null;
   const editable = rowEditable(row) && !detail?.trashed_at && !detail?.locked;
+  const layout = normalizeLayout(schema, state.info?.layout);
+  const { pinned, sections, hidden } = layoutSections(schema, layout, row.values);
+  const write = (k: string, v: unknown) => void store.write(row.id, { [k]: v });
+  const item = (p: PropertyDef) => (
+    <PropertyRow key={p.id} prop={p} row={row} ctx={ctx} editable={editable} table={layout.relations[p.id] === 'table'} target={targets.current[p.id] ?? null} onWrite={write} />
+  );
+
   return (
     <DraftContext.Provider value={store.beginDraft}>
+      {pinned.length > 0 && (
+        <section className="row-pinned" aria-label={ml.pinned} data-testid="row-pinned">
+          {pinned.map((p) => (
+            <div key={p.id} className="row-pinned-prop" data-property={p.id}>
+              <div className="row-prop-name">
+                <PropertyName prop={p} />
+              </div>
+              <div className="row-prop-value">
+                <PropertyCell prop={p} row={row} ctx={ctx} place="page" editable={editable} onWrite={write} />
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+      {(sections.length > 0 || hidden.length > 0) && (
       <section className="row-props" aria-label={m.database.properties} data-testid="row-properties">
-        {props.map((p) => (
-          <div key={p.id} className="row-prop" data-property={p.id}>
-            <div className="row-prop-name">
-              <PropertyName prop={p} />
-            </div>
-            <div className="row-prop-value">
-              <PropertyCell prop={p} row={row} ctx={ctx} place="page" editable={editable} onWrite={(k, v) => void store.write(row.id, { [k]: v })} />
-            </div>
+        {sections.map((s) => (
+          <div key={s.id ?? 'first'} className="row-section" data-testid="row-section">
+            {s.name !== null && <h2 className="row-section-name">{s.name}</h2>}
+            {s.properties.map(item)}
           </div>
         ))}
+        {hidden.length > 0 && (
+          <>
+            <button type="button" className="row-more" aria-expanded={more} data-testid="row-more" onClick={() => setMore(!more)}>
+              {more ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+              {more ? ml.fewer(hidden.length) : ml.more(hidden.length)}
+            </button>
+            {more && (
+              <div className="row-section row-hidden" data-testid="row-hidden">
+                {hidden.map(item)}
+              </div>
+            )}
+          </>
+        )}
       </section>
+      )}
     </DraftContext.Provider>
+  );
+}
+
+/** One property of the row page: its name and its value, a relation shown as a table under the layout's choice. */
+function PropertyRow(props: { prop: PropertyDef; row: DbRow; ctx: CellCtx; editable: boolean; table: boolean; target: string | null; onWrite(k: string, v: unknown): void }) {
+  const { prop, row } = props;
+  return (
+    <div className={`row-prop${props.table ? ' row-prop-table' : ''}`} data-property={prop.id}>
+      <div className="row-prop-name">
+        <PropertyName prop={prop} />
+      </div>
+      <div className="row-prop-value">
+        {props.table && prop.type === 'relation' ? (
+          <RelationView prop={prop} value={row.values[prop.id]} ctx={props.ctx} editable={props.editable} hiddenTarget={props.target} onWrite={(v) => props.onWrite(prop.id, v)} />
+        ) : (
+          <PropertyCell prop={prop} row={row} ctx={props.ctx} place="page" editable={props.editable} onWrite={props.onWrite} />
+        )}
+      </div>
+    </div>
   );
 }

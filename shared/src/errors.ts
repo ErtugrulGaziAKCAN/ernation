@@ -185,6 +185,27 @@ export const ERRORS = {
   invalid_cursor: 'Sayfalama imleci geçersiz.',
   too_many_steps: 'Bu istek tek çağrıda yapılamayacak kadar çok adım gerektiriyor ({steps}, en çok {max}); daha küçük parçalara bölün.',
 
+  // Databases: views and linked views (shared/src/views, worker/src/databases/views.ts)
+  invalid_view: 'Görünüm ayarı geçersiz.',
+  view_not_found: 'Görünüm bulunamadı.',
+  last_view: 'Son görünüm silinemez.',
+  view_limit: 'Bir veritabanında en çok {max} görünüm olabilir.',
+  views_too_large: 'Görünüm ayarları çok büyük.',
+  linked_view_limit: 'Bir sayfada en çok {max} bağlantılı görünüm olabilir.',
+  // Inline databases and table → database (Plan 5 Task 10)
+  not_in_page: 'Bu veritabanı bir sayfanın içinde değil.',
+  import_too_large: 'Bir istekte en çok {max} satır aktarılabilir.',
+  import_limited: 'Bu saatin satır aktarma sınırına ulaştınız; biraz sonra yeniden deneyin.',
+  // In-view search and row moves (shared/src/query, worker/src/databases/query.ts and moves.ts)
+  group_not_writable: 'Bu gruba taşımak için “{property}” alanı elle değiştirilebilir olmalı.',
+  invalid_search: 'Arama metni en çok 200 karakter olabilir.',
+  invalid_range: 'Takvim aralığı geçersiz.',
+  // Form views (shared/src/views/form.ts, worker/src/databases/forms.ts)
+  not_a_form: 'Bu görünüm bir form değil.',
+  form_required: '“{property}” sorusu zorunlu.',
+  form_unknown_question: '“{property}” bu formun sorularından biri değil.',
+  form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

@@ -95,13 +95,37 @@ export function utcMinute(ms: number): string {
   return `${pad(t.getUTCFullYear(), 4)}-${pad(t.getUTCMonth() + 1)}-${pad(t.getUTCDate())}T${pad(t.getUTCHours())}:${pad(t.getUTCMinutes())}`;
 }
 
-/** The day and time a stored date shows: a wall time with a zone as written, a UTC time (tz null) in the viewer's zone. */
-function shownParts(s: string, tz: string | null, viewTz: string): Parts {
+/**
+ * The day and time a stored date shows (P5-R75, "as written"): the wall time written, in its own
+ * zone or floating (zone null), never converted to the viewer's zone.
+ */
+function shownParts(s: string, _tz: string | null, _viewTz: string): Parts {
   const [date, time] = s.split('T') as [string, string | undefined];
   const [y, m, d] = date.split('-').map(Number) as [number, number, number];
   if (time === undefined) return { y, m, d };
   const [h, mi] = time.split(':').map(Number) as [number, number];
-  return tz !== null ? { y, m, d, h, mi } : partsIn(utcMs(y, m, d, h, mi), viewTz);
+  return { y, m, d, h, mi };
+}
+
+/**
+ * An instant as a date value that keeps it (P5-R75): its wall minute in zone `tz`, with that zone.
+ * Every producer that records an instant (created and edited times read as dates, now(), an
+ * offset an agent or an import wrote) stores one of these, never a zone-less UTC minute.
+ */
+export function zonedValue(ms: number, tz: string): DateValue {
+  const p = partsIn(ms, tz);
+  return { start: `${pad(p.y, 4)}-${pad(p.m)}-${pad(p.d)}T${pad(p.h)}:${pad(p.mi)}`, end: null, tz: isKnownZone(tz) ? tz : 'UTC' };
+}
+
+/** A zone Intl knows (partsIn falls back to UTC for any other): partsIn keeps the formats of the zones it could build. */
+function isKnownZone(tz: string): boolean {
+  if (tz === 'UTC' || partFormats.has(tz)) return true;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const dateFormats = new Map<string, Intl.DateTimeFormat>();
@@ -266,7 +290,8 @@ export function displayText(prop: PropertyDef, value: unknown, ctx: DisplayCtx):
       return Number.isInteger(value) ? (prop.config.prefix ? `${prop.config.prefix}-${value}` : String(value)) : '';
     case 'created_time':
     case 'last_edited_time':
-      return typeof value === 'number' && Number.isFinite(value) ? formatDateValue({ start: utcMinute(value), end: null, tz: null }, prop.config, ctx) : '';
+      // An instant: the viewer's own wall time.
+      return typeof value === 'number' && Number.isFinite(value) ? formatDateValue(zonedValue(value, ctx.tz), prop.config, ctx) : '';
     case 'formula':
     case 'rollup':
       return computedText(value, ctx);

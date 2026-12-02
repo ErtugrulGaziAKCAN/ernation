@@ -99,8 +99,11 @@ describe('convertValue', () => {
     const d = (start: string, end: string | null = null) => ({ start, end, tz: null });
     expect(fromText('2026-12-01', 'date').value).toEqual(d('2026-12-01'));
     expect(fromText('2026-12-01T10:30', 'date').value).toEqual(d('2026-12-01T10:30'));
-    expect(fromText('2026-12-01T10:30:45Z', 'date').value).toEqual(d('2026-12-01T10:30'));
-    expect(fromText('2026-12-01T10:30+03:00', 'date').value).toEqual(d('2026-12-01T07:30'));
+    // Z or an offset names an instant: kept in the workspace's zone, which the value carries (P5-R75; UTC without one).
+    const z = (start: string, tz: string) => ({ start, end: null, tz });
+    expect(fromText('2026-12-01T10:30:45Z', 'date').value).toEqual(z('2026-12-01T10:30', 'UTC'));
+    expect(fromText('2026-12-01T10:30+03:00', 'date').value).toEqual(z('2026-12-01T07:30', 'UTC'));
+    expect(fromText('2026-12-01T10:30:45Z', 'date', { ...ctx(), tz: 'Europe/Istanbul' }).value).toEqual(z('2026-12-01T13:30', 'Europe/Istanbul'));
     expect(fromText('1.12.2026', 'date').value).toEqual(d('2026-12-01'));
     expect(fromText('01/12/2026', 'date').value).toEqual(d('2026-12-01'));
     expect(fromText('2026-12-01 → 2026-12-03', 'date').value).toEqual(d('2026-12-01', '2026-12-03'));

@@ -1,14 +1,15 @@
 import { useSyncExternalStore } from 'react';
 
 // A tiny router (no library): history.pushState + popstate.
-// Routes: /login, /join (token in the fragment), /signup, / (home), /p/<pageId>.
+// Routes: /login, /join (token in the fragment), /signup, / (home), /p/<pageId> (`?v=<view>` a
+// database view, `?peek=<row>` a row opened over it).
 
 export type Route =
   | { name: 'login'; error: string | null; next: string }
   | { name: 'join' }
   | { name: 'signup'; error: string | null }
   | { name: 'home' }
-  | { name: 'page'; pageId: string };
+  | { name: 'page'; pageId: string; view?: string; peek?: string };
 
 const listeners = new Set<() => void>();
 const notify = () => {
@@ -47,7 +48,12 @@ export function parseRoute(path: string, search: string): Route {
   if (path === '/join') return { name: 'join' };
   if (path === '/signup') return { name: 'signup', error: new URLSearchParams(search).get('error') };
   const m = /^\/p\/([^/]+)\/?$/.exec(path);
-  if (m) return { name: 'page', pageId: decodeURIComponent(m[1]!) };
+  if (m) {
+    const q = new URLSearchParams(search);
+    const view = q.get('v');
+    const peek = q.get('peek');
+    return { name: 'page', pageId: decodeURIComponent(m[1]!), ...(view ? { view } : {}), ...(peek ? { peek } : {}) };
+  }
   return { name: 'home' };
 }
 
@@ -71,6 +77,8 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
   if (location.pathname + location.search + location.hash === path) return;
   // The same page without an anchor: the address keeps its anchor (`#b-<block>`, a link to a block).
   if (!path.includes('#') && location.pathname + location.search === path) return;
+  // The same page without a query: a page address keeps its view and peek (`?v=`, `?peek=`, Plan 5).
+  if (path.startsWith('/p/') && !path.includes('?') && !path.includes('#') && location.pathname === path) return;
   if (opts.replace) history.replaceState(entry(depth()), '', path);
   else history.pushState(entry(depth() + 1), '', path);
   notify();

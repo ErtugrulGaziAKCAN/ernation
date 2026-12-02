@@ -561,7 +561,8 @@ describe('PATCH /api/databases/:id/schema', () => {
       { op: 'change_type', id: formula, type: 'rich_text' },
     ]);
     expect(await propsOf(row)).toEqual({
-      [created]: { start: '2026-11-30T09:15', end: null, tz: null },
+      // An instant becomes a date in the workspace's zone, which it carries (P5-R75; WORKSPACE_TZ, Istanbul by default).
+      [created]: { start: '2026-11-30T12:15', end: null, tz: 'Europe/Istanbul' },
       [num]: text('OTO-7'),
       [formula]: text('Bir'),
     });

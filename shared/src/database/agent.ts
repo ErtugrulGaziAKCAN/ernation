@@ -4,10 +4,10 @@
 import { inlineToMarkdown, markdownToInline } from '../blocks/markdown-inline';
 import type { InlineContent } from '../blocks/types';
 import { parseDatePoint, parseDateText, type ConvertCtx } from './convert';
-import type { DisplayCtx } from './display';
+import { zonedValue, type DisplayCtx } from './display';
 import { foldCase, isObj } from './schema';
 import { READ_ONLY_TYPES, type PropertyDef } from './types';
-import { isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
+import { isTimeZone, isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
 
 /**
  * `listable`: the people the reader may list (list-users' set). When given, only they read as
@@ -112,18 +112,26 @@ export function pageIdOf(s: string): string | null {
   return isUuid(id) ? id : null;
 }
 
-/** An agent's date point: seconds dropped, an offset or Z turned into UTC (the value's zone then is none). */
-function agentDate(v: Record<string, unknown>): Record<string, unknown> {
+/**
+ * An agent's date point, seconds dropped. A point with Z or an offset is an instant (P5-R75): it
+ * is kept as its wall time in the value's own `tz` when the agent gave one, else in the
+ * workspace's (`tz`), and the value carries that zone; never a zone-less UTC time.
+ */
+function agentDate(v: Record<string, unknown>, tz: string): Record<string, unknown> {
   const out = { ...v };
+  // A zone this runtime does not know: left as written, so normalizeValue refuses it as before
+  // (an offset is never stored as a silent UTC time, P5-R79).
+  if (v.tz !== undefined && v.tz !== null && !isTimeZone(v.tz)) return out;
+  const zone = typeof v.tz === 'string' && v.tz !== '' ? v.tz : tz;
   let zoned = false;
   for (const k of ['start', 'end'] as const) {
     if (typeof v[k] !== 'string') continue;
-    const p = parseDatePoint((v[k] as string).trim());
+    const p = parseDatePoint((v[k] as string).trim(), zone);
     if (!p) continue; // left as written: normalizeValue refuses it
     out[k] = p.value;
     zoned ||= p.zoned;
   }
-  if (zoned) out.tz = null;
+  if (zoned) out.tz = zonedValue(0, zone).tz;
   return out;
 }
 const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : [v]);
@@ -161,8 +169,8 @@ function storedShape(prop: PropertyDef, input: unknown, ctx: ConvertCtx & { orig
         return id;
       });
     case 'date':
-      if (typeof input === 'string') return parseDateText(input) ?? input;
-      return isObj(input) ? agentDate(input) : input;
+      if (typeof input === 'string') return parseDateText(input, ctx.tz) ?? input;
+      return isObj(input) ? agentDate(input, ctx.tz ?? 'UTC') : input;
     case 'files': {
       const own = ctx.origin ? `${ctx.origin}/api/files/` : null;
       return Array.isArray(input)

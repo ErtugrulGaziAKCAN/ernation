@@ -15,6 +15,11 @@
 // - a formula change that recomputes all 3,000 rows.
 // And the Worker's CPU for POST /api/databases/:id/query with the DO call stubbed (it returns a
 // recorded 100-row answer): the Worker passes the DO's JSON text through without parsing it.
+// Plan 5 Task 1 adds view writes: the DO's PATCH views, the Worker's PATCH views (DO stubbed) and
+// GET /api/linked-views/:id (D1 only). Task 2 adds a board query (search, 3 calculations, a status
+// group, 25 rows per column), a 500-row ids query, 50-row moves in the DO and the Worker's move and
+// linked-view query routes (DO stubbed). P5-R84/R85 add 10,000 rows grouped by the exact title: a
+// grouped table (1000 of 10,000 groups) and swimlanes (50 of 10,000), in the DO and through the Worker.
 //
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
@@ -115,8 +120,17 @@ const KV = {
 // --- the Workspace DO with a fake ctx ----------------------------------------
 const stored = new Map();
 let alarm = null;
+// The DO's own SQLite (version and duplicate bookkeeping, Plan 4 Task 9) on a second node:sqlite.
+const doSql = new DatabaseSync(':memory:');
 const state = {
   storage: {
+    sql: {
+      exec: (text, ...values) => {
+        const st = doSql.prepare(text);
+        const rows = st.columns().length ? st.all(...values.map(toSql)).map((r) => ({ ...r })) : (st.run(...values.map(toSql)), []);
+        return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
+      },
+    },
     get: async (k) => stored.get(k),
     put: async (k, v) => { stored.set(k, v); },
     delete: async (k) => { for (const x of [k].flat()) stored.delete(x); },
@@ -249,4 +263,169 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const w = median(samples.map((s) => s.ms));
 report('Worker: POST …/query (DO stubbed, 100-row answer)', samples, `estimate on Workers ${(w + samples[0].d1).toFixed(1)} ms (median + 1 ms per D1 round trip)`);
+
+// Views (Plan 5 Task 1): a view set of 10 views (a board, a chart, a form…), then one rename.
+const seed = [{ op: 'add', view: { type: 'board', name: 'Pano' } }, { op: 'add', view: { type: 'chart', name: 'Grafik' } }, { op: 'add', view: { type: 'form', name: 'Form' } },
+  ...Array.from({ length: 6 }, (_, i) => ({ op: 'add', view: { type: 'table', name: `Tablo ${i}`, filter: input.filter, sorts: input.sorts } }))];
+ok(await inst.updateViews(caller, { db: gorevler }, seed), 'views');
+const firstView = JSON.parse(sql.prepare('SELECT views FROM databases WHERE page_id = ?').get(gorevler).views)[0].id;
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.updateViews(caller, { db: gorevler }, [{ op: 'update', id: firstView, patch: { name: `Ad ${i}` } }])));
+report('DO: PATCH views (rename one of 10 views)', samples);
+const viewsAnswer = samples.at(-1).r.value;
+const viewsEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ updateViews: async () => ({ ok: true, value: viewsAnswer }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/views`, json('PATCH', { ops: [{ op: 'update', id: firstView, patch: { name: 'Ad' } }] }, { cookie }), viewsEnv);
+    if (res.status !== 200) throw new Error(`views: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wv = median(samples.map((s) => s.ms));
+report('Worker: PATCH …/views (DO stubbed, 10 views)', samples, `estimate on Workers ${(wv + samples[0].d1).toFixed(1)} ms`);
+const host = (await (await call('/api/pages', json('POST', { parent: { kind: 'teamspace', id: ts }, title: 'Ev sahibi' }, { cookie }))).json()).page.id;
+const link = JSON.parse(ok(await inst.createLinkedView(caller, { host, block: 'blok-1', database: gorevler }), 'link')).link.id;
+ok(await inst.updateViews(caller, { link }, seed), 'link views');
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/linked-views/${link}?database=${gorevler}`, { headers: { cookie } });
+    if (res.status !== 200) throw new Error(`linked view: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wl = median(samples.map((s) => s.ms));
+report('Worker: GET /api/linked-views/:id (no DO; 10 + 10 views)', samples, `estimate on Workers ${(wl + samples[0].d1).toFixed(1)} ms`);
+
+// Query additions (Plan 5 Task 2): in-view search, 3 calculations over the whole kept set and per
+// group, a status board's first 25 rows per column; a 500-row ids read; 50 row moves.
+const boardInput = {
+  ...input, search: 'görev 1', per_group: 25, page_size: 100,
+  calculations: { title: 'count', [pid(gs, 'Puan').id]: 'sum', [formula]: 'average' },
+};
+const board = await measure(() => inst.query(caller, gorevler, boardInput, { level: 'full' }));
+const boardAnswer = JSON.parse(board.r.value);
+if (!boardAnswer.calculations?.title || boardAnswer.groups.length !== 3 || boardAnswer.rows.length !== 75) throw new Error(`unexpected board answer: ${boardAnswer.rows.length} rows`);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.query(caller, gorevler, boardInput, { level: 'full' })));
+report('DO: warm query (search + 3 calculations + status group, per_group 25)', samples, `kept ${boardAnswer.total} of ${ROWS}`);
+const someIds = sql.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' ORDER BY id LIMIT 500`).all(gorevler).map((r) => r.id);
+samples = [];
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.query(caller, gorevler, { ids: someIds, tz: 'Europe/Istanbul', locale: 'tr' }, { level: 'full' });
+    if (JSON.parse(r.value).rows.length !== 500) throw new Error('ids: not 500 rows');
+    return r;
+  }));
+}
+report('DO: ids query (500 rows in one answer)', samples);
+// A calendar's window (Plan 5 Task 13): one `range` query over a month grid's 42 days, up to 500
+// rows in one answer, on the 3,000 rows (8 or 9 a day).
+const calendarInput = { range: { property: pid(gs, 'Tarih').id, from: '2026-03-30', to: '2026-05-10' }, group_by: null, page_size: 500, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+samples = [];
+let windowRows = 0;
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.query(caller, gorevler, calendarInput, { level: 'full' });
+    windowRows = JSON.parse(ok(r, 'calendar')).rows.length;
+    return r;
+  }));
+}
+report('DO: calendar window (range, 42 days, page_size 500)', samples, `${windowRows} rows in the window`);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(async () => { evictAll(); return inst.query(caller, gorevler, calendarInput, { level: 'full' }); }));
+report('DO: cold calendar window (cache emptied, same window)', samples, 'Task 13 review: cold cost');
+// GET /api/databases/:id of a database whose formulas read 10 related databases of 50 properties
+// each (Task 13 review M8): the Worker parses the schemas and types the formulas (formula_types).
+const targets = [];
+for (let t = 0; t < 10; t++) targets.push(await newDb(`Hedef ${t}`, Array.from({ length: 50 }, (_, i) => ({ name: `Alan ${i}`, type: i % 2 ? 'date' : 'number' }))));
+const typed = await newDb('Tipli', []);
+ok(await inst.updateSchema(caller, typed, targets.map((target, t) => ({ op: 'add', property: { name: `Bağ ${t}`, type: 'relation', config: { target } } }))), 'relations');
+ok(await inst.updateSchema(caller, typed, targets.map((_, t) => ({ op: 'add', property: { name: `Teslim ${t}`, type: 'formula', config: { expression: `prop("Bağ ${t}").first().prop("Alan 1")` } } }))), 'formulas');
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${typed}`, { headers: { cookie } });
+    if (res.status !== 200) throw new Error(`database: ${res.status} ${await res.text()}`);
+    const body = await res.json();
+    if (Object.keys(body.database.formula_types ?? {}).length !== 10) throw new Error('formula_types missing');
+  }));
+}
+const wt = median(samples.map((s) => s.ms));
+report('Worker: GET /api/databases/:id with formula_types (10 related schemas × 50 properties)', samples, `estimate on Workers ${(wt + samples[0].d1).toFixed(1)} ms`);
+const movers = someIds.slice(0, 50);
+const moves = movers.map((id, i) => ({ id, after: i === 0 ? someIds[100] : movers[i - 1] }));
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.moveRows(caller, gorevler, moves)));
+report('DO: moveRows (50 rows, positions only)', samples);
+const statusMoves = movers.slice(0, 50).map((id, i) => ({ id, after: i === 0 ? null : movers[i - 1], group: { property: durum.id, from: null, to: opt(durum, i % 3) } }));
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.moveRows(caller, gorevler, statusMoves)));
+report('DO: moveRows (50 rows across status columns)', samples);
+const moveAnswer = samples.at(-1).r.value;
+const moveEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ moveRows: async () => ({ ok: true, value: moveAnswer }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/rows/move`, json('POST', { moves: statusMoves }, { cookie }), moveEnv);
+    if (res.status !== 200) throw new Error(`move: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wm = median(samples.map((s) => s.ms));
+report('Worker: POST …/rows/move (DO stubbed, 50 rows)', samples, `estimate on Workers ${(wm + samples[0].d1).toFixed(1)} ms`);
+const linkEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ query: async () => ({ ok: true, value: boardAnswer && JSON.stringify(boardAnswer) }) }) } };
+const linkView = JSON.parse(sql.prepare('SELECT views FROM linked_views WHERE id = ?').get(link).views)[0].id;
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/query`, json('POST', { ...boardInput, link, view_id: linkView }, { cookie }), linkEnv);
+    if (res.status !== 200) throw new Error(`link query: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wq = median(samples.map((s) => s.ms));
+report('Worker: POST …/query with link (DO stubbed, board answer)', samples, `estimate on Workers ${(wq + samples[0].d1).toFixed(1)} ms`);
+
+// P5-R84/R85 group caps on 10,000 rows with distinct titles: a grouped table by the exact title
+// (1000 of 10,000 groups, 100 rows), a board by status with swimlanes by the exact title (50 of
+// 10,000 lanes, ≤ 500 cards), and the Worker passing the largest answer through.
+const BIG = 10_000;
+const big = await newDb('On bin', [{ name: 'Durum', type: 'status' }]);
+const bigDurum = pid(JSON.parse(sql.prepare('SELECT schema FROM databases WHERE page_id = ?').get(big).schema), 'Durum');
+sql.prepare(
+  `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+   INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props)
+   SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+          d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Kart ' || i, 'kart ' || i, '', 'a' || printf('%05d', i), ?3, 1764000000000 + i, ?3, 1764000000000 + i,
+          json_object(?4, CASE i % 3 WHEN 0 THEN ?5 WHEN 1 THEN ?6 ELSE ?7 END)
+   FROM n, pages d WHERE d.id = ?1`,
+).run(big, BIG, caller.id, bigDurum.id, opt(bigDurum, 0), opt(bigDurum, 1), opt(bigDurum, 2));
+const tableInput = { group_by: { property: 'title', by: 'exact' }, page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+const lanesInput = { group_by: { property: bigDurum.id }, sub_group_by: { property: 'title', by: 'exact' }, per_group: 25, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+const capped = {};
+for (const [name, body, check] of [
+  ['grouped table by exact title (1000 of 10,000 groups, 100 rows)', tableInput, (a) => a.groups.length === 1000 && a.groups_total === BIG && a.rows.length === 100],
+  ['board by status, swimlanes by exact title (50 of 10,000 lanes)', lanesInput, (a) => a.sub_groups.length === 50 && a.sub_groups_total === BIG && a.rows.length <= 500],
+]) {
+  await inst.query(caller, big, body, { level: 'full' });
+  samples = [];
+  for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.query(caller, big, body, { level: 'full' })));
+  const a = JSON.parse(samples[0].r.value);
+  if (!check(a)) throw new Error(`unexpected capped answer: ${name}`);
+  capped[name] = samples[0].r.value;
+  report(`DO: warm ${name}`, samples, `${(samples[0].r.value.length / 1024).toFixed(0)} KB answer`);
+  const capEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ query: async () => ({ ok: true, value: capped[name] }) }) } };
+  samples = [];
+  for (let i = 0; i < Math.max(RUNS, 30); i++) {
+    samples.push(await measure(async () => {
+      const res = await call(`/api/databases/${big}/query`, json('POST', body, { cookie }), capEnv);
+      if (res.status !== 200) throw new Error(`capped query: ${res.status} ${await res.text()}`);
+      await res.text();
+    }));
+  }
+  const wc = median(samples.map((s) => s.ms));
+  report(`Worker: POST …/query, ${name} (DO stubbed)`, samples, `estimate on Workers ${(wc + samples[0].d1).toFixed(1)} ms`);
+}
 console.table(rows);

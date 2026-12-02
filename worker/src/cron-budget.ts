@@ -1,5 +1,6 @@
 import { THIN_D1_CALLS } from './history/thin';
 import { DRAIN_D1_CALLS } from './rooms/purge';
+import { LINKED_CLEANUP_D1_CALLS } from './databases/linked-cleanup';
 
 // The daily cron's subrequest budget (F5). Its own module: the Worker's entry (index.ts) may
 // export only handlers and Durable Object classes.
@@ -10,9 +11,11 @@ export const CRON_SUBREQUESTS = 50;
  * D1 calls each cron job makes at most (cron.test.ts holds a whole run to their sum). D1 counts
  * among the "Cloudflare services" subrequests, so the room purges get what these leave.
  */
-const CRON_D1_CALLS = {
+export const CRON_D1_CALLS = {
   // The trash purge: its D1 batch and the Workspace DO call that drops its rows from relations.
   trash: 2, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
+  // The weekly linked-view cleanup (Mondays; counted every day, so a Monday run fits too).
+  linkedViews: LINKED_CLEANUP_D1_CALLS,
 };
 export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 

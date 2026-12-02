@@ -5,7 +5,9 @@ import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
 import { carryFiles } from '../page/file-copies';
-import { isChildOf, markSubpageLeaving } from './subpage-sync';
+import { isChildOf, linksIn, markSubpageLeaving, noteInlineHost } from './subpage-sync';
+import { convertTable, RowTooLarge, TableChanged, TableTooLarge } from '../database/table-to-database';
+import type { TableContent } from '@ernation/shared';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
 
@@ -27,6 +29,8 @@ export type EditorHost = {
   openMove(blockId: string, anchor: Anchor | null): void;
   /** The page picker of "Sayfaya bağlantı" / "Link to page". */
   openPageLink(blockId: string, anchor: Anchor | null): void;
+  /** The database picker of "Bağlantılı görünüm" / "Linked view of database" (Plan 5 Task 10). */
+  openLinkedView(blockId: string, anchor: Anchor | null): void;
   /** The block menu (⌘/). */
   openBlockMenu(blockId: string, anchor: Anchor | null): void;
   /** The date picker of the "@" menu; the date goes in at the caret. */
@@ -106,6 +110,12 @@ export function duplicateBlock(editor: AnyEditor, id: string): string | null {
     void duplicateSubpage(editor, block.id, block.props.pageId);
     return null;
   }
+  // An inline database's own block is the database (F13): its duplicate is a real copy. A linked
+  // view block's copy gets its own link when it is first drawn (database.tsx, F15).
+  if (isRefDatabase(block) && isChildOf(String(block.props.databaseId), editorHost(editor)?.pageId)) {
+    void duplicateInlineDatabase(editor, block.id, String(block.props.databaseId));
+    return null;
+  }
   const [copy] = editor.insertBlocks(withoutIds([block]) as never, id, 'after') as Block[];
   if (copy) placeCaret(editor, copy.id);
   return copy?.id ?? null;
@@ -138,6 +148,28 @@ async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: stri
 }
 /** Pages a subpage block's duplicate is copying now. */
 const duplicatingPages = new Set<string>();
+
+/** A `database` block with no link: an inline database's own block (Plan 5 Task 10). */
+export const isRefDatabase = (b: { type: string; props: Record<string, unknown> }) => b.type === 'database' && !b.props.linkId && !!b.props.databaseId;
+
+/** "Çoğalt" of an inline database's block: the database is duplicated and its copy's block goes after the original. */
+async function duplicateInlineDatabase(editor: AnyEditor, blockId: string, dbId: string): Promise<void> {
+  if (duplicatingPages.has(dbId)) return;
+  duplicatingPages.add(dbId);
+  toast(messages().rowMenu.duplicating);
+  try {
+    const page = await api.duplicatePage(dbId, { subpage_block: false });
+    if (page.rewrite_incomplete) toast(messages().rowMenu.duplicateIncomplete);
+    const block = { type: 'database', props: { databaseId: page.id, linkId: '' } };
+    if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
+    else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
+    void refreshTree();
+  } catch (e) {
+    toast(errorText(e));
+  } finally {
+    duplicatingPages.delete(dbId);
+  }
+}
 
 /** The caret at the end of a block, when it has text; otherwise the block stays as it is. */
 function placeCaret(editor: AnyEditor, id: string) {
@@ -297,8 +329,12 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return;
   const m = messages();
-  if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
-    const pageId = block.props.pageId;
+  // A subpage block or an inline database's block is its page: the page moves, the server moves the block.
+  const own = block.type === 'subpage' ? block.props.pageId : isRefDatabase(block) && isChildOf(String(block.props.databaseId), editorHost(editor)?.pageId) ? block.props.databaseId : null;
+  if (typeof own === 'string' && own) {
+    const pageId = own;
+    // It lives under the destination now: this page's note of it goes (review M1).
+    if (block.type === 'database') noteInlineHost(pageId, null);
     try {
       await api.movePage(pageId, { kind: 'page', id: dest.id });
     } catch (e) {
@@ -327,8 +363,115 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
     toast(m.editor.blockMenu.changedWhileMoving);
     return;
   }
-  deleteBlock(editor, id);
+  // A linked view block carried away: its link stays for the copy the destination makes of it (F15).
+  const links = linksIn(block as never, new Set<string>());
+  const done = [...links].map((l) => markSubpageLeaving(l));
+  try {
+    deleteBlock(editor, id);
+  } finally {
+    for (const d of done) d();
+  }
   toast(m.editor.blockMenu.moved(dest.title || m.untitled));
+}
+
+/**
+ * "/Veritabanı - Satır içi" (Plan 5 Task 10): a new inline database under this page, no rows; its
+ * block goes in place of an empty line, else after the line (the room appends none:
+ * `subpage_block: false`).
+ */
+export async function insertInlineDatabase(editor: AnyEditor, blockId: string): Promise<string | null> {
+  const host = editorHost(editor);
+  if (!host) return null;
+  let page: { id: string };
+  try {
+    page = await api.createDatabase({ kind: 'page', id: host.pageId }, { title: '', title_name: messages().database.defaultTitle, inline: true, subpage_block: false });
+  } catch (e) {
+    failToast(e);
+    return null;
+  }
+  noteInlineHost(page.id, host.pageId);
+  void refreshTree();
+  placeAtLine(editor, blockId, { type: 'database', props: { databaseId: page.id, linkId: '' } });
+  return page.id;
+}
+
+/**
+ * "/Bağlantılı görünüm" › a database: a linked view block of it (POST /api/linked-views, `edit` on
+ * this page, `view` on the database) at the line; its block id is the link's `block` (F15).
+ */
+export async function insertLinkedView(editor: AnyEditor, blockId: string, databaseId: string): Promise<void> {
+  const host = editorHost(editor);
+  if (!host) return;
+  const id = crypto.randomUUID();
+  try {
+    const link = await api.linkedViews.create({ host: host.pageId, block: id, database: databaseId });
+    placeAtLine(editor, blockId, { id, type: 'database', props: { databaseId, linkId: link.id } });
+  } catch (e) {
+    failToast(e);
+  }
+}
+
+/** A new block in place of `blockId` when it is an empty line, else after it (at the end when it is gone). */
+function placeAtLine(editor: AnyEditor, blockId: string, block: Record<string, unknown>) {
+  const now = editor.getBlock(blockId) as Block | undefined;
+  const empty = !!now && Array.isArray(now.content) && now.content.length === 0 && now.children.length === 0;
+  if (now && empty) editor.replaceBlocks([blockId], [block as never]);
+  else if (now) editor.insertBlocks([block as never], blockId, 'after');
+  else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
+}
+
+/** A table being turned into a database, its rows sent so far (the progress line, EditorPopups). */
+type Conversion = { done: number; total: number };
+let conversion: Conversion | null = null;
+const conversionListeners = new Set<() => void>();
+const setConversion = (c: Conversion | null) => {
+  conversion = c;
+  for (const l of conversionListeners) l();
+};
+export const conversionNow = () => conversion;
+export const onConversion = (l: () => void) => (conversionListeners.add(l), () => void conversionListeners.delete(l));
+
+/**
+ * "Veritabanına dönüştür" on a table (table-to-database.ts, F14): an inline database under this
+ * page from the table read now, its rows imported 200 at a time; only after the last import the
+ * table becomes the database's block in one transaction. On any failure the new database goes to
+ * the trash and the table stays: "Tablo çevrilemedi; tablo yerinde kaldı."
+ */
+export async function turnTableIntoDatabase(editor: AnyEditor, id: string): Promise<void> {
+  const host = editorHost(editor);
+  const block = editor.getBlock(id) as Block | undefined;
+  if (!host || !block || block.type !== 'table' || conversion) return;
+  const m = messages();
+  // The table as it is now: the swap happens only if it is still exactly this (review I4).
+  const snapshot = JSON.stringify(block.content);
+  try {
+    await convertTable(
+      block.content as TableContent,
+      m,
+      {
+        createDatabase: async (input) => {
+          const made = await api.createDatabase({ kind: 'page', id: host.pageId }, { title: '', ...input, inline: true, subpage_block: false });
+          noteInlineHost(made.id, host.pageId);
+          return made;
+        },
+        importRows: api.importRows,
+        trash: (db) => api.trashPage(db),
+        progress: (done, total) => setConversion({ done, total }),
+      },
+      (db) => {
+        const now = editor.getBlock(id) as Block | undefined;
+        // Typed into or deleted meanwhile (here or by someone else): nothing of it is lost.
+        if (!now || now.type !== 'table' || JSON.stringify(now.content) !== snapshot) throw new TableChanged(m);
+        editor.replaceBlocks([id], [{ type: 'database', props: { databaseId: db, linkId: '' } } as never]);
+      },
+    );
+    void refreshTree();
+  } catch (e) {
+    toast(e instanceof TableTooLarge || e instanceof TableChanged || e instanceof RowTooLarge ? e.message : `${m.database.inline.convertFailed} ${errorText(e)}`);
+    void refreshTree();
+  } finally {
+    setConversion(null);
+  }
 }
 
 /**

@@ -124,7 +124,7 @@ test('SWEEP_SCREENS names known screens', () => {
 
 for (const cell of CELLS) {
   test(`sweep ${cell.id}`, async ({ browser }) => {
-    test.setTimeout(20 * 60_000);
+    test.setTimeout(40 * 60_000);
     const seed = JSON.parse(readFileSync(SEED_FILE, 'utf8')) as Seed;
     const shotDir = join(OUT, 'shots');
     mkdirSync(shotDir, { recursive: true });

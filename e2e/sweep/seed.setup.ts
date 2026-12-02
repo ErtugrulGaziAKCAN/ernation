@@ -4,14 +4,14 @@ import { join } from 'node:path';
 import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
-import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar, uploadIn } from '../helpers';
-import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
+import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, seedLargeDatabase, sidebar, uploadIn } from '../helpers';
+import { GUEST, LAYOUT_ROW, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
 // closed, and one with a long name); teamspace, private and shared pages
 // (one with a long title, nested children, icons); favorites; recents; two
-// pages in the trash; a pending invite; an access token; and an AI app
+// pages and an inline database in the trash; a pending invite; an access token; and an AI app
 // connected through the OAuth consent page. Every matrix cell reuses it
 // through the saved sessions (storage state) of the three people.
 
@@ -101,6 +101,356 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   ]);
   await apiIn(owner, 'PUT', `/api/pages/${readonly.page.id}/share`, { principal: `u:${memberId}`, level: 'view' });
 
+  // Views (Plan 5 Task 3): Görevler gets two more table views and is the member's to edit rows in
+  // (edit_content: no view controls); "Görünüm taşması" holds 12 table views for the tab overflow.
+  const views = (db: string, ops: object[]) => apiIn<{ views: { id: string }[] }>(owner, 'PATCH', `/api/databases/${db}/views`, { ops });
+  await views(t, ['Bu hafta', 'Arşiv'].map((name) => ({ op: 'add', view: { type: 'table', name } })));
+  await apiIn(owner, 'PUT', `/api/pages/${t}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
+  // The grants Görevler copied from Genel (its members, everyone) may give more: they stop at edit_content too.
+  const grants = (await apiIn<{ grants: { principal: string; level: string }[] }>(owner, 'GET', `/api/pages/${t}/share`)).grants;
+  for (const g of grants) {
+    if ((g.principal.startsWith('tm:') || g.principal === 'w') && (g.level === 'edit' || g.level === 'full')) {
+      await apiIn(owner, 'PUT', `/api/pages/${t}/share`, { principal: g.principal, level: 'edit_content' });
+    }
+  }
+  const overflow = await create(TITLES.viewsOverflow, [{ name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Kapalı', color: 'gray' }] } }]);
+  await rows(overflow.page.id, [{ title: 'Birinci kayıt' }, { title: 'İkinci kayıt' }]);
+  const first = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${overflow.page.id}`)).database.views[0]!.id;
+  const names = ['Bu hafta', 'Gelecek hafta', 'Benim görevlerim', 'Tamamlananlar', 'Engellenenler', 'Yüksek öncelik', 'Tasarım', 'Arka uç', 'Belgeler', 'Taslaklar', 'Arşiv'];
+  await views(overflow.page.id, [{ op: 'update', id: first, patch: { name: 'Tüm kayıtlar' } }, ...names.map((name) => ({ op: 'add', view: { type: 'table', name } }))]);
+
+  // Charts (Plan 5 Task 7): Görevler's "Durum grafiği" by Aşama, and "Grafik denemesi" with one
+  // chart view per sweep screen, so no screen changes another's view.
+  const taskChart = (await views(t, [{ op: 'add', view: { type: 'chart', name: 'Durum grafiği', group_by: { property: id('Aşama') } } }])).views.at(-1)!.id;
+  const charts = await create(TITLES.charts, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'red' }] } },
+    { name: 'Sayı', type: 'number' },
+  ]);
+  const c = charts.page.id;
+  const cp = (name: string) => charts.database.schema.properties.find((p) => p.name === name)!.id;
+  const co = (prop: string, name: string) => (charts.database.schema.properties.find((p) => p.name === prop) as Prop).config.options!.find((o) => o.name === name)!.id;
+  await rows(c, [
+    ['Ana sayfa', 'Açık', ['Tasarım'], 12], ['Ödeme', 'Sürüyor', ['Arka uç'], 30], ['Arama', 'Sürüyor', ['Tasarım', 'Arka uç'], 18],
+    ['Bildirimler', 'Kapalı', [], 7], ['Profil', 'Açık', ['Arka uç'], 21], ['Raporlar', 'Kapalı', ['Tasarım'], 9],
+  ].map(([title, durum, tags, sayi]) => ({ title, values: { [cp('Durum')]: co('Durum', durum as string), [cp('Etiketler')]: (tags as string[]).map((x) => co('Etiketler', x)), [cp('Sayı')]: sayi } })));
+  const x = { property: cp('Durum') };
+  const chart = (kind: string, more: object = {}) => ({ kind, y: { fn: 'count', property: 'title' }, colors: 'auto', title: null, data_labels: true, hide_empty: true, legend: true, ...more });
+  const chartIds = (
+    await views(c, [
+      { op: 'add', view: { type: 'chart', name: 'Dikey', group_by: x, chart: chart('bar_v', { title: 'Durumlara göre görevler' }) } },
+      { op: 'add', view: { type: 'chart', name: 'Yatay', group_by: x, chart: chart('bar_h') } },
+      { op: 'add', view: { type: 'chart', name: 'Çizgi', group_by: x, chart: chart('line', { y: { fn: 'sum', property: cp('Sayı') } }) } },
+      { op: 'add', view: { type: 'chart', name: 'Halka', group_by: x, chart: chart('donut') } },
+      { op: 'add', view: { type: 'chart', name: 'Sayı', group_by: x, chart: chart('number', { y: { fn: 'sum', property: cp('Sayı') } }) } },
+      { op: 'add', view: { type: 'chart', name: 'Yığılmış', group_by: x, sub_group_by: { property: cp('Etiketler') }, chart: chart('bar_v') } },
+      { op: 'add', view: { type: 'chart', name: 'Boş', group_by: x, filter: { property: cp('Sayı'), condition: 'greater_than', value: 1000 }, chart: chart('bar_v') } },
+      { op: 'add', view: { type: 'chart', name: 'Eksensiz', group_by: null, chart: chart('bar_v') } },
+    ])
+  ).views.slice(-8).map((v) => v.id);
+  const chartKeys = ['vertical', 'horizontal', 'line', 'donut', 'number', 'stacked', 'empty', 'noAxis'] as const;
+
+  // The full table (Plan 5 Task 5): "Tablo denemesi" with sub-items on and a table view per sweep
+  // screen (wrapped, frozen, grouped, calculations), and "Büyük tablo" of 3,000 rows.
+  const demo = await create(TITLES.tableDemo, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Metin', type: 'rich_text' },
+    { name: 'Tarih', type: 'date' },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'red' }] } },
+    { name: 'Puan', type: 'number' },
+    { name: 'Not', type: 'rich_text' },
+    { name: 'Site', type: 'url' },
+  ]);
+  const d = demo.page.id;
+  await schemaOps(d, [{ op: 'sub_items', on: true }]);
+  const demoSchema = (await apiIn<{ database: { schema: { properties: Prop[]; sub_items: { parent: string } } } }>(owner, 'GET', `/api/databases/${d}`)).database.schema;
+  const dp = (name: string) => demoSchema.properties.find((p) => p.name === name)!.id;
+  const dopt = (prop: string, name: string) => demoSchema.properties.find((p) => p.name === prop)!.config.options!.find((o) => o.name === name)!.id;
+  const durumlar = ['Açık', 'Sürüyor', 'Kapalı'];
+  const demoRows = await rows(
+    d,
+    ['Ana sayfa', 'Ödeme akışı', 'Arama', 'Bildirimler', 'Profil', 'Raporlar', 'Ayarlar', 'Yardım'].map((title, i) => ({
+      title,
+      values: {
+        [dp('Durum')]: dopt('Durum', durumlar[i % 3]!),
+        [dp('Sayı')]: (i + 1) * 5,
+        [dp('Metin')]: text(i === 0 ? 'Uzun bir açıklama: renkler, yazı tipi, boşluklar ve bileşenler bu satırda birlikte anlatılıyor.' : `Kısa not ${i + 1}`),
+        [dp('Etiketler')]: i % 2 ? [dopt('Etiketler', 'Tasarım')] : [dopt('Etiketler', 'Arka uç')],
+        [dp('Puan')]: i,
+      },
+    })),
+  );
+  await rows(d, [
+    { title: 'Ana sayfa metinleri', values: { [demoSchema.sub_items.parent]: [demoRows[0]!], [dp('Durum')]: dopt('Durum', 'Açık'), [dp('Sayı')]: 2 } },
+    { title: 'Ana sayfa görselleri', values: { [demoSchema.sub_items.parent]: [demoRows[0]!], [dp('Durum')]: dopt('Durum', 'Sürüyor'), [dp('Sayı')]: 3 } },
+  ]);
+  const tableIds = (
+    await views(d, [
+      { op: 'add', view: { type: 'table', name: 'Sarılı', table: { wrap: true, vertical_lines: true, frozen: 1, sub_items: 'nested' } } },
+      { op: 'add', view: { type: 'table', name: 'Donmuş', table: { wrap: false, vertical_lines: true, frozen: 2, sub_items: 'nested' } } },
+      { op: 'add', view: { type: 'table', name: 'Gruplu', group_by: { property: dp('Durum') }, calculations: { [dp('Sayı')]: 'sum' } } },
+      { op: 'add', view: { type: 'table', name: 'Hesaplı', calculations: { [dp('Sayı')]: 'sum', title: 'count', [dp('Durum')]: 'count_values' } } },
+    ])
+  ).views.slice(-4).map((v) => v.id);
+  const bigTable = await seedLargeDatabase(owner, { kind: 'teamspace', id: genel }, 3000);
+
+  // Boards and lists (Plan 5 Task 6, F22): Görevler's board "Pano" (by Aşama, its rows spread over
+  // the stages) and list "Liste"; "Pano denemesi" with a board or list view per sweep screen
+  // (covers, bodies and an image for the card previews; changed by no screen); and a board on
+  // Okuma Tablosu, which the member may only view.
+  const setValues = (row: string, values: object) => apiIn(owner, 'PATCH', `/api/pages/${row}/properties`, { values });
+  for (const [i, stage] of [[1, 'Sürüyor'], [2, 'Tamamlandı'], [3, 'Sürüyor'], [5, 'Tamamlandı']] as const) await setValues(made[i]!, { [id('Aşama')]: opt('Aşama', stage) });
+  const [taskBoard, taskList] = (
+    await views(t, [
+      { op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: id('Aşama') } } },
+      { op: 'add', view: { type: 'list', name: 'Liste' } },
+    ])
+  ).views.slice(-2).map((x) => x.id);
+  const boardDb = await create(TITLES.boardDemo, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }, { name: 'Beklemede', color: 'default' }] } },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'red' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Sorumlu', type: 'people' },
+    { name: 'Görsel', type: 'files' },
+  ]);
+  const bd = boardDb.page.id;
+  const bp = (name: string) => boardDb.database.schema.properties.find((p) => p.name === name)!.id;
+  const bo = (prop: string, name: string) => boardDb.database.schema.properties.find((p) => p.name === prop)!.config.options!.find((o) => o.name === name)!.id;
+  const boardRows = await rows(
+    bd,
+    [
+      ['Ana sayfa yeniden tasarımı', 'Açık', ['Tasarım'], 8, true],
+      ['Ödeme servisi', 'Sürüyor', ['Arka uç'], 13, false],
+      ['Kampanya afişi', 'Sürüyor', ['Tasarım'], 5, true],
+      ['Arama dizini', 'Kapalı', ['Arka uç', 'Tasarım'], 3, false],
+      ['Bülten metni', 'Açık', [], 2, false],
+      ['Yedekleme denetimi', 'Beklemede', ['Arka uç'], 1, true],
+      ['Mobil menü', 'Kapalı', ['Tasarım'], 5, false],
+    ].map(([title, durum, tags, sayi, mine]) => ({
+      title,
+      values: { [bp('Durum')]: bo('Durum', durum as string), [bp('Etiketler')]: (tags as string[]).map((x) => bo('Etiketler', x)), [bp('Sayı')]: sayi, [bp('Sorumlu')]: mine ? [memberId] : [] },
+    })),
+  );
+  // Covers: a gradient, a colour and an uploaded image; an image in Görsel; bodies for content previews.
+  await apiIn(owner, 'PATCH', `/api/pages/${boardRows[0]!}`, { cover: 'gradient:1' });
+  await apiIn(owner, 'PATCH', `/api/pages/${boardRows[1]!}`, { cover: 'color:teal' });
+  const coverUrl = await uploadIn(owner, boardRows[2]!, 'afis.png', 'image/png', pngBytes(64, 40, [200, 120, 60]));
+  await apiIn(owner, 'PATCH', `/api/pages/${boardRows[2]!}`, { cover: `file:${coverUrl.split('/').slice(-2).join('/')}` });
+  const imageUrl = await uploadIn(owner, boardRows[3]!, 'dizin.png', 'image/png', pngBytes(64, 40, [60, 140, 90]));
+  await setValues(boardRows[3]!, { [bp('Görsel')]: [{ name: 'dizin.png', url: imageUrl }] });
+  for (const [i, md] of [
+    [0, '## Hedef\n\nYeni ana sayfa **daha sade** olacak; renkler ve yazı tipi seçildi.\n\n- Üst menü\n- Kahraman görseli'],
+    [1, 'Ödeme servisi için `retry` davranışı ve zaman aşımları yazılacak.'],
+    [4, '# Bülten\n\nBu ayın öne çıkanları ve ekipten haberler.'],
+  ] as const) {
+    await apiIn(owner, 'PUT', `/api/pages/${boardRows[i]!}/content`, { mode: 'replace', markdown: md });
+  }
+  const durumBy = { property: bp('Durum') };
+  const board = (name: string, more: object = {}) => ({ op: 'add', view: { type: 'board', name, group_by: durumBy, ...more } });
+  const cardSettings = (preview: string, size = 'medium') => ({ board: { preview, files_property: null, size, fit_image: false, column_calc: { fn: 'count', property: 'title' } } });
+  const boardKeys = ['colored', 'content', 'cover', 'large', 'swimlanes', 'hidden', 'ungrouped', 'listGrouped'] as const;
+  const boardIds = (
+    await views(bd, [
+      board('Renkli', { ...cardSettings('none'), group_settings: { hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true } }),
+      board('İçerik', cardSettings('content')),
+      board('Kapak', cardSettings('cover')),
+      board('Büyük kartlar', cardSettings('cover', 'large')),
+      board('Kulvarlar', { ...cardSettings('none'), sub_group_by: { property: bp('Etiketler') } }),
+      board('Gizli gruplu', { ...cardSettings('none'), group_settings: { hidden: [bo('Durum', 'Kapalı')], hide_empty: false, sort: 'manual', manual: [], colored: true } }),
+      { op: 'add', view: { type: 'board', name: 'Gruplanmamış', group_by: null } },
+      { op: 'add', view: { type: 'list', name: 'Gruplu liste', group_by: durumBy } },
+    ])
+  ).views.slice(-boardKeys.length).map((x) => x.id);
+  const roEtiket = readonly.database.schema.properties.find((p) => p.name === 'Etiket')!.id;
+  const readonlyBoard = (await views(readonly.page.id, [{ op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: roEtiket } } }])).views.at(-1)!.id;
+
+  // The calendar (Plan 5 Task 13): Görevler's "Takvim" by Bitiş, its rows dated in the month the
+  // sweep runs in (the calendar opens on today's month): five rows on the 3rd (one at 14:30), a
+  // 3-day range from the second Saturday across the week's edge, two rows with no date.
+  const now = new Date();
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const on = (d: number) => `${month}-${String(d).padStart(2, '0')}`;
+  const saturday = [8, 9, 10, 11, 12, 13, 14].find((d) => new Date(now.getFullYear(), now.getMonth(), d).getDay() === 6)!;
+  const bitis = id('Bitiş');
+  const dates: (object | null)[] = [
+    { start: on(3), end: null, tz: null },
+    { start: on(saturday), end: on(saturday + 2), tz: null },
+    { start: on(3), end: null, tz: null },
+    { start: `${on(3)}T14:30`, end: null, tz: 'Europe/Istanbul' },
+    null,
+    { start: on(3), end: null, tz: null },
+    null,
+    { start: on(3), end: null, tz: null },
+  ];
+  for (const [i, value] of dates.entries()) await apiIn(owner, 'PATCH', `/api/pages/${made[i]!}/properties`, { values: { [bitis]: value } });
+  const taskCalendar = (await views(t, [{ op: 'add', view: { type: 'calendar', name: 'Takvim', calendar: { date_property: bitis, mode: 'month', show_weekends: true } } }])).views.at(-1)!.id;
+  // "Takvim denemesi", in the owner's private section and shared with the member to view only (as
+  // Okuma Tablosu): a calendar per screen (by Tarih, weekdays only, and one with no date property chosen yet).
+  const calDemo = await create(
+    TITLES.calendarDemo,
+    [
+      { name: 'Tarih', type: 'date' },
+      { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    ],
+    priv,
+  );
+  const cd = calDemo.page.id;
+  const calProp = (name: string) => calDemo.database.schema.properties.find((p) => p.name === name)!;
+  const tarihId = calProp('Tarih').id;
+  const cdo = (name: string) => calProp('Durum').config.options!.find((o) => o.name === name)!.id;
+  await rows(cd, [
+    ['Planlama toplantısı', on(4), null, 'Açık'], ['Tasarım incelemesi', on(4), null, 'Sürüyor'], ['Sürüm hazırlığı', on(16), on(18), 'Sürüyor'],
+    ['Müşteri görüşmesi', on(21), null, 'Kapalı'], ['Haftalık rapor', on(25), null, 'Açık'], ['Tarihi belirsiz iş', null, null, 'Açık'],
+  ].map(([title, start, end, durum]) => ({ title, values: { ...(start ? { [tarihId]: { start, end, tz: null } } : {}), [calProp('Durum').id]: cdo(durum as string) } })));
+  const calIds = (
+    await views(cd, [
+      { op: 'add', view: { type: 'calendar', name: 'Takvim', calendar: { date_property: tarihId, mode: 'month', show_weekends: true } } },
+      { op: 'add', view: { type: 'calendar', name: 'İş günleri', calendar: { date_property: tarihId, mode: 'month', show_weekends: false } } },
+      { op: 'add', view: { type: 'calendar', name: 'Tarih seçilmemiş', calendar: { date_property: null, mode: 'month', show_weekends: true } } },
+    ])
+  ).views.slice(-3).map((v) => v.id);
+  await apiIn(owner, 'PUT', `/api/pages/${cd}/share`, { principal: `u:${memberId}`, level: 'view' });
+  // The peek and the row page layout (Plan 5 Task 9): "Satır düzeni" with a layout (Durum pinned,
+  // two sections, Metin hidden when empty, Proje as a table), a side and a center view; "Kilitli
+  // tablo", locked. Changed by no screen.
+  const layoutDb = await create(TITLES.rowLayout, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Metin', type: 'rich_text' },
+    { name: 'Tarih', type: 'date' },
+    { name: 'Site', type: 'url' },
+  ]);
+  const ld = layoutDb.page.id;
+  await schemaOps(ld, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projects.page.id } } }]);
+  const layoutSchema = await schemaOf(ld);
+  const lp = (name: string) => layoutSchema.find((p) => p.name === name)!.id;
+  const lopt = (name: string) => layoutSchema.find((p) => p.name === 'Durum')!.config.options!.find((o) => o.name === name)!.id;
+  const layoutRows = await rows(ld, [
+    { title: LAYOUT_ROW, values: { [lp('Durum')]: lopt('Sürüyor'), [lp('Sayı')]: 42, [lp('Tarih')]: { start: '2026-12-18', end: null, tz: null }, [lp('Site')]: 'https://ornek.test/inceleme', [lp('Proje')]: [web, mobile, ads] } },
+    { title: 'Bileşen kütüphanesi', values: { [lp('Durum')]: lopt('Açık'), [lp('Sayı')]: 7, [lp('Metin')]: text('Düğmeler, alanlar ve menüler.'), [lp('Proje')]: [web] } },
+    { title: 'Erişilebilirlik notları', values: { [lp('Durum')]: lopt('Kapalı'), [lp('Sayı')]: 3 } },
+  ]);
+  await apiIn(owner, 'PATCH', `/api/databases/${ld}/layout`, {
+    layout: {
+      pinned: [lp('Durum')],
+      sections: [
+        { id: 'ayrinti', name: 'Ayrıntılar', properties: [lp('Sayı'), lp('Tarih')] },
+        { id: 'baglanti', name: 'Bağlantılar', properties: [lp('Proje'), lp('Site')] },
+      ],
+      visibility: { [lp('Metin')]: 'hide_empty' },
+      relations: { [lp('Proje')]: 'table' },
+    },
+  });
+  const layoutSide = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${ld}`)).database.views[0]!.id;
+  const layoutCenter = (await views(ld, [{ op: 'add', view: { type: 'table', name: 'Orta', open_in: 'center' } }])).views.at(-1)!.id;
+  const lockedDb = await create(TITLES.lockedDb, [{ name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }] } }, { name: 'Sayı', type: 'number' }]);
+  await rows(lockedDb.page.id, [{ title: 'Kilitli satır', values: {} }, { title: 'İkinci kilitli satır', values: {} }]);
+  await apiIn(owner, 'PATCH', `/api/pages/${lockedDb.page.id}`, { locked: true });
+
+  // Forms (Plan 5 Task 8): in the owner's private section, shared with the member to view only, so
+  // the member gets the form to fill and the owner its builder. "Talep formu" asks the title, Durum
+  // (required), "Neden?" (shown when Durum is Engelli) and Öncelik.
+  const forms = await create(
+    TITLES.forms,
+    [
+      {
+        name: 'Durum',
+        type: 'status',
+        config: {
+          options: [
+            { id: 'bsl', name: 'Başlanmadı', color: 'default' },
+            { id: 'sry', name: 'Sürüyor', color: 'blue' },
+            { id: 'eng', name: 'Engelli', color: 'red' },
+            { id: 'tmm', name: 'Tamamlandı', color: 'green' },
+          ],
+          groups: [{ id: 'to_do', option_ids: ['bsl'] }, { id: 'in_progress', option_ids: ['sry', 'eng'] }, { id: 'complete', option_ids: ['tmm'] }],
+          default: 'bsl',
+        },
+      },
+      { name: 'Neden?', type: 'rich_text' },
+      { name: 'Öncelik', type: 'select', config: { options: [{ name: 'Yüksek', color: 'red' }, { name: 'Normal', color: 'default' }] } },
+    ],
+    priv,
+  );
+  const fp = (name: string) => forms.database.schema.properties.find((p) => p.name === name)!.id;
+  const question = (property: string, more: object = {}) => ({ property, label: null, description: null, required: false, show_if: null, ...more });
+  const formView = (
+    await views(forms.page.id, [
+      {
+        op: 'add',
+        view: {
+          type: 'form',
+          name: 'Talep formu',
+          form: {
+            title: 'Talep formu',
+            description: 'Ekip için yeni bir talep açın; durumu engelliyse nedenini yazın.',
+            questions: [
+              question('title', { label: 'Talep' }),
+              question(fp('Durum'), { required: true }),
+              question(fp('Neden?'), { description: 'Neyi bekliyorsunuz?', show_if: { property: fp('Durum'), any_of: ['eng'] } }),
+              question(fp('Öncelik')),
+            ],
+            submit_label: null,
+            confirmation: null,
+          },
+        },
+      },
+    ])
+  ).views.at(-1)!.id;
+  await apiIn(owner, 'PUT', `/api/pages/${forms.page.id}/share`, { principal: `u:${memberId}`, level: 'view' });
+
+  // The gallery (Plan 5 Task 12): Görevler's "Galeri" (page content previews; two rows with a body,
+  // three with a cover, one with an image in Ekler), "Galeri denemesi" with a gallery view per sweep
+  // screen (changed by no screen), and a gallery view of the member's read-only table.
+  const putBody = (id: string, markdown: string) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown });
+  const setCover = (id: string, cover: string) => apiIn(owner, 'PATCH', `/api/pages/${id}`, { cover });
+  const fileRef = (url: string) => `file:${url.slice('/api/files/'.length)}`;
+  await putBody(made[1]!, '## API planı\n\nGiriş ve oturum uçları.\n\n- Token yenileme\n- Hata kodları');
+  await putBody(made[5]!, 'Aylık maliyet tablosu ve öneriler.');
+  await setCover(made[2]!, 'color:green');
+  await setCover(made[6]!, 'gradient:2');
+  await setCover(made[7]!, fileRef(await uploadIn(owner, made[7]!, 'kapak.png', 'image/png', pngBytes(600, 240, [90, 140, 200]))));
+  const chartImage = await uploadIn(owner, made[5]!, 'grafik.png', 'image/png', pngBytes(320, 200, [200, 150, 60]));
+  await apiIn(owner, 'PATCH', `/api/pages/${made[5]}/properties`, { values: { [id('Ekler')]: [{ name: 'grafik.png', url: chartImage }] } });
+  const taskGallery = (await views(t, [{ op: 'add', view: { type: 'gallery', name: 'Galeri' } }])).views.at(-1)!.id;
+
+  const galleryDb = await create(TITLES.galleryDemo, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Görseller', type: 'files' },
+  ]);
+  const gd = galleryDb.page.id;
+  const gp = (name: string) => galleryDb.database.schema.properties.find((p) => p.name === name)!.id;
+  const gopt = (name: string) => (galleryDb.database.schema.properties.find((p) => p.name === 'Durum') as Prop).config.options!.find((o) => o.name === name)!.id;
+  const galleryRows = await rows(
+    gd,
+    ['Ana sayfa', 'Ödeme', 'Arama', 'Bildirimler', 'Profil', 'Raporlar'].map((title, i) => ({ title, values: { [gp('Durum')]: gopt(durumlar[i % 3]!), [gp('Sayı')]: (i + 1) * 3 } })),
+  );
+  const covers = ['color:blue', 'gradient:1', null, 'color:orange', null, 'gradient:4'];
+  for (const [i, cover] of covers.entries()) if (cover) await setCover(galleryRows[i]!, cover);
+  await setCover(galleryRows[2]!, fileRef(await uploadIn(owner, galleryRows[2]!, 'arama.png', 'image/png', pngBytes(480, 300, [120, 170, 140]))));
+  for (const [i, [w, h, rgb]] of ([[480, 200, [64, 128, 192]], [120, 300, [192, 96, 64]], [300, 300, [96, 160, 96]]] as const).entries()) {
+    const url = await uploadIn(owner, galleryRows[i]!, `gorsel-${i + 1}.png`, 'image/png', pngBytes(w, h, [...rgb] as [number, number, number]));
+    await apiIn(owner, 'PATCH', `/api/pages/${galleryRows[i]}/properties`, { values: { [gp('Görseller')]: [{ name: 'notlar.pdf', url: 'https://ornek.test/notlar.pdf' }, { name: `gorsel-${i + 1}.png`, url }] } });
+  }
+  await putBody(galleryRows[3]!, '# Bildirim kuralları\n\nE-posta ve uygulama içi bildirimler.\n\n- [ ] Sessiz saatler');
+  await putBody(galleryRows[4]!, 'Profil fotoğrafı, ad ve dil seçimi.');
+  const shownCards = { hidden: [gp('Görseller')] };
+  const galleryIds = (
+    await views(gd, [
+      { op: 'add', view: { type: 'gallery', name: 'Kapak', ...shownCards, gallery: { preview: 'cover' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Dosyalar', hidden: [gp('Sayı'), gp('Görseller')], gallery: { preview: 'files', files_property: gp('Görseller'), fit_image: true } } },
+      { op: 'add', view: { type: 'gallery', name: 'Küçük', hidden: [gp('Sayı'), gp('Görseller')], gallery: { preview: 'cover', size: 'small' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Büyük', ...shownCards, gallery: { preview: 'content', size: 'large' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Başlıksız', ...shownCards, gallery: { preview: 'cover', show_title: false } } },
+      { op: 'add', view: { type: 'gallery', name: 'Gruplu', ...shownCards, group_by: { property: gp('Durum') }, gallery: { preview: 'none' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Boş', filter: { property: gp('Sayı'), condition: 'greater_than', value: 1000 } } },
+    ])
+  ).views.slice(-7).map((v) => v.id);
+  const galleryKeys = ['cover', 'files', 'small', 'large', 'noTitle', 'grouped', 'empty'] as const;
+  const readonlyGallery = (await views(readonly.page.id, [{ op: 'add', view: { type: 'gallery', name: 'Galeri', hidden: [], gallery: { preview: 'none' } } }])).views.at(-1)!.id;
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -108,11 +458,100 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     readonlyDb: readonly.page.id,
     taskRow: made[0]!,
     taskProps: Object.fromEntries(props.map((p) => [p.name, p.id])),
+    viewsOverflow: overflow.page.id,
+    taskChart,
+    charts: c,
+    chartViews: Object.fromEntries(chartKeys.map((k, i) => [k, chartIds[i]!])) as Record<(typeof chartKeys)[number], string>,
+    tableDemo: d,
+    tableViews: { wrapped: tableIds[0]!, frozen: tableIds[1]!, grouped: tableIds[2]!, calculations: tableIds[3]! },
+    bigTable,
+    taskBoard: taskBoard!,
+    taskList: taskList!,
+    boardDemo: bd,
+    boardViews: Object.fromEntries(boardKeys.map((k, i) => [k, boardIds[i]!])) as Seed['boardViews'],
+    readonlyBoard,
+    taskCalendar,
+    calendarDemo: cd,
+    calendarViews: { month: calIds[0]!, weekdays: calIds[1]!, noDate: calIds[2]! },
+    calendarMonth: month,
+    rowLayout: ld,
+    layoutRows,
+    layoutViews: { side: layoutSide, center: layoutCenter },
+    lockedDb: lockedDb.page.id,
+    forms: forms.page.id,
+    formView,
+    taskGallery,
+    galleryDemo: gd,
+    galleryViews: Object.fromEntries(galleryKeys.map((k, i) => [k, galleryIds[i]!])) as Record<(typeof galleryKeys)[number], string>,
+    readonlyGallery,
   };
 }
 
+/**
+ * Databases inside pages (Plan 5 Task 10): "Proje Özeti" with an inline database (three rows, a
+ * table view and a board view "Pano") and a linked view of Görevler; "Erişimsiz Özet" with a linked
+ * view of a database in Kapalı Ekip; "Çöp Özeti" with an inline database in the trash; "Başka
+ * Sayfa" holding Yol Haritası's own block although it lives in Proje Özeti.
+ */
+async function seedInline(owner: import('@playwright/test').Page, genel: string, closed: string, tasks: string) {
+  const page = async (title: string, icon?: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: genel }, title, ...(icon ? { icon } : {}) })).page.id;
+  const blocks = (id: string, list: object[]) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', blocks: list });
+  const text = (t: string) => ({ type: 'paragraph', content: [{ type: 'text', text: t, styles: {} }] });
+  const link = (host: string, database: string) =>
+    apiIn<{ link: { id: string; block: string } }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database }).then((r) => r.link);
+
+  const summary = await page(TITLES.projectSummary, '🗺️');
+  const roadmap = await apiIn<Db>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'page', id: summary },
+    title: 'Yol Haritası',
+    inline: true,
+    subpage_block: false,
+    properties: [
+      { name: 'Aşama', type: 'select', config: { options: [{ name: 'Planlandı', color: 'gray' }, { name: 'Sürüyor', color: 'blue' }, { name: 'Bitti', color: 'green' }] } },
+      { name: 'Not', type: 'rich_text' },
+    ],
+  });
+  const rm = roadmap.page.id;
+  const props = roadmap.database.schema.properties;
+  const stage = props.find((p) => p.name === 'Aşama')!;
+  const option = (name: string) => stage.config.options!.find((o) => o.name === name)!.id;
+  const note = props.find((p) => p.name === 'Not')!.id;
+  await apiIn(owner, 'POST', `/api/databases/${rm}/rows/import`, {
+    rows: [
+      ['Keşif görüşmeleri', 'Bitti', 'Beş müşteriyle konuşuldu.'],
+      ['Tasarım taslağı', 'Sürüyor', 'İlk ekranlar hazır.'],
+      ['Beta sürümü', 'Planlandı', 'Ocak sonu hedefleniyor.'],
+    ].map(([title, s, n]) => ({ title, values: { [stage.id]: option(s!), [note]: [{ type: 'text', text: n, styles: {} }] } })),
+  });
+  await apiIn(owner, 'PATCH', `/api/databases/${rm}/views`, { ops: [{ op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: stage.id } } }] });
+  const tasksLink = await link(summary, tasks);
+  await blocks(summary, [
+    text('Çeyrek hedefleri ve görevler bir arada.'),
+    { type: 'database', props: { databaseId: rm, linkId: '' } },
+    text('Ekibin görevleri:'),
+    { id: tasksLink.block, type: 'database', props: { databaseId: tasks, linkId: tasksLink.id } },
+  ]);
+
+  const hidden = await apiIn<Db>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: closed }, title: 'Kapalı Bütçe' });
+  const noAccess = await page(TITLES.noAccessSummary);
+  const hiddenLink = await link(noAccess, hidden.page.id);
+  await blocks(noAccess, [text('Bütçe özeti aşağıda.'), { id: hiddenLink.block, type: 'database', props: { databaseId: hidden.page.id, linkId: hiddenLink.id } }]);
+
+  const trashedSummary = await page(TITLES.trashedSummary);
+  const old = await apiIn<Db>(owner, 'POST', '/api/databases', { parent: { kind: 'page', id: trashedSummary }, title: 'Eski Liste', inline: true, subpage_block: false });
+  await blocks(trashedSummary, [text('Eski liste kaldırıldı.'), { type: 'database', props: { databaseId: old.page.id, linkId: '' } }]);
+  await apiIn(owner, 'DELETE', `/api/pages/${old.page.id}`);
+
+  const elsewhere = await page(TITLES.elsewhere);
+  await blocks(elsewhere, [text('Buraya yapıştırılan blok:'), { type: 'database', props: { databaseId: rm, linkId: '' } }]);
+
+  return { projectSummary: summary, roadmap: rm, noAccessSummary: noAccess, trashedSummary, elsewhere };
+}
+
 test('seed the sweep workspace', async ({ browser }) => {
-  test.setTimeout(180_000);
+  // "Büyük tablo" (Plan 5 Task 5): 3,000 rows in 150 calls.
+  test.setTimeout(360_000);
   const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
   const owner = await ctx.newPage();
   await owner.goto('/login');
@@ -255,8 +694,9 @@ test('seed the sweep workspace', async ({ browser }) => {
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
   const dbs = await seedDatabases(owner, genel, priv, memberId);
+  const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

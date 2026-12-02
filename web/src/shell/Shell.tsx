@@ -25,6 +25,7 @@ import { startTreeSync, useTree } from './tree-store';
 import { ancestors, type Model } from './tree-model';
 import { parseIcon } from '../page/icons';
 import { useOffTreePage } from './off-tree';
+import { Peek } from '../database/peek/Peek';
 
 // The signed-in app: tab strip on top, sidebar on the left, the active tab's
 // page on the right. The URL (/p/<id>) follows the active tab and the other
@@ -32,6 +33,7 @@ import { useOffTreePage } from './off-tree';
 // database row, a page under a row, P4-R35) is read with GET /api/pages/:id
 // (off-tree.ts). A row address (/p/GOREV-12) is resolved first and the address
 // replaced by /p/<uuid>, so tabs, recents and favorites only hold ids (P4-R39).
+// A page address with `?peek=<row>` (Plan 5 Task 9) shows the page and that row in a peek over it.
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -249,6 +251,9 @@ export function Shell({ user }: { user: User }) {
           {model && unresolved && <NotFoundView />}
           {model && !unresolved && !resolving && !active.pageId && <HomeView user={user} />}
           {model && !unresolved && !resolving && active.pageId && (page ? <PageView key={page.id} page={page} /> : offTree.status !== 'loading' && <NotFoundView />)}
+          {model && !unresolved && !resolving && page && route.name === 'page' && route.peek && route.pageId === page.id && UUID.test(route.peek) && (
+            <Peek pageId={page.id} view={route.view ?? null} rowId={route.peek.toLowerCase()} />
+          )}
         </main>
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}

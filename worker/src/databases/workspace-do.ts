@@ -7,9 +7,15 @@ import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
-import { countWrites } from './count-writes';
+import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { moveRows } from './moves';
+import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
+import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
+import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
+import { placeDatabase } from './placement';
+import { setLayout } from './layout';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -73,7 +79,7 @@ export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
   readonly cache: DbCacheStore;
   readonly computer: Computer;
-  private readonly usersAt = { at: 0 };
+  private readonly usersAt: { at: number; active?: ReadonlySet<string> } = { at: 0 };
   private chain: Promise<unknown> = Promise.resolve();
   /** The largest version gzip written (SNAPSHOT_MAX_GZIP_BYTES; tests lower it). */
   snapshotMaxBytes = SNAPSHOT_MAX_GZIP_BYTES;
@@ -83,6 +89,10 @@ export class Workspace extends DurableObject {
   lastDuplicate: DuplicateStats | null = null;
   /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
   duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
+  /** D1 rows a person's row imports may write in an hour (IMPORT_ROWS_PER_HOUR, Plan 5 Task 10; tests lower it). */
+  importRowsPerHour = IMPORT_ROWS_PER_HOUR;
+  /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
+  formRowsPerHour = FORM_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
 
@@ -98,6 +108,47 @@ export class Workspace extends DurableObject {
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
       ctx.storage.sql.exec('ALTER TABLE duplicate_log ADD COLUMN rows INTEGER NOT NULL DEFAULT 0');
     }
+    // Row imports of the last hour, per person, with the D1 rows each wrote (IMPORT_ROWS_PER_HOUR).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS import_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
+    ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS import_log_actor_at ON import_log (actor, at)');
+    // Form submissions of the last hour, per person, with the D1 rows each wrote (forms.ts, F11).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS form_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
+    ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
+  }
+
+  /**
+   * 429 `import_limited` once `by`'s imports of the last hour wrote importRowsPerHour D1 rows.
+   * Retry-After: when enough of them have left the hour (the hourly window forms use, review M5).
+   */
+  private importRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM import_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    const free = hourFreeAt(log, now, { rows: this.importRowsPerHour });
+    if (free === null) return null;
+    return { ...refuse(429, 'import_limited'), headers: { 'Retry-After': String(Math.max(1, Math.ceil((free - now) / 1000))) } };
+  }
+
+  /**
+   * 429 form_rate_limited once `by` submitted FORMS_PER_MINUTE forms in a minute, FORMS_PER_HOUR in
+   * an hour, or forms that wrote formRowsPerHour D1 rows in an hour (P5-R69); Retry-After: when they may again.
+   */
+  private formRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM form_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    const free = formFreeAt(log, now, this.formRowsPerHour);
+    if (free === null) return null;
+    return { ...refuse(429, 'form_rate_limited'), headers: { 'Retry-After': String(Math.max(1, Math.ceil((free - now) / 1000))) } };
+  }
+
+  /** A submission was written: it counts for an hour with the D1 rows it wrote (older entries leave the table). */
+  private noteForm(by: Caller, rows: number): void {
+    const now = Date.now();
+    this.ctx.storage.sql.exec('DELETE FROM form_log WHERE at <= ?', now - HOUR_MS);
+    this.ctx.storage.sql.exec('INSERT INTO form_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, rows);
   }
 
   /**
@@ -171,6 +222,17 @@ export class Workspace extends DurableObject {
 
   private get liveMax(): number {
     return liveMaxMs(this.env as unknown as Env);
+  }
+
+  /** Each cached database with a formula and a relation → its formulas' result types, as one comparable text. */
+  private dependantTypes(): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const d of this.cache.all()) {
+      const props = d.schema.properties;
+      if (!props.some((p) => p.type === 'formula') || !props.some((p) => p.type === 'relation')) continue;
+      out.set(d.id, JSON.stringify([...this.computer.formulaTypes(d.id)].sort(([a], [b]) => (a < b ? -1 : 1))));
+    }
+    return out;
   }
 
   /** Tells the open sockets of every database a call moved. */
@@ -262,12 +324,15 @@ export class Workspace extends DurableObject {
    */
   updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
     return this.lock(async () => {
-      let written: { id: string; schema: Schema; schema_version?: number }[] = [];
+      let written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
       const view = actorView(ctx, by, dbId);
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion);
+      // The formula result types of databases whose formulas may read another one (a formula and a
+      // relation), before the ops: a dependant is told only when its types change (P5-R79, review N5).
+      const typesBefore = this.dependantTypes();
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
         return r;
@@ -287,10 +352,92 @@ export class Workspace extends DurableObject {
       for (const w of written) {
         const v = this.cache.get(w.id)?.version ?? ctx.moved?.get(w.id) ?? (w.id === dbId ? r.value.version : undefined);
         if (v !== undefined) notify(this.ctx, w.id, 'schema', v, w.schema_version);
+        // A set the op pruned moved views_version: its view notice too (review M2).
+        if (w.views_version !== undefined) notify(this.ctx, w.id, 'views', w.views_version);
+      }
+      // Databases whose formulas read a written one through a relation are typed from its schema
+      // (GET /api/databases/:id `formula_types`): their readers read them again (Task 13 review M9),
+      // only when a type changed, so a schema op that changes no type tells nobody else (P5-R79, N5).
+      const writtenIds = new Set(ids);
+      for (const [id, before] of this.dependantTypes()) {
+        const d = this.cache.get(id);
+        if (!d || writtenIds.has(id) || !d.schema.properties.some((p) => p.type === 'relation' && writtenIds.has(p.config.target))) continue;
+        if (typesBefore.get(id) !== before) notify(this.ctx, id, 'schema', d.version);
       }
       this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;
       return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
+    });
+  }
+
+  /**
+   * PATCH /api/databases/:id/views and PATCH /api/linked-views/:id (views.ts): up to 20 view ops on
+   * a database's set (`edit`, unlocked) or a linked block's (`edit` on the host, `view` on the
+   * database). Moves only views_version (a link: its own version), logs one 'schema' change, no
+   * meta.seq (F7); the database's sockets get `{"t":"views","db","v"}`, a link's write with the
+   * database's unchanged views_version (F8). Answers `{ views, views_version }` / `{ views, version }`.
+   */
+  updateViews(by: Caller, target: ViewsTarget, ops: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await updateViews(this.d1, this.cache, by, target, ops);
+      if (!r.ok) return r;
+      notify(this.ctx, r.value.db, 'views', r.value.views_version);
+      return ok(r.value.text);
+    });
+  }
+
+  /**
+   * PATCH /api/databases/:id/layout (layout.ts): the row page layout (`edit`, unlocked). As a view
+   * write: only views_version moves, one 'schema' change, no meta.seq (F7); the cache holds the new
+   * layout, so the next row page reads it without a fresh load (F18); the database's sockets get
+   * `{"t":"views","db","v"}`. Answers `{ layout, views_version }`.
+   */
+  setLayout(by: Caller, dbId: string, layout: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await setLayout(this.d1, this.cache, by, dbId, layout);
+      if (!r.ok) return r;
+      notify(this.ctx, dbId, 'views', r.value.views_version);
+      return ok(r.value.text);
+    });
+  }
+
+  /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
+  createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
+    return this.lock(() => createLinkedView(this.d1, by, input));
+  }
+
+  /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
+  deleteLinkedView(by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at));
+  }
+
+  /**
+   * POST /api/databases/:id/placement (placement.ts): an inline database becomes a full page or
+   * back; its ref block in the parent's body changes type through the parent's room.
+   */
+  inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
+    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+  }
+
+  /**
+   * POST /api/databases/:id/rows/import (import-rows.ts): up to 200 rows at the end of the database
+   * (createRows' value path, one insert), counted against the person's hourly rows-written budget.
+   */
+  importRows(by: Caller, dbId: string, rows: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.importRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const r = await importRows(ctx, by, dbId, rows);
+      if (r.ok) {
+        const now = Date.now();
+        this.ctx.storage.sql.exec('DELETE FROM import_log WHERE at <= ?', now - HOUR_MS);
+        this.ctx.storage.sql.exec('INSERT INTO import_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, written());
+      }
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
     });
   }
 
@@ -415,8 +562,14 @@ export class Workspace extends DurableObject {
       await this.noteWrites(ctx, by);
       await this.rearmPending();
       // The restored schema's schema_version (the 0018 trigger moved it when the schema changed).
-      const sv = await this.d1.prepare('SELECT schema_version FROM databases WHERE page_id = ?1').bind(dbId).first<number>('schema_version').catch(() => null);
-      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, sv ?? undefined);
+      const vs = await this.d1.prepare('SELECT schema_version, views_version FROM databases WHERE page_id = ?1').bind(dbId).first<{ schema_version: number; views_version: number }>().catch(() => null);
+      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, vs?.schema_version ?? undefined);
+      // A restore writes the version's views (views_version moves when they differ, review M2).
+      if (vs) {
+        const cached = this.cache.get(dbId);
+        if (cached) cached.views_version = vs.views_version;
+        notify(this.ctx, dbId, 'views', vs.views_version);
+      }
       this.announce(ctx, new Set([dbId]));
       this.cache.trim(this.cache.component([dbId]));
       await this.schedule();
@@ -447,7 +600,7 @@ export class Workspace extends DurableObject {
       await this.recomputeAfter(ctx, r.value.databases, by, true);
       this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by, r.value.databases);
-      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${incomplete(r.value.incomplete)}}`);
+      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${r.value.inline ? ',"inline":true' : ''}${incomplete(r.value.incomplete)}}`);
     });
   }
 
@@ -525,13 +678,15 @@ export class Workspace extends DurableObject {
 
   /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
-   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`.
+   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
+   * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: string[], opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);
-      this.cache.trim(this.cache.component(ids.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+      this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
       this.announce(ctx);
       return r;
     });
@@ -549,6 +704,24 @@ export class Workspace extends DurableObject {
     });
   }
 
+  /**
+   * POST /api/databases/:id/forms/:viewId/responses (forms.ts `submitForm`): a form view's answers
+   * as a new row, by anyone with `view` on the database, within the submitter's form limits.
+   */
+  submitForm(by: Caller, dbId: string, viewId: string, answers: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.formRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const r = await submitForm(ctx, by, dbId, viewId, answers);
+      if (r.ok) this.noteForm(by, written());
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
   /** PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`). */
   writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
@@ -556,6 +729,22 @@ export class Workspace extends DurableObject {
       const r = await writeValues(ctx, by, rowId, values, opts);
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows/move (moves.ts `moveRows`): up to 50 rows placed after others and,
+   * across groups, their grouped values written; all or none. One `row` change per moved row and
+   * one `changed` notice per database moved.
+   */
+  moveRows(by: Caller, dbId: string, moves: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await moveRows(ctx, by, dbId, moves);
+      this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       await this.noteWrites(ctx, by);
       return r;

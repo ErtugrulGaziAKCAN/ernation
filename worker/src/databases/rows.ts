@@ -47,6 +47,8 @@ export type RowOut = {
   id: string;
   title: string;
   icon: string | null;
+  /** The row page's cover (F12: board and gallery card previews). */
+  cover: string | null;
   level: Level;
   position: string;
   parent_item: string | null;
@@ -65,7 +67,7 @@ export type RowOut = {
 
 /** Rows in one create call. */
 export const MAX_ROWS = 20;
-const EDIT_CONTENT = rankOf('edit_content');
+export const EDIT_CONTENT = rankOf('edit_content');
 /** Account names are read again after this long (formulas' name()/email()). */
 export const USERS_TTL_MS = 5 * 60_000;
 
@@ -125,8 +127,12 @@ export type RowsCtx = {
   d1: D1Database;
   store: DbCacheStore;
   computer: Computer;
-  /** When the account names were last read (0: never). */
-  usersAt: { at: number };
+  /**
+   * When the account names were last read (0: never), and which accounts were active then: every
+   * member's and admin's listable set (listableUserSql), so a query names people from it without
+   * asking D1 about each (Plan 5 Task 5); never used to show an email (P4-R67).
+   */
+  usersAt: { at: number; active?: ReadonlySet<string> };
   /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
   moved?: Map<string, number>;
   /** Databases whose schema a row write changed (new options), with their schema_version after it (P4-R82). */
@@ -156,7 +162,7 @@ function presentAgent(
 }
 
 /** The rows a write answers with, as the writer may see them. */
-function present(
+export function present(
   ctx: RowsCtx,
   by: Caller,
   db: DbCache,
@@ -186,7 +192,7 @@ class Refused extends Error {
     super(result.code);
   }
 }
-const stop = (result: ReturnType<typeof refuse>): never => {
+export const stop = (result: ReturnType<typeof refuse>): never => {
   throw new Refused(result);
 };
 
@@ -199,7 +205,7 @@ export function rowOut(db: DbCache, row: CachedRow, level: Level, schema: Schema
     } else if (!READ_ONLY_TYPES.has(p.type) && p.type !== 'title' && Object.hasOwn(row.values, p.id)) values[p.id] = row.values[p.id];
   }
   return {
-    id: row.id, title: row.title, icon: row.icon, level, position: row.position, parent_item: row.parent_item,
+    id: row.id, title: row.title, icon: row.icon, cover: row.cover ?? null, level, position: row.position, parent_item: row.parent_item,
     unique_id: row.unique_num === null ? null : db.uid_prefix ? `${db.uid_prefix}-${row.unique_num}` : String(row.unique_num),
     created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at, edited_by: row.edited_by,
     props_edited_at: row.props_edited_at, locked: !!row.locked, values,
@@ -233,7 +239,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
   const ens = store.ensureStatements([...comp]);
   // Account names: for formulas' name()/email(), and for an agent's answer (people as emails).
   const usersStmt =
-    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare('SELECT id, name, email FROM users')] : [];
+    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare(USERS_SQL)] : [];
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
   const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
   const res = await d1.batch([
@@ -261,7 +267,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
  * ACL) needs ranks nobody predicted: then even a warm write's answer costs a third D1 call
  * (presentRows' `vis.load`). It stays correctly masked; only the cost differs (Task 7 N1).
  */
-function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
+export function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
   const out = new Set<string>();
   for (const { row, schema } of rows) for (const a of aclsOf(store, schema, [row])) out.add(a);
   for (const id of refIds) {
@@ -277,7 +283,7 @@ function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema 
  * (answerAcls' rows and referenced pages; P4-R67): which of them the writer may list rides in the
  * write's read batch. A value that reads a new email after the write is looked up when presented.
  */
-function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
+export function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
   const out = emailsReadOf(store, rows);
   for (const id of refIds) {
     const f = store.findRow(id);
@@ -287,16 +293,41 @@ function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]):
 }
 
 /** The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own rank. */
-function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
+export function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
   const out = new Map(ranks);
   for (const p of refs.pages.values()) if (!out.has(p.acl_id)) out.set(p.acl_id, p.r);
   return out;
 }
 
-export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
-  ctx.computer.users = new Map(((r?.results ?? []) as { id: string; name: string; email: string }[]).map((u) => [u.id, { name: u.name, email: u.email }]));
-  ctx.usersAt.at = Date.now();
+/** The ACLs of a database's rows other than its own (a row shared on its own has one). */
+export function rowAclsOf(db: DbCache): string[] {
+  const out = new Set<string>();
+  for (const r of db.rows.values()) if (r.acl_id !== db.page.acl_id) out.add(r.acl_id);
+  return [...out];
 }
+
+/**
+ * The writer's rank on every row ACL of `db`, for neighbour positions taken only from rows they
+ * can see (P5-R49 M1): the read batch's ranks (`known`), the database's own (`own`), then one
+ * lookup for the rest, which only a cold write or a row new to the DO needs.
+ */
+export async function rowRanks(ctx: RowsCtx, by: Caller, db: DbCache, known: ReadonlyMap<string, number>, own: { acl: string; rank: number }): Promise<Map<string, number>> {
+  const out = new Map(known);
+  out.set(own.acl, own.rank);
+  const missing = rowAclsOf(db).filter((a) => !out.has(a));
+  if (missing.length > 0) for (const [a, r] of ranksOf(missing, await aclRanksStatement(ctx.d1, by, missing).all())) out.set(a, r);
+  return out;
+}
+
+export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
+  const list = (r?.results ?? []) as { id: string; name: string; email: string; active?: number }[];
+  ctx.computer.users = new Map(list.map((u) => [u.id, { name: u.name, email: u.email }]));
+  ctx.usersAt.at = Date.now();
+  ctx.usersAt.active = new Set(list.filter((u) => u.active === 1).map((u) => u.id));
+}
+
+/** The account names, and whether each account is active (enabled, not pending): read every USERS_TTL_MS. */
+export const USERS_SQL = `SELECT id, name, email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
 
 /** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
 export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
@@ -305,7 +336,7 @@ export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>
   const needUsers = ctx.store.anyComputed(comp) && Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   if (missing.length === 0 && !needUsers) return comp;
   const ens = ctx.store.ensureStatements(missing);
-  const stmts = [...(needUsers ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...ens.stmts];
+  const stmts = [...(needUsers ? [ctx.d1.prepare(USERS_SQL)] : []), ...ens.stmts];
   const res = await ctx.d1.batch(stmts);
   if (needUsers) setUsers(ctx, res[0]);
   const more = ens.apply(res.slice(needUsers ? 1 : 0));
@@ -372,7 +403,7 @@ export type Txn = {
 };
 
 /** A working copy of a database's schema for one write: options a value creates join it once. */
-class SchemaDraft {
+export class SchemaDraft {
   schema: Schema;
   changed = false;
   constructor(readonly db: DbCache) {
@@ -391,7 +422,7 @@ class SchemaDraft {
   }
 }
 
-type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
+export type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
 
 /** A property by its name: the exact name, else the one name equal ignoring case (as query.ts reads names). */
 function propByName(schema: Schema, name: string): PropertyDef | undefined {
@@ -458,7 +489,7 @@ type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) =
  * with the write) or when they are already in that cell before the write (P4-R65/P4-R66: every
  * client, REST, MCP and the web, follows the same rule); anyone else answers as an unknown id.
  */
-const storedValue: Convert = (prop, raw, refs, current) =>
+export const storedValue: Convert = (prop, raw, refs, current) =>
   normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) || (Array.isArray(current) && current.includes(id)) });
 
 /**
@@ -473,20 +504,23 @@ function peopleFor(refs: Refs, current: unknown): { id: string; name: string; em
   return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
 }
 
+/** An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75). */
 const agentValue =
-  (origin: string): Convert =>
+  (origin: string, tz: string): Convert =>
   (prop, raw, refs, current) =>
     fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
-      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin,
+      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin, tz,
     });
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
- * `draft`'s database: per key, other keys untouched. Relations: new targets must be live rows of
- * the relation's database the writer can see (`relation_target_not_found`); targets the writer
- * cannot see stay (they never saw them); `limit: 1` keeps the last id.
+ * `draft`'s database: per key, other keys untouched. Relations: every target written must be a live
+ * row of the relation's database the writer can see, also one the cell already holds: a hidden one
+ * is refused exactly as an unknown id (`relation_target_not_found`), so a write cannot test whether
+ * a hidden page is related (P5-R49 I1); targets the writer cannot see and did not write stay (they
+ * never saw them); `limit: 1` keeps the last id.
  */
-function applyValues(
+export function applyValues(
   draft: SchemaDraft,
   row: { values: Record<string, unknown>; title: string },
   input: Record<string, unknown>,
@@ -514,7 +548,6 @@ function applyValues(
       const written = (value as string[] | null) ?? [];
       const target = prop!.config.target;
       for (const id of written) {
-        if (before.includes(id)) continue;
         const ref = refs.pages.get(id);
         if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
       }
@@ -637,7 +670,7 @@ export async function stageMirrors(
   }
 }
 
-function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbResult<T>> {
+export function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbResult<T>> {
   return Promise.resolve()
     .then(fn)
     .catch((e) => {
@@ -651,16 +684,36 @@ function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbRe
 export type RowInput = { title?: string; icon?: string | null; values?: Record<string, unknown>; after?: string | null };
 
 /**
- * Up to 20 rows in database `dbId` (`edit_content` on it), in the order given: each between its
- * slot's neighbours (`after`: undefined at the end, null first, a row id right after it; rows
- * with the same `after` follow each other), a unique id from `next_unique_id`, the status
- * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
- * each row's page JSON as POST /api/pages answers it).
+ * A row made from a form's answers (forms.ts `submitForm`): who may submit (`minRank` on the
+ * database, below `edit_content`), the most other rows its relations may change (`maxLinked`:
+ * two-way partners, P5-R69), and the one row to write once the database and the answers'
+ * references are read (`rank`: the submitter's on the database); refusals go through `stop`.
  */
-export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
+
+/**
+ * Up to 20 rows (`max`: an import's 200) in database `dbId` (`edit_content` on it), in the order
+ * given: each between its slot's neighbours (`after`: undefined at the end, null first, a row id
+ * right after it; rows with the same `after` follow each other), a unique id from
+ * `next_unique_id`, the status properties' default option, and its values. Answers
+ * `{ rows: RowOut[] }` (and, with `pages`, each row's page JSON as POST /api/pages answers it);
+ * with `count` (an import, Task 10), `{ created: n }` only. With `form`: one row from a form's
+ * answers (`raw` holds them as its values, for the references the read looks up), written by
+ * anyone with `form.minRank` (the SQL guard too, `edit_content` and an unlocked database when the
+ * answers add options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
+ * invalid_property_value naming the relation, nothing written), answered with its id alone.
+ * `maxLinked` (an import): the most other rows the whole call's relations may change, refused alike.
+ */
+export function createRows(
+  ctx: RowsCtx,
+  by: Caller,
+  dbId: string,
+  raw: unknown,
+  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean; maxLinked?: number } = {},
+): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
-    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ROWS) return refuse(400, 'invalid_request');
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > (opts.max ?? MAX_ROWS)) return refuse(400, 'invalid_request');
     const inputs: RowInput[] = [];
     for (const r of raw) {
       if (!isObj(r)) return refuse(400, 'invalid_request');
@@ -673,23 +726,28 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
     const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
     const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
-    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
+    const cachedDb = ctx.store.get(dbId);
+    const acls = [...new Set([...answerAcls(ctx.store, [], refIds, cachedDb?.page.acl_id), ...(cachedDb ? rowAclsOf(cachedDb) : [])])];
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, acls, {
       users: opts.agent !== undefined,
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
-    if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+    if (access.r < (opts.form?.minRank ?? EDIT_CONTENT)) return refuse(403, 'forbidden');
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
+    if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
     const now = Date.now();
     const draft = new SchemaDraft(db);
-    const txn: Txn = { by, now, guard: CREATE_GUARD, subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
+    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
     const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
     let nextNum = db.next_unique_id;
-    const keys = [...db.rows.values()].map((r) => r.position).sort();
+    // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
+    const seen = await rowRanks(ctx, by, db, ranks, { acl: db.page.acl_id, rank: access.r });
+    const keys = [...db.rows.values()].filter((r) => (seen.get(r.acl_id) ?? 0) > 0).map((r) => r.position).sort();
     let prevAfter: string | null | undefined | symbol = Symbol('none');
     let prevKey: string | null = null;
     const made: string[] = [];
@@ -709,8 +767,10 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       if ((prev !== null && prev.length > MAX_POSITION_KEY) || (next !== null && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
       const position = betweenRandom(prev !== null && isPositionKey(prev) ? prev : null, next !== null && isPositionKey(next) ? next : null);
       if (position.length > MAX_POSITION_KEY) return refuse(400, 'position_full');
+      // Rows at the end (an import's 200) keep the list sorted by a push alone.
+      const last = keys.length ? keys[keys.length - 1]! : null;
       keys.push(position);
-      keys.sort();
+      if (last !== null && position < last) keys.sort();
       prevAfter = input.after;
       prevKey = position;
 
@@ -718,7 +778,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
       const titleInput = input.title === undefined ? {} : { title: input.title };
       const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
-      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin) : storedValue);
+      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue);
       // Status properties start at their default option.
       for (const p of draft.schema.properties) {
         if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;
@@ -731,14 +791,28 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
       await stageMirrors(ctx, txn, id, relations);
+      // Other rows the call's relations change (two-way partners, staged beside the new rows): a
+      // form's cap per submission, an import's per call (final review M2).
+      const cap = opts.form?.maxLinked ?? opts.maxLinked;
+      if (cap !== undefined && txn.staged.size - made.length - 1 > cap) return refuse(400, 'invalid_property_value', { property: linkedOver(relations, opts.form ? cap : 0) });
       made.push(id);
     }
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
     if (uidProp) txn.uid.set(dbId, nextNum);
     if (opts.pages) txn.pages = made;
+    // A form's answer writes with the submitter's rank; options it adds change the schema:
+    // edit_content on an unlocked database (the lock refuses schema changes, P5-R69).
+    if (opts.form && draft.changed && access.locked) return refuse(409, 'page_locked');
+    if (opts.form) txn.guard = draft.changed ? createGuard(EDIT_CONTENT, true) : createGuard(opts.form.minRank);
+    const locked = schemaLock(txn, dbId, access.locked);
+    if (locked) return locked;
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
+    // An import (import-rows.ts) answers only how many rows it made.
+    if (opts.count) return ok(`{"created":${made.length}}`);
+    // A form's submitter learns only the new row's id (F11).
+    if (opts.form) return ok(JSON.stringify({ row: { id: made[0] } }));
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
     const vouched = { acl: db.page.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
@@ -756,7 +830,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(
+export function refStatements(
   d1: D1Database,
   by: Caller,
   ids: string[],
@@ -788,7 +862,7 @@ function refStatements(
   ];
 }
 
-function refsOf(res: D1Result[]): Refs {
+export function refsOf(res: D1Result[]): Refs {
   const accounts = (res[1]?.results ?? []) as { id: string; name: string; email: string }[];
   const pages = new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p]));
   const addresses = new Map<string, string>();
@@ -805,7 +879,33 @@ function learnAccounts(ctx: RowsCtx, refs: Refs): void {
   if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
 }
 
-const CREATE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
+/**
+ * Options a write adds change its database's schema, which the database's lock refuses (P5-R69;
+ * final review M1: import, moves and plain row writes as forms): 409 page_locked when `locked` (the
+ * database page's lock, read in this request), and the commit's guard also requires the database
+ * (?4, the staged rows' database) unlocked, so a lock that lands meanwhile writes nothing.
+ */
+export function schemaLock(txn: Txn, dbId: string, locked: unknown): DbResult<never> | null {
+  if (!txn.schemas.has(dbId)) return null;
+  if (locked) return refuse(409, 'page_locked');
+  txn.guard = `(${txn.guard}) AND NOT EXISTS (SELECT 1 FROM pages lk WHERE lk.id = ?4 AND lk.locked = 1)`;
+  return null;
+}
+
+/** A row create's permission rule: the database live (and with `unlocked`, not locked) and the caller's rank on it at least `min`. */
+const createGuard = (min: number, unlocked = false) =>
+  `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL${unlocked ? ' AND g.locked = 0' : ''} AND ${rankOnPageSql('g', '?2')} >= ${min})`;
+
+/** The name of the two-way relation whose partners first take a new row's linked rows past `max` (P5-R69). */
+function linkedOver(relations: { prop: PropertyDef; before: string[]; after: string[] }[], max: number): string {
+  let n = 0;
+  const linked = relations.filter((r) => r.prop.type === 'relation' && r.prop.config.partner !== null);
+  for (const r of linked) {
+    n += new Set([...r.before, ...r.after]).size;
+    if (n > max) return r.prop.name;
+  }
+  return linked.at(-1)?.prop.name ?? relations.at(-1)?.prop.name ?? '';
+}
 const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'row' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
 
 // --- writeValues -----------------------------------------------------------------------------------
@@ -858,7 +958,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const input = agent ? idKeyed(db.schema, raw) : raw;
-    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin) : storedValue);
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
@@ -869,6 +969,8 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
       row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
     });
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
+    const locked = schemaLock(txn, dbId, db.page.locked);
+    if (locked) return locked;
     await stageMirrors(ctx, txn, rowId, relations);
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
@@ -930,7 +1032,8 @@ type CommitOut = { pages: string[] };
  *   checks the mark;
  * - databases with formulas whose related databases moved: their `synced` only;
  * - new rows (one INSERT … SELECT FROM json_each per database), value rows (one UPDATE per ≤ 1.5 MB,
- *   `dbv` = the new version), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
+ *   `dbv` = the new version; moved rows, moves.ts, in UPDATEs of their own that also write the
+ *   position), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
  * - the change log: `row` per row whose values changed, one `computed` per database with
  *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq is left
  *   alone (P4-R83 I5: no kind here is in the sidebar);
@@ -1061,6 +1164,12 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     const update = (s: Staged): [string, unknown] => {
       const before = store.get(db)?.rows.get(s.row.id);
       const out: Record<string, unknown> = { p: s.row.values };
+      // A moved row (moves.ts): its new position; a move that changed no value keeps the row's
+      // edit stamps (`k`), so reordering never turns someone's open property edit into a conflict.
+      if (moved(s)) {
+        out.o = s.row.position;
+        if (!s.title && JSON.stringify(before!.values) === JSON.stringify(s.row.values)) out.k = 1;
+      }
       if (s.title) {
         out.t = s.row.title;
         out.s = normalizeForSearch(s.row.title);
@@ -1068,9 +1177,26 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
       if (before && JSON.stringify(store.storedComputed(before)) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
       return [s.row.id, out];
     };
-    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3).
-    for (const [rows, live] of [[list.filter((s) => !s.insert && !s.trashed), true], [list.filter((s) => s.trashed), false]] as const) {
+    const moved = (s: Staged) => {
+      const before = store.get(db)?.rows.get(s.row.id);
+      return before !== undefined && s.row.position !== before.position;
+    };
+    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3). Moved rows
+    // get a statement of their own: a column in SET is written even when it keeps its value, and
+    // `position` is indexed, so the other writes keep the statement that leaves it alone.
+    const live = list.filter((s) => !s.insert && !s.trashed);
+    for (const [rows, alive, move] of [
+      [live.filter((s) => !moved(s)), true, false],
+      [live.filter(moved), true, true],
+      [list.filter((s) => s.trashed), false, false],
+    ] as const) {
       for (const chunk of chunks(rows.map(update))) {
+        const stamps = move
+          ? `position = j.value ->> '$.o',
+               edited_at = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?6 ELSE edited_at END,
+               edited_by = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?2 ELSE edited_by END,
+               props_edited_at = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?6 ELSE props_edited_at END,`
+          : 'edited_at = ?6, edited_by = ?2, props_edited_at = ?6,';
         stmts.push(
           stmt(
             `UPDATE pages SET
@@ -1078,10 +1204,10 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
                title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
                search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
                computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,
-               edited_at = ?6, edited_by = ?2, props_edited_at = ?6,
+               ${stamps}
                dbv = (SELECT version FROM databases WHERE page_id = ?7)
              FROM json_each(?5) j WHERE pages.id = j.key AND +pages.parent_id = ?7 AND +pages.kind = 'row'
-               AND ${live ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
+               AND ${alive ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
             chunk, txn.now, db,
           ),
         );

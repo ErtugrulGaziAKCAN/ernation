@@ -1,7 +1,14 @@
 // The query model (parity §2.12): filters, sorts, groups and sub-item scopes over the rows of one
 // database. validateQuery (run.ts) turns untrusted JSON into these shapes; runQuery runs them.
-import type { Computed } from '../database';
+import type { Computed, RollupFunction } from '../database';
 import type { RelativeDay, WeekStart } from '../database/dates';
+
+/**
+ * A bottom calculation (views `CalcFunction`): a rollup function that gives one value, or a status
+ * column's per-group counts (`count_per_group`, `percent_per_group`: Notion's "Count per group",
+ * Plan 5 Task 5), which only a status column's calculation takes (views `calcAllowed`).
+ */
+export type CalcFunction = Exclude<RollupFunction, 'show_original' | 'show_unique'>;
 
 /** A row as the Workspace DO holds it: page columns, stored values and computed results. */
 export type QueryRow = {
@@ -67,7 +74,17 @@ export type GroupBy = {
 };
 
 export type SubItemScope = 'parents' | 'parents_and_children' | 'children';
-export type Query = { filter?: Filter; sorts?: Sort[]; group_by?: GroupBy; sub_group_by?: GroupBy; sub_items?: SubItemScope };
+/**
+ * A calendar's window (Plan 5 Task 13): the rows whose date value (a day, or `start`…`end`)
+ * overlaps `from`…`to` (ISO days, inclusive) of a date-like property (date, created or edited
+ * time, a formula with a date result). Days follow F26 (database/dates.ts `calendarSpan`).
+ */
+export type DateRange = { property: string; from: string; to: string };
+/**
+ * `range`: only rows in the window; `no_date`: only rows whose date-like `property` is empty (the
+ * calendar's "Tarihsiz"; a restricted formula is empty, F5). Never both.
+ */
+export type Query = { filter?: Filter; sorts?: Sort[]; group_by?: GroupBy; sub_group_by?: GroupBy; sub_items?: SubItemScope; range?: DateRange; no_date?: { property: string } };
 
 export type QueryCtx = {
   /** Epoch ms: "today" for relative dates. */
@@ -86,11 +103,81 @@ export type QueryCtx = {
   titles: ReadonlyMap<string, string>;
 };
 
-/** A group of the result; `key` '' is the "empty" group. */
-export type Group = { key: string; value: unknown; count: number };
+/**
+ * A group of the result; `key` '' is the "empty" group. `calculations`: the query's calculations
+ * over the group's rows; `next_cursor`: with per-group paging, where the group's next rows start;
+ * `cells` (`QueryOptions.cells`, a stacked chart): its rows split by sub-group, in sub-group order,
+ * only the sub-groups it holds rows of.
+ */
+export type Group = { key: string; value: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null; cells?: GroupCell[] };
+/** The rows of one group that fall in one sub-group: how many, and the query's calculations over them. */
+export type GroupCell = { key: string; count: number; calculations?: Record<string, Computed> };
 
 export type QueryEntry = { row: QueryRow; group?: string; sub_group?: string; context?: true };
-export type QueryResult = { entries: QueryEntry[]; groups?: Group[]; sub_groups?: Group[] };
+export type QueryResult = {
+  entries: QueryEntry[];
+  groups?: Group[];
+  sub_groups?: Group[];
+  /** The query's calculations over every row that passed the filter and the search (`QueryOptions.calculations`). */
+  calculations?: Record<string, Computed>;
+  /** More groups (sub-groups) were left than `max_groups` (`max_sub_groups`): the rest and their rows are cut. */
+  groups_truncated?: true;
+  /** With `groups_truncated`: how many groups there were before the cut (of the reader's masked rows, after the view's hidden groups). */
+  groups_total?: number;
+  sub_groups_truncated?: true;
+  /** With `sub_groups_truncated`: how many sub-groups there were before the cut. */
+  sub_groups_total?: number;
+  /** With a cut: how many entries there were before it (the answer's `total` counts every match; re-review server N1). */
+  entries_total?: number;
+};
+
+/** Board columns and table groups as a view sets them (views `GroupSettings`; repeated here so the query layer does not import views). */
+export type GroupDisplay = { hidden: readonly string[]; hide_empty: boolean; sort: 'manual' | 'ascending' | 'descending'; manual: readonly string[] };
+
+/**
+ * What a query runs besides its filter, sorts and groups (Plan 5 Task 2, F5), all on the reader's
+ * masked rows: an in-view search, bottom and per-group calculations, the view's group settings and
+ * caps on the number of groups (charts).
+ */
+export type QueryOptions = {
+  /** Kept rows match it as well as the filter (search.ts `matchesSearch`); trimmed, at most MAX_SEARCH_CHARS. */
+  search?: string;
+  /** Property id ('title' too) → function (search.ts' sibling calculate.ts). */
+  calculations?: Readonly<Record<string, CalcFunction>>;
+  group_settings?: GroupDisplay;
+  sub_group_settings?: GroupDisplay;
+  max_groups?: number;
+  max_sub_groups?: number;
+  /** With a sub-group: each group's `cells` (a stacked chart's segments, Plan 5 Task 7). */
+  cells?: boolean;
+  /** Sub-items "Kapalı" (a table's `table.sub_items` off, Plan 5 Task 5): only top-level rows, so counts, calculations and paging are of what the view shows. */
+  top_level?: boolean;
+};
+
+/** In-view search text, in characters. */
+export const MAX_SEARCH_CHARS = 200;
+/** Groups and sub-groups a query may cap itself to (a chart: "200 grup, 50 alt grup"). */
+export const MAX_GROUPS = 200;
+export const MAX_SUB_GROUPS = 50;
+/**
+ * Groups a grouped query answers when it asks no cap and reads no `per_group` (a grouped table,
+ * list or gallery, MCP `query`; P5-R85): the rest are cut (`groups_truncated`, `groups_total`).
+ * Sub-groups (board swimlanes) default to MAX_SUB_GROUPS.
+ */
+export const DEFAULT_MAX_GROUPS = 1000;
+/** Days a calendar window may hold (a month grid is 42, Plan 5 Task 13). */
+export const MAX_RANGE_DAYS = 62;
+/** Rows one page of a query may answer (any read but a calendar's `range` and an `ids` read); the server refuses more (400 invalid_request). */
+export const MAX_PAGE_SIZE = 100;
+/** Rows one `range` query may answer (F4: a calendar window is one call). */
+export const MAX_RANGE_PAGE_SIZE = 500;
+/** Rows per group of a board's first read (`per_group`). */
+export const MAX_PER_GROUP = 100;
+/**
+ * Entries one `per_group` read may answer across all its groups (P5-R84, F4): the per-group size
+ * shrinks to fit (`perGroupSize`), and such a read caps its groups at MAX_GROUPS unless it asks fewer.
+ */
+export const MAX_PER_GROUP_ROWS = 500;
 
 export const MAX_FILTER_DEPTH = 3;
 export const MAX_CONDITIONS = 100;

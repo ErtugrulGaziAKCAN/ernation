@@ -21,6 +21,8 @@ export const DARK = { ...LIGHT, ...block(":root[data-theme='dark']") };
 
 type Rgba = [number, number, number, number];
 function parse(v: string): Rgba {
+  // A token naming another (`var(--x)`) is that token's colour in the same theme (resolve()).
+  if (v.startsWith('var(')) throw new Error(`unresolved ${v}`);
   const hex = /^#([0-9a-f]{6})$/i.exec(v);
   if (hex) {
     const n = parseInt(hex[1]!, 16);
@@ -32,10 +34,19 @@ function parse(v: string): Rgba {
   return [p[0]!, p[1]!, p[2]!, p[3] ?? 1];
 }
 // Composite layers bottom-first into one opaque colour.
+/** A token's value, following `var(--x)` references within the same theme. */
+function resolve(tokens: Record<string, string>, v: string): string {
+  for (let i = 0; i < 10; i++) {
+    const m = /^var\(--([\w-]+)\)$/.exec(v);
+    if (!m) return v;
+    v = tokens[m[1]!] ?? v;
+  }
+  return v;
+}
 export function flatten(tokens: Record<string, string>, layers: string[]): [number, number, number] {
   let acc: [number, number, number] = [255, 255, 255];
   for (const l of layers) {
-    const [r, g, b, a] = parse(tokens[l] ?? l);
+    const [r, g, b, a] = parse(resolve(tokens, tokens[l] ?? l));
     acc = [r * a + acc[0] * (1 - a), g * a + acc[1] * (1 - a), b * a + acc[2] * (1 - a)];
   }
   return acc;
@@ -142,5 +153,56 @@ add('database formula chip: blue-ink on blue-bg3 over input-bg', 'blue-ink', ['i
 add('database formula help and result: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
 add('database delete button: accent-text on danger', 'accent-text', 'danger', TEXT);
 
+// Charts (Plan 5 Task 7, F30): every series colour is a chart mark on the page (3:1); axis and
+// data labels are text (4.5:1); the axis line is a UI part (3:1). Grid lines are decoration.
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red']) add(`chart series: chart-${c} vs bg`, `chart-${c}`, 'bg', LARGE);
+add('chart axis and data labels: chart-label on bg', 'chart-label', 'bg', TEXT);
+add('chart tooltip: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('chart axis line: chart-axis vs bg', 'chart-axis', 'bg', LARGE);
+
+// The full table (Plan 5 Task 5): the row handle and the group and sub-item toggles are UI parts;
+// the drop line and the column resize line too; calculation names and group counts are text, also
+// on a hovered row; a group's name is Plan 4's tag (above).
+add('table row handle and toggles: icon-secondary vs bg', 'icon-secondary', 'bg', LARGE);
+add('table drop line and column resize line: accent vs bg', 'accent', 'bg', LARGE);
+add('table calculation names and group counts: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('table calculation on a hovered row: text-tertiary on button-hover over bg', 'text-tertiary', ['bg', 'button-hover'], TEXT);
+add('table calculation value: text on bg', 'text', 'bg', TEXT);
+// Boards and lists (Plan 5 Task 6, F30): a card's title and its property chips on the card; a
+// column's count, "Yeni sayfa" and "Daha fazla yükle" on a coloured column's background (the
+// option's --<c>-bg, the default colour's grey); column tags are Plan 4's tag (ink on bg3, above).
+add('board card title: text on board-card-bg', 'text', 'board-card-bg', TEXT);
+add('board card property: text-secondary on board-card-bg', 'text-secondary', 'board-card-bg', TEXT);
+add('board card on hover: text on button-hover over board-card-bg', 'text', ['board-card-bg', 'button-hover'], TEXT);
+add('board column count and buttons: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']) {
+  add(`board coloured column count and buttons: text-secondary on ${c}-bg`, 'text-secondary', `${c}-bg`, TEXT);
+  add(`board coloured column button hover: text-secondary on button-hover over ${c}-bg`, 'text-secondary', [`${c}-bg`, 'button-hover'], TEXT);
+  add(`board column tag on its coloured column: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
+  add(`board drop line on a coloured column: link vs ${c}-bg`, 'link', `${c}-bg`, LARGE);
+  add(`board column icons on a coloured column: icon-secondary vs ${c}-bg`, 'icon-secondary', `${c}-bg`, LARGE);
+}
+add('board hidden groups and swimlane names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('board drop line and drop target: link vs bg', 'link', 'bg', LARGE);
+add('list row properties: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+
+// The calendar (Plan 5 Task 13): today's number on its marker; the neighbouring months' days and
+// the weekday names; "+{n} daha", the notes and the Tarihsiz count, also hovered or pressed; a
+// day's number while a drag would drop there. Event bars are Plan 4's tags (above).
+add('calendar today: cal-today-text on cal-today', 'cal-today-text', 'cal-today', TEXT);
+add('calendar outside days and weekday names: cal-outside on bg', 'cal-outside', 'bg', TEXT);
+add('calendar "+n daha", notes and counts: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('calendar hovered "+n daha" and pressed Tarihsiz: text-secondary on button-hover over bg', 'text-secondary', ['bg', 'button-hover'], TEXT);
+add('calendar day number on a drop target: text on drop-inside over bg', 'text', ['bg', 'drop-inside'], TEXT);
+add('calendar outside day on a drop target: cal-outside on drop-inside over bg', 'cal-outside', ['bg', 'drop-inside'], TEXT);
+
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);
+// The gallery (Plan 5 Task 12): the card's title and values on the card and on a hovered card, the
+// content preview's text (and a page out of reach in it) on the preview, and the drop bar.
+add('gallery card title and values: text on gallery-card-bg', 'text', 'gallery-card-bg', TEXT);
+add('gallery hovered card: text on gallery-card-hover', 'text', 'gallery-card-hover', TEXT);
+add('gallery card property names and empty notes: text-secondary on gallery-card-bg', 'text-secondary', 'gallery-card-bg', TEXT);
+add('gallery content preview: text-secondary on gallery-preview-bg', 'text-secondary', 'gallery-preview-bg', TEXT);
+add('gallery preview, unavailable page: text-tertiary on gallery-preview-bg', 'text-tertiary', 'gallery-preview-bg', TEXT);
+add('gallery drop bar: drop-line on bg', 'drop-line', 'bg', LARGE);
