@@ -10,7 +10,8 @@
 //   · `<columns>` › `<column width="1">` › blocks · `<callout icon color>text</callout>`
 //   · `<image src name caption width align alt link color preview/>` (also video, audio, file, pdf)
 //   · `<bookmark url title description image icon/>` · `<table_of_contents/>` · `<breadcrumb/>`
-//   · `<page-link id="…">label</page-link>` · `<page id="…">label</page>`.
+//   · `<page-link id="…">label</page-link>` · `<page id="…">label</page>`
+//   · ```` ```ernation-button name icon position ```` (a button; the body is the markdown of the blocks it inserts).
 // A text block's non-default colors and alignment trail the line: ` {color="red"}`,
 // ` {color="red_background"}`, ` {align="center"}`. Attribute values are double-quoted with
 // `&quot;` and `&amp;`. Markdown-special characters in text are backslash-escaped; spaces at the

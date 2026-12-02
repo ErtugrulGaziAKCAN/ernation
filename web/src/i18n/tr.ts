@@ -555,6 +555,24 @@ export const tr = {
     breadcrumb: 'Sayfa yolu',
     pageUnavailable: 'Erişilemeyen sayfa',
     calloutIcon: 'Simgeyi değiştir',
+    /** The button block that inserts template blocks (Plan 6 Task 11). */
+    button: {
+      /** The gear's accessible name. */
+      settings: 'Düğme ayarları',
+      name: 'Düğme adı',
+      icon: 'Simge',
+      action: 'Eylem',
+      actionInsert: 'Blok ekle',
+      where: 'Nereye',
+      below: 'Düğmenin altına',
+      above: 'Düğmenin üstüne',
+      blocks: 'Eklenecek bloklar',
+      done: 'Bitti',
+      newName: 'Yeni düğme',
+      edit: 'Düğmeyi düzenle',
+      disabled: 'Düğmeyi kullanmak için düzenleme izni gerekir.',
+      invalidBlocks: 'Eklenecek bloklar kaydedilemedi: çok büyük ya da geçersiz.',
+    },
     equationInvalid: 'Geçersiz denklem',
     equationEmpty: 'TeX denklemi ekleyin',
     equationEmptyInline: 'Yeni denklem',
@@ -637,6 +655,7 @@ export const tr = {
         equation: { title: 'Blok denklemi', subtitle: 'Ayrı satırda bir matematik denklemi.', aliases: 'matematik,latex,tex,formül' },
         mermaid: { title: 'Mermaid diyagramı', subtitle: 'Metinden diyagram çizin.', aliases: 'diyagram,şema,akış' },
         breadcrumb: { title: 'Yol', subtitle: 'Bu sayfanın yerini gösterin.', aliases: 'sayfa yolu' },
+        button: { title: 'Düğme', subtitle: 'Tıklayınca blok ekleyen bir düğme.', aliases: 'düğme,buton,button,şablon,template' },
         mentionPerson: { title: 'Kişiden bahset', subtitle: 'Birini adıyla anın.', aliases: 'kişi,@' },
         mentionPage: { title: 'Sayfadan bahset', subtitle: 'Metnin içinde bir sayfaya bağlantı verin.', aliases: 'sayfa,[[' },
         date: { title: 'Tarih', subtitle: 'Metne bir tarih ekleyin.', aliases: 'bugün,gün' },
@@ -675,6 +694,7 @@ export const tr = {
       turnIntoPage: 'Tam sayfaya çevir',
       turnIntoInline: 'Satır içine çevir',
       turnIntoLinked: 'Bağlantılı görünüme çevir',
+      editButton: 'Düğmeyi düzenle',
     },
     /** The toolbar over a text selection. */
     toolbar: {

@@ -36,6 +36,12 @@ describe('the editor schema', () => {
     }
   });
 
+  it('declares the button block: content none, props name, icon, position and blocks with the model’s defaults', () => {
+    const spec = (editorSchema.blockSchema as Record<string, { content: string; propSchema: Record<string, { default?: unknown }> }>).button;
+    expect(spec?.content).toBe('none');
+    expect(Object.fromEntries(Object.entries(spec!.propSchema).map(([k, v]) => [k, v.default]))).toEqual({ name: '', icon: '', position: 'below', blocks: '[]' });
+  });
+
   it('knows every node of the model', () => {
     expect(() => editor.editor.pmSchema.nodeFromJSON(blocksToPmDoc(ALL_BLOCKS))).not.toThrow();
   });

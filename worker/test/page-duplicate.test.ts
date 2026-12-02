@@ -203,6 +203,26 @@ describe('duplicating a page (P4-R7)', () => {
     expect((await download(att.url)).status).toBe(200);
   });
 
+  it("duplicating a page whose button template holds an image copies the image and points the copy's template at it", async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Şablonlu');
+    const img = await upload(root, new Uint8Array([4, 3, 2, 1]));
+    const button = { type: 'button', props: { name: 'Toplantı notu', icon: '📝', position: 'below', blocks: JSON.stringify([para('Gündem'), image(img.url)]) } };
+    await setBody(root, [button]);
+    const copy = await duplicated(root);
+    const [btn] = await blocksOf(copy.id);
+    const template = JSON.parse(btn!.props.blocks as string) as { type: string; props: Record<string, any> }[];
+    expect(template.map((b) => b.type)).toEqual(['paragraph', 'image']);
+    expect(template[1]!.props.url).toMatch(new RegExp(`^/api/files/${copy.id}/`));
+    expect(template[1]!.props.url).not.toContain(img.id);
+    expect(new Uint8Array(await (await download(template[1]!.props.url)).arrayBuffer())).toEqual(new Uint8Array([4, 3, 2, 1]));
+    // The original's template is untouched and its file still downloads.
+    expect(JSON.parse((await blocksOf(root))[0]!.props.blocks as string)[1].props.url).toBe(img.url);
+    expect((await download(img.url)).status).toBe(200);
+    // The copy's markdown carries the rewritten address too.
+    expect((await pageRow(copy.id)).content_md).toContain(template[1]!.props.url);
+  });
+
   it('files on two shards are copied with one call per shard (P4-R12)', async () => {
     const top = await pageFor([[ali, 'full']]);
     const root = await child(top, 'İki parça');

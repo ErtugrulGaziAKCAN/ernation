@@ -43,6 +43,8 @@ export default defineConfig({
     // database*.spec.ts (plan 4, P4-R26): databases, versions and duplicates. In one unsharded run they still follow the
     // editor's specs (projects run in this order); they need nothing of them.
     { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // collab*.spec.ts (plan 6): comments, search, templates, import/export and the button block; a leaf off 'signup' so CI shards it.
+    { name: 'collab', testMatch: /collab.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

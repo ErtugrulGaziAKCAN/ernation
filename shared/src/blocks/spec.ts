@@ -29,7 +29,8 @@ export type BlockType =
   | 'breadcrumb'
   | 'pageLink'
   | 'subpage'
-  | 'database';
+  | 'database'
+  | 'button';
 
 export type BlockSpec = { content: 'inline' | 'none' | 'table'; props: Record<string, string | number | boolean> };
 
@@ -65,6 +66,9 @@ export const BLOCK_SPECS: Record<BlockType, BlockSpec> = {
   // A database inside the page (Plan 5 Task 10): empty `linkId` = the database's own (ref) block,
   // which is the database as a subpage block is its page; with `linkId`, a linked view of it.
   database: { content: 'none', props: { databaseId: '', linkId: '' } },
+  // A button that inserts template blocks (Plan 6 Task 11): `blocks` is the JSON text of the template
+  // Block[]; `position` is 'below' | 'above' (where the copies go, next to the button).
+  button: { content: 'none', props: { name: '', icon: '', position: 'below', blocks: '[]' } },
 };
 
 export const BLOCK_TYPES = Object.keys(BLOCK_SPECS) as BlockType[];
@@ -113,3 +117,7 @@ export const MAX_TABLE_SPAN = 1000;
 export const MAX_CONTENT_JSON_BYTES = 1_800_000;
 export const MAX_MARKDOWN_CHARS = 200_000;
 export const MAX_SEARCH_BODY = 100_000;
+/** Largest JSON text of a button's template (`blocks` prop). */
+export const MAX_BUTTON_BLOCKS_BYTES = 262_144;
+/** Longest name of a button block, in characters. */
+export const MAX_BUTTON_NAME = 200;

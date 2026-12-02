@@ -711,10 +711,28 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  // The button block (Plan 6 Task 11): a page with the button "Toplantı notu" whose template holds a heading, a
+  // to-do and an image of this page; the guest may view it (its button shows disabled).
+  const buttonPage = await page({ kind: 'teamspace', id: genel }, TITLES.buttonPage, '📝');
+  const templateImage = await uploadIn(owner, buttonPage, 'plan.png', 'image/png', pngBytes(240, 150, [150, 120, 180]));
+  await write(
+    buttonPage,
+    [
+      'Yeni toplantı notu eklemek için düğmeye tıklayın.',
+      [
+        '```ernation-button name="Toplantı notu" icon="📝" position="below"',
+        '## Gündem',
+        '- [ ] Karar',
+        `<image src="${templateImage}" name="plan.png" caption="Toplantı planı"/>`,
+        '```',
+      ].join('\n'),
+    ].join('\n\n'),
+  );
+  await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

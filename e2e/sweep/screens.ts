@@ -1946,6 +1946,57 @@ export const SCREENS: Screen[] = [
       await page.mouse.move(4, 4);
     },
   },
+  // ---- the button block (Plan 6 Task 11) ----
+  {
+    name: 'button-block',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const button = page.getByTestId('editor-body').getByTestId('button-block');
+      await expect(button).toContainText('Toplantı notu');
+      await expect(button).not.toHaveAttribute('aria-disabled', 'true');
+      // The gear shows on hover; the pointer then goes off the blocks.
+      await button.hover();
+      await expect(page.getByTestId('editor-body').getByTestId('button-gear')).toBeVisible();
+    },
+  },
+  {
+    name: 'button-settings',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const body = page.getByTestId('editor-body');
+      await body.getByTestId('button-block').hover();
+      await body.getByTestId('button-gear').click();
+      const settings = page.getByTestId('button-settings');
+      await expect(settings).toBeVisible();
+      await expect(settings.getByTestId('button-blocks-editor')).toContainText('Gündem');
+      await expect(settings.getByTestId('button-blocks-editor').locator('img')).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'button-disabled',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const body = page.getByTestId('editor-body');
+      await expect(body.getByTestId('button-block')).toHaveAttribute('aria-disabled', 'true');
+      await expect(body.getByTestId('button-block')).toHaveAttribute('title', ctx.m.editor.button.disabled);
+      await expect(body.getByTestId('button-gear')).toHaveCount(0);
+    },
+  },
+  {
+    name: 'slash-button',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type(`/${ctx.m.editor.slash.items.button.title.toLocaleLowerCase(ctx.m === tr ? 'tr' : 'en')}`);
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('option').first()).toContainText(ctx.m.editor.slash.items.button.title);
+      await page.mouse.move(4, 4);
+    },
+  },
   {
     name: 'slash-menu-colors',
     who: 'owner',
