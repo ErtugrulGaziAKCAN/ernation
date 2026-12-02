@@ -303,6 +303,9 @@ describe('group settings, per-group paging and caps', () => {
     const sub = run({ group_by: { property: P.durum.id, by: 'group' }, sub_group_by: { property: P.etiketler.id } }, { max_sub_groups: 2 });
     expect(sub.sub_groups!.map((g) => g.key)).toEqual(['tag-tasa', 'tag-yazi']);
     expect(sub.sub_groups_truncated).toBe(true);
+    expect(sub.sub_groups_total).toBe(4);
+    // A cap that cuts nothing gives what no cap gives (P5-R85 defaults stay cheap).
+    expect(run(q, { max_groups: 1000, max_sub_groups: 50 })).toEqual(run(q));
   });
 });
 

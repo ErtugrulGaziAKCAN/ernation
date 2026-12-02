@@ -125,6 +125,8 @@ export type QueryResult = {
   /** With `groups_truncated`: how many groups there were before the cut (of the reader's masked rows, after the view's hidden groups). */
   groups_total?: number;
   sub_groups_truncated?: true;
+  /** With `sub_groups_truncated`: how many sub-groups there were before the cut. */
+  sub_groups_total?: number;
 };
 
 /** Board columns and table groups as a view sets them (views `GroupSettings`; repeated here so the query layer does not import views). */
@@ -155,6 +157,12 @@ export const MAX_SEARCH_CHARS = 200;
 /** Groups and sub-groups a query may cap itself to (a chart: "200 grup, 50 alt grup"). */
 export const MAX_GROUPS = 200;
 export const MAX_SUB_GROUPS = 50;
+/**
+ * Groups a grouped query answers when it asks no cap and reads no `per_group` (a grouped table,
+ * list or gallery, MCP `query`; P5-R85): the rest are cut (`groups_truncated`, `groups_total`).
+ * Sub-groups (board swimlanes) default to MAX_SUB_GROUPS.
+ */
+export const DEFAULT_MAX_GROUPS = 1000;
 /** Days a calendar window may hold (a month grid is 42, Plan 5 Task 13). */
 export const MAX_RANGE_DAYS = 62;
 /** Rows one `range` query may answer (F4: a calendar window is one call). */

@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import worker from '../src/index';
 import { dbHelpers, json, ops, pid, query as dbQuery, queryRaw, refusal, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import { call } from './mcp-helpers';
 
 // Queries with views (Plan 5 Task 2): in-view search, bottom and per-group calculations, the view's
 // group settings, per-group paging (board columns), linked views' view sets, chart group caps,
@@ -358,6 +359,50 @@ describe('per-group caps on large databases (P5-R84)', () => {
       expect(await refusal(await queryRaw(ali, db, { ...by(), per_group: 100, max_groups: 201 }))).toEqual({ status: 400, code: 'invalid_request' });
     }, 60_000);
   }
+
+  it('a grouped read without per_group answers at most 1000 groups with the total; rows stay paged (P5-R85)', async () => {
+    const title = { group_by: { property: 'title', by: 'exact' } };
+    const table = await dbQuery<Capped>(ali, db, { ...title, page_size: 100 });
+    expect(table.groups).toHaveLength(1000);
+    expect(table.groups_truncated).toBe(true);
+    expect(table.groups_total).toBe(10_000);
+    expect(table.total).toBe(1000);
+    expect(table.rows).toHaveLength(100);
+    const keys = new Set(table.groups!.map((g) => g.key));
+    expect(table.rows.every((r) => keys.has(r.group!))).toBe(true);
+    // A cap that cuts nothing: no flag (300 relation groups).
+    const few = await dbQuery<Capped>(ali, db, { group_by: { property: proje }, page_size: 10 });
+    expect(few.groups).toHaveLength(300);
+    expect(few.groups_truncated).toBeUndefined();
+    expect(few.groups_total).toBeUndefined();
+    // bea, who cannot see one row, reads one group fewer in the total, as if it did not exist.
+    expect((await dbQuery<Capped>(bea, db, { ...title, page_size: 10 })).groups_total).toBe(9_999);
+  }, 60_000);
+
+  it('board swimlanes (sub-groups) stop at 50 with the total; the per_group rows stay ≤ 500 (P5-R85)', async () => {
+    const lanes = { group_by: { property: proje }, sub_group_by: { property: 'title', by: 'exact' }, per_group: 100 };
+    const board = await dbQuery<Capped & { sub_groups?: { key: string }[]; sub_groups_truncated?: true; sub_groups_total?: number }>(ali, db, lanes);
+    expect(board.sub_groups).toHaveLength(50);
+    expect(board.sub_groups_truncated).toBe(true);
+    expect(board.sub_groups_total).toBe(10_000);
+    expect(board.rows.length).toBeLessThanOrEqual(500);
+    const shown = new Set(board.sub_groups!.map((g) => g.key));
+    expect(board.rows.every((r) => shown.has(r.sub_group!))).toBe(true);
+    // A table with a sub-group is capped alike.
+    const table = await dbQuery<Capped & { sub_groups?: unknown[]; sub_groups_total?: number }>(ali, db, { ...lanes, per_group: undefined, page_size: 10 });
+    expect(table.sub_groups).toHaveLength(50);
+    expect(table.sub_groups_total).toBe(10_000);
+  }, 60_000);
+
+  it('MCP query tells an agent that groups were cut (P5-R85)', async () => {
+    const token = await mintToken(ali);
+    const r = await call(token, 'query', { database: db, group_by: { property: 'Ad', by: 'exact' }, page_size: 5 });
+    expect(r.isError, r.text).toBe(false);
+    expect(r.data.groups).toHaveLength(1000);
+    expect(r.data.groups_truncated).toBe(true);
+    expect(r.data.groups_total).toBe(10_000);
+    expect(r.data.note).toContain('first 1000 of 10000 groups');
+  }, 60_000);
 
   it('a hidden row counts in no group total: bea reads what a database without it gives', async () => {
     const title = { group_by: { property: 'title', by: 'exact' }, per_group: 100 };

@@ -175,6 +175,7 @@ export type QueryResult = {
   /** With `groups_truncated`: the number of groups before the cut. */
   groups_total?: number;
   sub_groups_truncated?: true;
+  sub_groups_total?: number;
 };
 export type QueryBody = {
   view_id?: string | null;

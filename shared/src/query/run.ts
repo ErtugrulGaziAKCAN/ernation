@@ -369,11 +369,16 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
 
   // The view's settings and the caps: hidden groups leave with their rows first, so `hide_empty`
   // and the caps count only what is left.
-  const settled = opts.group_settings || opts.sub_group_settings || opts.max_groups !== undefined || opts.max_sub_groups !== undefined;
+  // A cap that cuts nothing changes nothing: the plain path stays as cheap as it was (P5-R85 defaults).
+  const settled =
+    opts.group_settings ||
+    opts.sub_group_settings ||
+    (opts.max_groups !== undefined && mainLayout.groups.length > opts.max_groups) ||
+    (opts.max_sub_groups !== undefined && subLayout !== null && subLayout.groups.length > opts.max_sub_groups);
   let groups = mainLayout.groups;
   let subGroups = subLayout?.groups;
   let kept = raw;
-  let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated'> = {};
+  let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated' | 'sub_groups_total'> = {};
   let shownRows: QueryRow[] | undefined;
   if (settled) {
     const without = (list: Group[], s: GroupDisplay | undefined) => (s && s.hidden.length ? list.filter((g) => !s.hidden.includes(g.key)) : list);
@@ -393,8 +398,8 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
       groups = groups.slice(0, opts.max_groups);
     }
     if (subGroups && opts.max_sub_groups !== undefined && subGroups.length > opts.max_sub_groups) {
+      truncated = { ...truncated, sub_groups_truncated: true, sub_groups_total: subGroups.length };
       subGroups = subGroups.slice(0, opts.max_sub_groups);
-      truncated = { ...truncated, sub_groups_truncated: true };
     }
     mk = keys(groups)!;
     sk = keys(subGroups);

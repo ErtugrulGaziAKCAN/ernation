@@ -7,6 +7,7 @@ import {
   groupSlice,
   isObj,
   MAX_FILTER_DEPTH,
+  DEFAULT_MAX_GROUPS,
   MAX_GROUPS,
   MAX_NAME_CHARS,
   MAX_PER_GROUP,
@@ -896,9 +897,10 @@ function pagingOf(raw: Record<string, unknown>, dbId: string): Paging {
   return {
     size: size as number, offset, ids, byName, group, perGroup, search, link, cells,
     // A per-group read is capped like a chart (P5-R84): MAX_GROUPS groups unless it asks fewer, and
-    // MAX_PER_GROUP_ROWS entries in all (pagePerGroup).
-    maxGroups: count(raw.max_groups, MAX_GROUPS) ?? (perGroup !== undefined ? MAX_GROUPS : undefined),
-    maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS),
+    // MAX_PER_GROUP_ROWS entries in all (pagePerGroup). Any other grouped read answers at most
+    // DEFAULT_MAX_GROUPS groups and MAX_SUB_GROUPS sub-groups (swimlanes) unless it asks fewer (P5-R85).
+    maxGroups: count(raw.max_groups, MAX_GROUPS) ?? (perGroup !== undefined ? MAX_GROUPS : DEFAULT_MAX_GROUPS),
+    maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS) ?? MAX_SUB_GROUPS,
   };
 }
 
@@ -940,8 +942,9 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
  * `per_group` the first rows of every group, or with `group` one group's next rows (F23).
  * `access.level`: the reader's level on the database, from the Worker's access check (which also
  * checked the link, F24). Answers `{ version, total, rows, titles, calculations, people, groups?,
- * sub_groups?, groups_truncated?, groups_total?, sub_groups_truncated?, next_cursor }`; a `per_group`
- * read answers at most MAX_GROUPS groups and MAX_PER_GROUP_ROWS rows (P5-R84); the calculations run over
+ * sub_groups?, groups_truncated?, groups_total?, sub_groups_truncated?, sub_groups_total?, next_cursor }`;
+ * a `per_group` read answers at most MAX_GROUPS groups and MAX_PER_GROUP_ROWS rows (P5-R84), any
+ * other at most DEFAULT_MAX_GROUPS groups; sub-groups at most MAX_SUB_GROUPS (P5-R85); the calculations run over
  * every kept row and per group, all on the reader's masked rows (F5).
  */
 export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
@@ -1094,6 +1097,12 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     });
     const groups = groupsOut(groupList, groupKey);
     const subGroups = groupsOut(result.sub_groups, subKey);
+    // An agent is told in words that groups were cut (P5-R85), beside the flags.
+    const cut = [
+      ...(result.groups_truncated ? [`Only the first ${result.groups!.length} of ${result.groups_total} groups are listed.`] : []),
+      ...(result.sub_groups_truncated ? [`Only the first ${result.sub_groups!.length} of ${result.sub_groups_total} sub-groups are listed.`] : []),
+    ];
+    const note = common.format === 'agent' && cut.length ? { note: `${cut.join(' ')} Their rows are left out; filter the query to reach the others.` } : {};
     return ok(
       JSON.stringify({
         version: db.version, total, rows: out,
@@ -1108,7 +1117,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
         ...(groups ? { groups } : {}),
         ...(subGroups ? { sub_groups: subGroups } : {}),
         ...(result.groups_truncated ? { groups_truncated: true, groups_total: result.groups_total } : {}),
-        ...(result.sub_groups_truncated ? { sub_groups_truncated: true } : {}),
+        ...(result.sub_groups_truncated ? { sub_groups_truncated: true, sub_groups_total: result.sub_groups_total } : {}),
+        ...note,
         next_cursor: next,
       }),
     );

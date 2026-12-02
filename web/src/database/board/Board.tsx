@@ -501,6 +501,11 @@ export function Board(props: {
               </section>
             );
           })}
+          {subGrouping && state.subGroupsTruncated && (
+            <p className="board-truncated-hint board-lanes-truncated" role="note" data-testid="board-lanes-truncated">
+              {mb.moreLanes(Math.max(0, (state.subGroupsTotal ?? state.subGroups.length) - state.subGroups.length))}
+            </p>
+          )}
           {subGrouping && columns.some((c) => c.next_cursor) && (
             <div className="board-lane-row board-more-row">
               {columns.map((c) => (

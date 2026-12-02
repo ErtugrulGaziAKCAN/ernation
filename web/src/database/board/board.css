@@ -283,6 +283,10 @@
   margin: 0;
   font-size: var(--ui-small);
 }
+.board-lanes-truncated {
+  padding: 8px;
+  color: var(--text-secondary);
+}
 .board-hidden-title {
   margin-bottom: 6px;
   font-size: var(--ui-small);

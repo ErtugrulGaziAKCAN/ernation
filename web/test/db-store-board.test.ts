@@ -150,6 +150,26 @@ describe('a board in the store', () => {
     store.stop();
   });
 
+  it('keeps the server\'s swimlane and table group caps with their totals (P5-R85)', async () => {
+    const rows = [row('a', { durum: 'bsl', etiket: ['x'] }), row('b', { durum: 'tmm', etiket: ['y'] })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    const flagged = vi.fn(async (body: QueryBody): Promise<QueryResult> => ({
+      ...(await server.fn(body)), sub_groups: [{ key: 'x', count: 1 }], sub_groups_truncated: true, sub_groups_total: 75, groups_truncated: true, groups_total: 1200,
+    }));
+    const lanes = open(boardView({ sub_group_by: { property: 'etiket' } } as Partial<StoredView>), { ...server, fn: flagged });
+    lanes.store.start();
+    await flush();
+    expect(lanes.store.getState()).toMatchObject({ subGroupsTruncated: true, subGroupsTotal: 75, groupsTruncated: true, groupsTotal: 1200 });
+    lanes.store.stop();
+    // A grouped table: the same flags, no per-group read.
+    const table = open({ id: 'v1', name: 'Tablo', type: 'table', group_by: { property: 'durum' } } as StoredView, { ...server, fn: flagged });
+    table.store.start();
+    await flush();
+    expect(flagged.mock.calls.at(-1)![0].per_group).toBeUndefined();
+    expect(table.store.getState()).toMatchObject({ groupsTruncated: true, groupsTotal: 1200 });
+    table.store.stop();
+  });
+
   it('rows a column loaded survive the next notice re-read, within F4 (≤ 3 queries, ≤ 300 rows), and the column goes on after them (Task 3 M2)', async () => {
     const rows = Array.from({ length: 160 }, (_, i) => row(`r${i}`, { durum: i < 150 ? 'bsl' : 'tmm' }));
     const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
