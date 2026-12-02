@@ -56,8 +56,16 @@ export const ignoresRepeat = (action: ShellAction, e: { repeat?: boolean }): boo
 export const modalOpen = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]');
 
 /**
- * True when a modal dialog keeps `action` from running. Search is the exception (F38, fix round 1):
- * ⌘P / ⌘K open the quick find from anywhere, over the center peek, Ayarlar or a teamspace window
- * (it is a later layer, so one Escape closes it alone), and are always kept from the browser.
+ * True when the quick find may not open now (fix round 2, N1): a modal is on screen that does not
+ * allow it (`data-search-over`: the center peek, Ayarlar, the teamspace windows and the search
+ * itself), such as a confirmation, the formula or row-layout editor or the image viewer, or the
+ * version history is open (`data-search-blocks`). A pick would leave the page and drop their work.
  */
-export const modalBlocks = (action: ShellAction, doc: Document): boolean => action !== 'search' && modalOpen(doc);
+export const searchBlocked = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]:not([data-search-over]), [data-search-blocks]');
+
+/**
+ * True when a modal dialog keeps `action` from running. ⌘P / ⌘K open the quick find over the page,
+ * the center peek, Ayarlar and the teamspace windows (a later layer, so one Escape closes it alone)
+ * and nowhere else (searchBlocked); Shell keeps them from the browser either way (F38).
+ */
+export const modalBlocks = (action: ShellAction, doc: Document): boolean => (action === 'search' ? searchBlocked(doc) : modalOpen(doc));

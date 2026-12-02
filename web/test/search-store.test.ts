@@ -165,4 +165,20 @@ describe('search store', () => {
     store.dispose();
     expect(calls[2]!.signal?.aborted).toBe(true);
   });
+
+  it('after a failed request, typing the same query again retries it (fix round 2, N4)', async () => {
+    const { search, calls } = fakeSearch();
+    const store = createSearchStore({ search, now: () => Date.now() });
+    store.setQuery('bütçe');
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    calls[0]!.reject(Object.assign(new Error('x'), { code: 'unexpected' }));
+    await settle();
+    expect(store.getState().error).toBe('unexpected');
+    store.setQuery('bütçe ');
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    expect(search).toHaveBeenCalledTimes(2);
+    calls[1]!.resolve(answer(['a']));
+    await settle();
+    expect(store.getState()).toMatchObject({ error: null, loading: false });
+  });
 });

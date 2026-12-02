@@ -13,7 +13,8 @@ import * as Y from 'yjs';
 import { setEditorHost } from '../src/editor/actions';
 import { editorOptions } from '../src/editor/options';
 import { linkTakesKey, shortcutFor, type KeyLike } from '../src/editor/shortcuts';
-import { ignoresRepeat, modalBlocks, modalOpen, shellShortcut, type ShellAction } from '../src/shell/shortcuts';
+import { peekStepOver } from '../src/database/peek/peek-nav';
+import { ignoresRepeat, modalBlocks, modalOpen, searchBlocked, shellShortcut, type ShellAction } from '../src/shell/shortcuts';
 
 // The shell's own keys (Plan 3 Task 11): copy the page link, find in page, back and forward,
 // the parent page, a new private page and the light/dark switch. ⌘ on a Mac, Ctrl elsewhere.
@@ -97,12 +98,49 @@ describe('shell shortcuts', () => {
 
   });
 
-  it('a modal on screen turns the shell keys off, except ⌘P / ⌘K, which open the search over it (fix round 1, I2)', () => {
-    document.body.innerHTML = '<div data-layer=""><div role="dialog" aria-modal="true" aria-label="Ayarlar"></div></div>';
-    for (const action of ['copyLink', 'find', 'back', 'forward', 'parent', 'newPage', 'toggleTheme'] as const) expect(modalBlocks(action, document), action).toBe(true);
-    expect(modalBlocks('search', document)).toBe(false);
+  it('a modal on screen turns the shell keys off; ⌘P / ⌘K open the search only over the peek, Ayarlar and the teamspace windows (fix round 1 I2, fix round 2 N1)', () => {
+    const modal = (label: string, searchOver: boolean) =>
+      `<div data-layer=""><div role="dialog" aria-modal="true" aria-label="${label}"${searchOver ? ' data-search-over=""' : ''}></div></div>`;
+    // Ayarlar, a teamspace window, the center peek: the search opens over them; every other key is off.
+    for (const label of ['Ayarlar', 'Teamspace ayarları', 'Önizleme']) {
+      document.body.innerHTML = modal(label, true);
+      for (const action of ['copyLink', 'find', 'back', 'forward', 'parent', 'newPage', 'toggleTheme'] as const) expect(modalBlocks(action, document), action).toBe(true);
+      expect(modalBlocks('search', document), label).toBe(false);
+      expect(searchBlocked(document)).toBe(false);
+    }
+    // A confirmation, the formula or row-layout editor, the image viewer: nothing opens (their work would be dropped).
+    for (const label of ['Kalıcı olarak silinsin mi?', 'Formül', 'Satır düzeni', 'Görsel']) {
+      document.body.innerHTML = modal(label, false);
+      expect(modalBlocks('search', document), label).toBe(true);
+    }
+    // Also one opened inside an allowed window (Ayarlar' own confirmations).
+    document.body.innerHTML = modal('Ayarlar', true) + modal('Davet', false);
+    expect(modalBlocks('search', document)).toBe(true);
+    // The version history is no modal, but it holds the search off too.
+    document.body.innerHTML = '<aside data-search-blocks="" aria-label="Sürüm geçmişi"></aside>';
+    expect(modalBlocks('search', document)).toBe(true);
+    expect(modalBlocks('copyLink', document)).toBe(false);
     document.body.replaceChildren();
     expect(modalBlocks('copyLink', document)).toBe(false);
+    expect(modalBlocks('search', document)).toBe(false);
+  });
+
+  it('the peek’s ⌘⇧J / ⌘⇧K step only while no later layer (the search, a menu) is over it (fix round 2, N2)', () => {
+    const peekLayer = document.createElement('div');
+    peekLayer.setAttribute('data-layer', '');
+    document.body.replaceChildren(peekLayer);
+    const next = { key: 'J', code: 'KeyJ', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true };
+    expect(peekStepOver(next, 'mac', peekLayer)).toBe(1);
+    expect(peekStepOver({ ...next, key: 'K', code: 'KeyK' }, 'mac', peekLayer)).toBe(-1);
+    // The quick find (a later layer) over it: the row behind stays.
+    const search = document.createElement('div');
+    search.setAttribute('data-layer', '');
+    document.body.append(search);
+    expect(peekStepOver(next, 'mac', peekLayer)).toBe(0);
+    search.remove();
+    expect(peekStepOver(next, 'mac', peekLayer)).toBe(1);
+    expect(peekStepOver(next, 'mac', null)).toBe(0);
+    document.body.replaceChildren();
   });
 });
 

@@ -241,7 +241,7 @@ test('⌘K and ⌘P open the search over the center peek and over Ayarlar; Escap
   const db = made.page.id;
   const views = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${db}`)).database.views;
   await apiIn(owner, 'PATCH', `/api/databases/${db}/views`, { ops: [{ op: 'update', id: views[0]!.id, patch: { open_in: 'center' } }] });
-  const [row] = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db}/rows`, { rows: [{ title: 'Önizlenen satır' }] })).rows;
+  const [row] = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db}/rows`, { rows: [{ title: 'Önizlenen satır' }, { title: 'İkinci satır' }] })).rows;
   const search = dialogOf(owner);
 
   // The center peek (aria-modal).
@@ -251,9 +251,13 @@ test('⌘K and ⌘P open the search over the center peek and over Ayarlar; Escap
   await expect(peek.getByTestId('page-title')).toHaveText('Önizlenen satır');
   await owner.keyboard.press('ControlOrMeta+k');
   await expect(search.getByRole('combobox')).toBeFocused();
+  // The peek's next-row chord does not move the row behind the search (N2).
+  await owner.keyboard.press('ControlOrMeta+Shift+j');
+  await expect(search).toBeVisible();
   await owner.keyboard.press('Escape');
   await expect(search).toHaveCount(0);
   await expect(peek).toBeVisible();
+  await expect(peek.getByTestId('page-title')).toHaveText('Önizlenen satır');
   await owner.keyboard.press('ControlOrMeta+k');
   await owner.keyboard.type('budama alt');
   await arrowTo(owner, search, 'Budama alt');

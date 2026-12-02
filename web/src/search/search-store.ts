@@ -110,6 +110,8 @@ export function createSearchStore(deps: { search(input: SearchInput, signal?: Ab
       (e: unknown) => {
         if (seq !== sent) return;
         inFlight = null;
+        // Typing the same query again retries it (N4).
+        lastKey = null;
         set({ loading: false, error: codeOf(e) });
       },
     );

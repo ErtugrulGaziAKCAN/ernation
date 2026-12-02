@@ -192,7 +192,10 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
   // the rows on screen belong to the query before, and opening one would open what was not asked for.
   const waiting = useRef<{ inNewTab: boolean } | null>(null);
   useEffect(() => {
-    if (state.loading || !waiting.current) return;
+    if (!waiting.current) return;
+    // The box was cleared before the answer: that Enter was for a query no longer asked (N3).
+    if (!typed) return void (waiting.current = null);
+    if (state.loading) return;
     const { inNewTab } = waiting.current;
     waiting.current = null;
     if (!state.error) open(items[current], inNewTab);
@@ -213,7 +216,7 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
 
   const label = mode === 'new_tab' ? m.tabs.pick : m.search.title;
   return (
-    <Modal label={label} onClose={onClose} bare className="search-dialog">
+    <Modal label={label} onClose={onClose} bare className="search-dialog" searchOver>
       <div className="search-head">
         <Search size={18} className="search-head-icon" aria-hidden />
         <input

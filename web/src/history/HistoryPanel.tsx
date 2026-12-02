@@ -136,6 +136,8 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
       aria-label={m.history.title}
       tabIndex={-1}
       data-testid="history-panel"
+      // Not a modal, but ⌘P / ⌘K open no search over a version being looked at (shell/shortcuts.ts).
+      data-search-blocks=""
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !confirm) {
           e.stopPropagation();

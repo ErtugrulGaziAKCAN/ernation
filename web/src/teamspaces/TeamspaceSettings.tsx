@@ -76,7 +76,7 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
   };
 
   return (
-    <Modal label={label} onClose={onClose}>
+    <Modal label={label} onClose={onClose} searchOver>
       <div className="ts-tabs" role="tablist" aria-label={label} onKeyDown={onTabKey}>
         {TABS.map((t) => (
           <button

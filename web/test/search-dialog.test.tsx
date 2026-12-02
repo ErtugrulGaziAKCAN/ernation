@@ -341,6 +341,31 @@ describe('fix round 1', () => {
     expect(activePage()).toBe('n1');
   });
 
+  it('Enter, then the box cleared before the answer: nothing opens (fix round 2, N3)', async () => {
+    recentsStore(ME).visit('p2');
+    show({ mode: 'open' });
+    const before = tabsStore().getState();
+    answers.set('yeni', { results: [hit('n1', 'Yeni sonuç')], next_cursor: null, truncated: false });
+    const el = input();
+    const set = (v: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    set('yeni');
+    key('Enter');
+    set('');
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    // The recent pages show again; neither they nor the dropped query's result opened.
+    expect(dialog()).not.toBeNull();
+    expect(titles()).toEqual(['Özel Not']);
+    expect(tabsStore().getState()).toBe(before);
+    // The next query opens nothing by itself either.
+    await type('yeni');
+    expect(dialog()).not.toBeNull();
+    expect(titles()).toEqual(['Yeni sonuç']);
+  });
+
   it('the box takes at most 200 characters; a cut answer is announced (m4, m5)', async () => {
     show({ mode: 'open' });
     expect(input().maxLength).toBe(200);

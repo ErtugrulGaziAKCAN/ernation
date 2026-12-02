@@ -213,7 +213,8 @@ export function Shell({ user }: { user: User }) {
     const onKey = (e: KeyboardEvent) => {
       const action = shellShortcut(e, platform);
       if (action) {
-        if (modalBlocks(action, document)) return;
+        // ⌘P / ⌘K are kept from the browser (print, its search box) even where they open nothing.
+        if (modalBlocks(action, document)) return void (action === 'search' && e.preventDefault());
         if (ignoresRepeat(action, e)) return void e.preventDefault();
         if (runShellAction(action, user, shown.current.page, shown.current.model)) e.preventDefault();
         return;
