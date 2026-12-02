@@ -107,7 +107,8 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
     const atPointer = !!menuAt && !(menuAt instanceof HTMLElement);
     setMenuAt(null);
     if (!atPointer) return;
-    requestAnimationFrame(() => {
+    // A task, not an animation frame: a page in the background gets none (P6-R71 M6).
+    setTimeout(() => {
       const now = document.activeElement;
       if ((!now || now === document.body) && rowRef.current?.isConnected) rowRef.current.focus({ preventScroll: true });
     });
@@ -135,6 +136,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
         style={{ paddingLeft: `calc(var(--sidebar-row-padding) + ${depth + (ctx.indent ?? 0)} * var(--sidebar-indent))` }}
         draggable
         role="treeitem"
+        aria-keyshortcuts="Shift+F10 ContextMenu"
         aria-selected={active}
         aria-expanded={expanded}
         tabIndex={0}
