@@ -51,14 +51,23 @@ export function databaseRowStmt(db: D1Database, id: string, userId: string): D1P
  * page the caller cannot see and a missing one are both 404 page_not_found; a visible page that is
  * no database → 400 not_a_database. `extra` holds `extras`' results.
  */
-export async function resolveDatabase(
+export function resolveDatabase(
   c: Context<AppEnv>,
   me: AuthUser,
   raw: string,
   extras: (dbId: string) => D1PreparedStatement[] = () => [],
 ): Promise<{ id: string; access: PageAccess; extra: D1Result[] }> {
+  return resolveDatabaseIn(c.env.DB, me, raw, extras);
+}
+
+/** `resolveDatabase` on a D1 binding (the routes and tools that hold no request context: Task 7's views). */
+export async function resolveDatabaseIn(
+  db: D1Database,
+  me: AuthUser,
+  raw: string,
+  extras: (dbId: string) => D1PreparedStatement[] = () => [],
+): Promise<{ id: string; access: PageAccess; extra: D1Result[] }> {
   const id = uuidOf(raw) ?? fail(404, 'page_not_found');
-  const db = c.env.DB;
   const first = await pageAccess(db, me, id, [dataSourceStmt(db, id, me.id), ...extras(id)]);
   const direct = first.access !== null && first.access.level !== 'none' && first.access.page.kind === 'database';
   const ds = first.extra[0]?.results[0] as AddressRow | undefined;

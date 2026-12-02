@@ -12,13 +12,13 @@ import {
   type ViewOp,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
-import { checkLevel, pageAccess } from '../acl/acl';
 import { fail, jsonBody } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { databaseJson, databaseStatements } from '../databases/routes';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
+import { resolveDatabaseIn } from './databases';
 import { v1User } from './door';
 
 // The view API (Plan 7 Task 7, parity "Görünüm API'si"; spec §8): a database's saved views as
@@ -38,8 +38,8 @@ import { v1User } from './door';
 
 export const v1Views = new Hono<AppEnv>();
 
-/** A database as the view routes read it: its schema and views as the caller may see them. */
-export type ViewsOf = { id: string; schema: Schema; views: FullView[]; types: ReadonlyMap<string, FType> };
+/** A database as the view routes read it: its schema and views as the caller may see them, and its data source id (`ds`). */
+export type ViewsOf = { id: string; ds: string; schema: Schema; views: FullView[]; types: ReadonlyMap<string, FType> };
 
 /** `configuration` keys and the FullView field each one is (Notion's names where it has them, ErNation's otherwise). */
 const CONFIG_FIELDS: Record<string, keyof FullView> = {
@@ -52,8 +52,8 @@ const CONFIG_FIELDS: Record<string, keyof FullView> = {
 const TYPE_BLOCKS: ReadonlySet<string> = new Set(['table', 'board', 'gallery', 'calendar', 'chart', 'form']);
 
 /**
- * A view as Notion's view object (the database's data source is the database itself until Plan 8
- * fills `data_source_id`). Only tokens and connectors read it (/v1, MCP): the view's default
+ * A view as Notion's view object: `data_source_id` is the database's (`COALESCE(data_source_id,
+ * page_id)`, Task 3, P7-R14/F7). Only tokens and connectors read it (/v1, MCP): the view's default
  * template is left out.
  */
 export function viewObject(v: FullView, db: ViewsOf): Record<string, unknown> {
@@ -69,7 +69,7 @@ export function viewObject(v: FullView, db: ViewsOf): Record<string, unknown> {
     name: v.name,
     type: v.type,
     parent: { type: 'database_id', database_id: db.id },
-    data_source_id: db.id,
+    data_source_id: db.ds,
     filter: v.filter ? toNotionFilter(db.schema, v.filter, { formulaTypes: db.types }) : null,
     sorts: toNotionSorts(db.schema, v.sorts ?? []),
     configuration,
@@ -122,19 +122,20 @@ export function viewFieldsIn(db: ViewsOf, body: Record<string, unknown>, allowed
 const typesOf = (raw: unknown): Map<string, FType> => new Map(isObj(raw) ? (Object.entries(raw) as [string, FType][]) : []);
 
 /**
- * Database `id` with its schema and views masked for the caller (the app's GET /api/databases/:id
- * read): `view` on it; missing, hidden, a template or template content (P7-R57) → 404
- * page_not_found alike; a visible page that is no database → 400 not_a_database. One D1 call.
+ * Database `raw` (its id or its data source id, Task 3's `resolveDatabase`) with its schema and views
+ * masked for the caller (the app's GET /api/databases/:id read): `view` on it; missing, hidden, a
+ * template or template content (P7-R57) → 404 page_not_found alike; a visible page that is no
+ * database → 400 not_a_database. One D1 call (two for a data source id that differs from its database's).
  */
 export async function readViews(env: Env, me: AuthUser, raw: string): Promise<ViewsOf> {
-  const id = uuidOf(raw) ?? fail(404, 'page_not_found');
-  const { access, extra } = await pageAccess(env.DB, me, id, databaseStatements(env.DB, me, id));
-  const a = checkLevel(access, 'view');
-  if (a.page.template || a.page.under_template) fail(404, 'page_not_found');
-  if (a.page.kind !== 'database') fail(400, 'not_a_database');
+  const { id, extra } = await resolveDatabaseIn(env.DB, me, raw, (dbId) => [
+    ...databaseStatements(env.DB, me, dbId),
+    env.DB.prepare('SELECT COALESCE(data_source_id, page_id) AS ds FROM databases WHERE page_id = ?1').bind(dbId),
+  ]);
   const text = databaseJson(extra) ?? fail(400, 'not_a_database');
+  const ds = (extra[extra.length - 1]?.results[0] as { ds: string } | undefined)?.ds ?? id;
   const d = JSON.parse(text) as { schema: Schema; views: FullView[]; formula_types?: unknown };
-  return { id, schema: d.schema, views: Array.isArray(d.views) ? d.views : [], types: typesOf(d.formula_types) };
+  return { id, ds, schema: d.schema, views: Array.isArray(d.views) ? d.views : [], types: typesOf(d.formula_types) };
 }
 
 /**
@@ -195,12 +196,12 @@ const viewBody = (c: Context<AppEnv>) => jsonBody(c, 65_536);
 v1Views.post('/views', async (c) => {
   const me = v1User(c, 'update_content');
   const body = await viewBody(c);
-  // A database has exactly one data source, whose id is the database's (P7-R14/F7).
+  // A database has exactly one data source (`COALESCE(data_source_id, page_id)`, P7-R14/F7): either id names it.
   const target = body.data_source_id ?? body.database_id;
-  if (typeof target !== 'string' || (body.data_source_id !== undefined && body.database_id !== undefined && uuidOf(body.data_source_id) !== uuidOf(body.database_id))) {
-    fail(400, 'invalid_request');
-  }
+  if (typeof target !== 'string') fail(400, 'invalid_request');
   const db = await readViews(c.env, me, target);
+  // Both given: they must name the same database.
+  if (body.data_source_id !== undefined && body.database_id !== undefined && ![db.id, db.ds].includes(uuidOf(body.database_id) ?? '')) fail(400, 'invalid_request');
   const fields = viewFieldsIn(db, Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'database_id' && k !== 'data_source_id')), CREATE_KEYS);
   if (fields.type === undefined) fail(400, 'invalid_view', { params: { field: 'type' } });
   const before = new Set(db.views.map((v) => v.id));

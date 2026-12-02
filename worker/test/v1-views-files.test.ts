@@ -6,6 +6,7 @@ import type { Env } from '../src/env';
 import { filesStub, type Files } from '../src/files/files-do';
 import { attachBatch, attachUploads, purgeExpiredUploads, resolveBlockUploads, UPLOAD_QUOTA_BYTES } from '../src/v1/file-uploads';
 import { signFileUrl, fileSigningKey } from '../src/files/signed';
+import { call } from './mcp-helpers';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 
@@ -131,6 +132,27 @@ describe('views', () => {
     expect(gone).toMatchObject({ id: board.id, in_trash: true });
     await notionError(await v1('GET', `/v1/views/${board.id}`, ownerToken), 404, 'view_not_found');
     await notionError(await v1('DELETE', `/v1/views/${table.id}`, ownerToken), 400, 'last_view');
+  });
+
+  it('a data source id names the database on every view route; view objects carry COALESCE(data_source_id, page_id) (Task 3 merge)', async () => {
+    const { id: db } = await newDb(owner, 'Kaynaklı görevler', [{ name: 'Puan', type: 'number' }]);
+    const ds = crypto.randomUUID();
+    await e.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, db).run();
+    const listed = await ok(await v1('GET', `/v1/databases/${ds}/views`, ownerToken));
+    expect(listed.results).toHaveLength(1);
+    expect(listed.results[0]).toMatchObject({ parent: { type: 'database_id', database_id: db }, data_source_id: ds });
+    expect(await ok(await v1('GET', `/v1/databases/${db}/views`, ownerToken))).toEqual(listed);
+    const made = await ok(await v1('POST', '/v1/views', ownerToken, { data_source_id: ds, type: 'list', name: 'Liste' }));
+    expect(made).toMatchObject({ parent: { database_id: db }, data_source_id: ds });
+    expect(await ok(await v1('GET', `/v1/views/${made.id}`, ownerToken))).toMatchObject({ data_source_id: ds });
+    // Both ids, naming the same database: accepted; naming two: refused.
+    expect(await ok(await v1('POST', '/v1/views', ownerToken, { data_source_id: ds, database_id: db, type: 'list', name: 'İkisi' }))).toMatchObject({ data_source_id: ds });
+    await notionError(await v1('POST', '/v1/views', ownerToken, { data_source_id: ds, database_id: crypto.randomUUID(), type: 'list', name: 'Yanlış' }), 400, 'invalid_request');
+    expect(await ok(await v1('PATCH', `/v1/views/${made.id}`, ownerToken, { name: 'Liste 2' }))).toMatchObject({ name: 'Liste 2', data_source_id: ds });
+    // MCP create-view takes the data source id too.
+    const viaMcp = await call(ownerToken, 'create-view', { database: ds, type: 'table', name: 'MCP' });
+    expect(viaMcp.isError, viaMcp.text).toBe(false);
+    expect(viaMcp.data.view.database).toBe(db);
   });
 
   it('a read_content token cannot create views', async () => {
