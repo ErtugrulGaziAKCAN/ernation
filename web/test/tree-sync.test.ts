@@ -290,3 +290,41 @@ describe('tree sync', () => {
     h.sync.stop();
   });
 });
+
+describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () => {
+  it('hands the inbox number of every changes answer to onInbox, also when seq has not moved', async () => {
+    const seen: number[] = [];
+    let inbox = 3;
+    const h = harness({ fetchChanges: vi.fn(async (since: number) => ({ ...noChanges(since), inbox })), onInbox: (n) => seen.push(n) });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    inbox = 4;
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(seen).toEqual([3, 4]);
+    // Nothing else changed: no tree read past the first.
+    expect(h.trees).toHaveLength(1);
+    h.sync.stop();
+  });
+
+  it('in the desktop shell a hidden window polls every 60 s; on the web a hidden window does not poll', async () => {
+    const web = harness({}, 'hidden');
+    web.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(BLURRED_MS * 3);
+    expect(web.deps.fetchChanges).not.toHaveBeenCalled();
+    web.sync.stop();
+
+    const desktop = harness({ desktop: true }, 'focused');
+    desktop.sync.start();
+    await flush();
+    desktop.set('hidden');
+    await vi.advanceTimersByTimeAsync(BLURRED_MS - 1);
+    expect(desktop.deps.fetchChanges).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(desktop.deps.fetchChanges).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(BLURRED_MS);
+    expect(desktop.deps.fetchChanges).toHaveBeenCalledTimes(2);
+    desktop.sync.stop();
+  });
+});

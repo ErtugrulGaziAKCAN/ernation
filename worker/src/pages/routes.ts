@@ -144,7 +144,7 @@ tree.delete('/trash/:id', async (c) => {
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);
   const n = Number(c.req.query('since') ?? 0);
-  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0));
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, me.inbox_seq));
 });
 tree.put('/favorites/:pageId', async (c) => {
   const me = await requireUser(c);

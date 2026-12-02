@@ -2,10 +2,13 @@ import { useSyncExternalStore } from 'react';
 import { api, type Tree, type TreePage } from '../api';
 import { buildModel, type Model } from './tree-model';
 import { createTreeSync, type TreeSync } from './tree-sync';
+import { inbox } from '../inbox/inbox-store';
+import { startDesktopNotifications } from '../inbox/desktop-notify';
 
 // The page tree of the sidebar for components: the latest GET /api/tree as a
 // model, kept fresh by tree-sync (change-log polling: 10 s focused, 60 s
-// visible, none hidden; with backoff).
+// visible, none hidden — 60 s in the desktop shell; with backoff). The same
+// polls carry the Inbox sequence to the Inbox store (Plan 6 Task 7).
 
 export type TreeState = { status: 'loading' | 'ready' | 'error'; tree: Tree | null; model: Model | null; error: string | null };
 
@@ -48,9 +51,12 @@ export function setLocalFavorite(id: string, on: boolean) {
   set({ ...state, tree, model: buildModel(tree) });
 }
 
-/** Load the tree and keep it in sync; returns a stop function. */
+/** Load the tree and keep it in sync (and the Inbox count, and desktop notifications); returns a stop function. */
 export function startTreeSync(): () => void {
+  const desktop = typeof window !== 'undefined' && !!window.ernationDesktop;
   const mine = createTreeSync({
+    desktop,
+    onInbox: (n) => inbox.onInboxSeq(n),
     fetchTree: async () => {
       try {
         return await api.tree();
@@ -75,8 +81,12 @@ export function startTreeSync(): () => void {
   });
   sync = mine;
   mine.start();
+  void inbox.start();
+  const stopNotify = startDesktopNotifications();
   return () => {
     mine.stop();
+    stopNotify();
+    inbox.reset();
     if (sync === mine) sync = null;
   };
 }

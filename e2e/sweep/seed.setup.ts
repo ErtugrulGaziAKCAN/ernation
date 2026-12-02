@@ -742,6 +742,24 @@ test('seed the sweep workspace', async ({ browser }) => {
   await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
+  // The Inbox (Plan 6 Task 7): what the seed's shares and assignments sent the member goes to the
+  // archive (inbox-archive); then the member gets exactly a mention, a reply, an assignment and a
+  // share (inbox-items, newest first: share, assignment, reply, mention). The owner's Inbox ends
+  // empty (inbox-empty). Every step leaves pages, rows and shares as they were.
+  await apiIn(member, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
+  const words = (t: string) => ({ type: 'text', text: t, styles: {} });
+  const thread = (who: import('@playwright/test').Page, content: unknown[]) =>
+    apiIn<{ id: string }>(who, 'POST', `/api/pages/${plan}/threads`, { initialComment: { body: [{ type: 'paragraph', content }] }, metadata: { anchor: 'page' } }).then((r) => r.id);
+  await thread(owner, [words('Sprint planını gözden geçirir misin '), { type: 'mention', props: { kind: 'user', id: memberId, label: MEMBER.name, date: '' } }, words('?')]);
+  const asked = await thread(member, [words('Haftalık toplantı perşembe mi?')]);
+  await apiIn(owner, 'POST', `/api/pages/${plan}/threads/${asked}/comments`, { comment: { body: [{ type: 'paragraph', content: [words('Evet, perşembe 14.00’te.')] }] } });
+  const sorumlu = dbs.taskProps.Sorumlu!;
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [] } });
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [memberId] } });
+  await apiIn(owner, 'DELETE', `/api/pages/${shared}/share/u:${memberId}`);
+  await apiIn(owner, 'PUT', `/api/pages/${shared}/share`, { principal: `u:${memberId}`, level: 'comment' });
+  await expect.poll(() => apiIn<{ unread: number }>(member, 'GET', '/api/inbox/count').then((r) => r.unread)).toBe(4);
+  await apiIn(owner, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
   const seed: Seed = {
     clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage,
     backlinkTarget, backlinkSource, ...dbs, ...inline,

@@ -348,6 +348,40 @@ export const tr = {
     title: 'Gelen Kutusu',
     empty: 'Gelen kutunuz boş',
     emptyHint: 'Bahsetmeler, yorumlar ve yanıtlar burada görünür.',
+    archive: 'Arşiv',
+    unreadOnly: 'Yalnız okunmamış',
+    markAllRead: 'Tümünü okundu say',
+    archiveRead: 'Okunanları arşivle',
+    archiveAll: 'Tümünü arşivle',
+    show: 'Göster',
+    markRead: 'Okundu say',
+    markUnread: 'Okunmadı say',
+    archiveItem: 'Arşivle',
+    unarchive: 'Arşivden çıkar',
+    reply: 'Yanıtla…',
+    resolve: 'Çöz',
+    resolved: 'Çözüldü',
+    archiveEmpty: 'Arşiv boş',
+    /** The "⋯" button's accessible name (ours). */
+    options: 'Gelen Kutusu seçenekleri',
+    /** The kinds to show (the "⋯" menu's "Göster" part). */
+    kinds: { mention: 'Bahsetmeler', comments: 'Yorumlar ve yanıtlar', assigned: 'Atamalar', share: 'Paylaşımlar' },
+    lines: {
+      mention: (actor: string) => `${actor} sizden bahsetti`,
+      comment: (actor: string) => `${actor} yorum yaptı`,
+      reply: (actor: string) => `${actor} yanıtladı`,
+      assigned: (actor: string, property: string) => `${actor} sizi “${property}” alanına ekledi`,
+      share: (actor: string) => `${actor} sizinle bir sayfa paylaştı`,
+    },
+    /** The badge's meaning, joined to the sidebar row's name: "Gelen Kutusu, 3 okunmamış". */
+    unread: (n: number | string) => `${n} okunmamış`,
+    many: '99+',
+    /** An actor whose account is gone (ours). */
+    someone: 'Biri',
+    /** A refused read or archive: the item is back as it was (ours). */
+    failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
+    /** The reply box's send button (ours). */
+    send: 'Gönder',
   },
   home: {
     title: 'Ana sayfa',

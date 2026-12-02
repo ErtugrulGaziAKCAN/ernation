@@ -63,6 +63,15 @@ async function app(page: Page, path: string) {
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
 }
 
+/** The signed-in app with the Inbox panel open and its first page of items (or its empty state) shown. */
+async function inboxPanel(page: Page, m: Messages) {
+  await app(page, '/');
+  await navButton(page, m.sidebar.inbox).click();
+  const box = page.getByRole('dialog', { name: m.inbox.title });
+  await expect(box.getByTestId('inbox-item').or(box.getByTestId('inbox-empty')).first()).toBeVisible();
+  return box;
+}
+
 /** A seeded page, loaded: its own title shows (a 404 or another page is a failure, not a pass). */
 async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await page.goto(`/p/${seed[key]}`);
@@ -2200,13 +2209,59 @@ export const SCREENS: Screen[] = [
       await expect(page.getByRole('menu', { name: m.sidebar.workspaceMenu })).toBeVisible();
     },
   },
+  // ---- the Inbox (Plan 6 Task 7): the owner's is empty; the member has a mention, a reply, an assignment and a share ----
   {
-    name: 'inbox',
+    name: 'inbox-empty',
     who: 'owner',
     open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-empty')).toContainText(m.inbox.empty);
+    },
+  },
+  {
+    name: 'inbox-items',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-item')).toHaveCount(4);
+      await expect(box.getByTestId('inbox-item').first()).toHaveAttribute('data-kind', 'share');
+    },
+  },
+  {
+    name: 'inbox-reply',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      const reply = box.locator('[data-testid="inbox-item"][data-kind="reply"]');
+      await reply.getByRole('textbox', { name: m.inbox.reply }).fill('Tamam, orada olurum.');
+      await expect(reply.getByRole('button', { name: m.inbox.send })).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-archive',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('tab', { name: m.inbox.archive }).click();
+      await expect(box.getByRole('tab', { name: m.inbox.archive })).toHaveAttribute('aria-selected', 'true');
+      await expect(box.getByTestId('inbox-item').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-menu',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('button', { name: m.inbox.options }).click();
+      await expect(page.getByRole('menu', { name: m.inbox.options }).getByRole('menuitemcheckbox')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'sidebar-inbox-badge',
+    who: 'member',
+    open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.inbox).click();
-      await expect(page.getByRole('dialog', { name: m.inbox.title })).toBeVisible();
+      await expect(navButton(page, m.sidebar.inbox)).toHaveAccessibleName(`${m.sidebar.inbox}, ${m.inbox.unread(4)}`);
     },
   },
   {

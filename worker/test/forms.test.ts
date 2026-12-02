@@ -346,10 +346,11 @@ describe('form submissions', () => {
     // Task 6: Sorumlu names Ali, who is told (kind `assigned`): the notification row with its index
     // entries (notifications_actor too, fix round 1) and the `inbox_seq` move write 6 rows more; the
     // rank check, the unread check and the hourly budget read more (measured: see FORM_SUBMISSION_ROWS).
+    // Plan 6 Task 7: the unread notification's notifications_unread entry (0027) writes one more (18).
     console.log('FORM_SUBMISSION_ROWS', JSON.stringify(measured));
     expect(measured.ok).toBe(true);
     expect(measured.calls).toBe(2);
-    expect(measured.written).toBeLessThanOrEqual(17);
+    expect(measured.written).toBeLessThanOrEqual(18);
     expect(measured.read).toBeLessThanOrEqual(95);
     // The log holds what D1 reported for it.
     const logged = await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.sql.exec<{ rows: number }>('SELECT rows FROM form_log WHERE actor = ? ORDER BY at DESC LIMIT 1', bea.id).one().rows);

@@ -1,0 +1,148 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { InboxItem, InboxPage } from '../src/api';
+import { setLocale } from '../src/i18n';
+import { createInboxStore, groupByPage, hiddenKinds, itemPath, withKinds, type InboxDeps } from '../src/inbox/inbox-store';
+
+// The Inbox store (Plan 6 Task 7): the badge count follows the Inbox sequence of the change-log
+// polls (a rise reads the count once, and the list while the panel is open); read and archive
+// actions show at once and roll back with a toast when the server refuses.
+
+const item = (id: string, o: Partial<InboxItem> = {}): InboxItem => ({
+  id, kind: 'mention', page: { id: 'p1', title: 'Sayfa', icon: null, kind: 'page', parent_id: null, parent_title: null },
+  thread_id: null, comment_id: null, block_id: null, property_id: null, property_name: null,
+  actor: { id: 'u1', name: 'Ali', avatar: null }, snippet: 'Not', created_at: 1, read: false, archived: false, resolved: false, can_reply: false, ...o,
+});
+
+function harness(page: InboxPage = { items: [item('a'), item('b')], unread: 2, next_cursor: null }, over: Partial<InboxDeps> = {}) {
+  const toasts: string[] = [];
+  const deps: InboxDeps = {
+    list: vi.fn(async () => page),
+    count: vi.fn(async () => page.unread),
+    read: vi.fn(async () => ({ ok: true })),
+    archive: vi.fn(async () => ({ ok: true })),
+    now: () => 1000,
+    toast: (t) => toasts.push(t),
+    ...over,
+  };
+  return { deps, toasts, store: createInboxStore(deps) };
+}
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+
+describe('the count', () => {
+  it('a rising inbox number refetches the count once', async () => {
+    const { deps, store } = harness();
+    await store.start();
+    expect(deps.count).toHaveBeenCalledTimes(1);
+    expect(store.unread()).toBe(2);
+    // The first number is the baseline (it reads the count once: something may have come since the start).
+    store.onInboxSeq(5);
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(2);
+    // The same number, or a lower one, reads nothing.
+    store.onInboxSeq(5);
+    store.onInboxSeq(4);
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(2);
+    // A rise reads it once; the list is not read while the panel is closed.
+    store.onInboxSeq(6);
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(3);
+    expect(deps.list).not.toHaveBeenCalled();
+    // While the panel is open a rise reads its list too.
+    await store.open('inbox', false);
+    store.onInboxSeq(7);
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(4);
+    expect(deps.list).toHaveBeenCalledTimes(2);
+  });
+
+  it('rises during a count read it once more after it, not once each', async () => {
+    let release: (n: number) => void = () => {};
+    const count = vi.fn(() => new Promise<number>((r) => (release = r)));
+    const { store } = harness(undefined, { count });
+    store.onInboxSeq(1);
+    store.onInboxSeq(2);
+    store.onInboxSeq(3);
+    expect(count).toHaveBeenCalledTimes(1);
+    release(4);
+    await flush();
+    expect(count).toHaveBeenCalledTimes(2);
+    release(5);
+    await flush();
+    expect(store.unread()).toBe(5);
+  });
+});
+
+describe('actions', () => {
+  it('mark read shows at once and lowers the count; the server is told the ids', async () => {
+    const { deps, store } = harness();
+    await store.open('inbox', false);
+    await store.setRead(['a'], true);
+    expect(store.items('inbox', false)!.map((i) => [i.id, i.read])).toEqual([['a', true], ['b', false]]);
+    expect(store.unread()).toBe(1);
+    expect(deps.read).toHaveBeenCalledWith({ ids: ['a'], read: true });
+    await store.markAllRead();
+    expect(store.unread()).toBe(0);
+    expect(deps.read).toHaveBeenLastCalledWith({ all: true, read: true });
+  });
+
+  it('a failed archive rolls back and toasts', async () => {
+    setLocale('tr');
+    const { store, toasts } = harness(undefined, { archive: vi.fn(async () => Promise.reject(new Error('503'))) });
+    await store.open('inbox', false);
+    const archiving = store.setArchived(['a'], true);
+    // Gone at once…
+    expect(store.items('inbox', false)!.map((i) => i.id)).toEqual(['b']);
+    expect(store.unread()).toBe(1);
+    await archiving;
+    // …and back when the server refused.
+    expect(store.items('inbox', false)!.map((i) => i.id)).toEqual(['a', 'b']);
+    expect(store.unread()).toBe(2);
+    expect(toasts).toEqual(['Gelen Kutusu güncellenemedi. Tekrar deneyin.']);
+  });
+
+  it('archive read keeps unread items; archive all empties the list; more appends the next page', async () => {
+    const first: InboxPage = { items: [item('a', { read: true }), item('b')], unread: 1, next_cursor: 'c1' };
+    const second: InboxPage = { items: [item('c')], unread: 1, next_cursor: null };
+    const list = vi.fn(async (_v: string, _u: boolean, cursor?: string | null) => (cursor ? second : first));
+    const { store, deps } = harness(first, { list });
+    await store.open('inbox', false);
+    await store.more();
+    expect(list).toHaveBeenLastCalledWith('inbox', false, 'c1');
+    expect(store.items('inbox', false)!.map((i) => i.id)).toEqual(['a', 'b', 'c']);
+    await store.archiveScope('read');
+    expect(store.items('inbox', false)!.map((i) => i.id)).toEqual(['b', 'c']);
+    expect(deps.archive).toHaveBeenLastCalledWith({ scope: 'read', archived: true });
+    await store.archiveScope('all');
+    expect(store.items('inbox', false)).toEqual([]);
+    expect(store.unread()).toBe(0);
+  });
+});
+
+describe('model', () => {
+  it('groups by page in the order of their newest item', () => {
+    const p2 = { id: 'p2', title: 'İki', icon: null, kind: 'page' as const, parent_id: null, parent_title: null };
+    const groups = groupByPage([item('a'), item('b', { page: p2 }), item('c')]);
+    expect(groups.map((g) => [g.page.id, g.items.map((i) => i.id)])).toEqual([['p1', ['a', 'c']], ['p2', ['b']]]);
+  });
+
+  it('where an item opens: a body mention at its block, a comment with its thread (a row in its database\'s peek), an assignment the row', () => {
+    expect(itemPath(item('a', { block_id: 'b1' }))).toBe('/p/p1#b-b1');
+    expect(itemPath(item('a', { kind: 'reply', thread_id: 't1' }))).toBe('/p/p1?thread=t1');
+    const row = { id: 'r1', title: 'Satır', icon: null, kind: 'row' as const, parent_id: 'db1', parent_title: 'Görevler' };
+    expect(itemPath(item('a', { kind: 'comment', thread_id: 't1', page: row }))).toBe('/p/db1?peek=r1&thread=t1');
+    // A row whose database the reader cannot see opens as its own page.
+    expect(itemPath(item('a', { kind: 'comment', thread_id: 't1', page: { ...row, parent_id: null, parent_title: null } }))).toBe('/p/r1?thread=t1');
+    expect(itemPath(item('a', { kind: 'assigned', property_id: 'f1', page: row }))).toBe('/p/r1');
+    expect(itemPath(item('a', { kind: 'share' }))).toBe('/p/p1');
+  });
+
+  it('the kinds to show: comments and replies go together; prefs keep a fixed order', () => {
+    const hidden = hiddenKinds('assigned,bogus');
+    expect([...hidden]).toEqual(['assigned']);
+    expect(withKinds(hidden, 'comments', false)).toEqual(['comment', 'reply', 'assigned']);
+    expect(withKinds(new Set(['comment', 'reply', 'assigned']), 'assigned', true)).toEqual(['comment', 'reply']);
+  });
+});
