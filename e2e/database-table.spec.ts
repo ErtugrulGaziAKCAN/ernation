@@ -184,7 +184,8 @@ test('Büyük tablo: ⌘↓, ⌘↑, then scrolling down fills the gap in order,
       .then((t) => t.map((x) => Number(x.replace('Satır ', ''))));
   for (let y = 2500; y <= 25_000; y += 2500) {
     await owner.getByTestId('page-view').evaluate((el, v) => (el.scrollTop = v), y);
-    await expect.poll(placeholdersInView, { timeout: 15_000 }).toBe(0);
+    // The virtual window redraws after the scroll event: wait until it has drawn rows and no placeholder is in view.
+    await expect.poll(async () => (await placeholdersInView()) === 0 && (await drawnNumbers()).length > 0, { timeout: 15_000 }).toBe(true);
     // The rows drawn follow each other, in order.
     const shown = await drawnNumbers();
     expect(shown.length).toBeGreaterThan(0);
@@ -422,7 +423,7 @@ test('group by Durum, collapse one group, add a row inside "Sürüyor"', async (
   await expect(table(owner).locator('[data-testid="db-tgroup"][data-group="bsl"] [data-testid="db-tgroup-toggle"]')).toHaveAttribute('aria-expanded', 'false', { timeout: 15_000 });
   // "Yeni" in "Sürüyor": its row has the group's value. Its end is drawn once the window reaches it.
   const add = table(owner).locator('[data-testid="db-tgroup-add-row"][data-group="sry"]');
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows` && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows/from-template` && r.ok());
   await expect(async () => {
     await scrollBy(owner, 600);
     await expect(add).toBeVisible({ timeout: 1000 });

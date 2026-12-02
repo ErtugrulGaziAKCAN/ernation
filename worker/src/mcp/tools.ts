@@ -226,14 +226,15 @@ const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.Z
     // hidden matches skipped on the way, never with the whole workspace.
     // CROSS JOIN keeps the FTS scan the outer loop: with a plain JOIN SQLite may
     // walk every live page and run MATCH per row (measured: 234 ms vs 0.1 ms
-    // for 3,000 matches, worker/bench/mcp-cpu.mjs).
+    // for 3,000 matches, worker/bench/mcp-cpu.mjs). Database templates are no
+    // search results (Plan 6 Task 8).
     const r = await db.prepare(
       `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
        SELECT p.id, p.title, p.icon, p.kind,
               (CASE (SELECT m.r FROM my_acl m WHERE m.acl_id = p.acl_id)
                  WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END) AS level
        FROM pages_fts f CROSS JOIN pages p ON p.rid = f.rowid
-       WHERE pages_fts MATCH ?2 AND p.trashed_at IS NULL AND p.acl_id IN (SELECT acl_id FROM my_acl)
+       WHERE pages_fts MATCH ?2 AND p.trashed_at IS NULL AND p.template = 0 AND p.acl_id IN (SELECT acl_id FROM my_acl)
        ORDER BY f.rowid DESC LIMIT ?3`,
     ).bind(me.id, match, limit ?? MAX_SEARCH).all<PageJson>();
     return { results: r.results.map((p) => pageOut(origin, p)) };

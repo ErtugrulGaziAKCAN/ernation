@@ -26,8 +26,10 @@ import './database.css';
 export function RowProperties({ page }: { page: TreePage }) {
   const m = useT();
   const ml = m.database.rowLayout;
-  const ctx = useCellCtx();
   const detail = usePageState(page.id).detail;
+  const base = useCellCtx();
+  // A template's page (Plan 6 Task 8): its cells offer "Ben", "Bugün" and "Şimdi".
+  const ctx = detail?.template ? { ...base, template: true } : base;
   const dbId = page.parent_id ?? '';
   const [more, setMore] = useState(false);
   /** The hidden databases of relations holding rows the reader sees (the last read's `relation_targets`, F19). */
@@ -78,7 +80,8 @@ export function RowProperties({ page }: { page: TreePage }) {
   const schema = state.info?.schema;
   const props = schema?.properties.filter((p) => p.type !== 'title') ?? [];
   if (!row || !schema || !props.length) return null;
-  const editable = rowEditable(row) && !detail?.trashed_at && !detail?.locked;
+  // A template's values need `edit` on its database (Plan 6 Task 8).
+  const editable = rowEditable(row) && !detail?.trashed_at && !detail?.locked && (!detail?.template || row.level === 'edit' || row.level === 'full');
   const layout = normalizeLayout(schema, state.info?.layout);
   const { pinned, sections, hidden } = layoutSections(schema, layout, row.values);
   const write = (k: string, v: unknown) => void store.write(row.id, { [k]: v });

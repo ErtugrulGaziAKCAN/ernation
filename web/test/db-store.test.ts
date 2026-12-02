@@ -544,6 +544,10 @@ describe('db-store', () => {
     await store.addRow('r1');
     expect(create).toHaveBeenLastCalledWith([{ after: 'r1' }]);
     expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'mid', 'r2', 'new']);
+    // A template named (Plan 6 Task 8: "Yeni ▾"), or 'none' for an empty row, goes with the row.
+    create.mockResolvedValueOnce([row('tpl')]);
+    await store.addRow(undefined, { template: 'none', values: { num: 1 } });
+    expect(create).toHaveBeenLastCalledWith([{ values: { num: 1 }, template: 'none' }]);
   });
 
   it('stop closes the socket and cancels pending timers', async () => {

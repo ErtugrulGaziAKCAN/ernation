@@ -43,6 +43,8 @@ export type PageDetail = PageFull & {
   edited_at: number;
   edited_by: string | null;
   trashed_at: number | null;
+  /** A database template's page (Plan 6 Task 8). */
+  template?: boolean;
 };
 export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
@@ -232,6 +234,10 @@ export type RowProperties = {
 /** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
 export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };
 export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
+/** A database template as its menu lists it (Plan 6 Task 8). */
+export type TemplateInfo = { id: string; title: string; icon: string | null; position: string };
+/** A row made from a template: the template (absent: the view's default, else the database's; 'none': an empty row), the view, values over the template's, the slot and the user's zone. */
+export type TemplateUse = { template?: string | null; view?: string | null; values?: Record<string, unknown>; after?: string | null; tz: string };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
 /** POST /api/export/plan rows (Plan 6 Task 9). */
@@ -410,6 +416,19 @@ export const api = {
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  // Database templates (Plan 6 Task 8): writes need the web session.
+  /** The database's templates in order and its default (`view` on the database). */
+  templates: (id: string) => request<{ templates: TemplateInfo[]; default_template: string | null }>('GET', `/api/databases/${id}/templates`),
+  /** A new template (`edit`): empty, or with `from` a copy of that template (400 template_limit). */
+  createTemplate: (id: string, body: { title?: string; from?: string } = {}) =>
+    request<{ template: TemplateInfo }>('POST', `/api/databases/${id}/templates`, body).then((r) => r.template),
+  /** The default template of the database, or with `view` of that view (its answer is the view set then). */
+  setDefaultTemplate: (id: string, template: string | null, view?: string) =>
+    request<{ default_template?: string | null; views?: StoredView[]; views_version?: number }>('PUT', `/api/databases/${id}/default-template`, view ? { template, view } : { template }),
+  /** One row made from a template ("Yeni" and every "+"). */
+  rowsFromTemplate: (id: string, body: TemplateUse) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body).then((r) => r.rows),
+  /** A template applied to an empty row page (409 row_not_empty). */
+  applyTemplate: (rowId: string, template: string, tz: string) => request<{ row: DbRow }>('POST', `/api/pages/${rowId}/apply-template`, { template, tz }).then((r) => r.row),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
   submitForm: (id: string, viewId: string, answers: Record<string, unknown>) =>
     request<{ row: { id: string } }>('POST', `/api/databases/${id}/forms/${encodeURIComponent(viewId)}/responses`, { answers }).then((r) => r.row),

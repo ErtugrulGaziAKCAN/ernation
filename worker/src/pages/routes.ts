@@ -10,7 +10,7 @@ import { appendCopyBlock, type DuplicateAnswer } from './duplicate';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, purgePage, putFavorite, restorePage, trashPage } from './write';
 import { drainRoomPurges } from '../rooms/purge';
 import { CRON_SUBREQUESTS } from '../cron-budget';
-import { getProperties, patchProperties } from '../databases/routes';
+import { applyTemplateRoute, getProperties, patchProperties } from '../databases/routes';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 
@@ -60,6 +60,8 @@ pages.patch('/:id', async (c) => {
 });
 pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);
+// A database template applied to an empty row (Plan 6 Task 8).
+pages.post('/:id/apply-template', applyTemplateRoute);
 pages.delete('/:id', async (c) => {
   const me = await requireUser(c);
   return c.json(await trashPage(c.env.DB, me, c.req.param('id'), c.env));

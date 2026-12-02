@@ -4,7 +4,7 @@ import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../
 import { MAX_TITLE } from '@ernation/shared';
 import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
-import { requireUser, type AuthUser } from '../auth/session';
+import { isAgent, requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
@@ -339,6 +339,68 @@ databases.post('/:id/rows/:rowId/duplicate', async (c) => {
   return jsonText(c, unwrap(await workspace(c.env).duplicateRow(callerOf(me), id, rowId)), 201);
 });
 
+// --- templates (Plan 6 Task 8) ---------------------------------------------------------------------
+
+/** A template write needs the web session (F26): an access token or an AI connection → 403 account_session_required. */
+async function sessionUser(c: Context<AppEnv>): Promise<AuthUser> {
+  const me = await requireUser(c);
+  if (isAgent(me)) fail(403, 'account_session_required');
+  return me;
+}
+
+/** GET /api/databases/:id/templates (`view`) → `{ templates: [{ id, title, icon, position }], default_template }`. One DO call. */
+databases.get('/:id/templates', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).listTemplates(callerOf(me), id)));
+});
+
+/** POST /api/databases/:id/templates { title?, from? } (`edit`, the web session) → 201 `{ template }`. One DO call. */
+databases.post('/:id/templates', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).createTemplate(callerOf(me), id, input)), 201);
+});
+
+/**
+ * PUT /api/databases/:id/default-template { template, view? } (`edit`, the web session): the
+ * database's default (`{ default_template }`) or one view's (`{ views, views_version }`). One DO call.
+ */
+databases.put('/:id/default-template', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).setDefaultTemplate(callerOf(me), id, input)));
+});
+
+/**
+ * POST /api/databases/:id/rows/from-template { template?, view?, values?, after?, tz }
+ * (`edit_content`, the web session) → 201 `{ rows }`: a row made from the view's default template,
+ * the database's, the one named, or none ('none'). One DO call.
+ */
+databases.post('/:id/rows/from-template', async (c) => {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).createFromTemplate(callerOf(me), id, input)), 201);
+});
+
+/**
+ * POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row, the web
+ * session) → `{ row }`: the template's values fill the row's empty ones, its body and sub-pages
+ * become the row's. One DO call.
+ */
+export async function applyTemplateRoute(c: Context<AppEnv>) {
+  const me = await sessionUser(c);
+  const input = await body(c);
+  return jsonText(c, unwrap(await workspace(c.env).applyTemplate(callerOf(me), c.req.param('id') ?? '', input)));
+}
+
 /**
  * POST /api/databases/:id/rows {rows}: up to 20 rows (`edit_content` on the database) → 201
  * {rows}. The Worker checks the access in one D1 call and makes one DO call, whose JSON text it
@@ -498,6 +560,10 @@ export async function patchProperties(c: Context<AppEnv>) {
   const since = input.if_unchanged_since;
   if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
   if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
-  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, since === undefined ? {} : { ifUnchangedSince: since as number });
+  // A template's values need the web session (F26, the DO dispatches them).
+  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, {
+    session: me.via === 'session',
+    ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
+  });
   return jsonText(c, unwrap(out));
 }

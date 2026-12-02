@@ -266,7 +266,7 @@ export function DatabaseView({
 
   const canAddRows = live && CONTENT.has(info.level);
   const historyAllowed = !embedded && live && (info.level === 'edit' || info.level === 'full');
-  const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }) => {
+  const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string; template?: string | 'none' }) => {
     const row = await store.addRow(undefined, init);
     if (row) setFresh(row.id);
   };
@@ -311,7 +311,9 @@ export function DatabaseView({
           iconPage={link && block ? block.host : db}
           newView={embedded || info.inline ? { load_limit: EMBEDDED_LOAD_LIMIT } : undefined}
           onSelect={selectView}
-          onAddRow={() => void addRow()}
+          onAddRow={(template) => void addRow(template ? { template } : undefined)}
+          canEditTemplates={live && (info.level === 'edit' || info.level === 'full')}
+          onViewsChanged={() => void store.refresh({ schema: true })}
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
           onExport={info && info.level !== 'none' && (currentUser()?.role !== 'guest' || info.level === 'full') ? () => setExporting(true) : undefined}

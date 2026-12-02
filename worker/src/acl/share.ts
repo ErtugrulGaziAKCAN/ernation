@@ -64,9 +64,16 @@ function liveLevel(access: PageAccess | null, need: 'view' | 'full'): PageAccess
 /** The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. */
 const requireShareable = (access: PageAccess | null): PageAccess => liveLevel(access, 'full');
 
+/** A page people may be given access to: shareable, and no database template (they follow the database's sharing, F43). */
+function requireGrantable(access: PageAccess | null): PageAccess {
+  const shareable = requireShareable(access);
+  if (shareable.page.template) fail(409, 'template_not_shareable');
+  return shareable;
+}
+
 /** /auth/invite with a page: the inviter needs `full` on it (404 / 403 as in sharing). */
 export async function requireInviteablePage(db: D1Database, me: AuthUser, pageId: string) {
-  requireShareable((await pageAccess(db, me, pageId)).access);
+  requireGrantable((await pageAccess(db, me, pageId)).access);
 }
 
 /**
@@ -140,7 +147,7 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
   const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending]);
-  const shareable = requireShareable(access);
+  const shareable = requireGrantable(access);
   const { page } = shareable;
   const found = extra[0]?.results[0] as { id: string; status: string } | undefined;
   if (found?.status === 'pending') fail(409, 'account_pending_approval');

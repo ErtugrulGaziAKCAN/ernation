@@ -277,7 +277,8 @@ test('Çalışma alanı > Genel: the owner sets the per-file upload limit; a val
   await limit.fill('50');
   await win.getByRole('button', { name: 'Kaydet' }).click();
   await expect(owner.getByText('Çalışma alanı kaydedildi.')).toBeVisible();
-  expect((await apiIn<{ workspace: { max_file_mb: number } }>(owner, 'GET', '/api/tree')).workspace.max_file_mb).toBe(50);
+  // The earlier test's "kaydedildi" toast may still be up, so wait for the stored value itself.
+  await expect.poll(async () => (await apiIn<{ workspace: { max_file_mb: number } }>(owner, 'GET', '/api/tree')).workspace.max_file_mb).toBe(50);
   await apiIn(owner, 'PATCH', '/api/workspace', { max_file_mb: 20 });
   await owner.keyboard.press('Escape');
 });

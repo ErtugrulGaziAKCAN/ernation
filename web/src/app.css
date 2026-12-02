@@ -620,9 +620,14 @@ body.resizing {
   border-radius: var(--radius-control);
   color: var(--text);
 }
-.share-button:hover,
+.share-button:hover:not(:disabled),
 .share-button.open {
   background: var(--button-hover);
+}
+/* A database template's (Plan 6 Task 8): it follows the database's sharing. */
+.share-button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 /* Presence (editor/Presence.tsx): the other people on the page, before Paylaş. */
