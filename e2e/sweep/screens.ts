@@ -2243,7 +2243,8 @@ export const SCREENS: Screen[] = [
     },
   },
   {
-    // The member: nothing matches (and the owner's private page never does).
+    // The member, a query nothing in the workspace holds (words that are not words: the seeded
+    // bodies hold "gizli" and "ayrıntı" in pages the member may see, e.g. Tüm Bloklar).
     name: 'search-no-results',
     ellipsis: SEARCH_ELLIPSIS,
     who: 'member',
@@ -2251,7 +2252,7 @@ export const SCREENS: Screen[] = [
       await app(page, '/');
       await page.keyboard.press('ControlOrMeta+k');
       const dialog = page.getByRole('dialog', { name: m.search.title });
-      await dialog.getByRole('combobox').fill('gizli ayrinti');
+      await dialog.getByRole('combobox').fill('qzxwv jkqzp');
       await expect(dialog.getByText(m.search.none)).toBeVisible();
     },
   },
