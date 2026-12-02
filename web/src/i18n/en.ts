@@ -1584,6 +1584,7 @@ export const en: Messages = {
       newPage: 'New page',
       noGroup: 'No group',
       ungrouped: 'This board isn’t grouped. Choose a property to group by.',
+      statusKept: (name: string) => `The “${name}” property was added, but the board couldn’t be.`,
       notWritable: (property: string) => `This card can’t be moved because of “${property}”.`,
       sortedNoMove: 'Cards can’t be reordered while the board is sorted.',
       hide: 'Hide',

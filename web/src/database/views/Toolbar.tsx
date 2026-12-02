@@ -110,27 +110,37 @@ export function Toolbar(props: {
     const after = await run(ops);
     const made = after?.find((v) => !before.has(v.id));
     if (made) props.onSelect(made.id);
+    return !!made;
   };
   const link = (id: string) => viewLink(id, props.place);
   /** A board needs a property to group by: on a database without one, Notion adds a Status first. */
-  const boardGroup = async (): Promise<Partial<FullView>> => {
-    if (boardGroupProperty(props.schema) || !props.onBoardGroup) return {};
+  /** The board's group property, and whether it was just made for it (its name, for a notice when the board then fails). */
+  const boardGroup = async (): Promise<{ patch: Partial<FullView>; made: string | null }> => {
+    if (boardGroupProperty(props.schema) || !props.onBoardGroup) return { patch: {}, made: null };
     try {
       const id = await props.onBoardGroup();
-      return id ? { group_by: { property: id } } : {};
+      return id ? { patch: { group_by: { property: id } }, made: id } : { patch: {}, made: null };
     } catch (e) {
       toast(errorText(e));
-      return {};
+      return { patch: {}, made: null };
     }
   };
+  /** Says so when a status made for a board stays without it (the board could not be added). */
+  const madeAlone = (id: string | null) => {
+    const name = id ? store.getState().info?.schema.properties.find((p) => p.id === id)?.name : null;
+    if (name) toast(m.database.boardView.statusKept(name));
+  };
   const addView = async (type: ViewType, name: string) => {
-    const group = type === 'board' ? await boardGroup() : {};
-    await runAndShow([{ op: 'add', view: { ...props.newView, type, name, ...group }, after: state.views.at(-1)?.id ?? null }]);
+    const group = type === 'board' ? await boardGroup() : { patch: {}, made: null };
+    const added = await runAndShow([{ op: 'add', view: { ...props.newView, type, name, ...group.patch }, after: state.views.at(-1)?.id ?? null }]);
+    if (!added) madeAlone(group.made);
   };
   /** A layout change to Board on a view grouped by nothing groups it as a new board would be. */
   const patchLayout = async (p: Partial<FullView>) => {
-    if (p.type === 'board' && !p.group_by && !view?.group_by) return patch({ ...p, ...(await boardGroup()) });
-    patch(p);
+    if (!view) return;
+    if (!(p.type === 'board' && !p.group_by && !view.group_by)) return patch(p);
+    const group = await boardGroup();
+    if (!(await run([{ op: 'update', id: view.id, patch: { ...p, ...group.patch } }]))) madeAlone(group.made);
   };
 
   return (

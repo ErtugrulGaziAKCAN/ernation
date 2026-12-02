@@ -1434,6 +1434,8 @@ export const tr = {
       newPage: 'Yeni sayfa',
       noGroup: 'Grup yok',
       ungrouped: 'Bu pano gruplanmadı. Gruplamak için bir alan seçin.',
+      /** The status a new board added stays when the board itself could not be added (Plan 6 Task 13). */
+      statusKept: (name: string) => `“${name}” alanı eklendi, ama pano eklenemedi.`,
       notWritable: (property: string) => `Bu karta “${property}” alanından dolayı taşınamaz.`,
       sortedNoMove: 'Sıralama açıkken kartlar sütun içinde taşınamaz.',
       hide: 'Gizle',
