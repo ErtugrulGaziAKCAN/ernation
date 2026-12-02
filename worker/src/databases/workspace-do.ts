@@ -3,7 +3,7 @@ import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/share
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
-import { applyImport, batchRefusal, parseLines, readLines, type CacheNews } from '../import/apply';
+import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
@@ -112,10 +112,12 @@ export class Workspace extends DurableObject {
   backfillStepMs = BACKFILL_STEP_MS;
   /**
    * The record bytes an import call takes before it defers the rest (F29). Counted in bytes, not
-   * time (P8-R82: Workers' clock does not move while the DO computes): by default the whole batch,
-   * whose bounded cost is measured (worker/bench/db-cpu.mjs); tests and operations lower it.
+   * time (P8-R82: Workers' clock does not move while the DO computes); IMPORT_TAKE_BYTES (1 MB) in
+   * production (P8-R85), so the cap fires; tests change it.
    */
-  importTakeBytes = IMPORT_MAX_BATCH_BYTES;
+  importTakeBytes = IMPORT_TAKE_BYTES;
+  /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
+  importFault: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -1068,7 +1070,7 @@ export class Workspace extends DurableObject {
     const tooLarge = batchRefusal(lines);
     if (tooLarge) return tooLarge;
     return this.lock(async () => {
-      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes });
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault });
       if (!r.ok) return r;
       this.learnImport(runId, r.news);
       return ok(JSON.stringify(r.answer));

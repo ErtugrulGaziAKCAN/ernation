@@ -35,6 +35,14 @@ const MAX_LIST = 100;
  */
 export const IMPORT_LIST_CHUNK = 25;
 const chunks = (n: number) => Math.ceil(n / IMPORT_LIST_CHUNK);
+/**
+ * Statements of the one page move a batch may carry (P8-R85): the parent, the inheriting subtree's
+ * ACL (2), its space and own-ACL seeds (2), `under_row`, `inline`, the trash when the new parent is
+ * in it (2) and the change rows.
+ */
+export const IMPORT_MOVE_STATEMENTS = 10;
+/** Statements of the one own-ACL share a batch may carry (`customizeSql`'s six and its change rows). */
+export const IMPORT_CUSTOMIZE_STATEMENTS = 7;
 const MAX_ICON = 2048;
 const MAX_COVER = 2048;
 const MAX_TEAMSPACE_NAME = 100;
@@ -365,22 +373,31 @@ export function validateImportRecord(input: unknown, opts: { bytes?: number } = 
  * grant statements, database 4 + grant statements, schemas 1 + schema statements, row 3,
  * linked_view 1, share 1 + grant statements, favorite 1, trash 2, where a list of members, grants or
  * schemas is one multi-row statement per IMPORT_LIST_CHUNK (P8-R82); plus 1 room call for a page or
- * row that already exists and whose body changed (`bodyChanged`: the CLI knows it from the manifest).
+ * row that already exists and whose body changed (`bodyChanged`: the CLI knows it from the manifest);
+ * plus IMPORT_MOVE_STATEMENTS for a page or database that moves (`moved`) and
+ * IMPORT_CUSTOMIZE_STATEMENTS for a share whose page still inherits (`customized`). The DO adds those
+ * two itself when it plans them, and defers the record when the batch cannot hold them.
  */
-export function estimateStatements(r: ImportRecord, opts: { bodyChanged?: boolean } = {}): number {
-  const room = opts.bodyChanged && (r.kind === 'page' || r.kind === 'row') ? 1 : 0;
+export function estimateStatements(r: ImportRecord, opts: { bodyChanged?: boolean; moved?: boolean; customized?: boolean } = {}): number {
+  const room = (opts.bodyChanged && (r.kind === 'page' || r.kind === 'row') ? 1 : 0)
+    + (opts.moved && (r.kind === 'page' || r.kind === 'database') ? IMPORT_MOVE_STATEMENTS : 0)
+    + (opts.customized && r.kind === 'share' ? IMPORT_CUSTOMIZE_STATEMENTS : 0);
   const granted = (a: ImportAcl) => (a === 'inherit' ? 0 : chunks(a.grants.length));
+  return room + base(r, granted);
+}
+
+function base(r: ImportRecord, granted: (a: ImportAcl) => number): number {
   switch (r.kind) {
     case 'teamspace':
       return 2 + chunks(r.members.length);
     case 'page':
-      return 3 + granted(r.acl) + room;
+      return 3 + granted(r.acl);
     case 'database':
       return 4 + granted(r.acl);
     case 'schemas':
       return 1 + chunks(r.schemas.length);
     case 'row':
-      return 3 + room;
+      return 3;
     case 'linked_view':
       return 1;
     case 'share':
@@ -399,7 +416,11 @@ export function estimateStatements(r: ImportRecord, opts: { bodyChanged?: boolea
  * limit goes alone in its batch (the DO refuses it). `bodyChanged`: whether a record's body changed
  * on a page that already exists (one more room call).
  */
-export function packBatches(records: ImportRecord[], max = IMPORT_MAX_RECORDS, opts: { bodyChanged?: (r: ImportRecord) => boolean } = {}): ImportRecord[][] {
+export function packBatches(
+  records: ImportRecord[],
+  max = IMPORT_MAX_RECORDS,
+  opts: { bodyChanged?: (r: ImportRecord) => boolean; moved?: (r: ImportRecord) => boolean; customized?: (r: ImportRecord) => boolean } = {},
+): ImportRecord[][] {
   const limit = Math.max(1, Math.min(max, IMPORT_MAX_RECORDS));
   const out: ImportRecord[][] = [];
   let batch: ImportRecord[] = [];
@@ -407,7 +428,7 @@ export function packBatches(records: ImportRecord[], max = IMPORT_MAX_RECORDS, o
   let statements = 0;
   for (const r of records) {
     const b = recordLineBytes(r);
-    const s = estimateStatements(r, { bodyChanged: opts.bodyChanged?.(r) ?? false });
+    const s = estimateStatements(r, { bodyChanged: opts.bodyChanged?.(r) ?? false, moved: opts.moved?.(r) ?? false, customized: opts.customized?.(r) ?? false });
     if (batch.length > 0 && (batch.length + 1 > limit || bytes + b > IMPORT_MAX_BATCH_BYTES || statements + s > IMPORT_MAX_STATEMENTS)) {
       out.push(batch);
       batch = [];

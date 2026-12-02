@@ -559,8 +559,10 @@ describe('limits (F18, F29, F35, F41)', () => {
 
   it('the DO stops taking new records after its byte cap and defers the rest (F29: records and bytes, not the clock)', async () => {
     // Date.now() does not move during the record loop on Workers: the cap counts the bytes taken.
-    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+    const before = await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const was = (w as unknown as { importTakeBytes: number }).importTakeBytes;
       (w as unknown as { importTakeBytes: number }).importTakeBytes = 1;
+      return was;
     });
     try {
       const ids = [uuid(), uuid(), uuid()];
@@ -570,7 +572,7 @@ describe('limits (F18, F29, F35, F41)', () => {
       expect(await pageRow(ids[1]!)).toBeNull();
     } finally {
       await runInDurableObject(workspaceStub(), (w: Workspace) => {
-        (w as unknown as { importTakeBytes: number }).importTakeBytes = 2_000_000;
+        (w as unknown as { importTakeBytes: number }).importTakeBytes = before;
       });
     }
   });
@@ -885,5 +887,220 @@ describe('review round 1', () => {
     expect(a.results[0]?.status).toBe('skipped');
     expect(await count('SELECT COUNT(*) AS n FROM favorites WHERE user_id = ?1 AND page_id = ?2', bora.id, page)).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE source_id = ?', `favorite:${bora.id}:${page}`)).toBe(0);
+  });
+});
+
+describe('review round 2 (P8-R85)', () => {
+  /** Runs `fn` with the Workspace DO's D1 wrapped: every bound parameter's UTF-8 size and the rows read are recorded. */
+  async function probed<T>(fn: () => Promise<T>) {
+    const n = { maxParam: 0, read: 0 };
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as { env: Env };
+      const real = self.env.DB;
+      const enc = new TextEncoder();
+      const wrap = (st: D1PreparedStatement): D1PreparedStatement => {
+        const bind = st.bind.bind(st);
+        return Object.assign(st, {
+          bind: (...a: unknown[]) => {
+            for (const x of a) if (typeof x === 'string') n.maxParam = Math.max(n.maxParam, enc.encode(x).byteLength);
+            return wrap(bind(...a));
+          },
+        });
+      };
+      self.env = {
+        ...self.env,
+        DB: new Proxy(real, {
+          get(t, k) {
+            if (k === 'prepare') return (q: string) => wrap(t.prepare(q));
+            if (k === 'batch') return async (stmts: D1PreparedStatement[]) => {
+              const res = await t.batch(stmts);
+              for (const r of res) n.read += r.meta.rows_read ?? 0;
+              return res;
+            };
+            const v = Reflect.get(t, k);
+            return typeof v === 'function' ? v.bind(t) : v;
+          },
+        }),
+      };
+    });
+    try {
+      return { out: await fn(), ...n };
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        const self = w as unknown as { env: Env };
+        self.env = { ...self.env, DB: e.DB };
+      });
+    }
+  }
+  /** Sets a Workspace DO field for the duration of `fn`. */
+  async function withField<T>(field: string, value: unknown, fn: () => Promise<T>): Promise<T> {
+    const before = await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as Record<string, unknown>;
+      const was = self[field];
+      self[field] = value;
+      return was;
+    });
+    try {
+      return await fn();
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        (w as unknown as Record<string, unknown>)[field] = before;
+      });
+    }
+  }
+  const grantsCount = (acl: string) => count('SELECT COUNT(*) AS n FROM acl_grants WHERE acl_id = ?', acl);
+  const ascii = (n: number) => 'abcdefghij '.repeat(Math.ceil(n / 11)).slice(0, n);
+
+  it('N1: a page refused for its body leaves no c: grants, and a record failing inside (internal) leaves nothing', async () => {
+    const id = uuid();
+    const a = await batch([pageRec(id, { kind: 'teamspace', id: TS }, { acl: { grants: [{ principal: `u:${ayse.id}`, level: 'edit' }] }, content: [paragraph(ascii(650_000))] })]);
+    expect(a.results[0]).toMatchObject({ status: 'refused', code: 'invalid_import_record', params: { reason: 'content_too_large' } });
+    expect(await grantsCount(`c:${id}`)).toBe(0);
+    // The `internal` catch: the record's whole plan is dropped, the next record applies.
+    const [bad, good] = [uuid(), uuid()];
+    const b = await withField('importFault', bad, () => batch([
+      pageRec(bad, { kind: 'teamspace', id: TS }, { acl: { grants: [{ principal: `u:${ayse.id}`, level: 'edit' }] } }),
+      pageRec(good, { kind: 'teamspace', id: TS }),
+    ]));
+    expect(b.results.map((r) => [r.status, r.params?.reason])).toEqual([['refused', 'internal'], ['applied', undefined]]);
+    expect(await pageRow(bad)).toBeNull();
+    expect(await grantsCount(`c:${bad}`)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE source_id = ?', bad)).toBe(0);
+    expect(await pageRow(good)).not.toBeNull();
+  });
+
+  it('N2: a move under its own descendant at any depth is refused 400 import_move_cycle, every time', async () => {
+    const [a, b, c] = [uuid(), uuid(), uuid()];
+    const recA = pageRec(a, { kind: 'teamspace', id: TS }, { title: 'Dede' });
+    await batch([recA]);
+    await batch([pageRec(b, { kind: 'page', id: a }, { title: 'Baba' })]);
+    await batch([pageRec(c, { kind: 'page', id: b }, { title: 'Torun' })]);
+    const moved = { ...recA, parent: { kind: 'page', id: c }, hash: h() };
+    for (let i = 0; i < 2; i++) {
+      const out = await batch([moved]);
+      expect(out.results[0]).toMatchObject({ status: 'refused', code: 'import_move_cycle', params: { record: a } });
+    }
+    expect(await pageRow(a)).toMatchObject({ parent_id: TS, parent_kind: 'teamspace' });
+  });
+
+  it('N2: a page moved under a trashed parent goes to the trash with it', async () => {
+    const [bin, p] = [uuid(), uuid()];
+    const rec = pageRec(p, { kind: 'teamspace', id: TS }, { title: 'Çöpe taşınan' });
+    await batch([pageRec(bin, { kind: 'teamspace', id: TS }, { title: 'Çöp kutusu' }), rec]);
+    await batch([{ kind: 'trash', id: bin, hash: h() }]);
+    const out = await batch([{ ...rec, parent: { kind: 'page', id: bin }, hash: h() }]);
+    expect(out.results[0]?.status).toBe('applied');
+    expect((await pageRow(p))!.trashed_at).toBe((await pageRow(bin))!.trashed_at);
+  });
+
+  it('N3: a changed record of a trashed row stays out of the table (the cache takes it as trashed)', async () => {
+    const r = uuid();
+    const rec = rowRec(r, NOTLAR, 'Çöpteki satır');
+    await batch([rec]);
+    await query(owner, NOTLAR, {});
+    await batch([{ kind: 'trash', id: r, hash: h() }]);
+    expect((await query(owner, NOTLAR, {})).rows.map((x: any) => x.id)).not.toContain(r);
+    expect((await batch([{ ...rec, title: 'Çöpteki satır 2', hash: h() }])).results[0]?.status).toBe('applied');
+    expect((await query(owner, NOTLAR, {})).rows.map((x: any) => x.id)).not.toContain(r);
+  });
+
+  it('N4: an existing page whose new body is too large is refused content_too_large, every time', async () => {
+    const id = uuid();
+    const rec = pageRec(id, { kind: 'teamspace', id: TS }, { title: 'Büyüyecek' });
+    await batch([rec]);
+    const grown = { ...rec, content: [paragraph(ascii(650_000))], hash: h() };
+    for (let i = 0; i < 2; i++) expect((await batch([grown])).results[0]).toMatchObject({ status: 'refused', params: { reason: 'content_too_large' } });
+  });
+
+  it('N5: a maximum-size batch binds no parameter over 1 MB (inserts and the body compare)', async () => {
+    await withField('importTakeBytes', 2_000_000, async () => {
+      // Five medium pages (one shared insert parameter before the fix) and one page near the row limit.
+      const medium = Array.from({ length: 5 }, () => pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph(ascii(80_000))] }));
+      const large = pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph(ascii(520_000))] });
+      const first = await probed(() => batch([...medium, large]));
+      expect(first.out.applied, JSON.stringify(first.out.results.map((r) => r.params))).toBe(6);
+      expect(first.maxParam).toBeLessThanOrEqual(1_000_000);
+      // The same pages again with bodies near 2 MB in all: every changed body is compared with D1's.
+      const grown = [...medium.slice(0, 3), large].map((r) => ({ ...r, content: [paragraph(ascii(440_000))], hash: h() }));
+      expect(ndjson(grown).length).toBeGreaterThan(1_750_000);
+      const second = await probed(() => post(ndjson(grown)));
+      expect(second.out.status).toBe(200);
+      expect(second.maxParam).toBeLessThanOrEqual(1_000_000);
+      expect(((await second.out.json()) as Answer).results.every((r) => r.code === 'import_step_pending')).toBe(true);
+    });
+  });
+
+  it('N6: a move counts its statements: a batch that cannot hold them defers the move', async () => {
+    const p = uuid();
+    const rec = pageRec(p, { kind: 'teamspace', id: TS }, { title: 'Sığmayan taşıma' });
+    await batch([rec]);
+    const target = uuid();
+    await batch([pageRec(target, { kind: 'teamspace', id: TS }, { title: 'Hedef' })]);
+    const rows = Array.from({ length: 12 }, () => rowRec(uuid(), NOTLAR, 'Dolgu'));
+    const movedRec = { ...rec, parent: { kind: 'page', id: target }, hash: h() };
+    const out = await batch([...rows, movedRec]);
+    expect(out.results.at(-1)?.status).toBe('deferred');
+    expect(out.applied).toBe(12);
+    expect((await batch([movedRec])).results[0]?.status).toBe('applied');
+    expect((await pageRow(p))!.parent_id).toBe(target);
+  });
+
+  it('N7: the F29 cap fires by default (records past 1 MB of a call are deferred)', async () => {
+    const pages = Array.from({ length: 4 }, () => pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph(ascii(340_000))] }));
+    const out = await batch(pages);
+    expect(out.results.map((r) => r.status)).toEqual(['applied', 'applied', 'applied', 'deferred']);
+  });
+
+  it('F12: an unknown select or multi-select option name refuses the batch naming the property; a known name resolves', async () => {
+    const db = uuid();
+    const [kitap, mavi] = [opt(), opt()];
+    await batch([dbRec(db, { kind: 'teamspace', id: TS }, 'Seçimler', [
+      { id: 'tur', type: 'select', name: 'Tür', config: { options: [{ id: kitap, name: 'Kitap', color: 'default' }] } },
+      { id: 'etiket', type: 'multi_select', name: 'Etiketler', config: { options: [{ id: mavi, name: 'Mavi', color: 'blue' }] } },
+    ], { position: 'b93' })]);
+    const ok = uuid();
+    expect((await batch([rowRec(ok, db, 'Bilinen', { tur: { name: 'Kitap' }, etiket: [{ name: 'Mavi' }] })])).applied).toBe(1);
+    expect(JSON.parse((await pageRow(ok))!.props)).toEqual({ tur: kitap, etiket: [mavi] });
+    for (const [props, property] of [[{ tur: { name: 'Dergi' } }, 'Tür'], [{ etiket: [{ name: 'Mavi' }, { name: 'Yok' }] }, 'Etiketler']] as const) {
+      const id = uuid();
+      const res = await post(ndjson([rowRec(id, db, 'Bilinmeyen', props)]));
+      expect(res.status).toBe(400);
+      expect((await res.json()) as Rec).toMatchObject({ code: 'invalid_import_record', params: { record: id, property } });
+      expect(await pageRow(id)).toBeNull();
+    }
+  });
+
+  it('F12: a second move and a second own-ACL share in one batch come back deferred and apply when sent again', async () => {
+    const [x, y, to, s1, s2] = [uuid(), uuid(), uuid(), uuid(), uuid()];
+    const recs = [x, y].map((id) => pageRec(id, { kind: 'teamspace', id: TS }, { title: 'Taşınacak' }));
+    await batch([...recs, pageRec(to, { kind: 'teamspace', id: TS }, { title: 'Yeni ev' }), pageRec(s1, { kind: 'teamspace', id: TS }), pageRec(s2, { kind: 'teamspace', id: TS })]);
+    const moves = recs.map((r) => ({ ...r, parent: { kind: 'page', id: to }, hash: h() }));
+    expect((await batch(moves)).results.map((r) => r.status)).toEqual(['applied', 'deferred']);
+    expect((await batch([moves[1]])).results[0]?.status).toBe('applied');
+    expect((await pageRow(y))!.parent_id).toBe(to);
+    const shares = [s1, s2].map((page) => ({ kind: 'share', page, grants: [{ principal: `u:${bora.id}`, level: 'view' }], hash: h() }));
+    expect((await batch(shares)).results.map((r) => r.status)).toEqual(['applied', 'deferred']);
+    expect((await batch([shares[1]])).results[0]?.status).toBe('applied');
+    expect((await pageRow(s2))!.acl_id).toBe(`c:${s2}`);
+  });
+
+  it('F12: GET /api/import/status counts mapped existing teamspaces with the teamspaces', async () => {
+    const ops = await createTeamspace(owner, 'Operasyon', 'open');
+    expect((await batch([{ kind: 'teamspace', id: ops, source_id: uuid(), mode: 'existing', name: 'Operasyon', icon: null, access: 'open', is_default: false, members: [], hash: h() }])).applied).toBe(1);
+    const res = await SELF.fetch(`${ORIGIN}/api/import/status`, { headers: { authorization: `Bearer ${key}` } });
+    expect(res.status).toBe(200);
+    const want = await count(`SELECT COUNT(*) AS n FROM import_items WHERE run_id = ?1 AND kind IN ('teamspace', 'teamspace_existing')`, run);
+    expect(await count(`SELECT COUNT(*) AS n FROM import_items WHERE run_id = ?1 AND kind = 'teamspace_existing'`, run)).toBeGreaterThan(0);
+    expect(((await res.json()) as { counts: { teamspaces: number } }).counts.teamspaces).toBe(want);
+  });
+
+  it('F12 (quota): a batch reads only the items it names, not every item of the run (run-targets read keeps +run_id)', async () => {
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+       INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at) SELECT 'yuk-' || i, 'row', 'yuk-' || i, 'h', ?1, 0 FROM n`,
+    ).bind(run).run();
+    const p = await probed(() => batch([pageRec(uuid(), { kind: 'teamspace', id: TS })]));
+    expect(p.out.applied).toBe(1);
+    expect(p.read).toBeLessThan(300);
   });
 });

@@ -3,11 +3,13 @@ import {
   blocksToSearchText,
   cleanName,
   estimateStatements,
+  IMPORT_CUSTOMIZE_STATEMENTS,
   IMPORT_LIST_CHUNK,
   IMPORT_MAX_BATCH_BYTES,
   IMPORT_MAX_RECORD_BYTES,
   IMPORT_MAX_RECORDS,
   IMPORT_MAX_STATEMENTS,
+  IMPORT_MOVE_STATEMENTS,
   importRecordKey,
   MAX_CONTENT_JSON_BYTES,
   MAX_LINKED_VIEWS_PER_HOST,
@@ -47,7 +49,7 @@ import { customizeSql, rankOnPageSql } from '../acl/acl';
 import { bumpSeq, insertChangesSql, type Writer } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 import { refuse } from '../databases/result';
-import { CHUNK_JSON, formulaTypes } from '../databases/schema-ops';
+import { formulaTypes } from '../databases/schema-ops';
 import { pageCover, pageIcon } from '../pages/write';
 import { rowFits } from '../rooms/flush';
 
@@ -98,7 +100,11 @@ import { rowFits } from '../rooms/flush';
 //   or a share), one `row` change per database whose rows changed (meta.seq stays), `acl` rows for
 //   new teamspaces, members and share deltas, `move` rows for a move; no `workspace` row, no `history` row.
 // - No record ever answers 500 (P8-R82): an unexpected error in one record refuses that record
-//   (`invalid_import_record` `internal`), the others apply.
+//   (`invalid_import_record` `internal`), the others apply. A record that cannot be applied is never
+//   answered `applied` (P8-R85): every record's plan and in-batch state are rolled back unless it
+//   applies (`Batch.mark`), so a refusal leaves no orphan grant and no hash; a move under the page's
+//   own descendant, at any depth, is 400 `import_move_cycle`; a body too large for one D1 row is
+//   `content_too_large` for new and existing pages alike.
 
 export type ImportStatus = 'applied' | 'unchanged' | 'deferred' | 'refused' | 'skipped';
 export type ImportResult = { id: string; status: ImportStatus; code?: ErrorCode; params?: ErrorParams };
@@ -164,6 +170,21 @@ class UnknownOption extends Error {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * The record bytes one import call takes before it defers the rest (F29 as P8-R82/R85 rule it:
+ * counted in bytes, firing in production). 1 MB bounds what the Workspace lock is held for (about
+ * 30 ms of CPU and one write of about 1 MB, worker/bench/db-cpu.mjs) and keeps the brief's "about
+ * 1 s" far off; the record that crosses it is still taken, so every call makes progress.
+ */
+export const IMPORT_TAKE_BYTES = 1_000_000;
+/**
+ * The largest bound parameter in UTF-8 bytes (P8-R85): under D1's 2 MB, with room. JSON parameters
+ * are packed up to it, and a body column bigger than it is bound in pieces joined with `||`.
+ */
+export const PARAM_BYTES = 900_000;
+const encoder = new TextEncoder();
+const bytesOf = (s: string) => (s.length * 3 <= PARAM_BYTES ? s.length : encoder.encode(s).byteLength);
 
 // --- lines -------------------------------------------------------------------------------------------
 
@@ -401,6 +422,8 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
 type Move = {
   id: string; parent: string; parentKind: 'teamspace' | 'private' | 'page'; oldAcl: string; newAcl: string;
   spaceKind: 'teamspace' | 'private'; spaceId: string; crossSpace: boolean; isDb: boolean;
+  /** The new parent's `trashed_at` when it is in the trash and the page is not: the moved subtree goes with it. */
+  trashed: number | null;
 };
 
 type Plan = {
@@ -460,6 +483,10 @@ class Batch {
   private readonly numbers = new Map<string, string>();
   /** Pages whose body changed although they exist: refused until Task 4's room path (`import_step_pending`). */
   bodyChanged = new Set<string>();
+  /** Estimated statements of the batch (its records'; a move or an own-ACL share adds its set when planned: P8-R85). */
+  estimate = 0;
+  /** A move's new parent → its ancestors in D1 (the second read), so a cycle at any depth is found (P8-R85). */
+  readonly ancestors = new Map<string, Set<string>>();
 
   constructor(
     readonly run: string,
@@ -498,6 +525,82 @@ class Batch {
       if (l.deleted_at === null) this.hostSet(l.host_id).add(l.id);
     }
     for (const n of (numbers?.results ?? []) as { db: string; n: number; id: string }[]) this.numbers.set(`${n.db}:${n.n}`, n.id);
+  }
+
+  /**
+   * A restore point before one record (P8-R85): the plan's lists, sets and maps and the in-batch
+   * state as they are now. Restoring it drops everything the record queued or learned, so a record
+   * refused (or failing) after part of its plan was built leaves nothing behind.
+   */
+  mark(): () => void {
+    const p = this.plan;
+    const lists = Object.entries(p).filter(([, x]) => Array.isArray(x)).map(([k, x]) => [k, (x as unknown[]).length] as const);
+    const sets = { bump: new Set(p.bump), rowDbs: new Set(p.rowDbs), counters: new Map(p.counters), shared: p.shared, estimate: this.estimate };
+    const news = {
+      rows: new Map([...p.news.rows].map(([k, x]) => [k, { written: [...x.written], trashed: [...x.trashed] }])),
+      schemas: new Map(p.news.schemas), versions: new Map(p.news.versions),
+    };
+    const copies: [Map<unknown, unknown> | Set<unknown>, unknown[]][] = [
+      [this.items, [...this.items]], [this.runTargets, [...this.runTargets]], [this.mappedTeamspaces, [...this.mappedTeamspaces]],
+      [this.madeTeamspaces, [...this.madeTeamspaces]], [this.nodes, [...this.nodes].map(([k, n]) => [k, { ...n }])],
+      [this.dbs, [...this.dbs].map(([k, d]) => [k, { ...d }])], [this.teamspaces, [...this.teamspaces]], [this.members, [...this.members]],
+      [this.prefixes, [...this.prefixes]], [this.links, [...this.links]], [this.hostLinks, [...this.hostLinks].map(([k, x]) => [k, new Set(x)])],
+      [this.numbers, [...this.numbers]],
+    ];
+    return () => {
+      for (const [k, n] of lists) (p[k as keyof Plan] as unknown[]).length = n;
+      p.bump = sets.bump;
+      p.rowDbs = sets.rowDbs;
+      p.counters = sets.counters;
+      p.shared = sets.shared;
+      p.news.rows = news.rows;
+      p.news.schemas = news.schemas;
+      p.news.versions = news.versions;
+      this.estimate = sets.estimate;
+      for (const [target, entries] of copies) {
+        target.clear();
+        if (target instanceof Map) for (const [k, x] of entries as [unknown, unknown][]) target.set(k, x);
+        else for (const x of entries) target.add(x);
+      }
+    };
+  }
+
+  /** Moves the batch's estimate by `n` statements (a move, an own-ACL share), or false when the batch cannot hold them (the record is deferred). */
+  private reserve(n: number): boolean {
+    if (this.estimate + n > IMPORT_MAX_STATEMENTS) return false;
+    this.estimate += n;
+    return true;
+  }
+
+  /** Changed records of pages and databases whose parent page differs: their new parents' ancestors are read (cycle check). */
+  moveParents(lines: ImportLine[]): string[] {
+    const out = new Set<string>();
+    for (const { key, record: r } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'database') || r.parent.kind !== 'page') continue;
+      const item = this.items.get(key);
+      const node = this.nodes.get(r.id);
+      if (item && item.hash !== r.hash && node && node.parent_id !== r.parent.id) out.add(r.parent.id);
+    }
+    return [...out];
+  }
+
+  learnAncestors(res: D1Result | undefined): void {
+    for (const a of (res?.results ?? []) as { start: string; id: string }[]) {
+      let set = this.ancestors.get(a.start);
+      if (!set) this.ancestors.set(a.start, (set = new Set()));
+      set.add(a.id);
+    }
+  }
+
+  /** Whether `node` (a move's new parent) is `id` or lies below it: in the batch, then in D1's ancestors of the first page read from D1. */
+  private under(node: Node | null, id: string): boolean {
+    for (let x = node, d = 0; x && d < 200; d++) {
+      if (x.id === id) return true;
+      const above = this.ancestors.get(x.id);
+      if (above) return above.has(id);
+      x = x.parent_id ? (this.nodes.get(x.parent_id) ?? null) : null;
+    }
+    return false;
   }
 
   learnUsers(res: D1Result | undefined): void {
@@ -787,22 +890,19 @@ class Batch {
       }
       db = { schema: r.schema, views };
     }
-    if (target) return this.changedPage(key, r, target, db);
+    if (target) return this.changedPage(key, r, target, db, body);
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     // An inline database lives in a page's (or a row page's) body (Plan 5 Task 10).
     if (r.kind === 'database' && r.inline && !where.node) return invalid('inline');
-    let acl = where.acl_id;
-    let custom = false;
-    if (r.acl !== 'inherit') {
-      const g = this.grantsOf(r.acl.grants, { kind: where.space_kind, id: where.space_id });
-      if ('status' in g) return g;
-      acl = `c:${r.id}`;
-      custom = true;
-      for (const [principal, level] of g) this.plan.grants.push([acl, principal, level]);
-    }
+    // Every check before anything is queued (P8-R85): the body, then the grants.
     const cols = r.kind === 'page' ? body : EMPTY_BODY;
     if (!cols) return invalid('content_too_large');
+    const grants = r.acl === 'inherit' ? null : this.grantsOf(r.acl.grants, { kind: where.space_kind, id: where.space_id });
+    if (grants && 'status' in grants) return grants;
+    const acl = grants ? `c:${r.id}` : where.acl_id;
+    const custom = grants !== null;
+    for (const [principal, level] of grants ?? []) this.plan.grants.push([acl, principal, level]);
     const page = this.columns(r, { ...where, acl_id: acl, custom }, cols, this.trashedAt(where.node));
     this.plan.pagesNew.push(page);
     if (page.tr === null) this.plan.creates.push(r.id);
@@ -823,22 +923,24 @@ class Batch {
    * A changed record of the run's own page or database: its own columns, and a move when its parent
    * changed (F10; one a batch, others deferred). Its ACL changes only through `share` records.
    */
-  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null): Outcome {
+  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined): Outcome {
+    // A new body too large for one D1 row is refused like a new page's (P8-R85), never stored as seen.
+    if (r.kind === 'page' && !body) return invalid('content_too_large');
     if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     let move: Move | null = null;
     if (where.parent_id !== target.parent_id || where.parent_kind !== target.parent_kind) {
-      if (this.plan.moves.length > 0) return DEFERRED;
-      // Never under itself: the new parent's ancestors the batch knows (the move's SQL checks D1's).
-      for (let x: Node | null = where.node, d = 0; x && d < 200; x = x.parent_id ? (this.nodes.get(x.parent_id) ?? null) : null, d++) {
-        if (x.id === r.id) return invalid('move_cycle');
-      }
+      // Never under itself, at any depth (the batch's nodes, then D1's ancestors of the new parent; P8-R85).
+      if (this.under(where.node, r.id)) return refused(refuse(400, 'import_move_cycle', { record: key }));
       if (r.kind === 'database' && r.inline && !where.node) return invalid('inline');
+      // One move a batch, and only when the batch can hold its statements (P8-R85).
+      if (this.plan.moves.length > 0 || !this.reserve(IMPORT_MOVE_STATEMENTS)) return DEFERRED;
+      const trashed = this.trashedAt(where.node);
       move = {
         id: r.id, parent: where.parent_id, parentKind: where.parent_kind, oldAcl: target.acl_id, newAcl: target.custom ? target.acl_id : where.acl_id,
         spaceKind: where.space_kind, spaceId: where.space_id, crossSpace: where.space_kind !== target.space_kind || where.space_id !== target.space_id,
-        isDb: r.kind === 'database',
+        isDb: r.kind === 'database', trashed: trashed !== null && this.trashedAt(target) === null ? trashed : null,
       };
     }
     const cols = this.columns(r, { parent_id: target.parent_id ?? '', parent_kind: target.parent_kind, space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY);
@@ -846,6 +948,7 @@ class Batch {
     if (move) {
       this.plan.moves.push(move);
       Object.assign(target, { parent_id: move.parent, parent_kind: move.parentKind, acl_id: move.newAcl, space_kind: move.spaceKind, space_id: move.spaceId });
+      if (move.trashed !== null) target.trashed = move.trashed;
     }
     if (r.kind === 'database') this.databaseChanged(r, db!);
     this.noteItem(key, r.kind, r.id, r.hash);
@@ -921,13 +1024,17 @@ class Batch {
     if ('reason' in values) return invalid(values.reason);
     const props = Object.keys(values.values).length > 0 ? JSON.stringify(values.values) : null;
     const rowCols = { props, sp: searchPropsText(db.schema, values.values) || null, n: r.unique_num, pe: r.edited_at };
+    if (!body) return invalid('content_too_large');
     if (target) {
       if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
-      const cols = { ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY), ...rowCols };
+      // A row in the trash stays there: the cache takes it as trashed (P8-R85).
+      const cols = {
+        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY, this.trashedAt(target)),
+        ...rowCols,
+      };
       this.plan.pagesChanged.push(cols);
       this.noteRow(r.db, cols);
     } else {
-      if (!body) return invalid('content_too_large');
       // A row of a database in the trash is in the trash with it (F4).
       const cols = {
         ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, body, this.trashedAt(dbNode)),
@@ -1016,8 +1123,8 @@ class Batch {
     const g = this.grantsOf(r.grants, { kind: page.space_kind, id: page.space_id });
     if ('status' in g) return g;
     if (!page.custom) {
-      // One page a batch takes its own ACL: the walk is a recursive statement set of its own.
-      if (this.plan.customize.length > 0) return DEFERRED;
+      // One page a batch takes its own ACL (a recursive statement set of its own), when the batch can hold it (P8-R85).
+      if (this.plan.customize.length > 0 || !this.reserve(IMPORT_CUSTOMIZE_STATEMENTS)) return DEFERRED;
       this.plan.customize.push({ page: page.id, acl: page.acl_id });
       this.plan.acl.push([page.id, page.acl_id]);
       page.custom = true;
@@ -1124,8 +1231,8 @@ function culprit(schema: Schema, targets: ReadonlyMap<string, Schema>): { proper
 
 // --- the write ---------------------------------------------------------------------------------------
 
-/** Pages whose JSON is larger than this get a statement of their own with the body columns bound one by one. */
-const OWN_STATEMENT_CHARS = CHUNK_JSON / 4;
+/** Pages whose JSON is larger than this get a statement of their own, their body columns bound in pieces (`pieces`). */
+const OWN_STATEMENT_BYTES = PARAM_BYTES / 2;
 
 /** A field of the statement's JSON object `u.v`, parenthesized: `->>` binds as tightly as `||`. */
 const v = (k: string) => `(u.v ->> '$.${k}')`;
@@ -1139,35 +1246,58 @@ const pageValues = (body: (k: string) => string) => `${v('id')}, ${v('parent_id'
   CASE WHEN ${v('kind')} = 'row' THEN (SELECT version FROM databases WHERE page_id = ${v('parent_id')}) ELSE 0 END,
   ${body('cj')}, ${body('cm')}, COALESCE(${body('ct')}, ''), ${v('ce')}, ${v('cbb')}, ${v('tr')}, ?2`;
 
-/** Splits page objects into statement parameters of at most CHUNK_JSON characters; big bodies alone. */
-function pageChunks(pages: PageColumns[], splitBig = true): { small: string[]; big: PageColumns[] } {
-  const small: string[] = [];
-  const big: PageColumns[] = [];
+/**
+ * A list as JSON array parameters of at most PARAM_BYTES UTF-8 bytes and `max` entries each (P8-R85;
+ * IMPORT_LIST_CHUNK for members and grants, as the estimate counts them, P8-R82). An entry bigger
+ * than PARAM_BYTES alone is returned in `big` when `splitBig` (page objects with large bodies);
+ * otherwise it rides alone (no entry but a body column gets near it: views ≤ 256 KB, schemas).
+ */
+function jsonParts<T>(list: T[], opts: { max?: number; bigOver?: number } = {}): { parts: string[]; big: T[] } {
+  const parts: string[] = [];
+  const big: T[] = [];
   let part: string[] = [];
-  let size = 0;
-  for (const p of pages) {
-    const text = JSON.stringify(p);
-    if (splitBig && text.length > OWN_STATEMENT_CHARS) {
-      big.push(p);
+  let size = 2;
+  for (const x of list) {
+    const text = JSON.stringify(x);
+    const n = bytesOf(text);
+    if (opts.bigOver !== undefined && n > opts.bigOver) {
+      big.push(x);
       continue;
     }
-    if (part.length > 0 && size + text.length > CHUNK_JSON) {
-      small.push(`[${part.join(',')}]`);
+    if (part.length > 0 && (size + n + 1 > PARAM_BYTES || part.length >= (opts.max ?? Infinity))) {
+      parts.push(`[${part.join(',')}]`);
       part = [];
-      size = 0;
+      size = 2;
     }
     part.push(text);
-    size += text.length + 1;
+    size += n + 1;
   }
-  if (part.length > 0) small.push(`[${part.join(',')}]`);
-  return { small, big };
+  if (part.length > 0) parts.push(`[${part.join(',')}]`);
+  return { parts, big };
 }
 
-/** A list in multi-row statements of IMPORT_LIST_CHUNK entries each (the estimate counts them so, P8-R82). */
-function listChunks<T>(list: T[]): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < list.length; i += IMPORT_LIST_CHUNK) out.push(list.slice(i, i + IMPORT_LIST_CHUNK));
+/**
+ * A text in pieces of at most PARAM_BYTES UTF-8 bytes (a piece never ends inside a surrogate pair),
+ * bound one by one and joined in SQL: no bound parameter passes D1's limit (P8-R85).
+ */
+function pieces(text: string): string[] {
+  if (bytesOf(text) <= PARAM_BYTES) return [text];
+  const out: string[] = [];
+  const step = Math.floor(PARAM_BYTES / 3);
+  for (let i = 0; i < text.length; ) {
+    let end = Math.min(text.length, i + step);
+    const c = text.charCodeAt(end - 1);
+    if (end < text.length && c >= 0xd800 && c <= 0xdbff) end--;
+    out.push(text.slice(i, end));
+    i = end;
+  }
   return out;
+}
+
+/** SQL joining bound pieces from ?`from` on, and the next free parameter number. */
+function joined(count: number, from: number): { sql: string; next: number } {
+  const ps = Array.from({ length: count }, (_, i) => `?${from + i}`);
+  return { sql: `(${ps.join(' || ')})`, next: from + count };
 }
 
 /** A statement with only the parameters its SQL uses (?1..?max) bound (as pages/write.ts `prep`). */
@@ -1226,6 +1356,14 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
   );
   // A database leaving the pages is a full-page one (Plan 5 Task 10, as movePage).
   if (m.isDb && m.parentKind !== 'page') out.push(prep(d1, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
+  // Under a trashed parent the moved subtree goes to the trash with it (its parent's time: a restore brings both).
+  if (m.trashed !== null) {
+    const pt = [...p, m.trashed];
+    out.push(
+      prep(d1, `${SUB} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, MARK)}`, pt),
+      prep(d1, `${SUB} UPDATE pages SET trashed_at = ?11, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND ${MARK}`, pt),
+    );
+  }
   const moved = m.crossSpace ? `${SUB} SELECT id FROM sub` : m.newAcl !== m.oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
   const rows = m.crossSpace || m.newAcl !== m.oldAcl ? ` UNION ALL ${databasesChangedSql(moved, '?5', '?10', MARK)}` : '';
   out.push(
@@ -1239,7 +1377,14 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
 function writeStatements(d1: D1Database, run: string, now: number, by: Writer, plan: Plan): { stmts: D1PreparedStatement[]; versionsAt: number; favoritesAt: number } {
   const open = OPEN('?2');
   const out: D1PreparedStatement[] = [];
-  const add = (sql: string, json: unknown, ...more: unknown[]) => out.push(d1.prepare(sql).bind(typeof json === 'string' ? json : JSON.stringify(json), run, ...more));
+  // One statement per JSON parameter part (each at most PARAM_BYTES: P8-R85).
+  const add = (sql: string, json: unknown, ...more: unknown[]) => {
+    const list = typeof json === 'string' ? null : (json as unknown[]);
+    for (const part of list === null ? [json as string] : jsonParts(list).parts) out.push(d1.prepare(sql).bind(part, run, ...more));
+  };
+  const addParts = (sql: string, parts: string[], ...more: unknown[]) => {
+    for (const part of parts) out.push(d1.prepare(sql).bind(part, run, ...more));
+  };
   const from = `FROM (SELECT j.value AS v FROM json_each(?1) j) u`;
 
   // Teamspaces the run makes, their grants and members.
@@ -1259,13 +1404,11 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       plan.teamspacesChanged,
     );
   }
-  for (const part of listChunks(plan.members)) {
-    add(
-      `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
-       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', 0 FROM json_each(?1) j WHERE ${open}`,
-      part,
-    );
-  }
+  addParts(
+    `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
+     SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', 0 FROM json_each(?1) j WHERE ${open}`,
+    jsonParts(plan.members, { max: IMPORT_LIST_CHUNK }).parts,
+  );
   // Databases: new ones (version 0, moved to 1 below), then changed ones (only the run's own).
   if (plan.dbsNew.length) {
     add(
@@ -1275,7 +1418,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       plan.dbsNew,
     );
   }
-  for (const part of listChunks(plan.dbsChanged)) {
+  for (const part of jsonParts(plan.dbsChanged, { max: IMPORT_LIST_CHUNK }).parts) {
     add(
       `UPDATE databases SET schema = COALESCE(${v('schema')}, schema), views = COALESCE(${v('views')}, views),
          views_version = views_version + CASE WHEN ${v('views')} IS NULL THEN 0 ELSE 1 END,
@@ -1289,19 +1432,32 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // Each written database's version moves once; its rows below take that version as `dbv` (F9).
   if (plan.bump.size) add(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1)) AND ${open}`, [...plan.bump]);
   // Pages, databases and rows.
-  const inserted = pageChunks(plan.pagesNew);
-  for (const part of inserted.small) {
-    add(`INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues(v)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`, part);
-  }
+  const inserted = jsonParts(plan.pagesNew, { bigOver: OWN_STATEMENT_BYTES });
+  addParts(`INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues(v)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`, inserted.parts);
   for (const p of inserted.big) {
-    const body: Record<string, string> = { cj: '?3', cm: '?4', ct: '?5', sb: '?6' };
-    add(
-      `INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues((k) => body[k]!)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`,
-      [{ ...p, cj: null, cm: null, ct: null, sb: null }], p.cj, p.cm, p.ct, p.sb,
+    // A large body: its four columns bound in pieces of at most PARAM_BYTES, joined in SQL.
+    const sql: Record<string, string> = {};
+    const binds: unknown[] = [];
+    let next = 3;
+    for (const k of ['cj', 'cm', 'ct', 'sb'] as const) {
+      const value = p[k];
+      if (value === null) {
+        sql[k] = 'NULL';
+        continue;
+      }
+      const ps = pieces(value);
+      const j = joined(ps.length, next);
+      sql[k] = j.sql;
+      next = j.next;
+      binds.push(...ps);
+    }
+    out.push(
+      d1.prepare(`INSERT INTO pages (${PAGE_COLUMNS}) SELECT ${pageValues((k) => sql[k]!)} ${from} WHERE ${open} AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.id = ${v('id')})`)
+        .bind(JSON.stringify([{ ...p, cj: null, cm: null, ct: null, sb: null }]), run, ...binds),
     );
   }
   // An update carries no body (a changed body goes through the room): its objects are small.
-  for (const part of pageChunks(plan.pagesChanged, false).small) {
+  for (const part of jsonParts(plan.pagesChanged).parts) {
     add(
       `UPDATE pages SET title = ${v('title')}, search_title = ${v('st')}, icon = ${v('icon')}, cover = ${v('cover')}, position = ${v('position')},
          created_by = ${v('cb')}, created_at = ${v('ca')}, edited_by = ${v('eb')}, edited_at = ${v('ea')}, locked = ${v('locked')},
@@ -1338,7 +1494,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
     );
   }
   const grants = [...plan.grants, ...plan.replaced.flatMap((s) => s.g.map(([principal, level]): [string, string, Level] => [`c:${s.p}`, principal, level]))];
-  for (const part of listChunks(grants)) {
+  for (const part of jsonParts(grants, { max: IMPORT_LIST_CHUNK }).parts) {
     add(
       `INSERT INTO acl_grants (acl_id, principal, level) SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]' FROM json_each(?1) j WHERE ${open}
        ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`,
@@ -1429,22 +1585,43 @@ export async function applyImport(
   d1: D1Database,
   run: string,
   lines: ImportLine[],
-  opts: { started: number; takeBytes: number; now?: number },
+  opts: { started: number; takeBytes: number; now?: number; fault?: string | null },
 ): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
   const now = opts.now ?? Date.now();
   let subrequests = 1;
   const state = new Batch(run, now, await readStatements(d1, run, lines));
   if (state.closed) return refuse(409, 'import_closed');
-  const changed = state.changedBodies(lines);
+  state.estimate = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
+  const changed = Object.entries(state.changedBodies(lines));
   const people = state.unknownPeople(lines);
-  if (Object.keys(changed).length > 0 || people.length > 0) {
+  const parents = state.moveParents(lines);
+  if (changed.length > 0 || people.length > 0 || parents.length > 0) {
     subrequests++;
-    const [bodies, users] = await d1.batch([
-      d1.prepare(`SELECT j.key AS id FROM json_each(?1) j JOIN pages p ON p.id = j.key WHERE p.content_json IS NOT j.value`).bind(JSON.stringify(changed)),
+    // Changed bodies compared with D1's, in parameters of at most PARAM_BYTES (a large one in pieces: P8-R85).
+    const compare: D1PreparedStatement[] = [];
+    const { parts, big } = jsonParts(changed, { bigOver: PARAM_BYTES / 2 });
+    for (const part of parts) {
+      compare.push(d1.prepare(`SELECT j.value ->> '$[0]' AS id FROM json_each(?1) j JOIN pages p ON p.id = (j.value ->> '$[0]') WHERE p.content_json IS NOT (j.value ->> '$[1]')`).bind(part));
+    }
+    for (const [id, cj] of big) {
+      const ps = pieces(cj ?? '');
+      compare.push(d1.prepare(`SELECT id FROM pages WHERE id = ?1 AND content_json IS NOT ${joined(ps.length, 2).sql}`).bind(id, ...ps));
+    }
+    const res = await d1.batch([
+      ...compare,
       d1.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(people)),
+      // A move's new parent and its ancestors (a cycle at any depth is refused, P8-R85).
+      d1.prepare(
+        `WITH RECURSIVE up(start, id, parent_id, parent_kind, depth) AS (
+           SELECT id, id, parent_id, parent_kind, 0 FROM pages WHERE id IN (SELECT value FROM json_each(?1))
+           UNION ALL SELECT up.start, q.id, q.parent_id, q.parent_kind, up.depth + 1 FROM pages q
+             JOIN up ON q.id = up.parent_id AND up.parent_kind IN ('page', 'database') WHERE up.depth < 200)
+         SELECT start, id FROM up`,
+      ).bind(JSON.stringify(parents)),
     ]);
-    for (const r of (bodies?.results ?? []) as { id: string }[]) state.bodyChanged.add(r.id);
-    state.learnUsers(users);
+    for (const r of res.slice(0, compare.length)) for (const x of (r.results ?? []) as { id: string }[]) state.bodyChanged.add(x.id);
+    state.learnUsers(res[compare.length]);
+    state.learnAncestors(res[compare.length + 1]);
   }
   const results: ImportResult[] = [];
   let taken = 0;
@@ -1461,9 +1638,13 @@ export async function applyImport(
     }
     taken++;
     takenBytes += line.bytes;
+    // Everything the record queues is dropped unless it applies (P8-R85).
+    const restore = state.mark();
     let out: Outcome;
     try {
       out = state.apply(line.key, line.record, line.body);
+      // Tests: a record that fails after its plan is built (`Workspace.importFault`).
+      if (opts.fault === line.key) throw new Error('import fault (test)');
     } catch (e) {
       // An option by a name its property lacks refuses the batch: nothing of it is written (P8-R82).
       if (e instanceof UnknownOption) return refuse(400, 'invalid_import_record', { reason: 'option', record: e.record, property: e.property });
@@ -1471,6 +1652,7 @@ export async function applyImport(
       console.error(JSON.stringify({ event: 'IMPORT_RECORD_FAILED', record: line.key, error: String(e) }));
       out = invalid('internal');
     }
+    if (out.status !== 'applied') restore();
     results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
   }
   let rowsWritten = 0;

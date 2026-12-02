@@ -5,7 +5,9 @@ import {
   IMPORT_MAX_BATCH_BYTES,
   IMPORT_MAX_RECORD_BYTES,
   IMPORT_MAX_RECORDS,
+  IMPORT_CUSTOMIZE_STATEMENTS,
   IMPORT_MAX_STATEMENTS,
+  IMPORT_MOVE_STATEMENTS,
   importRecordKey,
   packBatches,
   recordLineBytes,
@@ -142,6 +144,9 @@ describe('batches', () => {
     const members = Array.from({ length: 45 }, (_, i) => ({ user: `11111111-1111-4111-8111-${String(i).padStart(12, '0')}`, role: 'member' }));
     expect(estimateStatements(parse({ kind: 'teamspace', id: TS, source_id: V1, mode: 'new', name: 'Takım', icon: null, access: 'open', is_default: false, members, hash: HASH }))).toBe(4);
     expect(estimateStatements(parse(linked()))).toBe(1);
+    // One move and one own-ACL share a batch carry their statement sets (P8-R85, N6).
+    expect(estimateStatements(parse(page()), { moved: true })).toBe(3 + IMPORT_MOVE_STATEMENTS);
+    expect(estimateStatements(parse({ kind: 'share', page: PAGE, grants: [{ principal: `u:${AYSE}`, level: 'view' }], hash: HASH }), { customized: true })).toBe(2 + IMPORT_CUSTOMIZE_STATEMENTS);
     expect(estimateStatements(parse({ kind: 'trash', id: PAGE, hash: HASH }))).toBe(2);
   });
 });

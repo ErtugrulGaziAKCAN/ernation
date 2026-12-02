@@ -503,6 +503,8 @@ const setup = [
     views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], uid_prefix: 'IMP', next_unique_id: 1, content: null,
   },
 ];
+// The cost of a whole batch of up to 2 MB is measured: the production cap (1 MB taken per call, P8-R85) is lifted here.
+inst.importTakeBytes = 2_000_000;
 const setupAnswer = JSON.parse(ok(await inst.importBatch(runId, streamOf(ndjson(setup))), 'import setup'));
 if (setupAnswer.applied !== 2) throw new Error(`import setup: ${JSON.stringify(setupAnswer.results)}`);
 let uniq = 0;

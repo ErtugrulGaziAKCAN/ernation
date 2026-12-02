@@ -230,6 +230,7 @@ export const ERRORS = {
   import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',
   import_parent_forbidden: 'Bu kaydın üst öğesi bu taşımaya ait değil.',
   import_batch_too_large: 'İçe aktarma parçası çok büyük ({max}).',
+  import_move_cycle: 'Bu taşıma bir sayfayı kendi altına taşırdı.',
 
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',

@@ -301,6 +301,7 @@ export const en: Messages = {
     import_target_purged: 'This id was deleted for good in ErNation; the import does not create it again.',
     import_parent_forbidden: 'This record’s parent does not belong to this import.',
     import_batch_too_large: 'The import batch is too large ({max}).',
+    import_move_cycle: 'This move would put a page under itself.',
   },
   signup: {
     title: 'Create an account',
