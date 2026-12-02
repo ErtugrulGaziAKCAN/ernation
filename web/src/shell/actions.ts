@@ -49,8 +49,9 @@ export async function createPage(parent: ParentRef, opts: { after?: After; expan
     typed.stop('failed');
     fail(e);
     // A create that timed out may still land on the server: the tree shows it if it did (the
-    // message says so), so a retry is not made blindly.
-    if (e instanceof ApiError && e.code === TIMED_OUT) await refreshTree();
+    // message says so), so a retry is not made blindly. Not awaited: a stalled server must not
+    // keep the button busy (P6-R71 re-review 2, R2).
+    if (e instanceof ApiError && e.code === TIMED_OUT) void refreshTree();
     return null;
   } finally {
     setCreating(key, false);
