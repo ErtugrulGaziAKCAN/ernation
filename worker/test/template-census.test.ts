@@ -410,3 +410,48 @@ describe('template content named in a page body (P7-R68, Task 4 masking)', () =>
 });
 
 
+// Plan 7 Task 6's comments name pages in their bodies: a mention of or a link to template content
+// reads, for a token, exactly as one of a missing page, and a token's new comment naming it is
+// refused as one naming a missing page (P7-R68).
+describe('template content named in a comment (P7-R68, Task 6)', () => {
+  const para = (inline: unknown[]) => [{ type: 'paragraph', content: inline }];
+  const mention = (id: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label: 'Ad' } });
+  const link = (id: string) => ({ type: 'link', href: `/p/${id}`, content: [{ type: 'text', text: 'bağ', styles: {} }] });
+
+  async function commented(ids: string[]): Promise<{ page: string; thread: string }> {
+    const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Yorumlu' });
+    const page = ((await json(p)) as { page: { id: string } }).page.id;
+    const body = para([{ type: 'text', text: 'Bak ', styles: {} }, ...ids.flatMap((id) => [mention(id), { type: 'text', text: ' ', styles: {} }, link(id)])]);
+    const th = await send('POST', `/api/pages/${page}/threads`, owner, { initialComment: { body }, metadata: { anchor: 'page' } });
+    expect(th.status, await th.clone().text()).toBe(200);
+    return { page, thread: ((await json(th)) as { id: string }).id };
+  }
+
+  it('/v1 comments, MCP get-comments and a token /api thread read show it as a missing page, byte for byte', async () => {
+    const named = await commented(Object.values(tc));
+    const none = await commented(Object.values(tc).map(() => crypto.randomUUID()));
+    const reads: [string, (p: { page: string; thread: string }) => Promise<string>][] = [
+      ['/v1 comments', async (p) => JSON.stringify(JSON.parse((await rest('GET', `/v1/comments?block_id=${p.page}`)).text).results.map((r: { rich_text: unknown }) => r.rich_text))],
+      ['MCP get-comments', async (p) => JSON.stringify((await call(token, 'get-comments', { page: p.page })).data.discussions.map((d: { comments: { markdown: string }[] }) => d.comments.map((x) => x.markdown)))],
+      ['token /api thread', async (p) => JSON.stringify(JSON.parse((await rest('GET', `/api/pages/${p.page}/threads/${p.thread}`)).text).thread.comments.map((x: { body: unknown }) => x.body))],
+    ];
+    // Block ids differ between the two comments; nothing else may.
+    const noIds = (t: string) => t.replaceAll(/"id":"[0-9a-f-]{36}"/g, '');
+    for (const [name, read] of reads) {
+      const a = await read(named);
+      for (const id of Object.values(tc)) expect(a, `${name} names ${id}`).not.toContain(id);
+      expect(noIds(a), name).toBe(noIds(await read(none)));
+    }
+  });
+
+  it('a token comment naming template content is refused as one naming a missing page', async () => {
+    const page = await commented([]);
+    for (const [key, id] of [...Object.entries(tc), ['missing', crypto.randomUUID()]] as [string, string][]) {
+      const v = await rest('POST', '/v1/comments', { parent: { page_id: page.page }, rich_text: [{ type: 'mention', mention: { type: 'page', page: { id } } }] });
+      expect({ status: v.status, code: v.code }, key).toEqual({ status: 409, code: 'hidden_reference_changed' });
+      const m = await call(token, 'create-comment', { page: page.page, markdown: `<mention-page id="${id}">x</mention-page>` });
+      expect(m.isError, key).toBe(true);
+      expect(m.data.error.code, key).toBe('hidden_reference_changed');
+    }
+  });
+});
