@@ -1190,6 +1190,8 @@ const listUsersTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   inputSchema: z.object({}),
   annotations: { readOnlyHint: true },
   // Emails only with read_user_email (a token's user capability; sessions and OAuth hold it): usersJson leaves them out.
+  // Placeholders of the Notion import never appear (disabled, so outside listableUserSql): a person
+  // named in imported content is no one to share with or mention until they claim it.
   run: async ({ db, me }) => new RawJson(await usersJson(db, me)),
 };
 

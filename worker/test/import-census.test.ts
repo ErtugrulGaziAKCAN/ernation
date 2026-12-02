@@ -124,6 +124,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/runs/:id/keys': 'the import itself (owner session)',
   'POST /api/import/runs/:id/close': 'the import itself (owner session)',
   'POST /api/import/settle/:dbId': 'the import key’s own (run items only, F7)',
+  'POST /api/import/users': 'the import key’s own (the people map: users rows, not imported content)',
   'POST /auth/desktop/cancel': 'sign-in',
   'POST /auth/desktop/redeem': 'sign-in',
   'POST /auth/join': 'sign-in',

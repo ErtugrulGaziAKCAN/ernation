@@ -5,6 +5,7 @@ import { errorBody, fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { bumpEpoch } from '../changes';
 import { workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
+import { importUsers, parseImportUsers } from './users';
 import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
 
 // /api/import (Plan 8 Task 1, spec §11): one import run, resumable over days and closed for good
@@ -236,4 +237,16 @@ importRoutes.get('/values/:dbId', async (c) => {
 importRoutes.post('/settle/:dbId', async (c) => {
   await runDatabase(c);
   fail(501, 'import_step_pending');
+});
+
+/** 100 people records with names, emails and Notion's avatar URLs fit well under this. */
+const MAX_USERS_BODY = 200_000;
+
+/** POST /api/import/users (import key) {users: ImportUserIn[] (≤ 100), dry_run?}: the people map (Task 2, users.ts). */
+importRoutes.post('/users', async (c) => {
+  await requireImportKey(c);
+  requireJson(c);
+  const b = await jsonBody(c, MAX_USERS_BODY);
+  const people = parseImportUsers(b.users);
+  return c.json({ map: await importUsers(c.env.DB, people, b.dry_run === true) });
 });

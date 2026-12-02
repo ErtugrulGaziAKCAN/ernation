@@ -347,8 +347,12 @@ export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
   ctx.usersAt.active = new Set(list.filter((u) => u.active === 1).map((u) => u.id));
 }
 
-/** The account names, and whether each account is active (enabled, not pending): read every USERS_TTL_MS. */
-export const USERS_SQL = `SELECT id, name, email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
+/**
+ * The account names, and whether each account is active (enabled, not pending): read every
+ * USERS_TTL_MS. A placeholder of the Notion import is named, never active, and its email reads as
+ * empty (its own is a made-up `@placeholder.invalid` one; import/users.ts).
+ */
+export const USERS_SQL = `SELECT id, name, CASE WHEN placeholder = 1 THEN '' ELSE email END AS email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
 
 /** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
 export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {

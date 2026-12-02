@@ -31,7 +31,8 @@ export type TreePage = {
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
 export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; max_file_mb?: number; pending_signups?: number | null };
 /** GET /api/signups rows: people waiting for approval. */
-export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number };
+/** `claimed`: the request took over a person of the Notion import (a placeholder; rejecting turns it back). */
+export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number; claimed?: boolean };
 export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };
@@ -82,6 +83,8 @@ export type ShareState = {
 export type Person = { id: string; name: string; email: string; role: Role; avatar?: string | null };
 /** GET /api/users/manage rows (owner and membership admins). */
 export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; title: string; icon: string | null; level: Level }[] };
+/** GET /api/users/manage `placeholders` (owner only): people of the Notion import without an account, with the email each waits for. */
+export type ImportedPerson = { id: string; name: string; claim_email?: string | null; role: Role };
 /** GET /api/invites rows. */
 export type PendingInvite = {
   id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
@@ -432,7 +435,7 @@ export const api = {
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
   /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
   search: (input: SearchInput, signal?: AbortSignal) => request<SearchResult>('POST', '/api/search', input, signal),
-  managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
+  managedUsers: () => request<{ users: ManagedPerson[]; placeholders?: ImportedPerson[] }>('GET', '/api/users/manage'),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
   invite: (email: string, role: Role) => request<{ url: string }>('POST', '/auth/invite', { email, role }).then((r) => r.url),

@@ -2,10 +2,12 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { runQuery, type Level, type Query, type QueryRow, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { emailEntry, touchedBytes } from '../src/databases/cache';
+import { USERS_SQL } from '../src/databases/rows';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, json, ops, pid, query as dbQuery, queryRaw, refusal, rows as dbRows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
+import { ok as mcpOk } from './mcp-helpers';
 
 // Database queries, row reads and unique-ID addresses (Plan 4 Task 7): every read of row values
 // goes through the Workspace DO, which filters, sorts and groups with the shared engine, pages
@@ -711,5 +713,60 @@ describe('emails a formula reads, per reader (P4-R65, P4-R67)', () => {
     expect(made.calls).toBe(2);
     const created = JSON.parse((made.r as { value: string }).value).rows[0] as RowOut;
     expect(created.values[pid(s, 'OE')]).toEqual({ t: 'text', v: 'misafir-eposta@sorgu.test' });
+  });
+});
+
+describe('placeholders of the Notion import are named, never listable (Plan 8 Task 2, P4-R64/R65)', () => {
+  it('a placeholder is named in cells but absent from list-users', async () => {
+    // As the import makes one (import/users.ts): a made-up email, disabled, the real email waiting.
+    const ph = crypto.randomUUID();
+    const nid = crypto.randomUUID();
+    const fake = `notion-${nid}@placeholder.invalid`;
+    await e.DB.prepare(
+      `INSERT INTO users (id, email, name, role, created_at, disabled_at, placeholder, source, claim_email)
+       VALUES (?1, ?2, 'Notion Kişisi', 'member', 1, 1, 1, ?3, 'notion-kisi@sorgu.test')`,
+    ).bind(ph, fake, `notion:${nid}`).run();
+    const { id: db } = await newDb(ali, 'Taşınan', [], [[bea, 'edit_content']]);
+    const s1 = await ops(ali, db, [
+      { op: 'add', property: { name: 'Kişi', type: 'people' } },
+      { op: 'add', property: { name: 'Yazan', type: 'created_by' } },
+    ]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'e', type: 'formula', config: { expression: 'prop("Kişi").map(current.email()).join(",")' } } }]);
+    const [kisi, eP] = [pid(s1, 'Kişi'), pid(s, 'e')];
+    const [row] = await rows(ali, db, [{ title: 'İçe aktarılan' }]);
+    // The cell and the author (`created_by`, read by the Yazan property) name the placeholder, as an imported row does.
+    await e.DB.prepare('UPDATE pages SET created_by = ?1, props = ?2 WHERE id = ?3').bind(ph, JSON.stringify({ [kisi]: [ph] }), row!.id).run();
+    await evictAll();
+    // The DO's account names are re-read once their USERS_TTL_MS passes (as for any new account).
+    await runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      (inst as unknown as { usersAt: { at: number } }).usersAt.at = 0;
+    });
+
+    const res = await queryRaw(bea, db);
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    const answer = JSON.parse(text) as Answer & { people: Record<string, string> };
+    const got = answer.rows.find((r) => r.id === row!.id)! as RowOut & { created_by: string };
+    expect(got.values[kisi]).toEqual([ph]);
+    expect(got.created_by).toBe(ph);
+    expect(answer.people[ph]).toBe('Notion Kişisi');
+    // Its email reads as empty: the made-up one never shows, and a formula of it is restricted.
+    expect(got.values[eP]).toEqual({ t: 'error', code: 'restricted' });
+    expect(text).not.toContain(fake);
+    expect(text).not.toContain('notion-kisi@sorgu.test');
+    const named = await e.DB.prepare(`SELECT email FROM (${USERS_SQL}) WHERE id = ?`).bind(ph).first<{ email: string }>();
+    expect(named).toEqual({ email: '' });
+
+    // Not in the people picker (GET /api/users), MCP list-users or a filter by its email.
+    const listed = (await json(await send('GET', '/api/users', bea))) as { users: { id: string }[] };
+    expect(listed.users.map((u) => u.id)).not.toContain(ph);
+    const mcp = (await mcpOk(await mintToken(bea), 'list-users')) as { users: { id: string }[] };
+    expect(mcp.users.length).toBeGreaterThan(0);
+    expect(mcp.users.map((u) => u.id)).not.toContain(ph);
+    for (const email of [fake, 'notion-kisi@sorgu.test']) {
+      expect(await refusal(await queryRaw(bea, db, { by_name: true, filter: { property: 'Kişi', condition: 'contains', value: email } }))).toEqual({
+        status: 400, code: 'invalid_filter', params: { property: 'Kişi' },
+      });
+    }
   });
 });
