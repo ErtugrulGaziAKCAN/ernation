@@ -1,6 +1,6 @@
 import { expect, test, type BrowserContext, type Locator, type Page, type Request } from '@playwright/test';
 import { rowValues, seedViewsDb, VIEWS_ROWS } from './database-fixtures';
-import { apiIn, createWatch, MEMBER, OWNER, seedLargeDatabase, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, seedLargeDatabase, signInViaUi, networkQuiet } from './helpers';
 
 // Plan 5 Task 5: the full table. "Büyük tablo" (3,000 rows) keeps at most 80 rows in the DOM while
 // it scrolls (F4), ⌘/Ctrl+↓ reaches its last row reading one page; the keyboard grid (F20); a
@@ -120,6 +120,35 @@ test('Büyük tablo: the DOM holds at most 80 rows while scrolling to row 3,000;
   expect(await dataRows(owner).count()).toBeLessThanOrEqual(80);
   const longTasks = await owner.evaluate(() => (window as unknown as { longTasks: number }).longTasks);
   console.log(`[measure] Büyük tablo: first painted row ${firstRow} ms; ${longTasks} long tasks (> 50 ms) during the 3,000-row scroll; at most ${most} rows drawn`);
+});
+
+test('Büyük tablo: the scrollbar dragged to the middle reads that window in one query, not every page before it (P5-R83)', async () => {
+  test.setTimeout(120_000);
+  await openDb(owner, big);
+  await settled(owner);
+  const asked: string[] = [];
+  const count = (r: Request) => void (isQuery(big)(r) && asked.push(r.url()));
+  owner.on('request', count);
+  // Straight to the middle of 3,000 rows, as a dragged scrollbar does.
+  await owner.getByTestId('page-view').evaluate((el) => (el.scrollTop = el.scrollHeight / 2));
+  const placeholdersInView = () =>
+    owner.evaluate(() => {
+      const view = document.querySelector('[data-testid="page-view"]')!.getBoundingClientRect();
+      return [...document.querySelectorAll('[data-testid="db-table"] tbody tr.db-placeholder')].filter((tr) => {
+        const b = tr.getBoundingClientRect();
+        return b.bottom > view.top && b.top < view.bottom;
+      }).length;
+    });
+  await expect.poll(placeholdersInView, { timeout: 15_000 }).toBe(0);
+  // The rows drawn are those of the middle.
+  const shown = Number((await dataRows(owner).first().locator('th[data-property="title"] [data-testid="db-cell-value"]').innerText()).replace('Satır ', ''));
+  expect(shown).toBeGreaterThan(1300);
+  expect(shown).toBeLessThan(1700);
+  await networkQuiet(owner);
+  owner.off('request', count);
+  // Before: the pages from the first one up to row 1,500 one after another (about 15 here, 50 on 10,000 rows).
+  console.log(`[measure] Büyük tablo: jump to the middle cost ${asked.length} query request(s)`);
+  expect(asked.length).toBe(1);
 });
 
 test('typing fast in search on Büyük tablo shows only the last query’s rows', async () => {

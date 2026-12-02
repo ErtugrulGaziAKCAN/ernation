@@ -201,14 +201,18 @@ test('a refused drop returns the card and shows a toast (board grouped by a form
   owner.on('request', countMoves);
   const movingId = await rowId(moving);
   const written = owner.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/pages/${movingId}/properties` && r.ok());
+  // Sayı is the fixture row's index (Görev n holds n − 1): Sürüyor's first cards, Sayı descending, with the moved card among them.
+  const sayis = async () => (await column(owner, 'sry').locator('.board-card-name').allInnerTexts()).map((t) => Number(t.replace('Görev ', '')) - 1);
+  await expect(column(owner, 'sry').getByTestId('board-card').first()).toBeVisible();
+  const want = [...(await sayis()), Number(moving.replace('Görev ', '')) - 1].sort((x, y) => y - x).slice(0, 6);
   await drag(owner, card, column(owner, 'sry').getByTestId('board-card').first(), 4);
-  // At once at its sorted place among Sürüyor's cards (Sayı descending; re-review N4), and so after the write.
-  const sayiOrder = async () => (await column(owner, 'sry').locator('.board-card-name').allInnerTexts()).slice(0, 6).map((t) => Number(t.replace('Görev ', '')) - 1);
+  // At once at its sorted place among Sürüyor's cards (Sayı descending; re-review N4), and so after
+  // the write (polled against the known order, review M9).
   await expect(cardIn(column(owner, 'sry'), moving)).toBeVisible();
-  expect(await sayiOrder()).toEqual([...(await sayiOrder())].sort((x, y) => y - x));
-  expect((await sayiOrder()).includes(Number(moving.replace('Görev ', '')) - 1)).toBe(true);
+  await expect.poll(async () => (await sayis()).slice(0, 6)).toEqual(want);
   await written;
   await expect(cardIn(column(owner, 'sry'), moving)).toBeVisible();
+  await expect.poll(async () => (await sayis()).slice(0, 6)).toEqual(want);
   owner.off('request', countMoves);
   expect(moves).toBe(0);
   expect(await durumOf(moving)).toBe('sry');
@@ -379,4 +383,82 @@ test('list view: groups and opening a row', async () => {
   const id = await first.getAttribute('data-row');
   await first.getByTestId('db-list-open').click();
   await expect(owner).toHaveURL(new RegExp(`/p/${id}`));
+});
+
+test('a board card’s "⋯" duplicates it and its right click deletes it; the column figure follows at once (P5-R83 I3)', async () => {
+  const view = await boardView('Kart menüsü');
+  await openBoard(owner, view);
+  const title = 'Görev 9';
+  const id = await rowId(title);
+  const col = column(owner, await durumOf(title));
+  const figure = head(owner, await durumOf(title)).getByTestId('board-column-count');
+  const before = Number(await figure.innerText());
+  const target = cardIn(col, title);
+  await target.hover();
+  await target.getByTestId('db-row-more').click();
+  const menu = owner.getByRole('menu', { name: `${title}: satır işlemleri` });
+  await expect(menu.getByRole('menuitem')).toHaveText(['Çoğalt', 'Sil']);
+  const copied = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/pages/${id}/duplicate` && r.status() === 201);
+  await menu.getByRole('menuitem', { name: 'Çoğalt' }).click();
+  const copy = ((await (await copied).json()) as { page: { id: string } }).page.id;
+  await expect(cardIn(col, title)).toHaveCount(2, { timeout: 10_000 });
+  await expect(figure).toHaveText(String(before + 1));
+  // The copy sits right after the card.
+  const order = await col.getByTestId('board-card').evaluateAll((els) => els.map((e) => e.getAttribute('data-row')));
+  expect(order.indexOf(copy)).toBe(order.indexOf(id) + 1);
+  // A right click on the copy: "Sil" takes it out at once, the column figure with it.
+  const trashed = owner.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/pages/${copy}` && r.ok());
+  await col.locator(`[data-testid="board-card"][data-row="${copy}"]`).click({ button: 'right' });
+  await owner.getByRole('menu', { name: `${title}: satır işlemleri` }).getByRole('menuitem', { name: 'Sil' }).click();
+  await trashed;
+  await expect(cardIn(col, title)).toHaveCount(1);
+  await expect(figure).toHaveText(String(before));
+  await expect(owner.getByText('Satır çöp kutusuna taşındı.')).toBeVisible();
+});
+
+test('a board card past the 300 rows a notice re-reads shows another session’s edit while in view, and once scrolled to (P5-R83 I2)', async () => {
+  test.setTimeout(120_000);
+  // Grouped by Etiketler with every card loaded (load limit 100): Acil holds 84 cards, so a notice
+  // re-reads at most 60 a column (300 rows over five columns).
+  const view = await addView({ type: 'board', name: 'Etiket panosu', group_by: { property: props['Etiketler'] }, load_limit: 100, hidden: [] });
+  await openBoard(owner, view);
+  const acil = column(owner, 'acil');
+  await expect(acil.getByTestId('board-card')).toHaveCount(84, { timeout: 15_000 });
+  const sayi = (col: Locator, title: string) => cardIn(col, title).locator(`[data-property="${props['Sayı']}"]`);
+  // In view: the column's last card, edited by the member.
+  await cardIn(acil, 'Görev 250').scrollIntoViewIfNeeded();
+  await apiIn(member, 'PATCH', `/api/pages/${await rowId('Görev 250')}/properties`, { values: { [props['Sayı']!]: 771 } });
+  await expect(sayi(acil, 'Görev 250')).toHaveText('771', { timeout: 10_000 });
+  // Out of view: the last card of Tasarım (the third column, past what the notice can re-read)
+  // edited while the reader is at the top; read by id once scrolled to.
+  const tsrm = column(owner, 'tsrm');
+  await cardIn(acil, 'Görev 1').scrollIntoViewIfNeeded();
+  const notice = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/query` && r.ok());
+  await apiIn(member, 'PATCH', `/api/pages/${await rowId('Görev 248')}/properties`, { values: { [props['Sayı']!]: 772 } });
+  await notice;
+  await cardIn(tsrm, 'Görev 248').scrollIntoViewIfNeeded();
+  await expect(sayi(tsrm, 'Görev 248')).toHaveText('772', { timeout: 10_000 });
+});
+
+test('a list with every row loaded shows another session’s edit at row 250 while in view, and once scrolled to (P5-R83 I2)', async () => {
+  test.setTimeout(120_000);
+  const view = await addView({ type: 'list', name: 'Uzun liste', load_limit: 100, hidden: [] });
+  await openView(owner, view);
+  const rows = owner.getByTestId('db-list-row');
+  await expect(rows).toHaveCount(100, { timeout: 15_000 });
+  for (const n of [200, 250]) {
+    await owner.getByTestId('db-load-more').click();
+    await expect.poll(() => rows.count()).toBeGreaterThanOrEqual(n);
+  }
+  const line = (title: string) => rows.filter({ has: owner.locator('.db-list-title', { hasText: new RegExp(`^${title}$`) }) });
+  const sayi = (title: string) => line(title).locator(`[data-property="${props['Sayı']}"]`);
+  await line('Görev 250').scrollIntoViewIfNeeded();
+  await apiIn(member, 'PATCH', `/api/pages/${await rowId('Görev 250')}/properties`, { values: { [props['Sayı']!]: 773 } });
+  await expect(sayi('Görev 250')).toHaveText('773', { timeout: 10_000 });
+  await line('Görev 1').scrollIntoViewIfNeeded();
+  const notice = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/query` && r.ok());
+  await apiIn(member, 'PATCH', `/api/pages/${await rowId('Görev 240')}/properties`, { values: { [props['Sayı']!]: 774 } });
+  await notice;
+  await line('Görev 240').scrollIntoViewIfNeeded();
+  await expect(sayi('Görev 240')).toHaveText('774', { timeout: 10_000 });
 });

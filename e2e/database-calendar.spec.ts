@@ -1,6 +1,6 @@
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { rowValues, seedViewsDb, VIEWS_ROWS } from './database-fixtures';
-import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, signInViaUi, networkQuiet } from './helpers';
 
 // Plan 5 Task 13: the calendar view. The owner adds a Takvim view to the views fixture and sees its
 // rows on their days (Monday first, then Sunday after Tercihler › hafta başlangıcı), navigates
@@ -274,9 +274,14 @@ test("Tarihsiz lists the fixture's undated rows; dragging one onto Dec 20 dates 
 test('week mode shows the 7 days of the current week', async () => {
   await openCalendar(owner, small, smallView);
   await owner.getByTestId('cal-mode-week').click();
-  const monday = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() - ((NOW.getDay() + 6) % 7));
-  const want = Array.from({ length: 7 }, (_, i) => localDay(new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i)));
   await expect(owner.getByTestId('cal-day')).toHaveCount(7);
+  // The week of the page's own today (its focused day), not the test process's clock at load: the
+  // spec passes across midnight too (review M9).
+  const focus = (await owner.locator('[data-testid="cal-day"][tabindex="0"]').getAttribute('data-cal-focus'))!;
+  const [fy, fm, fd] = focus.split('-').map(Number) as [number, number, number];
+  const shown = new Date(fy, fm - 1, fd);
+  const monday = new Date(shown.getFullYear(), shown.getMonth(), shown.getDate() - ((shown.getDay() + 6) % 7));
+  const want = Array.from({ length: 7 }, (_, i) => localDay(new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + i)));
   expect(await owner.getByTestId('cal-day').evaluateAll((els) => els.map((e) => e.getAttribute('data-cal-focus')))).toEqual(want);
   await expect(owner.getByRole('button', { name: 'Sonraki hafta' })).toBeVisible();
   await owner.getByTestId('cal-mode-month').click();
@@ -396,7 +401,8 @@ test('navigating to the next month is one query request', async () => {
   const answered = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/query` && r.ok());
   await owner.getByRole('button', { name: 'Sonraki ay' }).click();
   await answered;
-  await owner.waitForTimeout(1_000);
+  // A second query would have been sent by now (review M9: a quiet network, not a fixed sleep).
+  await networkQuiet(owner);
   owner.off('request', count);
   expect(queries).toHaveLength(1);
   expect(JSON.parse(queries[0]!)).toMatchObject({ range: { property: tarih }, page_size: 500 });

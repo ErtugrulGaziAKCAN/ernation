@@ -1,7 +1,7 @@
 import { expect, test, type BrowserContext, type Locator, type Page, type Request } from '@playwright/test';
 import { seedViewsDb } from './database-fixtures';
 import { pngBytes } from './fixtures/media';
-import { apiIn, createWatch, MEMBER, OWNER, seedLargeDatabase, signInViaUi, uploadIn } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, seedLargeDatabase, signInViaUi, uploadIn, networkQuiet } from './helpers';
 
 // Plan 5 Task 12: the gallery view. A new "Galeri" view shows the page content preview and the
 // title only; the preview follows "Kart önizlemesi" (cover, files, fit image); card sizes give
@@ -351,7 +351,7 @@ test('Büyük tablo as a gallery keeps at most 15 card rows in the DOM while scr
   expect(await rowsInDom()).toBeLessThanOrEqual(15);
   const height = await owner.getByTestId('page-view').evaluate((el) => el.scrollHeight);
   // 3,000 rows in 1,000 rows of 3 cards (each over 150 px high): the scrollbar covers them all.
-  expect(await gallery(owner).getAttribute('data-columns')).toBe('3');
+  await expect(gallery(owner)).toHaveAttribute('data-columns', '3');
   expect(height).toBeGreaterThan(150_000);
   let max = 0;
   for (const y of [2_000, 8_000, 20_000, height / 2]) {
@@ -371,8 +371,8 @@ test('content previews of a window of cards cost one previews request', async ()
   owner.on('request', onRequest);
   await openView(owner, db, view);
   await expect(card(owner, 'Görev 1').getByTestId('gallery-content')).toContainText('İlk içerik satırı.');
-  await owner.waitForTimeout(1000);
-  await settled(owner);
+  // A second previews request would have been sent by now (review M9).
+  await networkQuiet(owner);
   owner.off('request', onRequest);
   expect(calls).toHaveLength(1);
   const asked = (calls[0]!.postDataJSON() as { ids: string[] }).ids;
@@ -394,4 +394,42 @@ test('a member with view sees cards but cannot drag', async () => {
   await expect(cards(member).first()).toHaveAttribute('data-card', first!);
   await expect(member.getByTestId('gallery-add-row')).toHaveCount(0);
   await expect(member.getByTestId('db-new-row')).toHaveCount(0);
+});
+
+test('a gallery card’s "⋯" deletes it with an undo toast and its right click duplicates it; a viewer gets neither (P5-R83 I3)', async () => {
+  const view = await addView(db, { type: 'gallery', name: 'Kart işlemleri' });
+  await openView(owner, db, view);
+  const target = card(owner, 'Görev 3');
+  await expect(target).toBeVisible();
+  // "⋯" beside the card: "Çoğalt" and "Sil".
+  const item = target.locator('xpath=..');
+  await item.hover();
+  await item.getByTestId('db-row-more').click();
+  const menu = owner.getByRole('menu', { name: 'Görev 3: satır işlemleri' });
+  await expect(menu.getByRole('menuitem')).toHaveText(['Çoğalt', 'Sil']);
+  const trashed = owner.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/pages/${ids['Görev 3']}` && r.ok());
+  await menu.getByRole('menuitem', { name: 'Sil' }).click();
+  await trashed;
+  await expect(target).toHaveCount(0);
+  // "Geri al" brings it back.
+  const restored = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/pages/${ids['Görev 3']}/restore` && r.ok());
+  await owner.getByRole('button', { name: 'Geri al' }).click();
+  await restored;
+  await expect(target).toBeVisible({ timeout: 10_000 });
+  // A right click: the same menu at the pointer; "Çoğalt" puts the copy right after the card.
+  const copied = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/pages/${ids['Görev 3']}/duplicate` && r.status() === 201);
+  await target.click({ button: 'right' });
+  await owner.getByRole('menu', { name: 'Görev 3: satır işlemleri' }).getByRole('menuitem', { name: 'Çoğalt' }).click();
+  const copy = ((await (await copied).json()) as { page: { id: string } }).page.id;
+  await expect(gallery(owner).locator(`[data-card="${copy}"]`)).toBeVisible({ timeout: 10_000 });
+  const order = await cards(owner).evaluateAll((els) => els.map((e) => e.getAttribute('data-card')));
+  expect(order.indexOf(copy)).toBe(order.indexOf(ids['Görev 3']!) + 1);
+  await apiIn(owner, 'DELETE', `/api/pages/${copy}`);
+  // A viewer: no "⋯", and a right click keeps the browser's own menu (no row menu).
+  await openView(member, db, view);
+  await cards(member).first().locator('xpath=..').hover();
+  await expect(gallery(member).getByTestId('db-row-more')).toHaveCount(0);
+  await cards(member).first().click({ button: 'right' });
+  await expect(member.getByRole('menu', { name: /satır işlemleri$/ })).toHaveCount(0);
+  await member.keyboard.press('Escape');
 });

@@ -110,6 +110,33 @@ export async function comeBack(page: Page) {
   });
 }
 
+/**
+ * Resolves once `page` has had no HTTP request in flight and sent none for `ms` (the live sockets do
+ * not count): the window in which a request that should not happen would have shown, measured on
+ * the page instead of a fixed sleep (P5-R83 M9).
+ */
+export async function networkQuiet(page: Page, ms = 750, timeout = 15_000): Promise<void> {
+  let inflight = 0;
+  let last = Date.now();
+  const sent = () => ((inflight += 1), (last = Date.now()));
+  const done = () => ((inflight = Math.max(0, inflight - 1)), (last = Date.now()));
+  page.on('request', sent);
+  page.on('requestfinished', done);
+  page.on('requestfailed', done);
+  try {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (inflight === 0 && Date.now() - last >= ms) return;
+      await page.waitForTimeout(50);
+    }
+    throw new Error(`the network never went quiet for ${ms} ms`);
+  } finally {
+    page.off('request', sent);
+    page.off('requestfinished', done);
+    page.off('requestfailed', done);
+  }
+}
+
 export const sidebar = (page: Page) => page.getByTestId('sidebar');
 const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
 /** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */

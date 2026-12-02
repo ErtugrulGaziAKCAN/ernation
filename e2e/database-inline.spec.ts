@@ -1,6 +1,6 @@
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { seedViewsDb, VIEWS_DB_TITLE } from './database-fixtures';
-import { apiIn, createWatch, MEMBER, OWNER, row, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, row, signInViaUi, networkQuiet } from './helpers';
 
 // Plan 5 Task 10: databases inside a page's body. "/Veritabanı - Satır içi" makes an inline
 // database (its block is the database: F13), "/Bağlantılı görünüm" a linked view of another one
@@ -309,7 +309,8 @@ test('a pasted linked block on another page gets its own copy when the owner ope
   await open(member, target);
   await expect(dbBlocks(member).getByTestId('db-embed-title')).toHaveText('Kaynağın görünümü', { timeout: 15_000 });
   await expect(dbBlocks(member).getByTestId('db-table')).toBeVisible();
-  await member.waitForTimeout(500);
+  // A copy request would have been sent by now (review M9).
+  await networkQuiet(member);
   expect(memberPosts).toBe(0);
   expect((await databaseBlocks(target))[0]!.props.linkId).toBe(made.link.id);
   // The owner (edit on the page) opens it: one copy, then one linkId write.
@@ -391,7 +392,9 @@ test('two blocks of one database on a page open one live socket (F22)', async ()
   await open(owner, host);
   await expect(dbBlocks(owner)).toHaveCount(2);
   await expect(dbBlocks(owner).getByTestId('db-table')).toHaveCount(2, { timeout: 15_000 });
-  await owner.waitForTimeout(1000);
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  // Both blocks have read their rows: a second socket would be open by now (review M9).
+  await networkQuiet(owner);
   owner.off('websocket', listen);
   expect(sockets).toHaveLength(1);
 });
@@ -465,4 +468,44 @@ test('a calendar view in a linked block shows its rows by their date and keeps t
   await expect(block.getByTestId('db-embed-title')).toHaveText('Bağlı takvim');
   // The database's own views gained nothing.
   expect((await apiIn<{ database: { views: unknown[] } }>(owner, 'GET', `/api/databases/${views}`)).database.views).toEqual(schema.database.views);
+});
+
+test('an inline database of 40 rows shows 25 and "Daha fazla yükle", in a block of bounded height (P5-R83 I1)', async () => {
+  const host = await newPage('Uzun satır içi');
+  const made = await apiIn<{ page: { id: string }; database: { views: { load_limit: number | null }[] } }>(owner, 'POST', '/api/databases', { parent: { kind: 'page', id: host }, title: 'Kırk satır', inline: true });
+  expect(made.database.views.map((v) => v.load_limit)).toEqual([25]);
+  const id = made.page.id;
+  for (let i = 0; i < 40; i += 20) await apiIn(owner, 'POST', `/api/databases/${id}/rows`, { rows: Array.from({ length: 20 }, (_, k) => ({ title: `Satır ${i + k + 1}` })) });
+  // The block lands in the host's body after the create's answer.
+  await expect.poll(async () => (await databaseBlocks(host)).length, { timeout: 15_000 }).toBe(1);
+  await open(owner, host);
+  const block = dbBlocks(owner);
+  const rows = block.locator('tr[data-row]');
+  await expect(rows).toHaveCount(25, { timeout: 15_000 });
+  await expect(block.getByTestId('db-load-more')).toBeVisible();
+  // No placeholder for the 15 rows not loaded: the block is about 25 rows high, not 40.
+  await expect(block.locator('tr.db-placeholder')).toHaveCount(0);
+  const tall = await block.getByTestId('db-table').evaluate((el) => el.getBoundingClientRect().height);
+  expect(tall).toBeLessThan(26 * 40 + 200);
+  // "Daha fazla yükle" reads the rest.
+  await block.getByTestId('db-load-more').click();
+  await expect(rows).toHaveCount(40);
+  await expect(block.getByTestId('db-load-more')).toHaveCount(0);
+});
+
+test('app shortcuts work with the focus inside a database block (⌘\\ folds the sidebar; review M3)', async () => {
+  const host = await newPage('Kısayol sayfası');
+  await apiIn(owner, 'POST', '/api/databases', { parent: { kind: 'page', id: host }, title: 'Kısayol tablosu', inline: true });
+  await expect.poll(async () => (await databaseBlocks(host)).length, { timeout: 15_000 }).toBe(1);
+  await open(owner, host);
+  const block = dbBlocks(owner);
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  const sidebar = owner.getByTestId('sidebar');
+  await expect(sidebar).toBeVisible();
+  // Focus on a control inside the block (its "Yeni" button), then the shell's ⌘/Ctrl+\.
+  await block.getByTestId('db-add-row').focus();
+  await owner.keyboard.press('ControlOrMeta+Backslash');
+  await expect(sidebar).toHaveCount(0);
+  await owner.keyboard.press('ControlOrMeta+Backslash');
+  await expect(sidebar).toBeVisible();
 });

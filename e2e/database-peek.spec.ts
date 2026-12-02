@@ -379,3 +379,48 @@ test('two owners move properties in Alanları düzenle at once: both moves kept'
   }
   await apiIn(owner, 'PUT', `/api/pages/${db}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
 });
+
+test('the peek’s "⋯" duplicates the row (the copy opens in the peek) and deletes it (the peek closes, "Geri al" brings it back) (P5-R83 I3)', async () => {
+  await openDb(owner);
+  await openRow(owner, 'Görev 5');
+  await expect.poll(() => peekParam(owner)).toBe(ids['Görev 5']);
+  const pk = peek(owner);
+  await pk.getByTestId('peek-more').click();
+  const menu = owner.getByRole('menu', { name: 'Diğer' });
+  await expect(menu.getByRole('menuitem', { name: 'Çoğalt' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Sil' })).toBeVisible();
+  const copied = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/pages/${ids['Görev 5']}/duplicate` && r.status() === 201);
+  await menu.getByRole('menuitem', { name: 'Çoğalt' }).click();
+  const copy = ((await (await copied).json()) as { page: { id: string } }).page.id;
+  await expect.poll(() => peekParam(owner)).toBe(copy);
+  await expect(pk.getByTestId('page-title')).toHaveText('Görev 5');
+  // The copy is in the table, right after the row.
+  await expect(rowTitled(owner, 'Görev 5')).toHaveCount(2, { timeout: 10_000 });
+  // "Sil" on the copy: the peek closes and the row leaves the table at once.
+  await pk.getByTestId('peek-more').click();
+  const trashed = owner.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/pages/${copy}` && r.ok());
+  await owner.getByRole('menu', { name: 'Diğer' }).getByRole('menuitem', { name: 'Sil' }).click();
+  await trashed;
+  await expect(pk).toHaveCount(0);
+  await expect(rowTitled(owner, 'Görev 5')).toHaveCount(1);
+  await owner.getByRole('button', { name: 'Geri al' }).click();
+  await expect(rowTitled(owner, 'Görev 5')).toHaveCount(2, { timeout: 10_000 });
+  await apiIn(owner, 'DELETE', `/api/pages/${copy}`);
+  await expect(rowTitled(owner, 'Görev 5')).toHaveCount(1, { timeout: 10_000 });
+});
+
+test('the table’s row handle and Shift+F10 open the row menu (P5-R83 I3)', async () => {
+  await openDb(owner);
+  const tr = rowTitled(owner, 'Görev 6');
+  await tr.hover();
+  await tr.getByTestId('db-row-handle').click();
+  const menu = owner.getByRole('menu', { name: 'Görev 6: satır işlemleri' });
+  await expect(menu.getByRole('menuitem')).toHaveText(['Çoğalt', 'Sil']);
+  await owner.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  // From the keyboard: Shift+F10 on the row's "Aç".
+  await tr.getByTestId('db-open-row').focus();
+  await owner.keyboard.press('Shift+F10');
+  await expect(menu).toBeVisible();
+  await owner.keyboard.press('Escape');
+});
