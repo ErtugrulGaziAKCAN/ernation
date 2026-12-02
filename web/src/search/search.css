@@ -1,0 +1,233 @@
+/* Quick find (search/SearchDialog.tsx, SearchFilters.tsx). Colours from theme.css. */
+
+/* 755 px wide, 12 vh from the top (--modal-top): own values (O), parity section 3 lists none. */
+.modal.search-dialog {
+  width: min(755px, calc(100vw - 32px));
+  max-height: min(80vh, 640px);
+}
+
+.search-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* Room on the right for the window's close button. */
+  padding: 12px 52px 8px 16px;
+}
+.search-head-icon {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.search-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+.search-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 16px 10px;
+  border-bottom: 1px solid var(--divider);
+}
+.search-chip,
+.search-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 220px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.search-chip:hover,
+.search-clear:hover {
+  background: var(--button-hover);
+}
+.search-chip.on {
+  border-color: var(--blue-bg3);
+  background: var(--blue-bg);
+  color: var(--text);
+}
+.search-chip-icon {
+  display: flex;
+  flex: none;
+}
+.search-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.search-clear {
+  border-color: transparent;
+}
+
+.search-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px;
+}
+.search-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.search-item.active {
+  background: var(--bg-hover);
+}
+.search-item-icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  color: var(--icon-secondary);
+}
+.search-item-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+.search-item-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.search-item-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.search-item-title strong,
+.search-item-snippet strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.search-item-path {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+.search-item-snippet {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.search-item-tag {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-tag);
+  background: var(--gray-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+.search-item-date {
+  flex: none;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+.search-more {
+  display: block;
+  width: 100%;
+  height: 30px;
+  margin-top: 4px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.search-more:hover:not(:disabled) {
+  background: var(--button-hover);
+}
+.search-truncated {
+  padding: 6px 8px;
+  color: var(--text-tertiary);
+  font-size: 13px;
+}
+.search-foot {
+  padding: 8px 16px;
+  border-top: 1px solid var(--divider);
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+/* The date panel. */
+.search-date {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+}
+.search-date-row,
+.search-date-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.search-option {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.search-option:hover {
+  background: var(--button-hover);
+}
+.search-option[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--blue-bg);
+}
+.search-date-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.search-date-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}

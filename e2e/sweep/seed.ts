@@ -45,6 +45,8 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  meetingNotes: 'Toplantı notları',
+  secretPlan: 'Gizli plan',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
@@ -141,6 +143,12 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 2 (search): "Toplantı notları" in Genel, whose body holds "bütçe kararı", and the
+   * owner's private "Gizli plan" with the same words (the member never finds it). Changed by no screen.
+   */
+  meetingNotes: string;
+  secretPlan: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

@@ -218,3 +218,20 @@ add('template banner "Geri dön": text on gray-bg', 'text', 'gray-bg', TEXT);
 add('empty row templates heading: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('empty row template: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 add('empty row template hovered: text on bg-hover', 'text', 'bg-hover', TEXT);
+// Quick find (Plan 6 Task 2): the box and its placeholder, the filter buttons (off, on, hovered),
+// a result's title, path, snippet, "Alan değeri" tag and date on the window and on the selected
+// row, "Daha fazla", the truncation hint and the key hint; the date panel's pressed choice.
+add('search box text: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('search box placeholder: text-tertiary on menu-bg', 'text-tertiary', 'menu-bg', LARGE);
+add('search filter button: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+add('search filter button hovered: text-secondary on button-hover over menu-bg', 'text-secondary', ['menu-bg', 'button-hover'], TEXT);
+add('search filter button on: text on blue-bg', 'text', 'blue-bg', TEXT);
+for (const [n, l] of [['menu-bg', ['menu-bg']], ['the selected row (bg-hover over menu-bg)', ['menu-bg', 'bg-hover']]] as const) {
+  add(`search result title: text on ${n}`, 'text', [...l], TEXT);
+  add(`search result snippet: text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`search result path and date, truncation and key hints: text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+  add(`search result icon: icon-secondary on ${n}`, 'icon-secondary', [...l], LARGE);
+}
+add('search "Alan değeri" tag: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
+add('search date choice pressed: text on blue-bg', 'text', 'blue-bg', TEXT);
+add('search date choice pressed border: accent vs menu-bg', 'accent', 'menu-bg', LARGE);

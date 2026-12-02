@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -365,6 +365,8 @@ export const api = {
   deleteShare: (id: string, principal: string) => request<{ ok: true }>('DELETE', `/api/pages/${id}/share/${encodeURIComponent(principal)}`),
   resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
+  /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
+  search: (input: SearchInput) => request<SearchResult>('POST', '/api/search', input),
   managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
