@@ -474,11 +474,22 @@ describe('template content named in a comment (P7-R68, Task 6)', () => {
   const mention = (id: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label: 'Ad' } });
   const link = (id: string) => ({ type: 'link', href: `/p/${id}`, content: [{ type: 'text', text: 'bağ', styles: {} }] });
 
-  async function commented(ids: string[]): Promise<{ page: string; thread: string }> {
-    const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Yorumlu' });
-    const page = ((await json(p)) as { page: { id: string } }).page.id;
+  /** A page discussion naming `ids`; `property`: a property comment (Plan 6 Task 5) on a row of an ordinary database instead. */
+  async function commented(ids: string[], property = false): Promise<{ page: string; thread: string }> {
+    let page: string;
+    let metadata: Record<string, unknown> = { anchor: 'page' };
+    if (property) {
+      const made = await newDb(owner, 'Alan yorumları', [{ name: 'Not', type: 'rich_text' }]);
+      const not = made.schema.properties.find((p) => p.name === 'Not')!.id;
+      const [row] = await rows<{ id: string }>(owner, made.id, [{ title: 'Yorumlu satır', values: { [not]: [{ type: 'text', text: 'dolu', styles: {} }] } }]);
+      page = row!.id;
+      metadata = { anchor: 'property', property: not };
+    } else {
+      const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Yorumlu' });
+      page = ((await json(p)) as { page: { id: string } }).page.id;
+    }
     const body = para([{ type: 'text', text: 'Bak ', styles: {} }, ...ids.flatMap((id) => [mention(id), { type: 'text', text: ' ', styles: {} }, link(id)])]);
-    const th = await send('POST', `/api/pages/${page}/threads`, owner, { initialComment: { body }, metadata: { anchor: 'page' } });
+    const th = await send('POST', `/api/pages/${page}/threads`, owner, { initialComment: { body }, metadata });
     expect(th.status, await th.clone().text()).toBe(200);
     return { page, thread: ((await json(th)) as { id: string }).id };
   }
@@ -497,6 +508,14 @@ describe('template content named in a comment (P7-R68, Task 6)', () => {
       const a = await read(named);
       for (const id of Object.values(tc)) expect(a, `${name} names ${id}`).not.toContain(id);
       expect(noIds(a), name).toBe(noIds(await read(none)));
+    }
+    // A property comment (Plan 6 Task 5) reads the same through the same routes.
+    const onRow = await commented(Object.values(tc), true);
+    const noneOnRow = await commented(Object.values(tc).map(() => crypto.randomUUID()), true);
+    for (const [name, read] of reads) {
+      const a = await read(onRow);
+      for (const id of Object.values(tc)) expect(a, `${name} (property comment) names ${id}`).not.toContain(id);
+      expect(noIds(a), `${name} (property comment)`).toBe(noIds(await read(noneOnRow)));
     }
   });
 
