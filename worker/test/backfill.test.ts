@@ -1,11 +1,12 @@
-import { env, runInDurableObject } from 'cloudflare:test';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { BACKFILL_AT_KEY } from '../src/databases/backfill';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, send, type Who } from './helpers';
 
 // The search backfill (Plan 6 Task 1, F17, F18): one resumable Workspace DO job that brings pages
 // written before migration 0022 to what the write paths now keep: content_text and search_body
@@ -197,7 +198,7 @@ describe('the search backfill', () => {
     expect(await e.DB.prepare('SELECT search_props FROM pages WHERE parent_id = ?').bind(db).first('search_props')).toBeNull();
   });
 
-  it('a restarted DO resumes from meta.backfill', async () => {
+  it('the cron starts the backfill and resumes it from meta.backfill, also after it gave up', async () => {
     const before = await insertPage({ title: 'Önceki', createdBy: owner.id, teamspace: genel });
     const mark = await insertPage({ title: 'İşaret', createdBy: owner.id, teamspace: genel });
     const after = await insertPage({ title: 'Sonraki', createdBy: owner.id, teamspace: genel });
@@ -206,21 +207,55 @@ describe('the search backfill', () => {
       await e.DB.prepare(`UPDATE pages SET content_text = 'bayat' WHERE id = ?`).bind(id).run();
     }
     await setProgress(String(await ridOf(mark)));
-    // A new instance (as after a deploy or an eviction): its constructor reads meta.backfill and
-    // makes a step due now on the DO's one alarm.
-    const fresh = e.WORKSPACE.get(e.WORKSPACE.idFromName('restarted'));
-    const started = await runInDurableObject(fresh, async (_inst: Workspace, state: DurableObjectState) => ({
-      at: await state.storage.get<number>(BACKFILL_AT_KEY),
-      alarm: await state.storage.getAlarm(),
-    }));
-    if (started.at !== undefined) expect(started.alarm).not.toBeNull();
-    else expect(await progress()).toBe('done'); // the alarm already ran it
-    await runAll(fresh);
+    // As if the job had failed RETRY_MAX_TRIES times: no step due, no alarm.
+    await runInDurableObject(ws(), async (inst: Workspace, state: DurableObjectState) => {
+      inst.backfillStepMs = 3_600_000;
+      await state.storage.delete(BACKFILL_AT_KEY);
+      await state.storage.put('backfill_tries', 8);
+      await state.storage.deleteAlarm();
+      state.storage.sql.exec('DELETE FROM snapshot_due');
+    });
+    // Nothing else starts it: a call on the DO leaves it stopped.
+    await runInDurableObject(ws(), (inst: Workspace) => inst.ensure([]));
+    expect(await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.get(BACKFILL_AT_KEY))).toBeUndefined();
+    // The daily cron makes a step due now.
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    // Its step is due now: the alarm runs it (if it has not run already, runDurableObjectAlarm does),
+    // from the page after meta.backfill on; its failed tries start from zero.
+    await runDurableObjectAlarm(ws());
+    expect(await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.get('backfill_tries'))).toBeUndefined();
     const text = async (id: string) => e.DB.prepare('SELECT content_text FROM pages WHERE id = ?').bind(id).first<string>('content_text');
     expect([await text(before), await text(mark), await text(after)]).toEqual(['bayat', 'bayat', 'gövde']);
     expect(await progress()).toBe('done');
-    // Once done, a new instance starts nothing.
-    const again = e.WORKSPACE.get(e.WORKSPACE.idFromName('restarted-again'));
-    expect(await runInDurableObject(again, (_inst: Workspace, state: DurableObjectState) => state.storage.get(BACKFILL_AT_KEY))).toBeUndefined();
+    // Once done, the cron starts nothing.
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    expect(await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.get(BACKFILL_AT_KEY))).toBeUndefined();
+  });
+
+  it('until a page is backfilled only its title is searched, never its body; afterwards its body is, without labels', async () => {
+    // Migration 0022 clears every search_body (its labels, F1, are never matched).
+    const migration = (e as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS.find((m) => m.name.startsWith('0022'))!;
+    expect(migration.queries.map((x) => x.trim())).toContain('UPDATE pages SET search_body = NULL');
+    const child = await insertPage({ title: 'Saklı ikramiye', createdBy: owner.id, teamspace: genel });
+    const page = await insertPage({ title: 'Eski sayfa mercan', createdBy: owner.id, teamspace: genel });
+    // A body as the room copied it before 0022 (labels in its text), then 0022's clearing.
+    await oldBody(page, [para(t('Yıllık kumbara raporu ')), { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child, label: 'Saklı ikramiye' }, children: [] }]);
+    await e.DB.prepare('UPDATE pages SET search_body = NULL WHERE id = ?').bind(page).run();
+    await e.DB.prepare(`UPDATE pages SET title = 'Saklı', search_title = 'sakli' WHERE id = ?`).bind(child).run();
+    const find = async (q: string) => {
+      const res = await send('POST', '/api/search', owner, { q });
+      expect(res.status).toBe(200);
+      return (await res.json()) as { results: { id: string; hit: string; snippet: string | null }[] };
+    };
+    expect((await find('mercan')).results.map((r) => [r.id, r.hit])).toEqual([[page, 'title']]);
+    expect((await find('kumbara')).results).toEqual([]);
+    expect((await find('ikramiye')).results).toEqual([]);
+    await setProgress(String((await ridOf(page)) - 1));
+    await runAll();
+    const found = await find('kumbara');
+    expect(found.results.map((r) => [r.id, r.hit])).toEqual([[page, 'body']]);
+    expect(found.results[0]!.snippet).toContain('kumbara');
+    expect(found.results[0]!.snippet).not.toContain('ikramiye');
+    expect((await find('ikramiye')).results).toEqual([]);
   });
 });

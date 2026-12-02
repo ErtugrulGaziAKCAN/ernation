@@ -200,7 +200,7 @@ const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.Z
   name: 'search',
   title: 'Search pages',
   description:
-    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word. At least 3 letters, or 2 per word with several words. Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
+    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word, and words in double quotes match that exact phrase. At least 3 letters, or 2 per word with several words (2 for a Chinese, Japanese or Korean word). Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır; tırnak içi tam ifade); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
   inputSchema: z.object({
     query: z.string().min(1).max(200).describe('Words of the title. / Başlıktan kelimeler.'),
     limit: z.number().int().min(1).max(MAX_SEARCH).optional().describe('At most this many results (default 20). / En çok sonuç (varsayılan 20).'),

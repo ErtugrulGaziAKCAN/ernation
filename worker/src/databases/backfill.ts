@@ -8,13 +8,15 @@ import { CHUNK_JSON, chunks } from './schema-ops';
 // in batches whose bodies add up to BACKFILL_BATCH_BYTES (a page larger than that comes alone),
 // keeps the last `rid` done in `meta.backfill`, and writes `'done'` there when no page is left.
 // Pages written since by the new code are rewritten to the same text, so nothing changes for them
-// (the UPDATE skips a row whose columns already hold it). The DO's alarm runs the steps (F18).
+// (the UPDATE skips a row whose columns already hold it). Migration 0022 cleared every
+// `search_body`, so a page's body is searched only once this job (or the room's next copy) wrote
+// it without labels (P6-R63). The daily cron starts the job; the DO's alarm runs the steps (F18).
 
 /** When the next backfill step is due (DO storage): one more input to the Workspace DO's `schedule()`. */
 export const BACKFILL_AT_KEY = 'backfill_at';
 /** Failed steps in a row (the alarm retries with the pending recompute's backoff). */
 export const BACKFILL_TRIES_KEY = 'backfill_tries';
-/** Characters of page bodies (`content_json`) one step reads at most. */
+/** Bytes of page bodies (`content_json`, UTF-8) one step reads at most (a BLOB length: SQLite reads only the header). */
 export const BACKFILL_BATCH_BYTES = 4_000_000;
 /** Pages one step looks at at most (the body-size window reads their lengths). */
 export const BACKFILL_MAX_PAGES = 500;
@@ -58,7 +60,7 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
     // The window holds only rids and lengths (not the bodies); the bodies are read for the rows kept.
     d1.prepare(
       `WITH w AS (SELECT rid, SUM(len) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS run, row_number() OVER (ORDER BY rid) AS k
-                  FROM (SELECT rid, COALESCE(length(content_json), 0) AS len FROM pages WHERE rid > ${after} ORDER BY rid LIMIT ?2))
+                  FROM (SELECT rid, COALESCE(length(CAST(content_json AS BLOB)), 0) AS len FROM pages WHERE rid > ${after} ORDER BY rid LIMIT ?2))
        SELECT p.rid, p.id, p.kind, p.parent_id, p.content_json AS json, COALESCE(length(p.content_md), 0) AS md, p.props, p.content_edited_at AS ce
        FROM w CROSS JOIN pages p ON p.rid = w.rid WHERE w.k = 1 OR w.run <= ?1 ORDER BY p.rid`,
     ).bind(batchBytes, BACKFILL_MAX_PAGES),
@@ -86,6 +88,8 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
     // A body that is not block JSON, or whose new copy would not fit its row, keeps its text (`ce` -1
     // matches no edit time).
     const keep = p.json !== null && (!Array.isArray(blocks) || !fits(p.json, p.md, text, search));
+    // Its old text stays until the room's next copy (its body is not searched meanwhile: 0022 cleared it).
+    if (keep) console.warn(JSON.stringify({ event: 'BACKFILL_BODY_KEPT', page: p.id, reason: Array.isArray(blocks) ? 'too_large' : 'not_blocks' }));
     const v = { t: text, s: search, sp, ce: keep ? -1 : p.ce };
     // A body whose text alone nears a chunk goes in a statement of its own (D1: 2 MB a value).
     if (v.t.length + v.s.length > CHUNK_JSON / 2) large.push({ id: p.id, v });

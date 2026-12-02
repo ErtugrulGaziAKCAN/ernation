@@ -91,6 +91,14 @@ describe('what search matches', () => {
     expect(hit.snippet!.startsWith('Giriş')).toBe(false);
   });
 
+  it('a snippet finds the word as written, also where folding changes the length (Hangul)', async () => {
+    const id = await insertPage({ title: 'Seyahat notu', createdBy: owner.id, teamspace: genel });
+    await setBody(id, [para(t('여행 '.repeat(120) + '부산항 도착 ' + '끝 '.repeat(20)))]);
+    const r = await find(member, { q: '부산항' });
+    expect(r.results.map((h) => h.hit)).toEqual(['body']);
+    expect(r.results[0]!.snippet).toContain('부산항');
+  });
+
   it('"is agaci" finds "İş Ağacı" in a title and in a body', async () => {
     const inTitle = await insertPage({ title: 'İş Ağacı planı', createdBy: owner.id, teamspace: genel });
     const inBody = await insertPage({ title: 'Başka sayfa', createdBy: owner.id, teamspace: genel });
@@ -174,6 +182,60 @@ describe('who sees what', () => {
     expect(await find(member, { q: 'seyahatname', sort: 'edited_desc' })).toEqual({ results: [expect.objectContaining({ id: visible })], next_cursor: null, truncated: false });
     // The same answer as a word nobody has.
     expect((await find(member, { q: 'seyahatnameyok' })).results).toEqual([]);
+  });
+
+  it('1,000 newer hidden matches leave the visible page in every sort, with truncated false and no cursor (P6-R61)', async () => {
+    const ts = await createTeamspace(owner, 'Zümrüt alanı', 'open');
+    const visible = await insertPage({ title: 'Zümrütlü görünür', createdBy: owner.id, teamspace: ts });
+    await e.DB.prepare('UPDATE pages SET edited_at = 5, created_at = 5 WHERE id = ?').bind(visible).run();
+    const before = await Promise.all(['best', 'edited_desc', 'edited_asc', 'created_desc', 'created_asc'].map((sort) => find(member, { q: 'zumrutlu', sort })));
+    // Newer, edited later, matching in title and body: the owner's private pages.
+    await bulk(1_000, 'Zümrütlü gizli', { privateOf: owner.id }, { body: 'zumrutlu', edited: (i) => `10 + ${i}` });
+    for (const sort of ['best', 'edited_desc', 'edited_asc', 'created_desc', 'created_asc']) {
+      const r = await find(member, { q: 'zumrutlu', sort });
+      expect(r, sort).toEqual({ results: [expect.objectContaining({ id: visible, hit: 'title' })], next_cursor: null, truncated: false });
+      expect(r, sort).toEqual(before[['best', 'edited_desc', 'edited_asc', 'created_desc', 'created_asc'].indexOf(sort)]);
+    }
+    // With a filter too (it reads visible matches only).
+    expect(idsOf(await find(member, { q: 'zumrutlu', created_by: [owner.id], sort: 'edited_desc' }))).toEqual([visible]);
+    expect(idsOf(await find(member, { q: 'zumrutlu', created_by: [owner.id] }))).toEqual([visible]);
+    // The owner sees all of them, and the date sort's cap.
+    const mine = await find(owner, { q: 'zumrutlu', sort: 'edited_desc', limit: 5 });
+    expect(mine.results).toHaveLength(5);
+    expect(mine.truncated).toBe(true);
+  });
+
+  it('in follows the reader\'s own tree: a visible page under a hidden one is not under the root for them (P6-R62)', async () => {
+    const root = await insertPage({ title: 'Lavanta kökü', createdBy: owner.id, teamspace: genel });
+    const hidden = await insertPage({ title: 'Gizli ara', createdBy: owner.id, parent: root });
+    await ownAcl(hidden, [[owner, 'full']]);
+    const grandchild = await insertPage({ title: 'Lavantalı torun', createdBy: owner.id, parent: hidden });
+    await ownAcl(grandchild, [[owner, 'full'], [member, 'view']]);
+    const direct = await insertPage({ title: 'Lavantalı çocuk', createdBy: owner.id, parent: root });
+    // The member finds the grandchild on its own, but not as part of the root's subtree.
+    expect(new Set(idsOf(await find(member, { q: 'lavantali' })))).toEqual(new Set([grandchild, direct]));
+    expect(idsOf(await find(member, { q: 'lavantali', in: [root] }))).toEqual([direct]);
+    expect(idsOf(await find(member, { q: 'lavantali', in: [root], sort: 'edited_desc' }))).toEqual([direct]);
+    // The owner, who sees the page between, gets both.
+    expect(new Set(idsOf(await find(owner, { q: 'lavantali', in: [root] })))).toEqual(new Set([grandchild, direct]));
+    // A trashed page between stops the walk too.
+    expect((await send('DELETE', `/api/pages/${hidden}`, owner)).status).toBe(200);
+    expect(idsOf(await find(owner, { q: 'lavantali', in: [root] }))).toEqual([direct]);
+  });
+
+  it('templates and the pages under them are never found (Task 8: on once pages.template exists)', async (ctx) => {
+    const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
+    if (!cols.includes('template')) ctx.skip();
+    const { id: db } = await newDb(owner, 'Şablonlu', [], [[member, 'view']]);
+    const [tpl, row] = await rows(owner, db, [{ title: 'Ardıç şablonu' }, { title: 'Ardıç satırı' }]);
+    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl.id).run();
+    const under = await insertPage({ title: 'Ardıç alt sayfası', createdBy: owner.id, parent: tpl.id });
+    for (const sort of ['best', 'edited_desc']) {
+      expect(idsOf(await find(owner, { q: 'ardic', sort })), sort).toEqual([row.id]);
+      expect(idsOf(await find(owner, { q: 'ardic', sort, created_by: [owner.id] })), sort).toEqual([row.id]);
+      expect(idsOf(await find(owner, { q: 'ardic', sort, in: [db] })), sort).toEqual([row.id]);
+    }
+    void under;
   });
 
   it('a page shared directly with a guest under a private parent has parent null', async () => {
@@ -286,7 +348,10 @@ describe('filters, sorts and paging', () => {
 
   it('the cursor walks 45 results in 3 pages of 20 with no repeats', async () => {
     const ts = await createTeamspace(owner, 'Sayfalama alanı', 'open');
-    // 30 title matches (phase 1) and 15 body matches (phase 2), with hidden ones among them.
+    // 30 title matches (phase 1) and 15 body matches (phase 2), with hidden ones among them. This also
+    // pins search.ts's assumption that SQLite runs a UNION ALL's arms in order under one LIMIT: had
+    // phase 2 rows come before phase 1 filled a page, the cursor would skip the rest of phase 1.
+    // The hits read title × 30, then body × 15, across the page boundaries.
     await bulk(30, 'Kestaneci', { teamspace: ts });
     await bulk(15, 'Ceviz', { teamspace: ts }, { body: 'kestaneci' });
     await bulk(40, 'Kestaneci gizli', { privateOf: owner.id });
@@ -302,6 +367,9 @@ describe('filters, sorts and paging', () => {
       cursor = r.next_cursor;
     } while (cursor);
     expect(sizes).toEqual([20, 20, 5]);
+    // A cursor names the last page returned, never a rowid (rowids count pages made in between, hidden ones too).
+    const first: SearchResult = await find(member, { q: 'kestaneci' });
+    expect(Object.keys(JSON.parse(atob(first.next_cursor!.replace(/-/g, '+').replace(/_/g, '/')))).sort()).toEqual(['id', 'p']);
     expect(new Set(seen).size).toBe(45);
     expect(hits).toEqual([...Array(30).fill('title'), ...Array(15).fill('body')]);
     // Date sorts page by offset.

@@ -270,6 +270,7 @@ const scenarios = [
   ['POST /api/search best "bel" (3,000 matches)', () => rest('/api/search', { q: 'bel' })],
   ['POST /api/search edited_desc "bel" (1,000 of 3,000 matches)', () => rest('/api/search', { q: 'bel', sort: 'edited_desc' })],
   ['POST /api/search "belgesi" in a 401-page subtree', () => rest('/api/search', { q: 'belgesi', in: [dalRoot] })],
+  ['POST /api/search best "bel", a filter no one matches (1,000 matches read)', () => rest('/api/search', { q: 'bel', created_by: ['00000000-0000-4000-8000-000000000000'] })],
   ['fetch', async () => { const id = (await tool('search', { query: 'belge 17' })).results[0].id; return () => mcp('tools/call', { name: 'fetch', arguments: { id } }); }],
   ['get-teamspace (≤ 100 of 3,000 top pages)', () => mcp('tools/call', { name: 'get-teamspace', arguments: { id: ts } })],
   ['create-pages ×20', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'teamspace', id: ts }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Yeni ${i}` })) } })],

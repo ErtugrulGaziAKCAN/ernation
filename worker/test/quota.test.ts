@@ -1,7 +1,7 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import type { Schema, SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
-import { searchPages } from '../src/search/search';
+import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
@@ -451,9 +451,9 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${other}`, { method: 'DELETE', headers: { cookie: owner.cookie } }), { ...env, DB: counting.db } as never, ctx);
     await waitOnExecutionContext(ctx);
     expect(res.status).toBe(200);
-    // Recorded in spec §12 (± 10 %): 6 for the copy; 1,509 for the trash (per row: its trashed_at with
-    // its index and the pages_rows_dbv entry; one `row` change row for the database, P4-R83 I2; before,
-    // 3,506 with a change row per row and the trigger's 3).
+    // Recorded in spec §12 (± 10 %): 6 for the copy; 2,511 for the trash (per row: its trashed_at with
+    // its index and the pages_rows_dbv entry, and its search index rows, Plan 6 P6-R61; one `row` change
+    // row for the database, P4-R83 I2; before Plan 6 1,509, before P4-R83 3,506).
     expect(copying.rowsWritten()).toBe(6);
     expect(counting.rowsWritten()).toBeGreaterThanOrEqual(Math.floor(TRASH_500 * 0.9));
     expect(counting.rowsWritten()).toBeLessThanOrEqual(Math.ceil(TRASH_500 * 1.1));
@@ -461,7 +461,7 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
 });
 
 /** Rows written by trashing a database with 500 rows (measured, spec §12). */
-const TRASH_500 = 1509;
+const TRASH_500 = 2511;
 
 describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §12)', () => {
   /** A database at the top of the closed teamspace with `n` rows, inserted as the fixture's are. */
@@ -502,7 +502,7 @@ describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §1
     (await env.DB.prepare(`SELECT page_id, kind FROM changes WHERE seq > ? AND page_id IN (SELECT id FROM pages WHERE kind = 'row')`).bind(since).all()).results.length;
 
   for (const n of [500, 3000]) {
-    it(`share, reset, move, trash and restore of a ${n}-row database move its version once each, keep the DO’s ACLs right and write ~3–4 rows a row`, async () => {
+    it(`share, reset, move, trash and restore of a ${n}-row database move its version once each, keep the DO’s ACLs right and write ~5–6 rows a row`, async () => {
       const db = await bigDb(n);
       const guest = others[2]!;
       // The DO holds the rows with the teamspace's ACL.
@@ -545,8 +545,11 @@ describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §1
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
 // 3,507; 3,000 rows 15,023 / 15,020 / 30,013 / 21,006 / 21,007, and a planner trap read 15 M / 15 M /
 // 25 M / 56 k / 18 M rows (an automatic index on the walk); now ~15–42 reads a row.
-const SUBTREE_500 = { share: { written: 1527, read: 7600 }, reset: { written: 1524, read: 8608 }, move: { written: 2016, read: 24079 }, trash: { written: 1509, read: 10267 }, restore: { written: 1510, read: 8640 } };
-const SUBTREE_3000 = { share: { written: 9027, read: 45100 }, reset: { written: 9024, read: 51108 }, move: { written: 12016, read: 127581 }, trash: { written: 9009, read: 53268 }, restore: { written: 9010, read: 51140 } };
+// Plan 6 Task 1 (P6-R61): the ACL and the trash state are in the search index (pages_fts.search_acl), so each of
+// these writes re-indexes every page it moves: +2 rows a page (before: 1,527 / 1,524 / 2,016 / 1,509 / 1,510 and
+// 9,027 / 9,024 / 12,016 / 9,009 / 9,010).
+const SUBTREE_500 = { share: { written: 2529, read: 7600 }, reset: { written: 2526, read: 8608 }, move: { written: 3018, read: 25123 }, trash: { written: 2511, read: 10290 }, restore: { written: 2512, read: 8640 } };
+const SUBTREE_3000 = { share: { written: 15029, read: 45100 }, reset: { written: 15026, read: 51108 }, move: { written: 18018, read: 128625 }, trash: { written: 15011, read: 53291 }, restore: { written: 15012, read: 51140 } };
 
 describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
   const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', via: 'session' });
@@ -583,6 +586,14 @@ describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
     ).bind(k.id, archive, owner.id)));
   });
 
+  /** A small subtree beside the 3,000 matches: a root and two pages, one of them matching "belge". */
+  async function smallTree() {
+    const root = await insertPage({ title: 'Küçük kök', createdBy: owner.id, teamspace: archive });
+    const a = await insertPage({ title: 'Ara sayfa', createdBy: owner.id, parent: root });
+    await insertPage({ title: 'Belge yaprağı', createdBy: owner.id, parent: a });
+    return root;
+  }
+
   it('quick search "bel" over 3,000 matches reads ≤ 150 rows', async () => {
     const r = await measuredSearch({ q: 'bel' });
     expect(r.out.results).toHaveLength(20);
@@ -600,15 +611,58 @@ describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
     expect(r.read).toBeLessThanOrEqual(Math.ceil(SEARCH_ROWS.edited * 1.1));
   });
 
-  it('an in filter over a 400-page subtree reads ≤ 600 rows', async () => {
+  it(`an in filter over a 401-page subtree (past the walk's cap) reads ≤ ${SEARCH_READ_BUDGET} rows, with or without a date sort (P6-R61, P6-R62)`, async () => {
     const r = await measuredSearch({ q: 'belgesi', in: [subtree] });
     expect(r.out.results).toHaveLength(20);
-    expect(r.read).toBeLessThanOrEqual(600);
+    // 401 pages: the walk stops at SEARCH_SUBTREE_CAP and says so.
+    expect(r.out.truncated).toBe(true);
+    expect(r.read).toBeLessThanOrEqual(SEARCH_READ_BUDGET);
     expect(r.read).toBeLessThanOrEqual(Math.ceil(SEARCH_ROWS.in * 1.1));
-    // The date sort over the same subtree reads every match (≤ the cap) with its walk up.
     const sorted = await measuredSearch({ q: 'belgesi', in: [subtree], sort: 'edited_desc' });
     expect(sorted.out.results).toHaveLength(20);
+    expect(sorted.read).toBeLessThanOrEqual(SEARCH_READ_BUDGET);
     expect(sorted.read).toBeLessThanOrEqual(Math.ceil(SEARCH_ROWS.inSorted * 1.1));
+  });
+
+  it(`adversarial searches stay within ${SEARCH_READ_BUDGET} rows: matches outside the subtree, a filter that matches no one`, async () => {
+    const small = await smallTree();
+    const cases: [string, SearchInput, number][] = [
+      // 3,000 newer matches outside a 3-page subtree: the walk reads the subtree only.
+      ['best in', { q: 'belge', in: [small] }, 1],
+      ['edited_desc in', { q: 'belge', in: [small], sort: 'edited_desc' }, 1],
+      // A whole 401-page subtree under "bel" with 3,000 more matches beside it.
+      ['best in, every page a match', { q: 'bel', in: [subtree] }, 20],
+      // Nobody created these: the read stops at SEARCH_SCAN_CAP visible matches and goes on with the cursor.
+      ['best, no one matches the filter', { q: 'bel', created_by: [crypto.randomUUID()] }, 0],
+      ['edited_desc, no one matches the filter', { q: 'bel', created_by: [crypto.randomUUID()], sort: 'edited_desc' }, 0],
+      ['created_asc, a date range of nothing', { q: 'bel', date: { field: 'created', from: 9_000_000_000_000 }, sort: 'created_asc' }, 0],
+    ];
+    for (const [name, input, n] of cases) {
+      const r = await measuredSearch(input);
+      expect(r.out.results, name).toHaveLength(n);
+      expect(r.read, name).toBeLessThanOrEqual(SEARCH_READ_BUDGET);
+    }
+    // The filtered best that read the cap says there is more to read (its cursor goes on past it).
+    const counting = countingDb(env.DB);
+    const page = JSON.parse(await searchPages(counting.db, asMember(), { q: 'bel', created_by: [crypto.randomUUID()] }, 'rest', ORIGIN)) as { next_cursor: string | null };
+    expect(page.next_cursor).not.toBeNull();
+  });
+
+  it('1,200 newer hidden matches change neither the answers nor the rows read (P6-R61)', async () => {
+    const inputs: SearchInput[] = [{ q: 'bel' }, { q: 'bel', sort: 'edited_desc' }, { q: 'bel', created_by: [owner.id] }, { q: 'belgesi', in: [subtree] }];
+    const before = [];
+    for (const input of inputs) before.push(await measuredSearch(input));
+    // The owner's private pages, newer than every visible match and matching better.
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, ?1, 'private', 'private', ?1, 'p:' || ?1, 'Belge belgesi gizli ' || i, 'belge belgesi gizli ' || i, 'belge', 'g' || printf('%05d', i), ?1, 5000 + i, ?1, 5000 + i FROM n`,
+    ).bind(owner.id).run();
+    for (const [i, input] of inputs.entries()) {
+      const after = await measuredSearch(input);
+      expect(after.out, JSON.stringify(input)).toEqual(before[i]!.out);
+      expect(after.read, JSON.stringify(input)).toBe(before[i]!.read);
+    }
   });
 
   it('one backfill batch of 4 MB: rows read and written', async () => {
@@ -647,11 +701,13 @@ describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
 });
 
 /**
- * Rows read by searches as the member (measured, spec §12, Plan 6 Task 1). D1 counts every FTS
- * match read as a row: `best` reads the 20 hits and their pages, the caller's ACLs and a few rows
- * per result; `edited_desc` the 1,000 newest matches and their pages (the Worker sorts them: a
- * sorter would count each again); `in` walks up from each match to a listed page (~4 a match).
+ * Rows read by searches as the member (measured, spec §12, Plan 6 Task 1). D1 counts every row the
+ * FTS5 table returns, and only the reader's ACLs pass its query (P6-R61): `best` reads the 20 hits
+ * and their pages, the reader's ACLs and a few rows per result; `edited_desc` the 1,000 newest visible
+ * matches and their pages (the Worker sorts them: a sorter would count each again); `in` walks the
+ * reader's subtree down (~2 a page; FTS5 tested by rowid counts none), sorts its matches and counts
+ * the walk once more.
  */
-const SEARCH_ROWS = { best: 113, edited: 2136, in: 225, inSorted: 2928 };
+const SEARCH_ROWS = { best: 116, edited: 2142, in: 2143, inSorted: 2143 };
 /** One backfill step over 4 MB of bodies (41 pages of ~96 KB; measured, spec §12): ~10 read and ~3 written a page. */
 const BACKFILL_ROWS = { read: 433, written: 124 };
