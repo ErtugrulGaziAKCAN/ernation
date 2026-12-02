@@ -1,4 +1,4 @@
-import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Import, Lock, LockOpen, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Import, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
@@ -6,6 +6,7 @@ import { openImport } from '../io/import-ui';
 import { useT } from '../i18n';
 import { bodyEditable, closeHistory, historyAllowed, openHistory, savePage, useHistoryOpen, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
+import { CustomizePage } from '../page/CustomizePage';
 import { MenuDivider, MenuItem } from '../ui/Popover';
 import { openPage, setFavorite } from './actions';
 import { RowMenu } from './RowMenu';
@@ -29,8 +30,12 @@ export function Topbar(props: {
   const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek, onPeekEnd } = props;
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [share, setShare] = useState<HTMLElement | null>(null);
-  // The share menu belongs to the page it was opened on.
-  useEffect(() => setShare(null), [page?.id]);
+  const [customize, setCustomize] = useState(false);
+  // The share menu and "Sayfayı özelleştir" belong to the page they were opened on.
+  useEffect(() => {
+    setShare(null);
+    setCustomize(false);
+  }, [page?.id]);
   const state = usePageState(page?.id ?? null);
   const detail = state.detail;
   const readOnly = !!page && !!detail && !bodyEditable(page, state);
@@ -120,6 +125,7 @@ export function Topbar(props: {
         </div>
       )}
       {share && page && <ShareMenu key={page.id} anchor={share} page={page} meId={meId} onClose={() => setShare(null)} />}
+      {customize && detail && detail.id === page?.id && <CustomizePage detail={detail} onClose={() => setCustomize(false)} />}
       {menu && page && model && (
         <RowMenu
           anchor={menu}
@@ -137,7 +143,9 @@ export function Topbar(props: {
                 {/* "İçe aktar" (Plan 6 Task 10): files become pages under this page. */}
                 {importable && <MenuItem icon={<Import size={16} />} label={m.importer.entry} onSelect={() => (setMenu(null), openImport({ target: { kind: 'page', id: page.id } }))} />}
                 {(history || canExport || importable) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
-                {detail && (detail.level === 'edit' || detail.level === 'full') && <PageOptions detail={detail} />}
+                {detail && (detail.level === 'edit' || detail.level === 'full') && (
+                  <PageOptions detail={detail} onCustomize={() => (setMenu(null), setCustomize(true))} />
+                )}
               </>
             ) : undefined
           }
@@ -150,8 +158,12 @@ export function Topbar(props: {
 
 const FONTS: PageFont[] = ['default', 'serif', 'mono'];
 
-/** The "⋯" menu's page options: the style row, the two toggles and the lock (all `edit`, a database's lock `full`; none writes a tree change). */
-function PageOptions({ detail }: { detail: PageDetail }) {
+/**
+ * The "⋯" menu's page options: the style row, the two toggles, "Sayfayı özelleştir" (a page or a row
+ * page: what shows around its body) and the lock (all `edit`, a database's lock `full`; none writes a
+ * tree change).
+ */
+function PageOptions({ detail, onCustomize }: { detail: PageDetail; onCustomize: () => void }) {
   const m = useT();
   const id = detail.id;
   return (
@@ -179,6 +191,7 @@ function PageOptions({ detail }: { detail: PageDetail }) {
       <MenuDivider />
       <MenuItem kind="checkbox" icon={<ALargeSmall size={16} />} checked={detail.small_text} label={m.topbar.smallText} onSelect={() => void savePage(id, { small_text: !detail.small_text })} />
       <MenuItem kind="checkbox" icon={<MoveHorizontal size={16} />} checked={detail.full_width} label={m.topbar.fullWidth} onSelect={() => void savePage(id, { full_width: !detail.full_width })} />
+      {detail.kind !== 'database' && <MenuItem icon={<PanelTop size={16} />} label={m.topbar.customize} onSelect={onCustomize} />}
       {/* A database's lock needs full access (P5-R71); a page's, `edit`. */}
       {(detail.kind !== 'database' || detail.level === 'full') && (
         <>

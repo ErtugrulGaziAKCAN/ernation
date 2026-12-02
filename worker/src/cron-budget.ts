@@ -18,6 +18,8 @@ export const CRON_D1_CALLS = {
   linkedViews: LINKED_CLEANUP_D1_CALLS,
   // The search backfill (P6-R63): one Workspace DO call that starts or resumes it (the DO's own D1 calls are not the cron's).
   backfill: 1,
+  // Notifications archived more than 180 days ago (Plan 6 Task 7, F48): one DELETE.
+  notifications: 1,
 };
 export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 

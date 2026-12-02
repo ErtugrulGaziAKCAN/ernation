@@ -18,10 +18,10 @@ import { anyRight, RowActionItems, rowRights } from '../RowActions';
 import {
   closePeek,
   focusAfterArrow,
-  loaded,
   MIN_PEEK,
   movePeek,
   neighbours,
+  nextRow,
   peekKeys,
   peekOnTop,
   peekStepOver,
@@ -97,15 +97,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     async (dir: -1 | 1) => {
       const store = source?.store;
       if (!store) return;
-      const now = neighbours(rowOrder(store), rowId);
-      let to = dir < 0 ? now.prev : now.next;
-      if (!to && dir > 0 && store.getState().hasMore) {
-        // The table under the peek may be loading that page already (its own scroll): loadMore then
-        // returns at once, and the page is waited for.
-        await store.loadMore();
-        await loaded(store);
-        to = neighbours(rowOrder(store), rowId).next;
-      }
+      // At the end of the rows held the next page loads first (nextRow).
+      const to = dir < 0 ? neighbours(rowOrder(store), rowId).prev : await nextRow(store, rowId);
       if (to) movePeek(pageId, view, to);
     },
     [source, rowId, pageId, view],

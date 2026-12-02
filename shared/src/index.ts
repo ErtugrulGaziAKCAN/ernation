@@ -1,6 +1,6 @@
 export const APP_NAME = 'ErNation';
 export { normalizeForSearch } from './search';
-export { MAX_SEARCH_CHARS, MAX_SEARCH_TERMS, parseSearchQuery, SEARCH_SORTS, type ParsedSearch, type SearchHit, type SearchInput, type SearchResult, type SearchSort } from './search-query';
+export { MAX_SEARCH_CHARS, MAX_SEARCH_TERMS, parseSearchQuery, SEARCH_KINDS, SEARCH_SORTS, type ParsedSearch, type SearchHit, type SearchInput, type SearchKind, type SearchResult, type SearchSort } from './search-query';
 export { deriveClientKey, newSalt, KDF_ITERATIONS, KDF_KEY_BYTES, SALT_BYTES } from './kdf';
 export { atLeast, effectiveLevel, isLevel, LEVELS, type Level } from './permissions';
 export { between, betweenRandom, isPositionKey, MAX_POSITION_KEY } from './position';

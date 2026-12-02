@@ -652,8 +652,8 @@ describe('hidden data on /v1 property writes (hiddenPlan, P7-R75)', () => {
 
     const now = await propsOf(h.row);
     const changed = { status: 409, code: 'conflict_error', ernation_code: 'hidden_reference_changed' };
-    // Task 2's value reader refuses a url or file naming a page the writer cannot see as a bad value (P7-R52 round 3).
-    const unseen = { status: 400, code: 'validation_error', ernation_code: 'invalid_property_value' };
+    // A url or file naming a page the writer cannot see: the same code as text (P7-R87).
+    const unseen = changed;
     const refusals: [Record<string, unknown>, typeof changed][] = [
       // One value field cannot keep the hidden url and take a new one (the DO's hiddenPlan).
       [{ Bağlantı: { url: 'https://example.com/baska' } }, changed],
@@ -680,7 +680,7 @@ describe('hidden data on /v1 property writes (hiddenPlan, P7-R75)', () => {
     const h = await hiddenRow();
     const count = await rowCount(h.db);
     const changed = { status: 409, code: 'conflict_error', ernation_code: 'hidden_reference_changed' };
-    const unseen = { status: 400, code: 'validation_error', ernation_code: 'invalid_property_value' };
+    const unseen = changed;
     const refusals: [Record<string, unknown>, typeof changed][] = [
       [{ Not: { rich_text: [placeholder(0)] } }, changed],
       [{ Not: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: h.secret } } }] } }, changed],

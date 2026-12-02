@@ -41,6 +41,11 @@ declare global {
      * and the server refuse its browser tab from then on. Older shells lack it.
      */
     googleCancel?(): Promise<unknown>;
+    /**
+     * Brings the app's window to the front (shown, focused): a system notification's click
+     * (Plan 6 Task 7, F28). Shells 0.1.0–0.1.3 lack it; the app then calls window.focus().
+     */
+    focusWindow?(): Promise<unknown>;
   }
 
   interface Window {

@@ -27,7 +27,13 @@ export type SearchInput = {
   /** 1..50, default 20. */
   limit?: number;
   cursor?: string;
+  /** Only pages of these kinds (Plan 7 Task 6: /v1/search's object filter); absent or all three: every kind. */
+  kinds?: SearchKind[];
 };
+
+/** The kinds of page a search can be narrowed to (`SearchInput.kinds`). */
+export const SEARCH_KINDS = ['page', 'database', 'row'] as const;
+export type SearchKind = (typeof SEARCH_KINDS)[number];
 
 export type SearchHit = {
   id: string;

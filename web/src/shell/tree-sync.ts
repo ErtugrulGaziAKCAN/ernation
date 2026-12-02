@@ -14,6 +14,11 @@ import type { Changes, Tree } from '../api';
 // success or coming back resets that. The sidebar keeps polling; the Workspace
 // DO pushes only database changes (P4-R5). Dependencies are passed in, so this
 // is unit tested with fake timers.
+//
+// Every answer carries the caller's Inbox sequence (`inbox`, Plan 6 Task 7): it goes to `onInbox`,
+// also when the log has not moved. In the desktop shell (P6-R3) a hidden window still polls,
+// every 60 s, so new Inbox items can become system notifications; the web app stays silent while
+// hidden (spec §9).
 
 export const FOCUSED_MS = 10_000;
 /**
@@ -23,13 +28,20 @@ export const FOCUSED_MS = 10_000;
 /** Change-log pages one poll reads back to back while they hold only silent kinds (1,000 changes each). */
 export const MAX_PAGES_PER_POLL = 20;
 export const TREE_SILENT_KINDS: ReadonlySet<string> = new Set(['row', 'schema', 'computed']);
+/**
+ * Change kinds that can change what the reader may see (Plan 6 Task 7, review I1): the Inbox masks
+ * at read time, so its count and open list are read again after them (they move no Inbox sequence).
+ */
+export const MASKING_KINDS: ReadonlySet<string> = new Set(['move', 'trash', 'restore', 'gone', 'acl']);
 export const BLURRED_MS = 60_000;
 export const MAX_BACKOFF_MS = 120_000;
 
 /** focused: the window has focus; visible: on screen without focus; hidden: another tab, minimized or locked. */
 export type Activity = 'focused' | 'visible' | 'hidden';
 
-export const intervalFor = (a: Activity): number | null => (a === 'focused' ? FOCUSED_MS : a === 'visible' ? BLURRED_MS : null);
+/** The wait between polls; `desktop`: the desktop shell, whose hidden window polls too (every BLURRED_MS). */
+export const intervalFor = (a: Activity, desktop = false): number | null =>
+  a === 'focused' ? FOCUSED_MS : a === 'visible' || desktop ? BLURRED_MS : null;
 
 /** The wait before the next poll after `failures` failures in a row ("equal jitter": between half and all of the step). */
 export function backoffDelay(failures: number, base: number = FOCUSED_MS, random: () => number = Math.random): number {
@@ -45,14 +57,27 @@ export type SyncDeps = {
   activity(): Activity;
   /** Calls `cb` when focus or visibility changes; returns the unsubscribe. */
   onActivityChange(cb: () => void): () => void;
+  /** The caller's Inbox sequence of every changes answer (Plan 6 Task 7). */
+  onInbox?(n: number): void;
+  /**
+   * The tree was read again after a change that can hide or show pages (MASKING_KINDS, a new
+   * epoch) or after an own write (`refresh`): the Inbox reads its count again.
+   */
+  onMasking?(): void;
+  /** The desktop shell: a hidden window polls every BLURRED_MS instead of not at all (P6-R3). */
+  desktop?: boolean;
   random?: () => number;
 };
 
 export type TreeSync = {
   start(): void;
   stop(): void;
-  /** Refetch now (after an own write); calls made while one runs share one follow-up fetch. */
-  refresh(): Promise<void>;
+  /**
+   * Refetch now (after an own write); calls made while one runs share one follow-up fetch.
+   * `masking`: the write can hide or show pages (a trash, restore, move, share or membership
+   * change), so the Inbox reads its count again (review N4: a create, rename or favorite does not).
+   */
+  refresh(opts?: { masking?: boolean }): Promise<void>;
 };
 
 export function createTreeSync(deps: SyncDeps): TreeSync {
@@ -91,10 +116,13 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
     timer = undefined;
   };
 
-  /** The next poll for the current activity (none while hidden: coming back polls). */
+  /** Whether a hidden window stops polling (the web app; the desktop shell keeps polling). */
+  const paused = () => !deps.desktop && deps.activity() === 'hidden';
+
+  /** The next poll for the current activity (none while hidden on the web: coming back polls). */
   const scheduleNext = () => {
     clear();
-    const base = intervalFor(deps.activity());
+    const base = intervalFor(deps.activity(), deps.desktop);
     if (!running || base === null) return;
     timer = setTimeout(tick, backoffDelay(failures, base, deps.random));
   };
@@ -102,7 +130,7 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
   async function tick() {
     timer = undefined;
     if (!running || ticking) return;
-    if (deps.activity() === 'hidden') return;
+    if (paused()) return;
     ticking = true;
     try {
       if (!cursor) await loadTree();
@@ -111,13 +139,16 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
         // of row edits is caught up in one poll), up to MAX_PAGES_PER_POLL pages.
         for (let page = 1; ; page++) {
           const r = await deps.fetchChanges(cursor.seq);
+          if (typeof r.inbox === 'number') deps.onInbox?.(r.inbox);
           if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) {
+            const masking = r.epoch !== cursor.epoch || r.changes.some((ch) => MASKING_KINDS.has(ch.kind));
             await loadTree();
+            if (masking) deps.onMasking?.();
             break;
           }
           cursor.seq = Math.max(cursor.seq, r.seq);
           // stop() or a hidden window ends the catch-up between pages.
-          if (!r.more || page >= MAX_PAGES_PER_POLL || !running || deps.activity() === 'hidden') break;
+          if (!r.more || page >= MAX_PAGES_PER_POLL || !running || paused()) break;
         }
       }
       failures = 0;
@@ -137,7 +168,7 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
     const cameBack = rank[a] > rank[seen];
     seen = a;
     if (!running || ticking) return; // a running poll schedules the next one for the new activity
-    if (a === 'hidden') {
+    if (a === 'hidden' && !deps.desktop) {
       clear();
       return;
     }
@@ -172,8 +203,9 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
       stopActivity?.();
       stopActivity = null;
     },
-    async refresh() {
+    async refresh(opts = {}) {
       await loadTree();
+      if (opts.masking) deps.onMasking?.();
       // The tree is as new as it gets: the next poll waits a full interval again.
       if (!ticking) scheduleNext();
     },
