@@ -48,6 +48,10 @@ describe('validateCommentBody', () => {
     expect(new TextEncoder().encode(JSON.stringify(sized(16_384))).byteLength).toBe(16_384);
     expect(validateCommentBody(sized(16_384), { allowEmpty: true }).ok).toBe(true);
     expect(validateCommentBody(sized(16_385), { allowEmpty: true })).toMatchObject({ ok: false, code: 'comment_too_large' });
+    // Small as sent, large as stored: bare paragraphs gain ids, default props and children.
+    const bare = Array.from({ length: 600 }, () => ({ type: 'paragraph' }));
+    expect(new TextEncoder().encode(JSON.stringify(bare)).byteLength).toBeLessThan(16_384);
+    expect(validateCommentBody(bare, { allowEmpty: true })).toMatchObject({ ok: false, code: 'comment_too_large' });
   });
 
   it('an empty body passes only with allowEmpty', () => {

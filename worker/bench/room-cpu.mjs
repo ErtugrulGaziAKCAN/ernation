@@ -23,6 +23,7 @@ const out = mkdtempSync(join(tmpdir(), 'ernation-room-cpu-'));
 await build({
   stdin: {
     contents: `export { threadsWriteRefused } from './src/rooms/threads-guard.ts';
+      export { threadsMapBytes } from './src/comments/thread-ops.ts';
       export { writeBlocks, readBlocks, threadToY, THREADS_MAP, FRAGMENT } from '@ernation/shared';
       export * as Y from 'yjs';`,
     resolveDir: worker,
@@ -34,7 +35,7 @@ await build({
   outfile: join(out, 'room.mjs'),
   logLevel: 'error',
 });
-const { threadsWriteRefused, writeBlocks, threadToY, THREADS_MAP, FRAGMENT, Y } = await import(pathToFileURL(join(out, 'room.mjs')).href);
+const { threadsWriteRefused, threadsMapBytes, writeBlocks, threadToY, THREADS_MAP, FRAGMENT, Y } = await import(pathToFileURL(join(out, 'room.mjs')).href);
 rmSync(out, { recursive: true, force: true });
 
 // --- a room document: ~150 KB of body, 50 threads (some comments deleted), and a client of it --
@@ -92,4 +93,49 @@ function measure(name, update, expect) {
 console.table([
   measure('4 KB typing update', typed, false),
   measure('sync update (the whole state)', sync, false),
+]);
+
+// A version snapshot (P6-R66): the whole state, as before, against the body alone (a scratch doc
+// the state copied with its threads deleted: Yjs collects their content), each then gzipped as the room does.
+async function gzip(data) {
+  return new Response(new Response(data).body.pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+}
+function bodyState(doc) {
+  const copy = new Y.Doc();
+  Y.applyUpdate(copy, Y.encodeStateAsUpdate(doc));
+  const threads = copy.getMap(THREADS_MAP);
+  copy.transact(() => { for (const k of [...threads.keys()]) threads.delete(k); });
+  const state = Y.encodeStateAsUpdate(copy);
+  copy.destroy();
+  return state;
+}
+async function timed(name, fn) {
+  const samples = [];
+  let bytes = 0;
+  for (let i = 0; i < Math.min(RUNS, 100); i++) {
+    const t0 = cpu();
+    bytes = (await fn()).byteLength;
+    samples.push((cpu() - t0) / 1000);
+  }
+  return { case: name, 'gzip bytes': bytes, 'median (ms)': median(samples).toFixed(3), 'p90 (ms)': p90(samples).toFixed(3) };
+}
+// The threads budget (F22) measures the map's JSON on every write that adds to it: a map near 1 MB.
+const full = new Y.Doc();
+Y.applyUpdate(full, Y.encodeStateAsUpdate(room));
+full.transact(() => {
+  const map = full.getMap(THREADS_MAP);
+  for (let t = 0; t < 95; t++) {
+    const id = crypto.randomUUID();
+    map.set(id, threadToY({
+      type: 'thread', id, createdAt: at, updatedAt: at, resolved: false, metadata: { anchor: 'page' },
+      comments: [{ type: 'comment', id: crypto.randomUUID(), userId: 'u', createdAt: at, updatedAt: at, reactions: [], metadata: { author: { id: 'u', name: 'Ölçüm' } }, body: [para('d'.repeat(10_000))] }],
+    }));
+  }
+});
+console.table([
+  await timed('snapshot: whole state (before)', () => gzip(Y.encodeStateAsUpdate(room))),
+  await timed('snapshot: body only (now)', () => gzip(bodyState(room))),
+  await timed('snapshot, ~1 MB of threads: whole state (before)', () => gzip(Y.encodeStateAsUpdate(full))),
+  await timed('snapshot, ~1 MB of threads: body only (now)', () => gzip(bodyState(full))),
+  await timed(`threadsMapBytes (${(threadsMapBytes(full) / 1024).toFixed(0)} KB map)`, async () => new Uint8Array(threadsMapBytes(full))),
 ]);

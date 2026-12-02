@@ -11,7 +11,7 @@ import { purgeTrash } from '../src/pages/write';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, NOT_FOUND, send, sha256Hex, type Who } from './helpers';
-import { connectRoom, until } from './room-client';
+import { connectRoom, deletionUpdate, forgedChildUpdate, until, updateMessage } from './room-client';
 
 // Comment threads (Plan 6 Task 3): REST → PageRoom.threadOp, which writes D1 (comment_threads,
 // comments, notifications) first and then the room's `threads` map; the room is the map's only
@@ -216,6 +216,11 @@ describe('creating, replying and the live room', () => {
     // Only the thread's author places it, once.
     const other = await call(owner, 'POST', path(page, `/${t.id}/addToDocument`), { selection: { yjs: { anchor: rel(texts[0]!, 0), head: rel(texts[0]!, 4) } } });
     expect(other).toMatchObject({ status: 400, body: { code: 'comment_anchor_invalid' } });
+    // Deleting the thread takes its mark out of the body in the same transaction.
+    expect((await call(owner, 'DELETE', path(page, `/${t.id}`))).status).toBe(200);
+    const after = await runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[0]!.toDelta());
+    expect(after).toEqual([{ insert: 'Birinci paragraf metni' }]);
+    await until(() => JSON.stringify(textsOf(client.doc)[0]!.toDelta()) === JSON.stringify(after), 3000, 'the unmarked text in the editor');
     client.close();
   });
 });
@@ -362,6 +367,123 @@ describe('notifications', () => {
   });
 });
 
+describe('the room is the only writer of threads (F2, fix round 1)', () => {
+  /** The room document's client id, its next clock and its whole state. */
+  const roomDoc = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => ({
+      R: inst.document.clientID, S: Y.getState(inst.document.store, inst.document.clientID), state: Y.encodeStateAsUpdate(inst.document),
+      pending: [inst.document.store.pendingStructs, inst.document.store.pendingDs],
+    }));
+  /** Types into the body over `client`'s socket and waits until the room has handled it. */
+  async function typeOver(client: Awaited<ReturnType<typeof connectRoom>>, t: string) {
+    const frag = client.doc.getXmlFragment(FRAGMENT);
+    client.doc.transact(() => ((((frag.get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement)).insert(0, [new Y.XmlText(t)]));
+    await client.roundTrip();
+  }
+
+  it('a forged key hung on the room\'s next thread item is refused (4400) and never lands or reaches anyone', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
+    await created(ali, page); // the room is open
+    const watcher = await connectRoom(page, { cookie: ali.cookie });
+    const attacker = await connectRoom(page, { cookie: bea.cookie });
+    await Promise.all([watcher.synced, attacker.synced]);
+    const { R, state } = await roomDoc(page);
+    attacker.sendRaw(updateMessage(forgedChildUpdate(state, R, attacker.doc.clientID)));
+    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
+    expect(attacker.closed!.code).toBe(4400);
+    // The room's next thread is written at the id the forged key named; honest writers go on.
+    const t = await created(ali, page);
+    const honest = await connectRoom(page, { cookie: dan.cookie });
+    await honest.synced;
+    await typeOver(honest, 'dürüst yazı');
+    await typeOver(honest, 'bir daha');
+    expect(honest.closed).toBeNull();
+    const map = await mapOf(page);
+    expect(map[t.id]).not.toHaveProperty('evil');
+    expect(JSON.stringify(map)).not.toContain('forged');
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    await until(() => watcher.doc.getMap(THREADS_MAP).has(t.id), 3000, 'the thread at the watcher');
+    expect(JSON.stringify(watcher.doc.getMap(THREADS_MAP).toJSON())).not.toContain('forged');
+    for (const c of [watcher, honest]) c.close();
+  });
+
+  it('a deletion aimed at the room\'s next items is refused (4400); honest writers keep writing and the thread stays', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
+    await created(ali, page);
+    const attacker = await connectRoom(page, { cookie: bea.cookie });
+    await attacker.synced;
+    const { R, S } = await roomDoc(page);
+    attacker.sendRaw(updateMessage(deletionUpdate(R, S, 3)));
+    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
+    expect(attacker.closed!.code).toBe(4400);
+    const t = await created(ali, page);
+    // A writer who joins now syncs the room's whole state and sends its own back (sync step 2), then types.
+    const honest = await connectRoom(page, { cookie: dan.cookie });
+    await honest.synced;
+    await typeOver(honest, 'yazmaya devam');
+    expect(honest.closed).toBeNull();
+    expect((await mapOf(page))[t.id].comments).toHaveLength(1);
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    honest.close();
+  });
+
+  it('a stored state with something pending is cleaned when the room loads; writers are not locked out', async () => {
+    const page = await pageFor([[ali, 'comment'], [dan, 'edit_content']]);
+    await created(ali, page);
+    // A state saved before the guard refused such updates: a forged pending key and a pending deletion.
+    await runInDurableObject(roomOf(page), async (inst: PageRoom, ctx) => {
+      const R = inst.document.clientID;
+      const S = Y.getState(inst.document.store, R);
+      const bad = new Y.Doc();
+      Y.applyUpdate(bad, Y.encodeStateAsUpdate(inst.document));
+      bad.clientID = R;
+      Y.applyUpdate(bad, forgedChildUpdate(Y.encodeStateAsUpdate(inst.document), R, 9_999_003));
+      Y.applyUpdate(bad, deletionUpdate(R, S, 3));
+      const stored = Y.encodeStateAsUpdate(bad);
+      ctx.storage.sql.exec('DELETE FROM ydoc');
+      ctx.storage.sql.exec('INSERT INTO ydoc (i, data) VALUES (0, ?)', stored.slice().buffer);
+      await inst.onLoad();
+      expect([inst.document.store.pendingStructs, inst.document.store.pendingDs]).toEqual([null, null]);
+    });
+    const t = await created(ali, page);
+    const honest = await connectRoom(page, { cookie: dan.cookie });
+    await honest.synced;
+    await typeOver(honest, 'temiz');
+    expect(honest.closed).toBeNull();
+    const map = await mapOf(page);
+    expect(map[t.id].comments).toHaveLength(1);
+    expect(JSON.stringify(map)).not.toContain('forged');
+    honest.close();
+  });
+});
+
+describe('version snapshots keep only the body (P6-R66)', () => {
+  it('a version has the page body and no comment threads, so a deleted comment is not in history', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    const t = await created(ali, page, { content: body(text('Gizli şifre 4711')) });
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Sürümdeki gövde')] })).status).toBe(200);
+    expect((await call(owner, 'DELETE', path(page, `/${t.id}`))).status).toBe(200);
+    const done = await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    expect(done.snapshot).toBe(true);
+    // And one taken while a thread is still there.
+    await created(ali, page, { content: body(text('Duran yorum')) });
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'append', blocks: [para('Ek')] })).status).toBe(200);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const versions = await rowsOf('SELECT snapshot FROM history WHERE page_id = ? ORDER BY at', page);
+    expect(versions).toHaveLength(2);
+    for (const v of versions) {
+      const bytes = new Uint8Array(await new Response(new Response(Uint8Array.from(v.snapshot as number[])).body!.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, bytes);
+      expect(readBlocks(doc).length).toBeGreaterThan(0);
+      expect(doc.getMap(THREADS_MAP).size).toBe(0);
+      const raw = new TextDecoder().decode(bytes);
+      expect(raw).not.toContain('Gizli şifre');
+      expect(raw).not.toContain('Duran yorum');
+    }
+  });
+});
+
 describe('D1 is the source of truth (F23)', () => {
   it('a retried create with the same ids answers the stored thread and writes nothing', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'view']]);
@@ -402,6 +524,24 @@ describe('D1 is the source of truth (F23)', () => {
     expect((await mapOf(page))[ids.id].resolved).toBe(false);
     expect((await call(bea, 'POST', path(page, `/${ids.id}/resolve`))).body.resolved).toBe(true);
     expect((await mapOf(page))[ids.id].resolved).toBe(true);
+  });
+
+  it('in the window where D1 holds a thread the map lacks, a create reusing its id notifies nobody; a reply notifies its earlier authors from D1', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'comment'], [cem, 'view']]);
+    const ids = { id: crypto.randomUUID(), commentId: crypto.randomUUID() };
+    await created(ali, page);
+    await breakD1(page, 'after');
+    expect((await create(ali, page, ids)).status).toBe(503);
+    await breakD1(page, null);
+    expect((await mapOf(page))[ids.id]).toBeUndefined();
+    const before = await d1State(page);
+    // Another comment id under the same thread id: refused, and no notification or inbox_seq moves.
+    expect(await create(bea, page, { id: ids.id, commentId: crypto.randomUUID(), content: body(mention(cem)) })).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
+    expect(await d1State(page)).toEqual(before);
+    // A reply while the map still lacks the thread: ali, its author in D1, is told.
+    expect((await reply(bea, page, ids.id, body(text('Gördüm')))).status).toBe(200);
+    expect((await noticesOf(ali, page)).map((n) => [n.kind, n.snippet])).toEqual([['reply', 'Gördüm']]);
+    expect((await mapOf(page))[ids.id].comments).toHaveLength(2);
   });
 
   it('a D1 failure applies nothing to the room (comment_save_retry)', async () => {

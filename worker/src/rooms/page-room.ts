@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -14,7 +14,7 @@ import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
-import { threadsWriteRefused } from './threads-guard';
+import { clearPending, threadsWriteRefused } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
@@ -237,7 +237,7 @@ function freshIds(added: Block[], existing: Block[]): Block[] {
  * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
  * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
  * (`flushStatements`) at most every 30 s while it changes and when the last client leaves,
- * and writes gzip Yjs version snapshots to D1 `history` 2 min after the last edit, at the
+ * and writes gzip Yjs version snapshots of the body (`bodyState`) to D1 `history` 2 min after the last edit, at the
  * latest 10 min after the first one (`schedule.ts`). Its name is the page id.
  */
 export class PageRoom extends YServer {
@@ -311,6 +311,12 @@ export class PageRoom extends YServer {
       Y.applyUpdate(this.document, state, LOAD);
       this.docBytes = state.byteLength;
       this.grownBytes = 0;
+      // Nothing pending may survive a load: Yjs would send it to every client in the room's state,
+      // and the threads guard would refuse their next updates (the page read-only for writers).
+      if (clearPending(this.document)) {
+        console.warn('ROOM_PENDING_DROPPED', this.name);
+        this.saveLocal();
+      }
       return;
     }
     await this.seed();
@@ -708,6 +714,24 @@ export class PageRoom extends YServer {
     this.localDirty = false;
   }
 
+  /**
+   * The page body alone as a Yjs update: what a version snapshot keeps. The comment threads stay
+   * out (P6-R66), so a deleted comment is gone from history too, and versions do not grow with
+   * them: a copy of the state drops its `threads` entries (Yjs garbage-collects their content,
+   * only empty tombstones stay). No recursion, so an over-deep body still snapshots.
+   */
+  private bodyState(): Uint8Array {
+    const copy = new Y.Doc();
+    try {
+      Y.applyUpdate(copy, Y.encodeStateAsUpdate(this.document));
+      const threads = copy.getMap(THREADS_MAP);
+      if (threads.size > 0) copy.transact(() => { for (const k of [...threads.keys()]) threads.delete(k); });
+      return Y.encodeStateAsUpdate(copy);
+    } finally {
+      copy.destroy();
+    }
+  }
+
   private saveClock(): void {
     this.ctx.storage.sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json',
       JSON.stringify(this.clock));
@@ -837,7 +861,7 @@ export class PageRoom extends YServer {
       const actors = c.snapActors;
       c.snapFirstAt = null;
       c.snapActors = [];
-      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      const gz = await gzip(this.bodyState());
       if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
         this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
         c.snapLost = true;
@@ -1136,7 +1160,7 @@ export class PageRoom extends YServer {
     const clockAfter = Y.getState(this.document.store, this.document.clientID);
     const state = clockAfter > clockBefore ? { client: this.document.clientID, clock: clockAfter } : null;
     // 3. The restore row: the restored state's version, after the one kept in step 1.
-    const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+    const gz = await gzip(this.bodyState());
     let written = false;
     if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
       try {
@@ -1199,7 +1223,7 @@ export class PageRoom extends YServer {
       if (tries === RESTORE_SAVE_TRIES) refuse('restore_busy');
       const mark = this.updates;
       const actors = [...c.snapActors];
-      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      const gz = await gzip(this.bodyState());
       if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
         // This state could never be stored in D1 (no version can hold it), and a restore is how
         // such a room gets back under the cap: it goes on without the version before it.

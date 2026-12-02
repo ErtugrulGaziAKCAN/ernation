@@ -332,12 +332,13 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
              SELECT ?2, ?1, ?11, CASE WHEN ?11 = 'block' THEN ?10 END, CASE WHEN ?11 = 'property' THEN ?10 END,
                     CASE WHEN ?11 = 'text' THEN '' END, ?12, ?4, ?6, ?6
              WHERE ${fresh} AND ${LIVE} AND ${mentionsOk()} AND ${anchorOk}`),
-          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, earlierAuthors: [], newThread: true, snippet: body.text, now }),
           // Only into the thread this batch created (a reused thread id gets nothing).
           s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at)
              SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6 FROM comment_threads t
              WHERE t.id = ?2 AND t.page_id = ?1 AND t.created_by = ?4 AND t.created_at = ?6
                AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?2 OR id = ?3)`),
+          // After the comment: only when this batch wrote it.
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: true, snippet: body.text, now }),
         ],
         held: (st) => st?.comments[0]?.id === commentId,
         refusal: (_st, checks) => {
@@ -365,16 +366,17 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       params[4] = JSON.stringify(body.mentions);
       params[6] = body.json;
       params[7] = body.text;
-      const earlierAuthors = [...new Set(yComments().map((c) => c.get('userId') as string))];
       const space = `(SELECT COUNT(*) FROM comments WHERE thread_id = ?2) < ${MAX_COMMENTS_PER_THREAD}`;
       const ok = `EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2 AND page_id = ?1 AND deleted_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3) AND ${space} AND ${LIVE} AND ${mentionsOk()}`;
       plan = {
         writes: [
-          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, earlierAuthors, newThread: false, snippet: body.text, now, guard: space }),
-          s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2 AND ${ok}`),
           s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at)
              SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6 FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
+          // After the comment, only when this batch wrote it (a retry's comment has an older time).
+          s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2
+             AND EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND author_id = ?4 AND created_at = ?6)`),
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: false, snippet: body.text, now }),
         ],
         held: (st) => st?.comments.some((c) => c.id === commentId) === true,
         refusal: (st, checks) => {
@@ -636,12 +638,15 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 /**
  * Makes the map's entry for `threadId` match D1's thread `st` (null: D1 has none, so neither does
- * the map). Comments missing in the map are inserted in D1's order, deleted ones removed or
+ * the map, and its comment mark leaves the body). Comments missing in the map are inserted in D1's order, deleted ones removed or
  * marked, reactions and the resolve state copied; `edited`'s body is copied when it differs.
  */
 function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string } = {}): void {
   if (!st) {
-    if (map.has(threadId)) map.delete(threadId);
+    if (map.has(threadId)) {
+      map.delete(threadId);
+      if (map.doc) unmark(map.doc, threadId);
+    }
     return;
   }
   const { quote: _quote, ...data } = st;
@@ -690,4 +695,25 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
     }
     for (const k of [...reactions.keys()]) if (!keys.has(k)) reactions.delete(k);
   });
+}
+
+/** Removes thread `threadId`'s comment mark from every text of the body (the thread is gone). */
+function unmark(doc: Y.Doc, threadId: string): void {
+  const key = commentMarkKey(threadId);
+  const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
+  while (stack.length > 0) {
+    for (const c of stack.pop()!.toArray()) {
+      if (c instanceof Y.XmlElement) stack.push(c);
+      else if (c instanceof Y.XmlText) {
+        const runs: [number, number][] = [];
+        let at = 0;
+        for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
+          const len = typeof d.insert === 'string' ? d.insert.length : 1;
+          if (d.attributes && key in d.attributes) runs.push([at, len]);
+          at += len;
+        }
+        for (const [from, len] of runs) c.format(from, len, { [key]: null });
+      }
+    }
+  }
 }

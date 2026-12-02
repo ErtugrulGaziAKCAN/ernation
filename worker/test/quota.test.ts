@@ -580,7 +580,8 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
       expect(m.d1).toBe(2); // the session lookup and pageAccess
       expect(m.rooms).toBe(1); // threadOp on a plain stub
       expect(m.calls).toBe(1); // the room's one batch
-      // Measured 2026-12-02: create 47 read / 12 written, reply 53 / 11. The brief's 30 reads is not
+      // Measured 2026-12-02: create 47 read / 12 written, reply 53 / 11; fix round 1 (the comment
+      // first, its notifications after it, earlier authors from D1): create 50 / 12, reply 50 / 11. The brief's 30 reads is not
       // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
       // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
       // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
@@ -589,7 +590,36 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
       expect(m.written).toBeLessThanOrEqual(12);
     }
   });
+
+  it('a guest\'s comment mentioning 20 people: one batch, its reads and writes recorded (each recipient costs its rank on the page)', async () => {
+    const guest = await newUser(owner, 'misafir@quota.test', 'guest');
+    const page = await insertPage({ title: 'Kalabalık yorum', createdBy: owner.id, teamspace: genel });
+    const now = Date.now();
+    const people = Array.from({ length: 20 }, () => crypto.randomUUID());
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(page),
+      env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'comment'), (?1, ?3, 'full')`).bind(`c:${page}`, `u:${guest.id}`, `u:${owner.id}`),
+      ...people.map((id, i) => env.DB.prepare(`INSERT INTO users (id, email, name, role, created_at) VALUES (?1, ?2, ?3, 'member', ?4)`).bind(id, `kisi${i}@quota.test`, `Kişi ${i}`, now)),
+      ...people.map((id) => env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'view')`).bind(`c:${page}`, `u:${id}`)),
+    ]);
+    // The room is open and warm, as when someone comments on a page they read.
+    await send('POST', `/api/pages/${page}/threads`, guest, { initialComment: comment('Isınma'), metadata: { anchor: 'page' } });
+    const content = [{ type: 'paragraph', content: people.flatMap((id, i) => [{ type: 'mention', props: { kind: 'user', id, label: `Kişi ${i}`, date: '' } }, { type: 'text', text: ' ', styles: {} }]) }];
+    const m = await measured(guest, page, 'POST', '', { initialComment: { body: content }, metadata: { anchor: 'page' } });
+    console.log(`comment with 20 mentions by a guest: ${m.read} read, ${m.written} written`);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE comment_id IS NOT NULL AND page_id = ?').bind(page).first<number>('n')).toBe(22); // 20 mentions + the creator, and the creator for the warm-up thread
+    expect([m.d1, m.rooms, m.calls]).toEqual([2, 1, 1]);
+    // Recorded 2026-12-02 (fix round 1, below); pinned at ×1.1.
+    expect(m.read).toBeLessThanOrEqual(Math.ceil(COMMENT_20.read * 1.1));
+    expect(m.written).toBeLessThanOrEqual(Math.ceil(COMMENT_20.written * 1.1));
+  });
 });
+
+/** A guest's new thread mentioning 20 people who can see the page (and its creator told): measured. */
+// Read: the mention check twice (the checks row and the thread's guard, ~95 rows each for a guest:
+// their listable set), the notifications (21 recipients × their rank on a page with 22 grants,
+// ~58 each), the inbox_seq bump (~9 a person). Written: thread 3, comment 4, 21 notifications × 4, 21 bumps.
+const COMMENT_20 = { read: 1652, written: 112 };
 
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /

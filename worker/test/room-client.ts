@@ -178,3 +178,42 @@ export async function until(check: () => boolean | Promise<boolean>, ms = 3000, 
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+/** A sync update message (y-protocols: messageSync, messageYjsUpdate) carrying `update`. */
+export function updateMessage(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeUpdate(e, update);
+  return encoding.toUint8Array(e);
+}
+
+/**
+ * Attack A of the threads guard review (F2): an update of client `attacker` whose only item is
+ * the key `key` of a map item that does not exist yet — the item the room (client `roomClient`,
+ * whose document state is `roomState`) will write next under `threads`. Applied as pending, it
+ * would land in the room's next thread.
+ */
+export function forgedChildUpdate(roomState: Uint8Array, roomClient: number, attacker: number, key = 'evil'): Uint8Array {
+  const fake = new Y.Doc();
+  Y.applyUpdate(fake, roomState);
+  fake.clientID = roomClient; // after the state: Yjs renames a doc that receives its own client's items
+  fake.getMap('threads').set('gelecek', new Y.Map()); // at the room's next clock
+  fake.clientID = attacker;
+  const before = Y.encodeStateVector(fake);
+  (fake.getMap('threads').get('gelecek') as Y.Map<unknown>).set(key, 'forged');
+  const update = Y.encodeStateAsUpdate(fake, before);
+  fake.destroy();
+  return update;
+}
+
+/** Attack B: an update with no items and one deletion, of `client`'s clocks [clock, clock + len). */
+export function deletionUpdate(client: number, clock: number, len: number): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, 0); // no structs
+  encoding.writeVarUint(e, 1); // one client in the delete set
+  encoding.writeVarUint(e, client);
+  encoding.writeVarUint(e, 1); // one range
+  encoding.writeVarUint(e, clock);
+  encoding.writeVarUint(e, len);
+  return encoding.toUint8Array(e);
+}

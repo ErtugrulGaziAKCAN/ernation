@@ -30,7 +30,8 @@ function inlineOk(items: InlineContent[], mentions: Set<string>): boolean {
 }
 
 /**
- * A comment body: at most MAX_COMMENT_BODY_BYTES of JSON (measured before it is read) and
+ * A comment body: at most MAX_COMMENT_BODY_BYTES of JSON (measured before it is read, and again as
+ * stored, with the ids and default props parsing adds) and
  * MAX_COMMENT_CHARS characters of text; paragraph, list item, image and file blocks with styled
  * text, link and mention content. `text` is its `blocksToSearchText` (F1: no page-reference
  * labels), `mentions` the user ids it mentions, in order, once each. Whether those people may be
@@ -48,6 +49,8 @@ export function validateCommentBody(input: unknown, opts: { allowEmpty: boolean 
   if (new TextEncoder().encode(json).byteLength > MAX_COMMENT_BODY_BYTES) return TOO_LARGE;
   const blocks = parseBlocks(input);
   if (blocks === null) return INVALID;
+  // What is stored: parsing adds ids, default props and children, so bare blocks grow several-fold.
+  if (new TextEncoder().encode(JSON.stringify(blocks)).byteLength > MAX_COMMENT_BODY_BYTES) return TOO_LARGE;
   const mentions = new Set<string>();
   let attachments = 0;
   const stack = [...blocks];

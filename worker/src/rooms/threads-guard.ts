@@ -3,40 +3,47 @@ import * as Y from 'yjs';
 
 // The page room is the only writer of the `threads` map (F2): comment threads change through
 // REST → PageRoom.threadOp, which writes D1 first. A socket update that would add, change or
-// delete anything under that root is refused before it is applied.
+// delete anything under that root is refused before it is applied. So is any update Yjs could not
+// apply at once: an item whose parent or neighbour the room does not hold (Yjs would park it as
+// pending, and it would land under whatever the room writes at that id later, a thread included)
+// and a deletion of items the room does not hold (parked the same way, it would reach the room's
+// next items and travel to every client in the room's state). An honest client on its one ordered
+// socket never sends either: it only builds on what it got from the room and on its own updates.
 
 type Struct = Y.Item | Y.GC | Y.Skip;
-type Decoded = ReturnType<typeof Y.decodeUpdate>;
 
-/** Where an item sits: the name of its root type, or null when that cannot be told yet. */
-type Root = string | null;
+/** Where a new item sits: the name of its root type, GONE when Yjs drops it (a GC'd parent or neighbour), UNKNOWN when the room cannot tell. */
+const GONE = Symbol('gone');
+const UNKNOWN = Symbol('unknown');
+type Root = string | typeof GONE | typeof UNKNOWN;
 
 /**
- * True when `update` (a Yjs v1 update from a socket) holds a new item or a new deletion under the
- * `threads` root of `doc`. An item is new when the doc does not hold it yet; its root is read from
- * its parent: a root name, a parent item (in the doc's store or in the update itself), or for a
- * map entry or list item the item next to it (`origin`, `rightOrigin`), which shares its parent.
- * Items the doc already holds pass (a sync step 2 after a reconnect repeats them), and so do
- * deletions of items the doc has already deleted. Updates Yjs keeps pending (their parents have not
- * arrived) are checked again with every later update, so an item cannot reach the map through them.
+ * True when `update` (a Yjs v1 update from a writer's socket) must not be applied:
+ * - a new item under the `threads` root, or one whose root cannot be resolved from the room's
+ *   document or the update itself (its parent is a root name, a parent item, or for a map entry
+ *   or list item the neighbour it was inserted next to, `origin` / `rightOrigin`, which shares
+ *   its parent);
+ * - a deletion of an item under `threads` that is not deleted yet, or of clocks the room does not
+ *   hold and the update does not bring.
+ * Items and deletions the room already holds pass (a sync step 2 after a reconnect repeats them).
  */
 export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
   const store = doc.store;
-  const incoming: Decoded[] = [Y.decodeUpdate(update)];
-  if (store.pendingStructs) incoming.push(Y.decodeUpdate(store.pendingStructs.update));
-  if (store.pendingDs) incoming.push(Y.decodeUpdate(store.pendingDs));
+  const { structs, ds } = Y.decodeUpdate(update);
   const threads = doc.share.get(THREADS_MAP);
 
-  // The new items by client, sorted by clock, for looking up parents and neighbours among them.
+  // The update's new items by client, sorted by clock; and how far each client's structs reach.
   const fresh = new Map<number, Y.Item[]>();
-  for (const d of incoming) {
-    for (const s of d.structs) {
-      if (!(s instanceof Y.Item)) continue;
-      if (s.id.clock + s.length <= Y.getState(store, s.id.client)) continue; // held already
-      let list = fresh.get(s.id.client);
-      if (!list) fresh.set(s.id.client, (list = []));
-      list.push(s);
-    }
+  const sent = new Map<number, { from: number; to: number }[]>();
+  for (const s of structs as Struct[]) {
+    if (s instanceof Y.Skip) continue;
+    let ranges = sent.get(s.id.client);
+    if (!ranges) sent.set(s.id.client, (ranges = []));
+    ranges.push({ from: s.id.clock, to: s.id.clock + s.length });
+    if (!(s instanceof Y.Item) || s.id.clock + s.length <= Y.getState(store, s.id.client)) continue; // held already
+    let list = fresh.get(s.id.client);
+    if (!list) fresh.set(s.id.client, (list = []));
+    list.push(s);
   }
   for (const list of fresh.values()) list.sort((a, b) => a.id.clock - b.id.clock);
 
@@ -63,7 +70,7 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
       if (t._item === null) return Y.findRootTypeKey(t);
       t = t._item.parent;
     }
-    return null;
+    return UNKNOWN;
   };
   /**
    * The root of new item `start`, walked without recursion (a long run of new items, each next to
@@ -74,7 +81,7 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
   const rootOfNew = (start: Y.Item): Root => {
     const path = new Set<Y.Item>();
     let cur: Y.Item | null = start;
-    let root: Root = null;
+    let root: Root = UNKNOWN;
     while (cur !== null) {
       const known = memo.get(cur);
       if (known !== undefined) {
@@ -88,39 +95,68 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
         break;
       }
       const next: Y.ID | null = parent instanceof Y.ID ? parent : (cur.origin ?? cur.rightOrigin);
-      if (next === null) break;
+      if (next === null) break; // no parent and no neighbour: unknown
       if (next.clock < Y.getState(store, next.client)) {
         const held = Y.getItem(store, next) as Struct;
-        root = held instanceof Y.Item ? rootOfHeld(held) : null; // a GC'd neighbour: Yjs drops the item
+        root = held instanceof Y.Item ? rootOfHeld(held) : GONE; // a GC'd parent or neighbour: Yjs drops the item
         break;
       }
-      cur = findFresh(next);
-      if (cur !== null && path.has(cur)) break; // a cycle of forged references: never integrated
+      cur = findFresh(next); // null: neither held nor sent (unknown)
+      if (cur !== null && path.has(cur)) break; // a cycle of forged references: unknown
     }
     for (const p of path) memo.set(p, root);
     return root;
   };
 
-  for (const list of fresh.values()) for (const item of list) if (rootOfNew(item) === THREADS_MAP) return true;
+  for (const list of fresh.values()) {
+    for (const item of list) {
+      const root = rootOfNew(item);
+      if (root === THREADS_MAP || root === UNKNOWN) return true;
+    }
+  }
 
-  // Deletions: refused when they reach an item of the map that is not deleted yet. New items are
-  // checked above whether or not the update also deletes them.
-  if (!threads) return false;
-  for (const d of incoming) {
-    for (const [client, ranges] of d.ds.clients) {
-      const structs = store.clients.get(client);
-      if (!structs) continue;
-      const held = Y.getState(store, client);
-      for (const r of ranges) {
-        const end = Math.min(r.clock + r.len, held);
-        if (r.clock >= end) continue;
-        for (let i = Y.findIndexSS(structs, r.clock); i < structs.length; i++) {
-          const s = structs[i]!;
-          if (s.id.clock >= end) break;
-          if (s instanceof Y.Item && !s.deleted && rootOfHeld(s) === THREADS_MAP) return true;
-        }
+  // Deletions: clocks past what the room holds must be the update's own; held items under
+  // `threads` must be deleted already. New items are checked above, deleted or not.
+  for (const [client, ranges] of ds.clients) {
+    const held = Y.getState(store, client);
+    for (const r of ranges) {
+      const end = r.clock + r.len;
+      if (end > held && !covered(sent.get(client) ?? [], Math.max(r.clock, held), end)) return true;
+      if (!threads) continue;
+      const structsOf = store.clients.get(client);
+      const heldEnd = Math.min(end, held);
+      if (!structsOf || r.clock >= heldEnd) continue;
+      for (let i = Y.findIndexSS(structsOf, r.clock); i < structsOf.length; i++) {
+        const s = structsOf[i]!;
+        if (s.id.clock >= heldEnd) break;
+        if (s instanceof Y.Item && !s.deleted && rootOfHeld(s) === THREADS_MAP) return true;
       }
     }
   }
   return false;
+}
+
+/** Whether `ranges` (the update's structs of one client) cover the clocks [from, to) without a gap. */
+function covered(ranges: { from: number; to: number }[], from: number, to: number): boolean {
+  let at = from;
+  for (const r of [...ranges].sort((a, b) => a.from - b.from)) {
+    if (r.from > at) break;
+    if (r.to > at) at = r.to;
+    if (at >= to) return true;
+  }
+  return at >= to;
+}
+
+/**
+ * Drops what Yjs keeps pending in `doc` (structs whose dependencies never arrived, deletions of
+ * clocks it does not hold): a stored state written before the guard refused such updates may
+ * carry them, and Yjs would hand them to every client in the room's state, whose next updates
+ * the guard would then refuse. True when there was something to drop.
+ */
+export function clearPending(doc: Y.Doc): boolean {
+  const store = doc.store;
+  if (store.pendingStructs === null && store.pendingDs === null) return false;
+  store.pendingStructs = null;
+  store.pendingDs = null;
+  return true;
 }
