@@ -90,13 +90,18 @@ describe('NotionClient', () => {
     expect(calls).toHaveLength(0);
   });
 
-  it('a percent-encoded property id is a read; a dot segment hidden as %2e is refused (Task 7)', async () => {
+  it('a percent-encoded property id is a read; dot segments and encoded separators are refused (Task 7)', async () => {
     const { client, calls, run } = harness();
     expect(await codeOf(client.request('GET', '/v1/pages/x/properties/%2e%2e/%2E%2E/users'))).toBe('notion_write_refused');
     expect(await codeOf(client.request('GET', '/v1/pages/%2e/properties'))).toBe('notion_write_refused');
+    // Encoded separators, dots and control characters never reach Notion (M2).
+    for (const p of ['/v1/a%2F%2E%2E%2F%2E%2E%2Foauth%2Ftoken', '/v1/%5C%2e%2e/x', '/v1/pages/x%00', '/v1/pages/x%1f', '/v1/pages/x/properties/a%2fb', '/v1/pages/x/..', '/v1/pages/./x']) {
+      expect(await codeOf(client.request('GET', p)), p).toBe('notion_write_refused');
+    }
     expect(calls).toHaveLength(0);
     await run(client.get('/v1/pages/abc/properties/%3AUPp'));
-    expect(calls.map((c) => c.url)).toEqual(['https://api.notion.com/v1/pages/abc/properties/%3AUPp']);
+    await run(client.get('/v1/pages/abc/properties/a.b'));
+    expect(calls.map((c) => c.url)).toEqual(['https://api.notion.com/v1/pages/abc/properties/%3AUPp', 'https://api.notion.com/v1/pages/abc/properties/a.b']);
   });
 
   it('the three reads reach api.notion.com', async () => {

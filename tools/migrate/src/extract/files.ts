@@ -1,47 +1,69 @@
 // Files (Plan 8 Task 7): every Notion-hosted file (`type: 'file'` — media blocks, files properties,
-// file icons and covers, comment attachments) is downloaded as soon as its signed URL is read (they
-// expire in about an hour) into `files/<sha256 of the bytes>`. `files/index.json` maps the source key
-// (sha256 of the URL without its query, stable across fresh signed URLs) to `{ sha, size, name, mime }`.
-// A 400/403 from the file host re-fetches the owning block, page or comment once for a fresh URL; a
-// file that still fails is marked `failed` and fails its owner, so the next run retries it. Files over
-// `maxFileMb` are kept but flagged `too_large` (preflight lists them, F52). The Notion token never goes
-// to the file host: downloads use a plain fetch without credentials.
-import { createHash } from 'node:crypto';
+// file icons and covers, comment attachments) is downloaded while its signed URL (about an hour) is
+// fresh. The body streams to a temporary file in `files/` while it is hashed, then becomes
+// `files/<sha256 of the bytes>`; nothing is held in memory whole. `files/index.json` maps the source
+// key (sha256 of the URL without its query, stable across fresh signatures) to `{ sha, size, name, mime }`.
+//
+// - A stalled transfer is cut after `idleTimeoutMs` without a chunk (not a total timeout: a large file
+//   on a slow line still finishes).
+// - A file over `maxFileMb` is not downloaded (P8-R66): `Content-Length` is checked before the body is
+//   read and the streamed bytes again while it is read; the index records `{ too_large, size }`
+//   (`size` from `Content-Length`, else the bytes seen before the cut — a lower bound).
+// - A 400/403 re-reads the owning block, page or comment once for a fresh URL (once per owner, M7).
+//   A file that still fails is `{ failed: code }` and fails its owner's files unit (never the page).
+// - Only Notion's file hosts are fetched (M8), and never with the Notion token.
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MigrateError } from '../config';
 import { writePrivate } from './walk';
 
 export const FILE_INDEX = 'index.json';
-const DOWNLOAD_TIMEOUT_MS = 300_000;
 const MB = 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 
-export type FileEntry = { sha: string; size: number; name: string; mime: string; too_large?: true } | { failed: string; name: string };
+/**
+ * Hosts Notion serves its files from (a suffix matches the host or any subdomain): S3 for signed
+ * uploads, Notion's own file and static hosts. Unverified against the live workspace; a refused host
+ * is `file_host_refused` and named in the index.
+ */
+export const NOTION_FILE_HOSTS: readonly string[] = ['amazonaws.com', 'notion.so', 'notion-static.com', 'notionusercontent.com', 'notion.site'];
+
+export type FileEntry =
+  | { sha: string; size: number; name: string; mime: string }
+  | { too_large: true; size: number; name: string; mime: string }
+  | { failed: string; name: string };
 
 /** An object that holds file URLs, and how to read it again for fresh URLs. */
 export type FileOwner = { value: unknown; refresh: () => Promise<unknown> };
 
 export type FileRef = { url: string; name: string };
 
+export type FileStoreOptions = { fetchFile: typeof fetch; maxFileMb: number; hosts: readonly string[]; idleTimeoutMs?: number };
+
 export class FileStore {
   readonly #dir: string;
   readonly #fetch: typeof fetch;
   readonly #maxBytes: number;
+  readonly #hosts: readonly string[];
+  readonly #idleMs: number;
   readonly #index: Record<string, FileEntry>;
   readonly #inflight = new Map<string, Promise<void>>();
   #saving: Promise<void> = Promise.resolve();
   downloaded = 0;
   bytes = 0;
 
-  private constructor(dir: string, fetchFile: typeof fetch, maxFileMb: number, index: Record<string, FileEntry>) {
+  private constructor(dir: string, o: FileStoreOptions, index: Record<string, FileEntry>) {
     this.#dir = dir;
-    this.#fetch = fetchFile;
-    this.#maxBytes = maxFileMb * MB;
+    this.#fetch = o.fetchFile;
+    this.#maxBytes = o.maxFileMb * MB;
+    this.#hosts = o.hosts;
+    this.#idleMs = o.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.#index = index;
   }
 
-  static async open(dir: string, o: { fetchFile: typeof fetch; maxFileMb: number }): Promise<FileStore> {
+  static async open(dir: string, o: FileStoreOptions): Promise<FileStore> {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     let index: Record<string, FileEntry> = {};
     try {
@@ -49,7 +71,7 @@ export class FileStore {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
-    return new FileStore(dir, o.fetchFile, o.maxFileMb, index);
+    return new FileStore(dir, o, index);
   }
 
   entry(sourceKey: string): FileEntry | undefined {
@@ -60,9 +82,12 @@ export class FileStore {
   async downloadAll(owners: readonly FileOwner[]): Promise<void> {
     const failed: string[] = [];
     for (const owner of owners) {
+      // One re-read per owner, however many of its files expired (M7).
+      let again: Promise<unknown> | undefined;
+      const refresh = () => (again ??= owner.refresh());
       for (const ref of collectFiles(owner.value)) {
         try {
-          await this.download(ref, owner.refresh);
+          await this.download(ref, refresh);
         } catch (e) {
           if (!(e instanceof MigrateError)) throw e;
           failed.push(e.code);
@@ -76,6 +101,7 @@ export class FileStore {
     const key = sourceKeyOf(ref.url);
     const have = this.#index[key];
     if (have && 'sha' in have && existsSync(join(this.#dir, have.sha))) return;
+    if (have && 'too_large' in have && have.size > this.#maxBytes) return;
     let running = this.#inflight.get(key);
     if (!running) {
       running = this.#download(key, ref, refresh).finally(() => this.#inflight.delete(key));
@@ -104,26 +130,94 @@ export class FileStore {
       await discard(res);
       return this.#fail(key, ref, `file_http_${res.status}`);
     }
-    let bytes: Uint8Array;
-    try {
-      bytes = new Uint8Array(await res.arrayBuffer());
-    } catch {
-      return this.#fail(key, ref, 'file_unreachable');
-    }
-    const sha = createHash('sha256').update(bytes).digest('hex');
-    const path = join(this.#dir, sha);
-    if (!existsSync(path)) await writePrivate(path, bytes);
     const mime = (res.headers.get('content-type') ?? '').split(';')[0]!.trim() || 'application/octet-stream';
-    const entry: FileEntry = { sha, size: bytes.length, name: ref.name, mime };
-    if (bytes.length > this.#maxBytes) entry.too_large = true;
-    this.#index[key] = entry;
+    const length = Number(res.headers.get('content-length') ?? NaN);
+    if (Number.isFinite(length) && length > this.#maxBytes) {
+      await discard(res);
+      return this.#record(key, { too_large: true, size: length, name: ref.name, mime });
+    }
+    const got = await this.#stream(res);
+    if (typeof got === 'string') return this.#fail(key, ref, got);
+    if ('tooLarge' in got) return this.#record(key, { too_large: true, size: got.tooLarge, name: ref.name, mime });
     this.downloaded++;
-    this.bytes += bytes.length;
-    await this.#save();
+    this.bytes += got.size;
+    return this.#record(key, { sha: got.sha, size: got.size, name: ref.name, mime });
   }
 
-  /** The response, or an error code when the URL is refused or the host cannot be reached. */
+  /**
+   * The body into a temporary file, hashed on the way, then renamed to its sha. Each chunk must arrive
+   * within the idle timeout; past `maxFileMb` the transfer stops and nothing is kept.
+   */
+  async #stream(res: Response): Promise<{ sha: string; size: number } | { tooLarge: number } | string> {
+    const tmp = join(this.#dir, `.${randomUUID()}.part`);
+    const hash = createHash('sha256');
+    const fh = await open(tmp, 'w', 0o600);
+    let size = 0;
+    let outcome: { sha: string; size: number } | { tooLarge: number } | string;
+    const reader = res.body?.getReader();
+    try {
+      for (;;) {
+        if (!reader) break;
+        const chunk = await withIdleTimeout(reader.read(), this.#idleMs);
+        if (chunk === 'idle') {
+          void reader.cancel().catch(() => undefined);
+          throw new MigrateError('file_stalled', 'stalled');
+        }
+        if (chunk.done) break;
+        size += chunk.value.byteLength;
+        if (size > this.#maxBytes) {
+          void reader.cancel().catch(() => undefined);
+          throw new TooLarge(size);
+        }
+        hash.update(chunk.value);
+        await fh.write(chunk.value);
+      }
+      outcome = { sha: hash.digest('hex'), size };
+    } catch (e) {
+      if (e instanceof TooLarge) outcome = { tooLarge: e.size };
+      else if (e instanceof MigrateError) outcome = e.code;
+      else outcome = 'file_unreachable';
+    } finally {
+      await fh.close();
+    }
+    if (typeof outcome !== 'object' || !('sha' in outcome)) {
+      await rm(tmp, { force: true });
+      return outcome;
+    }
+    const path = join(this.#dir, outcome.sha);
+    if (existsSync(path)) await rm(tmp, { force: true });
+    else {
+      await chmod(tmp, 0o600);
+      await rename(tmp, path);
+    }
+    return outcome;
+  }
+
+  /** The response, or an error code when the URL or host is refused or the host cannot be reached. */
   async #get(url: string): Promise<Response | string> {
+    const u = this.#allowed(url);
+    if (typeof u === 'string') return u;
+    let res: Response;
+    // The timeout covers waiting for the response only; the body has its own per-chunk timeout, so the
+    // signal is never left to cut a long transfer short.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), this.#idleMs);
+    try {
+      res = await this.#fetch(u.href, { method: 'GET', redirect: 'follow', signal: ctrl.signal });
+    } catch {
+      return 'file_unreachable';
+    } finally {
+      clearTimeout(timer);
+    }
+    // A redirect must end on an allowed host too.
+    if (res.url && typeof this.#allowed(res.url) === 'string') {
+      await discard(res);
+      return 'file_host_refused';
+    }
+    return res;
+  }
+
+  #allowed(url: string): URL | string {
     let u: URL;
     try {
       u = new URL(url);
@@ -131,16 +225,17 @@ export class FileStore {
       return 'file_url_refused';
     }
     if (u.protocol !== 'https:') return 'file_url_refused';
-    try {
-      return await this.#fetch(u.href, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-    } catch {
-      return 'file_unreachable';
-    }
+    const host = u.hostname.toLowerCase();
+    return this.#hosts.some((h) => host === h || host.endsWith(`.${h}`)) ? u : 'file_host_refused';
+  }
+
+  async #record(key: string, entry: FileEntry): Promise<void> {
+    this.#index[key] = entry;
+    await this.#save();
   }
 
   async #fail(key: string, ref: FileRef, code: string): Promise<never> {
-    this.#index[key] = { failed: code, name: ref.name };
-    await this.#save();
+    await this.#record(key, { failed: code, name: ref.name });
     throw new MigrateError(code, `${ref.name} dosyası indirilemedi (${code}).`);
   }
 
@@ -151,10 +246,27 @@ export class FileStore {
   }
 }
 
-/** sha256 of the URL without its query and fragment: the same file under a fresh signature has the same key. */
+class TooLarge {
+  constructor(readonly size: number) {}
+}
+
+function withIdleTimeout<T>(p: Promise<T>, ms: number): Promise<T | 'idle'> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const idle = new Promise<'idle'>((resolve) => {
+    timer = setTimeout(() => resolve('idle'), ms);
+  });
+  return Promise.race([p, idle]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * sha256 of the URL without its query: the same file under a fresh signature has the same key. The
+ * same rule as Task 9's `fileSourceKey` (M4); the two are merged into one at integration.
+ */
 export function sourceKeyOf(url: string): string {
-  const bare = url.split('#')[0]!.split('?')[0]!;
-  return createHash('sha256').update(bare).digest('hex');
+  const q = url.indexOf('?');
+  return createHash('sha256')
+    .update(q < 0 ? url : url.slice(0, q))
+    .digest('hex');
 }
 
 /** Every Notion-hosted file URL inside `value`: objects carrying `file: { url }` that are not external links. */

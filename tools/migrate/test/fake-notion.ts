@@ -2,7 +2,7 @@
 // extract makes the way Notion does — paginated lists with `has_more`/`next_cursor` (small pages, so
 // every list really paginates), trashed objects left out of listings, 404 for unknown ids, 400
 // `invalid_request_url` for unknown endpoints — and can be told to send a 429, fail a path, or let a
-// file URL expire. Its clock is virtual: `sleep` moves it, so rate limits cost no real time.
+// file URL expire. Its clock is virtual (`drive`), so rate limits cost no real time.
 import { NotionClient } from '../src/notion/client';
 import type { NotionBlock } from '../src/notion/types';
 import type { FakeWorkspace } from './fixtures/workspace';
@@ -48,7 +48,9 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
       const item = ws.propertyItems.get(`${m[1]}/${decodeURIComponent(m[2]!)}`);
       if (!item) return notFound();
       if (!Array.isArray(item)) return json(200, item);
-      return json(200, { ...list(item, q.get('start_cursor'), q.get('page_size')), type: 'property_item', property_item: { id: item[0]?.id, type: item[0]?.type, next_url: null } });
+      const start = q.get('start_cursor') ? Number(q.get('start_cursor')!.slice(1)) : 0;
+      // `served_from` marks which page the aggregate came with (the extract keeps the last one).
+      return json(200, { ...list(item, q.get('start_cursor'), q.get('page_size')), type: 'property_item', property_item: { id: item[0]?.id, type: item[0]?.type, next_url: null, served_from: start } });
     }
     if (method === 'GET' && (m = path.match(/^\/v1\/databases\/([^/]+)$/))) {
       const d = ws.databases.get(m[1]!);
@@ -101,7 +103,8 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
     const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
     const path = url.pathname;
     log.push({ method, path, search: url.searchParams, ...(body ? { body } : {}), at: clock.t });
-    const fault = faults.get(path);
+    const full = `${path}?${url.searchParams.toString()}`;
+    const fault = faults.get(path) ?? [...faults.entries()].find(([k]) => k.includes('?') && full.startsWith(k))?.[1];
     if (fault && fault.times > 0) {
       fault.times--;
       return fault.status === 429 ? new Response('{}', { status: 429, headers: fault.headers }) : error(fault.status, fault.code);
@@ -118,24 +121,44 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
     const status = !file ? 404 : expired.has(bare) && url.searchParams.get('sig') === '1' ? 403 : 200;
     fileLog.push({ url: url.href, status });
     if (status !== 200) return new Response('denied', { status });
-    return new Response(file!.bytes, { status: 200, headers: { 'content-type': `${file!.mime}; charset=binary` } });
+    return new Response(file!.bytes, { status: 200, headers: { 'content-type': `${file!.mime}; charset=binary`, 'content-length': String(file!.bytes.length) } });
   }) as typeof globalThis.fetch;
 
+  // Virtual time: `sleep` parks its caller until `drive` moves the clock to its wake time; `drive`
+  // lets pending work settle first, so each request is logged at the time its slot came due.
   const slept: number[] = [];
-  const sleep = async (ms: number) => {
+  const timers: { wake: number; resolve: () => void }[] = [];
+  const sleep = (ms: number) => {
     slept.push(ms);
-    clock.t += ms;
+    return new Promise<void>((resolve) => timers.push({ wake: clock.t + ms, resolve }));
   };
+  async function drive<T>(p: Promise<T>): Promise<T> {
+    let done = false;
+    p.then(
+      () => (done = true),
+      () => (done = true),
+    );
+    while (!done) {
+      await new Promise((r) => setImmediate(r));
+      if (done || timers.length === 0) continue;
+      timers.sort((a, b) => a.wake - b.wake);
+      const next = timers.shift()!;
+      clock.t = Math.max(clock.t, next.wake);
+      next.resolve();
+    }
+    return p;
+  }
 
   return {
     log,
     fileLog,
     clock,
     slept,
+    drive,
     fetch,
     fetchFile,
     client: (rps = 2.5) => new NotionClient({ token: FAKE_TOKEN, version: '2025-09-03', rps, fetch, sleep, now: () => clock.t }),
-    /** The next `times` requests to `path` fail with `status`. */
+    /** The next `times` requests to `path` (or to `path?query…` when the key holds a `?`) fail with `status`. */
     fail(path: string, status: number, code: string, times = Number.POSITIVE_INFINITY) {
       faults.set(path, { status, code, times });
     },

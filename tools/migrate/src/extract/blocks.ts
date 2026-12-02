@@ -1,7 +1,8 @@
 // Block trees (Plan 8 Task 7): `GET /v1/blocks/:id/children?page_size=100`, every page, into every
 // block that has children — toggles, columns, tables, list items, callouts, synced originals — except
 // sub-pages and databases (walked as their own objects), synced references (their content belongs to
-// the original) and blocks the inventory overrides (linked views, embeds; F19/F20).
+// the original; after the walk, a reference whose original was not extracted gets its own children,
+// P8-R66) and blocks the inventory overrides (linked views, embeds; F19/F20).
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 import type { Inventory } from '../inventory';

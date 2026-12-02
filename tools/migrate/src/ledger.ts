@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { MigrateError } from './config';
 
 export type Stage = 'extracted' | 'loaded' | 'failed';
-export type Entry = { id: string; stage: Stage; at: string; hash?: string; edited?: string; code?: string };
+/** `read`: when the extract started reading the object (Task 7, P8-R66: freshness needs the read's minute). */
+export type Entry = { id: string; stage: Stage; at: string; hash?: string; edited?: string; read?: string; code?: string };
 
 type ItemLine = { t: 'item' } & Entry;
 type RowsLine = { t: 'rows'; date: string; n: number; at: string };
@@ -34,12 +35,13 @@ export class Ledger {
     return ledger;
   }
 
-  async mark(id: string, stage: Stage, data: { hash?: string; edited?: string; code?: string }): Promise<void> {
+  async mark(id: string, stage: Stage, data: { hash?: string; edited?: string; read?: string; code?: string }): Promise<void> {
     if (typeof id !== 'string' || id === '') throw new MigrateError('ledger_bad_entry', 'Kayıt kimliği boş olamaz.');
     if (!STAGES.includes(stage)) throw new MigrateError('ledger_bad_entry', `Bilinmeyen aşama: ${String(stage)}.`);
     const entry: Entry = { id, stage, at: this.#now().toISOString() };
     if (data.hash !== undefined) entry.hash = data.hash;
     if (data.edited !== undefined) entry.edited = data.edited;
+    if (data.read !== undefined) entry.read = data.read;
     if (data.code !== undefined) entry.code = data.code;
     await this.#append({ t: 'item', ...entry });
     this.#entries.set(id, entry);

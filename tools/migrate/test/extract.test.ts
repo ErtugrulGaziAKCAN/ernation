@@ -3,14 +3,15 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, type MigrateConfig } from '../src/config';
-import { extract, extractExitCode, NOTES_FILE, type ExtractResult } from '../src/extract/walk';
-import { sourceKeyOf, type FileEntry } from '../src/extract/files';
+import { createHash } from 'node:crypto';
+import { extract, extractExitCode, NOTES_FILE, overlapSince, pool, REACHED_FILE, readCovers, writePrivate, type ExtractResult } from '../src/extract/walk';
+import { FileStore, sourceKeyOf, type FileEntry } from '../src/extract/files';
 import type { Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import type { NotionBlockTree, NotionComment, NotionPage, NotionPropertyItemList } from '../src/notion/types';
 import { runDir } from '../src/run-dir';
 import { fakeNotion, line, type FakeNotion, type Req } from './fake-notion';
-import { IDS, IMAGE_BYTES, IMAGE_URL, inventory, PROP, RELATED, workspace } from './fixtures/workspace';
+import { IDS, IMAGE_BYTES, IMAGE_URL, inventory, PROP, RELATED, text, workspace } from './fixtures/workspace';
 
 // Plan 8 Task 7: the resumable extract over an invented workspace served by an in-memory Notion.
 // Nothing here reaches api.notion.com or a real file host.
@@ -29,17 +30,24 @@ afterEach(async () => {
 });
 
 /** One `migrate extract` process: a fresh ledger read from disk, as after a restart. */
-async function run(fake: FakeNotion, o: { config?: Partial<MigrateConfig>; since?: string; inventory?: Inventory } = {}): Promise<ExtractResult> {
+async function run(
+  fake: FakeNotion,
+  o: { config?: Partial<MigrateConfig>; since?: string; inventory?: Inventory; now?: string; fileHosts?: string[] } = {},
+): Promise<ExtractResult> {
   const ledger = await Ledger.open(dir);
-  return extract({
-    client: fake.client(),
-    ledger,
-    dir,
-    inventory: o.inventory ?? inventory(),
-    config: { ...structuredClone(DEFAULT_CONFIG), ...o.config },
-    ...(o.since ? { since: o.since } : {}),
-    fetchFile: fake.fetchFile,
-  });
+  return fake.drive(
+    extract({
+      client: fake.client(),
+      ledger,
+      dir,
+      inventory: o.inventory ?? inventory(),
+      config: { ...structuredClone(DEFAULT_CONFIG), ...o.config },
+      ...(o.since ? { since: o.since } : {}),
+      ...(o.now ? { now: () => new Date(o.now!) } : {}),
+      fetchFile: fake.fetchFile,
+      fileHosts: o.fileHosts ?? ['notion.test'],
+    }),
+  );
 }
 
 const ids = async (kind: string) => ((await readdir(join(dir, 'extract', kind)).catch(() => [])) as string[]).map((f) => f.replace(/\.json$/, '')).sort();
@@ -87,9 +95,10 @@ describe('extract', () => {
     expect(await mode(join(dir, 'files', entry.sha))).toBe(0o600);
     expect(await mode(join(dir, 'files', 'index.json'))).toBe(0o600);
 
-    // The walk keeps to the configured rate: at 2.5/s the virtual clock ran ≥ 400 ms per request.
-    // (Exact spacing of concurrent calls is the client's own test.)
-    expect(fake.clock.t).toBeGreaterThanOrEqual((fake.log.length - 1) * 400);
+    // The walk keeps to the configured rate across its row lanes: at 2.5/s every two requests are at
+    // least 400 ms apart on the virtual clock (M11).
+    const gaps = fake.log.slice(1).map((r, i) => r.at - fake.log[i]!.at);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(400);
     expect(result.commentCalls).toBe(fake.log.filter((r) => r.path === '/v1/comments').length);
   });
 
@@ -234,29 +243,36 @@ describe('extract', () => {
     expect(entry).toMatchObject({ size: IMAGE_BYTES.length, name: 'foto.png' });
   });
 
-  it('a file that still fails after the refresh is marked failed and fails its page', async () => {
+  it('a file that still fails after the refresh is marked failed; the page stays extracted and the rerun retries only the file', async () => {
     const ws = workspace();
     const fake = fakeNotion(ws);
     fake.expire(IMAGE_URL);
-    // The block read again still carries the expired signature.
+    // The block read again fails too.
     fake.fail(`/v1/blocks/${IDS.image}`, 404, 'object_not_found');
     const result = await run(fake);
     expect(result.failures).toBe(1);
     expect((await readIndex())[sourceKeyOf(IMAGE_URL)]).toEqual({ failed: 'notion_http_error', name: 'foto.png' });
     const ledger = await Ledger.open(dir);
-    expect(ledger.get(`extract:page:${IDS.private}`)).toMatchObject({ stage: 'failed', code: 'file_failed' });
+    expect(ledger.get(`extract:files:${IDS.private}`)).toMatchObject({ stage: 'failed', code: 'file_failed' });
+    expect(ledger.get(`extract:page:${IDS.private}`)).toMatchObject({ stage: 'extracted' });
+    expect(await ids('blocks')).toContain(IDS.private);
 
-    // Healed: the rerun reads the page again and gets the file.
+    // Healed: the rerun does not read the page again; the file's block gives a fresh URL.
     fake.heal(`/v1/blocks/${IDS.image}`);
+    fake.log.length = 0;
     const again = await run(fake);
     expect(again.failures).toBe(0);
+    expect(fake.log.filter((r) => !isListing(r)).map(line)).toEqual([`GET /v1/blocks/${IDS.image}`]);
     expect((await readIndex())[sourceKeyOf(IMAGE_URL)]).toMatchObject({ size: IMAGE_BYTES.length });
   });
 
-  it('a file over maxFileMb is downloaded but flagged too_large', async () => {
+  it('a file over maxFileMb is reported too_large from Content-Length and not downloaded', async () => {
     const fake = fakeNotion(workspace());
-    await run(fake, { config: { maxFileMb: IMAGE_BYTES.length / (1024 * 1024) / 2 } });
-    expect((await readIndex())[sourceKeyOf(IMAGE_URL)]).toMatchObject({ size: IMAGE_BYTES.length, too_large: true });
+    const result = await run(fake, { config: { maxFileMb: IMAGE_BYTES.length / (1024 * 1024) / 2 } });
+    expect(result.failures).toBe(0);
+    expect((await readIndex())[sourceKeyOf(IMAGE_URL)]).toEqual({ too_large: true, size: IMAGE_BYTES.length, name: 'foto.png', mime: 'image/png' });
+    expect(result).toMatchObject({ files: 0, bytes: 0 });
+    expect((await readdir(join(dir, 'files'))).sort()).toEqual(['index.json']);
   });
 
   it('429 waits Retry-After', async () => {
@@ -289,7 +305,8 @@ describe('extract', () => {
     expect(extractExitCode(second)).toBe(0);
     const fetched = fake.log.filter((r) => !isListing(r)).map(line);
     expect(fetched.length).toBeGreaterThan(0);
-    for (const l of fetched) expect(l.includes(IDS.child) || l.includes(IDS.childText), l).toBe(true);
+    // The page itself, its comments and the synced reference on it — nothing else.
+    for (const l of fetched) expect(l.includes(IDS.child) || l.includes(IDS.childText) || l.includes(IDS.orphanRef), l).toBe(true);
     expect(await ids('blocks')).toContain(IDS.child);
   });
 
@@ -320,4 +337,245 @@ describe('extract', () => {
     // The fake file host throws if it sees an authorization header; every request was a read.
     expect(fake.log.every((r) => r.method === 'GET' || /^\/v1\/data_sources\/[^/]+\/query$/.test(r.path))).toBe(true);
   });
+
+  // --- Fix round 1 (P8-R66) -------------------------------------------------------------------
+
+  it('overlapSince floors to the read minute less a minute; readCovers needs the edit minute to have passed', () => {
+    expect(overlapSince('2026-11-20T10:00:30.500Z')).toBe('2026-11-20T09:59:00.000Z');
+    expect(overlapSince(new Date('2026-11-20T10:01:00.000Z'))).toBe('2026-11-20T10:00:00.000Z');
+    // Read in the edit's minute, or the next one (clock margin): an edit may be missing.
+    expect(readCovers('2026-11-20T10:00:00.000Z', '2026-11-20T10:00:30.000Z')).toBe(false);
+    expect(readCovers('2026-11-20T10:00:00.000Z', '2026-11-20T10:01:30.000Z')).toBe(false);
+    expect(readCovers('2026-11-20T10:00:00.000Z', '2026-11-20T10:02:00.000Z')).toBe(true);
+  });
+
+  it('an edit in the same minute as the previous read is fetched again (I1)', async () => {
+    const ws = workspace();
+    const fake = fakeNotion(ws);
+    // First read at 10:00:30, in the minute the fixture objects were last edited (10:00).
+    await run(fake, { now: '2026-11-20T10:00:30.000Z' });
+    // Someone edits the sub-page at 10:00:40: Notion still says 10:00.
+    const para = ws.blocks.get(IDS.childText)! as Record<string, unknown>;
+    para.paragraph = { rich_text: text('Aynı dakikada düzeltildi'), color: 'default' };
+    fake.log.length = 0;
+    await run(fake, { now: '2026-12-01T00:00:00.000Z' });
+    const tree = await read<NotionBlockTree[]>('blocks', IDS.child);
+    expect(JSON.stringify(tree)).toContain('Aynı dakikada düzeltildi');
+    expect(fake.log.some((r) => r.path === `/v1/blocks/${IDS.child}/children`)).toBe(true);
+
+    // That read started long after 10:00: the next run trusts the cache.
+    fake.log.length = 0;
+    await run(fake, { now: '2026-12-01T00:05:00.000Z' });
+    expect(fake.log.filter((r) => !isListing(r)).map(line)).toEqual([]);
+  });
+
+  it('a page whose file cannot be downloaded still has its sub-page and inline database extracted (I2)', async () => {
+    const ws = workspace();
+    const broken = '00000000-0000-4000-8000-0000000002f0';
+    ws.blocks.set(broken, { object: 'block', id: broken, type: 'file', has_children: false, file: { type: 'file', file: { url: 'https://files.notion.test/space/gone/eski.pdf?sig=1' }, name: 'eski.pdf', caption: [] } });
+    ws.children.get(IDS.root)!.unshift(broken);
+    const fake = fakeNotion(ws);
+    const result = await run(fake);
+    expect(result.failures).toBe(1);
+    const ledger = await Ledger.open(dir);
+    expect(ledger.get(`extract:page:${IDS.root}`)).toMatchObject({ stage: 'extracted' });
+    expect(ledger.get(`extract:files:${IDS.root}`)).toMatchObject({ stage: 'failed', code: 'file_failed' });
+    expect((await readIndex())[sourceKeyOf('https://files.notion.test/space/gone/eski.pdf')]).toEqual({ failed: 'file_http_404', name: 'eski.pdf' });
+    for (const p of [IDS.child, IDS.nested, IDS.row1, IDS.row2, IDS.row3]) expect(await ids('blocks')).toContain(p);
+    expect(await ids('databases')).toEqual([IDS.database]);
+  });
+
+  it('a page whose comments fail is failed, but its tree is cached and its subtree walked (I2)', async () => {
+    const fake = fakeNotion(workspace());
+    fake.fail(`/v1/comments?block_id=${IDS.root}`, 404, 'object_not_found');
+    const result = await run(fake);
+    expect(result.failures).toBe(1);
+    expect((await Ledger.open(dir)).get(`extract:page:${IDS.root}`)).toMatchObject({ stage: 'failed', code: 'notion_http_error' });
+    for (const p of [IDS.root, IDS.child, IDS.nested, IDS.row1]) expect(await ids('blocks')).toContain(p);
+    expect(await ids('databases')).toEqual([IDS.database]);
+
+    // A failed page whose tree cannot be read again still leads to its cached subtree.
+    fake.heal(`/v1/comments?block_id=${IDS.root}`);
+    fake.fail(`/v1/blocks/${IDS.root}/children`, 404, 'object_not_found');
+    fake.log.length = 0;
+    await rm(join(dir, 'extract', 'blocks', `${IDS.child}.json`));
+    await run(fake);
+    expect(await ids('blocks')).toContain(IDS.child);
+  });
+
+  it('a synced reference whose original is not in the extract gets its own children (I3)', async () => {
+    const fake = fakeNotion(workspace());
+    const result = await run(fake);
+    expect(result.failures).toBe(0);
+    expect(fake.log.filter((r) => r.path === `/v1/blocks/${IDS.orphanRef}/children`)).toHaveLength(1);
+    const tree = await read<NotionBlockTree[]>('blocks', IDS.child);
+    expect(tree.find((b) => b.id === IDS.orphanRef)!.children.map((c) => c.id)).toEqual([IDS.orphanText]);
+    // The reference to an original that is extracted stays empty and unread.
+    expect(fake.log.some((r) => r.path === `/v1/blocks/${IDS.syncedRef}/children`)).toBe(false);
+  });
+
+  it('a synced reference that cannot be read is noted block:synced_missing (I3)', async () => {
+    const fake = fakeNotion(workspace());
+    fake.fail(`/v1/blocks/${IDS.orphanRef}/children`, 404, 'object_not_found');
+    const result = await run(fake);
+    expect(result.failures).toBe(1);
+    const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string }[];
+    expect(notes).toContainEqual({ key: 'block:synced_missing', id: IDS.orphanRef, detail: 'notion_http_error' });
+    expect((await read<NotionBlockTree[]>('blocks', IDS.child)).find((b) => b.id === IDS.orphanRef)!.children).toEqual([]);
+  });
+
+  it('a linked child_database without an override is named, not a failure (M10)', async () => {
+    const inv = inventory();
+    inv.overrides = {};
+    const result = await run(fakeNotion(workspace()), { inventory: inv });
+    expect(result.failures).toBe(0);
+    const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string }[];
+    expect(notes).toContainEqual({ key: 'database:linked_without_override', id: IDS.linkedView, detail: 'object_not_found' });
+  });
+
+  it('a 404 for one database\'s views neither fails it nor turns REST views off (M3)', async () => {
+    const ws = workspace();
+    ws.views.clear();
+    const fake = fakeNotion(ws, { viewsEndpoint: true });
+    const result = await run(fake, { inventory: { ...inventory(), views: { [IDS.database]: [{ name: 'Pano' }] } } });
+    expect(result.failures).toBe(0);
+    expect(await read('views', IDS.database)).toEqual({ database_id: IDS.database, source: 'mcp', views: [{ name: 'Pano' }] });
+  });
+
+  it('the merged rollup or relation list keeps the last page\'s aggregate (M5)', async () => {
+    await run(fakeNotion(workspace()));
+    const items = await read<Record<string, NotionPropertyItemList>>('property_items', IDS.row1);
+    expect(items[PROP.related]!.property_item).toMatchObject({ served_from: 28 });
+  });
+
+  it('the run records which pages, databases and rows it reached (M6)', async () => {
+    await run(fakeNotion(workspace()));
+    const reached = JSON.parse(await readFile(join(dir, 'report', REACHED_FILE), 'utf8')) as Record<string, unknown>;
+    expect(reached).toEqual({
+      since: null,
+      pages: [IDS.root, IDS.child, IDS.private, IDS.nested].sort(),
+      databases: [IDS.database],
+      rows: [IDS.row1, IDS.row2, IDS.row3],
+    });
+  });
+
+  it('the source key is the sha256 of the URL without its query, as Task 9 computes it (M4)', () => {
+    const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+    expect(sourceKeyOf(`${IMAGE_URL}?sig=1`)).toBe(sha(IMAGE_URL));
+    expect(sourceKeyOf(IMAGE_URL)).toBe(sha(IMAGE_URL));
+  });
+
+  it('two lanes writing the same file at once both succeed (M1)', async () => {
+    const path = join(dir, 'same.json');
+    await Promise.all(Array.from({ length: 8 }, (_, i) => writePrivate(path, `{"n":${i}}`)));
+    expect(JSON.parse(await readFile(path, 'utf8'))).toHaveProperty('n');
+    expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('pool stops taking work after the first error (M9)', async () => {
+    const started: number[] = [];
+    const p = pool([1, 2, 3, 4, 5, 6, 7, 8], 3, async (n) => {
+      started.push(n);
+      await new Promise((r) => setTimeout(r, 5));
+      if (n === 2) throw new Error('boom');
+    });
+    await expect(p).rejects.toThrow('boom');
+    expect(started.length).toBeLessThanOrEqual(4);
+  });
 });
+
+describe('FileStore (I4, M7, M8)', () => {
+  const MB = 1024 * 1024;
+  const url = 'https://files.notion.test/space/x/video.mp4?sig=1';
+  const key = sourceKeyOf(url);
+
+  async function store(fetchFile: typeof fetch, o: { maxFileMb?: number; idleTimeoutMs?: number } = {}) {
+    return FileStore.open(join(dir, 'files'), { fetchFile, maxFileMb: o.maxFileMb ?? 2, hosts: ['notion.test'], idleTimeoutMs: o.idleTimeoutMs ?? 1000 });
+  }
+  const leftovers = async () => (await readdir(join(dir, 'files'))).filter((f) => f !== 'index.json');
+  const noRefresh = async () => {
+    throw new Error('no refresh expected');
+  };
+
+  /** A body of `chunks` pieces of `size` bytes, each after `delayMs`; counts what was pulled. */
+  function body(chunks: number, size: number, delayMs = 0) {
+    const pulled = { n: 0 };
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (pulled.n >= chunks) return c.close();
+        pulled.n++;
+        if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        c.enqueue(new Uint8Array(size).fill(pulled.n));
+      },
+    });
+    return { stream, pulled };
+  }
+
+  it('a Content-Length over the limit is too_large and the body is never read', async () => {
+    const b = body(100, MB);
+    const fs = await store((async () => new Response(b.stream, { headers: { 'content-length': String(100 * MB), 'content-type': 'video/mp4' } })) as typeof fetch);
+    await fs.download({ url, name: 'video.mp4' }, noRefresh);
+    expect(fs.entry(key)).toEqual({ too_large: true, size: 100 * MB, name: 'video.mp4', mime: 'video/mp4' });
+    expect(b.pulled.n).toBeLessThanOrEqual(1);
+    expect(await leftovers()).toEqual([]);
+    expect(fs.downloaded).toBe(0);
+  });
+
+  it('without Content-Length the streamed bytes stop the transfer at the limit, keeping nothing', async () => {
+    const b = body(100, MB);
+    const fs = await store((async () => new Response(b.stream)) as typeof fetch);
+    await fs.download({ url, name: 'video.mp4' }, noRefresh);
+    expect(fs.entry(key)).toMatchObject({ too_large: true, size: 3 * MB });
+    expect(b.pulled.n).toBeLessThanOrEqual(4);
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('a stalled body fails after the idle timeout and leaves no partial file', async () => {
+    let n = 0;
+    const stalled = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (n++ === 0) c.enqueue(new Uint8Array(10));
+        return new Promise(() => undefined); // never another chunk
+      },
+    });
+    const fs = await store((async () => new Response(stalled)) as typeof fetch, { idleTimeoutMs: 50 });
+    await expect(fs.download({ url, name: 'video.mp4' }, noRefresh)).rejects.toMatchObject({ code: 'file_stalled' });
+    expect(fs.entry(key)).toEqual({ failed: 'file_stalled', name: 'video.mp4' });
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('a slow but steady body longer than the idle timeout completes, streamed to disk under its sha', async () => {
+    const b = body(6, 1000, 25);
+    const fs = await store((async () => new Response(b.stream)) as typeof fetch, { idleTimeoutMs: 60 });
+    await fs.download({ url, name: 'video.mp4' }, noRefresh);
+    const bytes = new Uint8Array(6000);
+    for (let i = 0; i < 6; i++) bytes.fill(i + 1, i * 1000, (i + 1) * 1000);
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    expect(fs.entry(key)).toEqual({ sha, size: 6000, name: 'video.mp4', mime: 'application/octet-stream' });
+    expect(new Uint8Array(await readFile(join(dir, 'files', sha)))).toEqual(bytes);
+    expect(await mode(join(dir, 'files', sha))).toBe(0o600);
+    expect(await leftovers()).toEqual([sha]);
+  });
+
+  it('an owner with several expired files is read again once (M7)', async () => {
+    const urls = ['https://files.notion.test/a/1.png', 'https://files.notion.test/a/2.png'];
+    const fs = await store((async (input: string | URL | Request) => {
+      const u = String(input);
+      return u.endsWith('sig=2') ? new Response(new TextEncoder().encode(u)) : new Response('denied', { status: 403 });
+    }) as typeof fetch);
+    let refreshes = 0;
+    const value = urls.map((u) => ({ type: 'file', file: { url: `${u}?sig=1` } }));
+    await fs.downloadAll([{ value, refresh: async () => (refreshes++, urls.map((u) => ({ type: 'file', file: { url: `${u}?sig=2` } }))) }]);
+    expect(refreshes).toBe(1);
+    expect(fs.downloaded).toBe(2);
+  });
+
+  it('a file on a host that is not Notion\'s is refused without a request (M8)', async () => {
+    let calls = 0;
+    const fs = await store((async () => (calls++, new Response('x'))) as typeof fetch);
+    await expect(fs.download({ url: 'https://evil.test/x.png?sig=1', name: 'x.png' }, noRefresh)).rejects.toMatchObject({ code: 'file_host_refused' });
+    await expect(fs.download({ url: 'http://files.notion.test/x.png', name: 'x.png' }, noRefresh)).rejects.toMatchObject({ code: 'file_url_refused' });
+    expect(calls).toBe(0);
+  });
+});
+

@@ -20,11 +20,13 @@ const REQUEST_TIMEOUT_MS = 60_000;
 const MAX_NOTION_MESSAGE = 300;
 
 /**
- * `/v1/…` with path segments of letters, digits, `_`, `-` and `%XX` (Notion's property ids arrive
+ * `/v1/…` with path segments of letters, digits, `_`, `-`, `.` and `%XX` (Notion's property ids arrive
  * percent-encoded, `%3AUPp`), and an optional query string. A path the URL parser would rewrite
- * (`%2e%2e`) is refused in `allowedUrl`.
+ * (`.`, `..`) is refused in `allowedUrl`, and so are encoded separators, dots and control characters.
  */
-const READ_PATH = /^\/v1(?:\/(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2})+)+\/?(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
+const READ_PATH = /^\/v1(?:\/(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2})+)+\/?(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
+/** `%2F` (/), `%5C` (\\), `%2E` (.), `%00`–`%1F` and `%7F` in the path: never part of a Notion id (M2). */
+const ENCODED_UNSAFE = /%(?:2[Ff]|5[Cc]|2[Ee]|[01][0-9A-Fa-f]|7[Ff])/;
 /** The data-source query, with an optional query string (`filter_properties`). */
 const QUERY_PATH = /^\/v1\/data_sources\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/query(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
 
@@ -211,9 +213,11 @@ function allowedUrl(method: string, path: string): string | null {
   } else if (method === 'POST') {
     if (path !== '/v1/search' && !QUERY_PATH.test(path)) return null;
   } else return null;
+  const pathPart = path.split('?')[0]!;
+  if (ENCODED_UNSAFE.test(pathPart)) return null;
   const url = new URL(NOTION_ORIGIN + path);
-  // A dot segment hidden as `%2e` is resolved by the parser: only the path exactly as written may go.
-  if (url.pathname !== path.split('?')[0]) return null;
+  // A dot segment is resolved by the parser: only the path exactly as written may go.
+  if (url.pathname !== pathPart) return null;
   return url.origin === NOTION_ORIGIN && url.pathname.startsWith('/v1/') ? url.href : null;
 }
 

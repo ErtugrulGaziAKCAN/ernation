@@ -44,6 +44,9 @@ export const IDS = {
   tableRow2: id(0x232),
   linkedView: id(0x240),
   childText: id(0x250),
+  orphanRef: id(0x251),
+  orphanOriginal: id(0x2a0),
+  orphanText: id(0x2a1),
   nestedText: id(0x260),
   image: id(0x270),
   privateText: id(0x271),
@@ -195,7 +198,14 @@ export function workspace(): FakeWorkspace {
     block(IDS.tableRow1, 'table_row', { cells: [text('Ad'), text('Durum')] }),
     block(IDS.tableRow2, 'table_row', { cells: [text('Bir'), []] }),
   );
-  put(IDS.child, paragraph(IDS.childText, 'Alt sayfa metni'));
+  put(
+    IDS.child,
+    paragraph(IDS.childText, 'Alt sayfa metni'),
+    // A reference whose original lives on a page the extract never reaches: Notion serves the
+    // original's content as the reference's children.
+    block(IDS.orphanRef, 'synced_block', { synced_from: { type: 'block_id', block_id: IDS.orphanOriginal } }, true),
+  );
+  put(IDS.orphanRef, paragraph(IDS.orphanText, 'Başka sayfadan eşitlenen metin'));
   put(IDS.nested, paragraph(IDS.nestedText, 'İç sayfa metni'));
   put(
     IDS.private,

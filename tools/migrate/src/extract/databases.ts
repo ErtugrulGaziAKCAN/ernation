@@ -4,54 +4,100 @@
 // may be cut short: a relation, people, text or rollup value that reports `has_more` or holds 25 items,
 // and every formula or rollup that reads a relation holding 25 or more ids (F15: Notion evaluates
 // page-object formulas over the first 25 references — unverified, confirmed on the first extract).
+import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 import type { NotionBlockTree, NotionDatabase, NotionDataSource, NotionPage, NotionPropertyItem, NotionPropertyItemList, NotionPropertyValue } from '../notion/types';
 import { fetchBlockTree, richTextBlockIds } from './blocks';
 import { extractPageComments } from './comments';
 import { extractViews } from './views';
-import { blockFileOwners, encodeQuery, pageFileOwner, pool, type Walk } from './walk';
+import { encodeQuery, pageFiles, pool, type Walk } from './walk';
 
 /** Notion's page objects hold at most this many references per value. */
 export const PAGE_OBJECT_REFS = 25;
 /** Rows worked on at once; the client spaces the requests to `rps` across all of them. */
 const ROW_LANES = 3;
+const QUERY_PAGE = 100;
 const LIST_TYPES = new Set(['relation', 'people', 'rich_text', 'title', 'rollup']);
 
 export type PropertyItems = Record<string /* property id */, NotionPropertyItem | NotionPropertyItemList>;
 
-export async function extractDatabase(w: Walk, id: string): Promise<void> {
+export async function extractDatabase(w: Walk, id: string, via: 'root' | 'block'): Promise<void> {
   const key = `extract:database:${id}`;
   await w.unit(key, async () => {
-    const db = await w.client.get<NotionDatabase>(`/v1/databases/${id}`);
+    let db: NotionDatabase;
+    try {
+      db = await w.client.get<NotionDatabase>(`/v1/databases/${id}`);
+    } catch (e) {
+      // M10: a `child_database` block Notion will not serve is a linked view the inventory has no
+      // override for (or a database not connected): named for preflight, not a failure of every run.
+      if (via === 'block' && e instanceof MigrateError && (e.status === 404 || e.status === 400)) {
+        w.note({ key: 'database:linked_without_override', id, detail: e.notionCode ?? e.code });
+        return null;
+      }
+      throw e;
+    }
+    w.reached.databases.add(id);
     const fresh = w.isFresh(key, db.last_edited_time, 'databases', id) && w.store.has('views', id);
-    if (!fresh) {
-      await w.files.downloadAll([{ value: { icon: db.icon, cover: db.cover }, refresh: () => w.client.get(`/v1/databases/${id}`) }]);
-      await w.store.write('databases', id, db);
+    if (!fresh) await w.store.write('databases', id, db);
+    if (db.in_trash !== true) {
+      for (const ref of db.data_sources) {
+        const ds = await w.client.get<NotionDataSource>(`/v1/data_sources/${ref.id}`);
+        await w.store.write('data_sources', ds.id, ds);
+        await extractRows(w, ds, id);
+      }
+      if (!fresh) await extractViews(w, id);
     }
-    if (db.in_trash === true) return db.last_edited_time;
-    for (const ref of db.data_sources) {
-      const ds = await w.client.get<NotionDataSource>(`/v1/data_sources/${ref.id}`);
-      await w.store.write('data_sources', ds.id, ds);
-      const rows = await queryRows(w, ds.id);
-      await pool(rows, ROW_LANES, (row) => extractRow(w, row, ds, id));
-    }
-    if (!fresh) await extractViews(w, id);
-    return db.last_edited_time;
+    return fresh ? null : db.last_edited_time;
+  });
+  await databaseFiles(w, id);
+}
+
+/** The database's icon and cover files, as their own unit keyed by the database's read. */
+async function databaseFiles(w: Walk, id: string): Promise<void> {
+  const db = w.ledger.get(`extract:database:${id}`);
+  if (db?.stage !== 'extracted' || db.read === undefined || !w.store.has('databases', id)) return;
+  const key = `extract:files:${id}`;
+  const done = w.ledger.get(key);
+  if (done?.stage === 'extracted' && done.edited === db.read) return;
+  await w.unit(key, async () => {
+    const cached = await w.store.read<NotionDatabase>('databases', id);
+    await w.files.downloadAll([{ value: { icon: cached.icon, cover: cached.cover }, refresh: () => w.client.get(`/v1/databases/${id}`) }]);
+    return db.read;
   });
 }
 
-async function queryRows(w: Walk, dataSourceId: string): Promise<NotionPage[]> {
+/** Rows a query page at a time, so their signed file URLs are used while fresh (M7). */
+async function extractRows(w: Walk, ds: NotionDataSource, databaseId: string): Promise<void> {
   const delta = w.since === undefined ? {} : { filter: { timestamp: 'last_edited_time', last_edited_time: { on_or_after: w.since } } };
-  const rows: NotionPage[] = [];
   const pages = w.client.paginate<{ object: string }>((cursor) =>
-    w.client.query(dataSourceId, { page_size: 100, ...delta, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
+    w.client.query(ds.id, { page_size: QUERY_PAGE, ...delta, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
   );
-  for await (const r of pages) if (r.object === 'page') rows.push(r as NotionPage);
-  return rows;
+  let batch: NotionPage[] = [];
+  const flush = async () => {
+    const rows = batch;
+    batch = [];
+    await pool(rows, ROW_LANES, (row) => extractRow(w, row, ds, databaseId));
+  };
+  for await (const r of pages) {
+    if (r.object !== 'page') continue;
+    batch.push(r as NotionPage);
+    if (batch.length >= QUERY_PAGE) await flush();
+  }
+  await flush();
 }
 
-/** One row: its object (always rewritten — the listing gave it for free), then blocks, property items, comments and files when it changed. */
+/**
+ * One row: its object (always rewritten — the listing gave it for free), then, when it changed, its
+ * tree (cached and its sub-pages queued first), property items and page comments; then its files.
+ */
 async function extractRow(w: Walk, row: NotionPage, ds: NotionDataSource, databaseId: string): Promise<void> {
+  if (uuidOf(row.id) === null) {
+    // M9: never a file name; counted and named instead of stopping the database.
+    w.failures++;
+    w.note({ key: 'row:bad_id', id: databaseId });
+    return;
+  }
+  w.reached.rows.add(row.id);
   await w.store.write('pages', row.id, row);
   const key = `extract:page:${row.id}`;
   const found: { tree?: NotionBlockTree[] } = {};
@@ -60,19 +106,21 @@ async function extractRow(w: Walk, row: NotionPage, ds: NotionDataSource, databa
   } else {
     await w.unit(key, async () => {
       const tree = await fetchBlockTree(w, row.id);
-      await w.files.downloadAll([pageFileOwner(w, row), ...blockFileOwners(w, tree)]);
+      await w.store.write('blocks', row.id, tree);
+      found.tree = tree;
       const items = await fetchPropertyItems(w, row, ds);
       if (Object.keys(items).length > 0) await w.store.write('property_items', row.id, items);
       else await w.store.remove('property_items', row.id);
       await extractPageComments(w, row.id, []);
-      await w.store.write('blocks', row.id, tree);
-      found.tree = tree;
       return row.last_edited_time;
     });
+    if (!found.tree && w.store.has('blocks', row.id)) found.tree = await w.store.read<NotionBlockTree[]>('blocks', row.id);
   }
-  if (!found.tree) return;
-  w.rows.push({ row: row.id, database: databaseId, edited: row.last_edited_time, blocks: richTextBlockIds(found.tree) });
-  w.enqueueChildren(found.tree);
+  if (found.tree) {
+    w.rows.push({ row: row.id, database: databaseId, blocks: richTextBlockIds(found.tree) });
+    w.addTree(row.id, found.tree);
+  }
+  await pageFiles(w, row.id);
 }
 
 /** Every item list of the properties `propertyItemsToFetch` names, all pages. */
@@ -90,7 +138,8 @@ async function fetchPropertyItems(w: Walk, row: NotionPage, ds: NotionDataSource
         return { results: [], has_more: false, next_cursor: null };
       }
       const list = got as NotionPropertyItemList;
-      head ??= list;
+      // M5: a rollup's aggregate is taken from the last page, which has seen every item.
+      head = list;
       return list;
     });
     for await (const item of pages) results.push(item);
@@ -192,7 +241,7 @@ function normalId(id: string): string {
   }
 }
 
-/** The property id as one path segment of letters, digits, `-`, `_` and `%XX`. */
+/** The property id as one path segment of letters, digits, `-`, `_`, `.` and `%XX` (the client refuses `%2E`). */
 export function encodePropertyId(id: string): string {
-  return encodeQuery(normalId(id));
+  return encodeQuery(normalId(id)).replace(/%2E/g, '.');
 }
