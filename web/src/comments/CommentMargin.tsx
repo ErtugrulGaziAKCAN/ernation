@@ -1,13 +1,14 @@
 import { CommentsExtension, type ThreadData } from '@blocknote/core/comments';
 import { useExtension, useExtensionState, useThreads } from '@blocknote/react';
 import { MessageSquare } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import type { AnyEditor } from '../editor/actions';
 import { useT } from '../i18n';
 import { blockContentOf, blockLabel, useLayoutTick } from './BlockComments';
 import { setMarginShown } from './comment-state';
 import { CommentThread } from './CommentThread';
-import { useThreadFocus } from './PageDiscussion';
+import { useThreadFocus } from './NewThread';
+import { useSizeWatch } from './size-watch';
 import { isReactionThread } from './panel-model';
 
 // Inline comments beside the text (Plan 6 Task 5, "Satır içi yorumlar"). With "Metnin yanında"
@@ -92,17 +93,16 @@ function MarginColumn({ editor, body, frame }: { editor: AnyEditor; body: HTMLEl
   const selected = useExtensionState(CommentsExtension, { selector: (s) => s.selectedThreadId });
   const focus = useThreadFocus();
   const layer = useRef<HTMLDivElement>(null);
-  const shown = useRef(new Map<string, HTMLDivElement>());
   const [items, setItems] = useState<Item[]>([]);
   const [column, setColumn] = useState<{ left: number; width: number } | null>(null);
-  // A thread growing (its reply box opening, a reply arriving) moves the ones below it.
-  const [heights, setHeights] = useState(0);
-  const sizes = useMemo(() => (typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => setHeights((h) => h + 1))), []);
-  useEffect(() => () => sizes?.disconnect(), [sizes]);
+  // A thread growing (its reply box opening, a reply arriving) moves the ones below it: its real
+  // height change asks for one more placing; idle frames ask for nothing (review round 1, finding 1).
+  const again = useRef<() => void>(() => undefined);
+  const watch = useSizeWatch(() => again.current());
 
   const list = useMemo(() => [...threads.values()].filter((t) => isOpen(t) && inMargin(t)), [threads]);
 
-  useLayoutTick(
+  again.current = useLayoutTick(
     body,
     () => {
       const origin = layer.current?.getBoundingClientRect();
@@ -134,15 +134,16 @@ function MarginColumn({ editor, body, frame }: { editor: AnyEditor; body: HTMLEl
       }
       wanted.sort((a, b) => a.top - b.top);
       // Pushed down below the one above (its height as drawn; a new one counts as one line).
+      const drawn = (id: string) => layer.current?.querySelector<HTMLElement>(`.ern-margin-thread[data-thread-id="${CSS.escape(id)}"]`)?.offsetHeight;
       let floor = -Infinity;
       const next = wanted.map((w) => {
         const top = Math.max(w.top, floor);
-        floor = top + (shown.current.get(w.id)?.offsetHeight ?? 72) + STACK_GAP;
+        floor = top + (drawn(w.id) ?? 72) + STACK_GAP;
         return { id: w.id, top };
       });
       setItems((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     },
-    [list, positions, heights, frame],
+    [list, positions, frame],
   );
 
   const byId = new Map(list.map((t) => [t.id, t]));
@@ -152,29 +153,43 @@ function MarginColumn({ editor, body, frame }: { editor: AnyEditor; body: HTMLEl
         items.map((it) => {
           const t = byId.get(it.id);
           if (!t) return null;
+          const handlers = focus(t);
           return (
-            <div
+            <MarginThread
               key={it.id}
-              ref={(el) => {
-                const was = shown.current.get(it.id);
-                if (was && was !== el) sizes?.unobserve(was);
-                if (el) {
-                  shown.current.set(it.id, el);
-                  sizes?.observe(el);
-                } else shown.current.delete(it.id);
-              }}
-              className="ern-margin-thread"
-              data-thread-id={it.id}
-              data-selected={selected === it.id ? 'true' : 'false'}
-              style={{ top: it.top, left: column.left, width: column.width }}
-            >
-              <CommentThread thread={t} selected={selected === it.id} {...focus(t)} />
-            </div>
+              thread={t}
+              selected={selected === it.id}
+              top={it.top}
+              left={column.left}
+              width={column.width}
+              watch={watch(it.id)}
+              onFocus={handlers.onFocus}
+              onBlur={handlers.onBlur}
+            />
           );
         })}
     </div>
   );
 }
+
+/** One thread beside the text; drawn again only when its thread, selection or place changes. */
+const MarginThread = memo(function MarginThread(props: {
+  thread: ThreadData;
+  selected: boolean;
+  top: number;
+  left: number;
+  width: number;
+  watch: (el: HTMLElement | null) => void;
+  onFocus: (e: FocusEvent) => void;
+  onBlur: (e: FocusEvent) => void;
+}) {
+  const { thread, selected } = props;
+  return (
+    <div ref={props.watch} className="ern-margin-thread" data-thread-id={thread.id} data-selected={selected ? 'true' : 'false'} style={{ top: props.top, left: props.left, width: props.width }}>
+      <CommentThread thread={thread} selected={selected} tabIndex={0} onFocus={props.onFocus} onBlur={props.onBlur} />
+    </div>
+  );
+});
 
 function Bubbles({ editor, body }: { editor: AnyEditor; body: HTMLElement | null }) {
   const m = useT();

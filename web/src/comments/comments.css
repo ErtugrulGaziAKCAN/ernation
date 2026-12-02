@@ -136,10 +136,6 @@
   max-height: min(60vh, 520px);
   overflow-y: auto;
 }
-.ern-block-composer .bn-thread {
-  box-shadow: none;
-  border: 1px solid var(--border);
-}
 
 /* A reader's "Yorum" on a block (fix round 1, I1): at the block's right edge on hover; a block that
    takes block comments keeps it as a tab stop, shown while focused. */

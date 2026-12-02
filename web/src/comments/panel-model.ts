@@ -24,9 +24,21 @@ export type OrderContext = {
 export function isOrphaned(t: ThreadData, ctx: OrderContext): boolean {
   const m = metaOf(t);
   if (m.anchor === 'page') return false;
-  if (m.anchor === 'property') return !m.property || !ctx.schemaOrder.includes(m.property);
-  if (m.anchor === 'block') return !m.block || !ctx.blockOrder.includes(m.block);
+  const { blocks, schema } = setsOf(ctx);
+  if (m.anchor === 'property') return !m.property || !schema.has(m.property);
+  if (m.anchor === 'block') return !m.block || !blocks.has(m.block);
   return !ctx.positions.has(t.id);
+}
+
+/** The context's block and property ids as sets (made once per context: lookups stay O(1) on a long page). */
+const sets = new WeakMap<OrderContext, { blocks: Set<string>; schema: Set<string>; blockAt: Map<string, number> }>();
+function setsOf(ctx: OrderContext) {
+  let s = sets.get(ctx);
+  if (!s) {
+    s = { blocks: new Set(ctx.blockOrder), schema: new Set(ctx.schemaOrder), blockAt: new Map(ctx.blockOrder.map((id, i) => [id, i])) };
+    sets.set(ctx, s);
+  }
+  return s;
 }
 
 const time = (t: ThreadData) => t.createdAt.getTime();
@@ -48,12 +60,14 @@ export function orderThreads(threads: ThreadData[], ctx: OrderContext): ThreadDa
     else body.push(t);
   }
   page.sort((a, b) => time(b) - time(a));
-  const schemaAt = (t: ThreadData) => ctx.schemaOrder.indexOf(metaOf(t).property ?? '');
+  const { blockAt } = setsOf(ctx);
+  const schemaIndex = new Map(ctx.schemaOrder.map((id, i) => [id, i]));
+  const schemaAt = (t: ThreadData) => schemaIndex.get(metaOf(t).property ?? '') ?? -1;
   property.sort((a, b) => schemaAt(a) - schemaAt(b) || time(a) - time(b));
   // Positioned threads by position; a block thread without one after them, by its block's place.
   const bodyKey = (t: ThreadData): [number, number] => {
     const at = ctx.positions.get(t.id);
-    return at !== undefined ? [0, at] : [1, ctx.blockOrder.indexOf(metaOf(t).block ?? '')];
+    return at !== undefined ? [0, at] : [1, blockAt.get(metaOf(t).block ?? '') ?? -1];
   };
   body.sort((a, b) => {
     const [ka, pa] = bodyKey(a);

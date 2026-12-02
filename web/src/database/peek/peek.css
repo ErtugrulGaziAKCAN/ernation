@@ -108,6 +108,13 @@
 .peek-center[data-comments='open'] .peek-body {
   margin-right: var(--comments-panel-width);
 }
+.peek-side[data-comments='inside'] .peek-comments-host {
+  top: var(--peek-header-height);
+  right: 0;
+}
+.peek-side[data-comments='inside'] .peek-body {
+  margin-right: var(--comments-panel-width);
+}
 .peek-comments-host > .comments-panel {
   height: 100%;
 }

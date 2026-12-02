@@ -1,14 +1,14 @@
 import { CommentsExtension, type ThreadData } from '@blocknote/core/comments';
 import { useExtension, useExtensionState, useThreads } from '@blocknote/react';
 import { X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import type { AnyEditor } from '../editor/actions';
 import { useT } from '../i18n';
 import { blockContentOf, blockLabel, InEditorUi } from './BlockComments';
 import { commentPage, useCommentPage } from './comment-state';
 import { CommentThread } from './CommentThread';
-import { useThreadFocus } from './PageDiscussion';
+import { useThreadFocus } from './NewThread';
 import { filterThreads, isOrphaned, orderThreads, threadAuthors, type OrderContext } from './panel-model';
 
 // The comments panel (Plan 6 Task 5, parity "Yorumlar paneli"): a column at the right of the page,
@@ -21,21 +21,45 @@ import { filterThreads, isOrphaned, orderThreads, threadAuthors, type OrderConte
 // cannot comment) selects the thread and scrolls the page to what it is on. The page's editor draws
 // it: into `.main` beside the page, or into the peek (the peek keeps a place for it).
 
-/** The page's blocks in document order with where each starts (ProseMirror positions) and its kind. */
-export function blockPlaces(editor: AnyEditor): Map<string, { pos: number; type: string }> {
+/**
+ * Where the blocks of block threads are (review round 1, finding 2): only those blocks, looked up
+ * in the drawn page (not a walk of the whole document on every keystroke): each one's start
+ * (ProseMirror position) and its kind. A block that is not drawn is gone.
+ */
+export function blockThreadPlaces(editor: AnyEditor, body: HTMLElement | null, blockIds: Iterable<string>): Map<string, { pos: number; type: string }> {
   const out = new Map<string, { pos: number; type: string }>();
-  const doc = editor.prosemirrorView?.state.doc;
-  doc?.descendants((node, pos) => {
-    if (node.type.name === 'blockContainer' && typeof node.attrs.id === 'string') out.set(node.attrs.id, { pos, type: node.firstChild?.type.name ?? '' });
-    return true;
-  });
+  const view = editor.prosemirrorView;
+  if (!view || !body) return out;
+  for (const id of blockIds) {
+    if (out.has(id)) continue;
+    const el = body.querySelector<HTMLElement>(`.bn-block[data-id="${CSS.escape(id)}"]`);
+    if (!el) continue;
+    try {
+      out.set(id, { pos: view.posAtDOM(el, 0), type: el.querySelector('.bn-block-content')?.getAttribute('data-content-type') ?? '' });
+    } catch {
+      // not in the document any more
+    }
+  }
   return out;
 }
 
-/** A number that changes whenever the editor's document does (a memo of the blocks follows it). */
-export function useDocTick(editor: AnyEditor): number {
+/**
+ * A number that changes after the editor's document did, at most once an animation frame: a block
+ * deleted with no commented text on the page moves no thread position, yet its threads lose their
+ * place. The cards are memoised, so a change redraws the panel's list, not every thread.
+ */
+function useDocTick(editor: AnyEditor): number {
   const [tick, setTick] = useState(0);
-  useEffect(() => editor.onChange(() => setTick((t) => t + 1)), [editor]);
+  useEffect(() => {
+    let frame = 0;
+    const off = editor.onChange(() => {
+      if (!frame) frame = requestAnimationFrame(() => ((frame = 0), setTick((t) => t + 1)));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      off?.();
+    };
+  }, [editor]);
   return tick;
 }
 
@@ -72,13 +96,19 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
   const positions = useExtensionState(CommentsExtension, { selector: (s) => s.threadPositions }) as Map<string, { from: number; to: number }>;
   const selected = useExtensionState(CommentsExtension, { selector: (s) => s.selectedThreadId });
   const { schema } = useCommentPage(pageId);
-  const tick = useDocTick(editor);
-  const blocks = useMemo(() => blockPlaces(editor), [editor, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   const [status, setStatus] = useState<Status>('open');
   const [author, setAuthor] = useState<string | null>(null);
   const panel = useRef<HTMLElement>(null);
 
+  // Derived once per change of the threads or of the document (positions): no walk of the whole
+  // document, set lookups only (review round 1, finding 2).
   const all = useMemo(() => [...threads.values()], [threads]);
+  const blockIds = useMemo(
+    () => all.flatMap((t) => ((t.metadata as { anchor?: string; block?: string }).anchor === 'block' ? [(t.metadata as { block?: string }).block ?? ''] : [])),
+    [all],
+  );
+  const tick = useDocTick(editor);
+  const blocks = useMemo(() => blockThreadPlaces(editor, body, blockIds), [editor, body, blockIds, positions, tick]); // eslint-disable-line react-hooks/exhaustive-deps
   const ctx = useMemo<OrderContext>(() => {
     const at = new Map<string, number>();
     for (const t of all) {
@@ -89,12 +119,15 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
         if (place) at.set(t.id, place.pos);
       } else if (text) at.set(t.id, text.from);
     }
-    return { positions: at, blockOrder: [...blocks.keys()], schemaOrder: schema?.map((p) => p.id) ?? [] };
+    const order = [...blocks].sort((a, b) => a[1].pos - b[1].pos).map(([id]) => id);
+    return { positions: at, blockOrder: order, schemaOrder: schema?.map((p) => p.id) ?? [] };
   }, [all, positions, blocks, schema]);
   const authors = useMemo(() => threadAuthors(all), [all]);
-  const shown = orderThreads(filterThreads(all, { status, author }), ctx);
-  const live = shown.filter((t) => !isOrphaned(t, ctx));
-  const orphans = shown.filter((t) => isOrphaned(t, ctx));
+  const { live, orphans, count } = useMemo(() => {
+    const shown = orderThreads(filterThreads(all, { status, author }), ctx);
+    const orphaned = new Set(shown.filter((t) => isOrphaned(t, ctx)).map((t) => t.id));
+    return { live: shown.filter((t) => !orphaned.has(t.id)), orphans: shown.filter((t) => orphaned.has(t.id)), count: shown.length };
+  }, [all, status, author, ctx]);
 
   // Focus comes into the panel when it opens, and goes back where it was when it closes.
   useEffect(() => {
@@ -120,7 +153,16 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
     );
   }, [selected]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const focus = useThreadFocus((t) => revealAnchor(editor, body, pageId, t, ext.store.state.threadPositions));
+  const reveal = (t: ThreadData) => revealAnchor(editor, body, pageId, t, ext.store.state.threadPositions);
+  const focus = useThreadFocus(reveal);
+  // A click on the quote line selects the thread, as focus in it does (stable: the cards are memoised).
+  const latest = useRef({ ext, reveal });
+  latest.current = { ext, reveal };
+  const pick = useCallback((t: ThreadData) => {
+    const { ext: e, reveal: r } = latest.current;
+    if (e.store.state.selectedThreadId !== t.id) e.selectThread(t.id, false);
+    r(t);
+  }, []);
   const quoteOf = (t: ThreadData): string => {
     const meta = t.metadata as { anchor?: string; quote?: string; block?: string; property?: string };
     if (meta.anchor === 'text') return meta.quote ? `“${meta.quote}”` : '';
@@ -132,28 +174,9 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
     return '';
   };
   const item = (t: ThreadData, orphaned: boolean) => {
-    const quote = quoteOf(t);
+    const handlers = focus(t);
     return (
-      <li
-        key={t.id}
-        className="comments-panel-item"
-        data-testid="comments-panel-thread"
-        data-thread-id={t.id}
-        data-selected={selected === t.id ? 'true' : 'false'}
-        onClick={(e) => {
-          // A click on the quote line (or anywhere not inside the thread's own controls) selects it, as Tab does.
-          if ((e.target as Element).closest('.bn-thread, .ern-thread-bar')) return;
-          if (selected !== t.id) ext.selectThread(t.id, false);
-          revealAnchor(editor, body, pageId, t, ext.store.state.threadPositions);
-        }}
-      >
-        {quote && (
-          <div className="comments-panel-quote" data-testid="comments-panel-quote">
-            {quote}
-          </div>
-        )}
-        <CommentThread thread={t} selected={selected === t.id} orphaned={orphaned} {...focus(t)} />
-      </li>
+      <PanelCard key={t.id} thread={t} selected={selected === t.id} orphaned={orphaned} quote={quoteOf(t)} onPick={pick} onFocus={handlers.onFocus} onBlur={handlers.onBlur} />
     );
   };
 
@@ -197,7 +220,7 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
       </div>
       <div className="comments-panel-list">
         <InEditorUi>
-          {shown.length === 0 ? (
+          {count === 0 ? (
             <p className="comments-panel-empty" data-testid="comments-panel-empty">
               {status === 'open' ? mp.noOpen : mp.noResolved}
             </p>
@@ -218,3 +241,36 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
     host,
   );
 }
+
+/** One listed thread under its quote line; drawn again only when its thread, selection, quote or group changes. */
+const PanelCard = memo(function PanelCard(props: {
+  thread: ThreadData;
+  selected: boolean;
+  orphaned: boolean;
+  quote: string;
+  onPick: (t: ThreadData) => void;
+  onFocus: (e: FocusEvent) => void;
+  onBlur: (e: FocusEvent) => void;
+}) {
+  const { thread, selected, orphaned, quote, onPick } = props;
+  return (
+    <li
+      className="comments-panel-item"
+      data-testid="comments-panel-thread"
+      data-thread-id={thread.id}
+      data-selected={selected ? 'true' : 'false'}
+      onClick={(e) => {
+        // A click on the quote line (or anywhere not inside the thread's own controls) selects it, as Tab does.
+        if ((e.target as Element).closest('.bn-thread, .ern-thread-bar')) return;
+        onPick(thread);
+      }}
+    >
+      {quote && (
+        <div className="comments-panel-quote" data-testid="comments-panel-quote">
+          {quote}
+        </div>
+      )}
+      <CommentThread thread={thread} selected={selected} orphaned={orphaned} tabIndex={0} onFocus={props.onFocus} onBlur={props.onBlur} />
+    </li>
+  );
+});

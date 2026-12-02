@@ -7,7 +7,9 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 // page and in the side peek, and `?thread=` / `?peek=…&thread=` addresses. Two browsers (owner and
 // member); every thread write goes over REST, so no socket is ever closed with 4400.
 
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+const GUEST = { email: 'misafir@ernation.test', name: 'Misafir Kişi', password: 'e2e-sifre-misafir-1' };
+
+const { watch, errors, unexpected } = createWatch([/^(owner|member|guest) 401 GET \/auth\/me$/]);
 
 test.describe.configure({ mode: 'serial' });
 
@@ -212,6 +214,8 @@ test('a page discussion comment appears under the title in the other browser', a
   await owner.keyboard.type('Bu sayfa hakkında genel bir not');
   await owner.keyboard.press('Enter');
   await expect(discussion.getByTestId('comment-thread')).toContainText('Bu sayfa hakkında genel bir not');
+  // Posted: the new thread is selected and its reply box has the focus (review round 1).
+  await expect(discussion.locator('.bn-thread-composer [contenteditable="true"]')).toBeFocused();
   // Under the title, above the body, in the member's open page too.
   const theirs = member.getByTestId('page-discussion');
   await expect(theirs.getByTestId('comment-thread')).toContainText('Bu sayfa hakkında genel bir not', { timeout: 5_000 });
@@ -306,11 +310,21 @@ test('on a row page a comment on Durum shows a count next to it; the title prope
   await owner.keyboard.type('Durum doğru mu?');
   await owner.keyboard.press('Enter');
   await expect(popover.getByTestId('comment-thread')).toContainText('Durum doğru mu?');
+  // Posted: focus goes to the new thread's reply box, not to the page's top (review round 1).
+  await expect(popover.locator('.bn-thread-composer [contenteditable="true"]')).toBeFocused();
+  // A property with a thread still takes another one: "Yorum ekle…" under the threads.
+  await popover.getByTestId('property-comment-new').click();
+  await popover.getByTestId('property-comment-composer').locator('[contenteditable="true"]').click();
+  await owner.keyboard.type('Ayrı bir not');
+  await owner.keyboard.press('Enter');
+  await expect(popover.getByTestId('comment-thread')).toHaveCount(2);
+  await expect(popover.getByTestId('comment-thread').nth(1).locator('.bn-thread-composer [contenteditable="true"]')).toBeFocused();
   await owner.keyboard.press('Escape');
+  await expect(popover).toHaveCount(0);
   await owner.mouse.move(4, 4);
-  await expect(button).toHaveAttribute('data-count', '1');
+  await expect(button).toHaveAttribute('data-count', '2');
   await expect(button).toBeVisible();
-  await expect(button).toHaveText('1');
+  await expect(button).toHaveText('2');
   // No comment place for the title, none for an empty value.
   await expect(owner.locator(`[data-testid="property-comment-button"][data-property="${title}"]`)).toHaveCount(0);
   const empty = owner.locator(`[data-testid="row-properties"] .row-prop`, { hasText: 'Not' });
@@ -318,8 +332,8 @@ test('on a row page a comment on Durum shows a count next to it; the title prope
   await expect(empty.getByTestId('property-comment-button')).toHaveCount(0);
   // The panel lists it under the property's name.
   await commentsButton(owner).click();
-  await expect(panelThreads(owner)).toHaveCount(1);
-  await expect(panelThreads(owner).getByTestId('comments-panel-quote')).toHaveText('Durum');
+  await expect(panelThreads(owner)).toHaveCount(2);
+  await expect(panelThreads(owner).getByTestId('comments-panel-quote')).toHaveText(['Durum', 'Durum']);
   await commentsButton(owner).click();
 });
 
@@ -349,6 +363,12 @@ test('/p/<id>?thread=<t> opens with that thread selected', async () => {
   await expect(item).toHaveAttribute('data-selected', 'true');
   await expect(member.locator('.bn-thread-mark-selected', { hasText: 'İkinci' }).first()).toBeVisible();
   await expect(marked(member, 'İkinci')).toBeInViewport();
+  // Closed: `?thread=` leaves the address (a reload does not reopen it; the same link opens it again).
+  await panel(member).getByTestId('comments-panel-close').click();
+  await expect.poll(() => new URL(member.url()).search).toBe('');
+  await member.goto(`/p/${main}?thread=${memberThread}`);
+  await expect(panel(member).locator(`[data-thread-id="${memberThread}"][data-testid="comments-panel-thread"]`)).toHaveAttribute('data-selected', 'true', { timeout: 15_000 });
+  await panel(member).getByTestId('comments-panel-close').click();
 });
 
 test('a row opened in the side peek shows the Yorumlar button, the discussion under its properties and a property comment; ?peek=<row>&thread=<t> opens the peek with that thread selected', async () => {
@@ -357,9 +377,9 @@ test('a row opened in the side peek shows the Yorumlar button, the discussion un
   await expect(peek).toHaveAttribute('data-mode', 'side');
   await expect(editorOf(owner, peek)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   // The peek header's "Yorumlar" with the row's open count (the Durum thread).
-  await expect(peek.getByTestId('peek-comments')).toContainText('1');
+  await expect(peek.getByTestId('peek-comments')).toContainText('2');
   // The property's count, and a discussion started from the title's "Yorum ekle", under the properties.
-  await expect(peek.locator(`.row-prop[data-property="${durum}"]`).getByTestId('property-comment-button')).toHaveText('1');
+  await expect(peek.locator(`.row-prop[data-property="${durum}"]`).getByTestId('property-comment-button')).toHaveText('2');
   await peek.getByTestId('page-title').hover();
   await peek.getByTestId('page-comment-add').click();
   const discussion = peek.getByTestId('page-discussion');
@@ -374,10 +394,13 @@ test('a row opened in the side peek shows the Yorumlar button, the discussion un
   });
   expect(below).toBe(true);
   // The button opens the row's panel beside the peek.
-  await expect(peek.getByTestId('peek-comments')).toContainText('2');
+  await expect(peek.getByTestId('peek-comments')).toContainText('3');
   await peek.getByTestId('peek-comments').click();
   await expect(peek.getByTestId('comments-panel')).toBeVisible();
-  await expect(peek.getByTestId('comments-panel').getByTestId('comments-panel-thread')).toHaveCount(2);
+  await expect(peek.getByTestId('comments-panel').getByTestId('comments-panel-thread')).toHaveCount(3);
+  // The panel stays inside the window, left of the peek (review round 1: a wide peek gives way).
+  const panelBox = (await peek.getByTestId('comments-panel').boundingBox())!;
+  expect(panelBox.x).toBeGreaterThanOrEqual(0);
   // An address naming a row's thread (the Inbox's link): the peek opens with it selected.
   const t = await apiIn<Wire>(owner, 'POST', `/api/pages/${row}/threads`, { initialComment: { body: body('Satır hakkında bir soru') }, metadata: { anchor: 'page' } });
   await owner.goto(`/p/${db}?peek=${row}&thread=${t.id}`);
@@ -397,4 +420,76 @@ test("Sayfa tartışmaları: Kapalı set in one browser hides the discussion in 
   await expect(member.getByTestId('page-discussion')).toHaveCount(0, { timeout: 5_000 });
   await customize(owner, 'comments-top', 'show');
   await expect(member.getByTestId('page-discussion')).toBeVisible({ timeout: 5_000 });
+});
+
+test('a viewer reads every thread in the panel and gets no way to write; a guest with comment starts a discussion', async ({ browser }) => {
+  const memberId = (await apiIn<{ user: { id: string } }>(member, 'GET', '/auth/me')).user.id;
+  const closed = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: `Okuma ${Date.now().toString(36)}`, access: 'closed' })).teamspace.id;
+  const id = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: closed }, title: 'Okunacak yorumlar' })).page.id;
+  await apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: 'Okuyucunun satırı.' });
+  await apiIn(owner, 'POST', `/api/pages/${id}/threads`, { initialComment: { body: body('Okuyucu da görsün') }, metadata: { anchor: 'page' } });
+  const made = await apiIn<{ page: { id: string }; database: { schema: { properties: { id: string; name: string }[] } } }>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'teamspace', id: closed },
+    title: 'Okunacak tablo',
+    properties: [
+      { name: 'Durum', type: 'select', config: { options: [{ id: 'x', name: 'Açık iş', color: 'blue' }] } },
+      { name: 'Öncelik', type: 'select', config: { options: [{ id: 'y', name: 'Yüksek', color: 'red' }] } },
+    ],
+  });
+  const props = made.database.schema.properties;
+  const viewDurum = props.find((p) => p.name === 'Durum')!.id;
+  const viewOncelik = props.find((p) => p.name === 'Öncelik')!.id;
+  const viewRow = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${made.page.id}/rows`, { rows: [{ title: 'Okunacak satır', values: { [viewDurum]: 'x', [viewOncelik]: 'y' } }] })).rows[0]!.id;
+  await apiIn(owner, 'POST', `/api/pages/${viewRow}/threads`, { initialComment: { body: body('Durum notu') }, metadata: { anchor: 'property', property: viewDurum } });
+  for (const p of [id, made.page.id]) await apiIn(owner, 'PUT', `/api/pages/${p}/share`, { principal: `u:${memberId}`, level: 'view' });
+
+  // The viewer: threads in the discussion and the panel, nothing to write with.
+  await open(member, `/p/${id}`);
+  await expect(member.getByTestId('page-discussion').getByTestId('comment-thread')).toContainText('Okuyucu da görsün');
+  await expect(member.getByTestId('page-discussion-add')).toHaveCount(0);
+  await member.getByTestId('page-title').hover();
+  await expect(member.getByTestId('page-comment-add')).toHaveCount(0);
+  await expect(commentsButton(member)).toContainText('1');
+  await commentsButton(member).click();
+  await expect(panelThreads(member)).toHaveCount(1);
+  // Tab reaches the thread card, which selects it (the keyboard way in for a reader).
+  await panelThreads(member).locator('.bn-thread').focus();
+  await expect(panelThreads(member)).toHaveAttribute('data-selected', 'true');
+  await expect(member.locator('.bn-thread-composer')).toHaveCount(0);
+  await commentsButton(member).click();
+  // The viewer's row: the count on Durum opens its thread with no composer; Öncelik (no thread) offers nothing.
+  await open(member, `/p/${viewRow}`);
+  const durumButton = member.locator(`.row-prop[data-property="${viewDurum}"]`).getByTestId('property-comment-button');
+  await expect(durumButton).toHaveText('1');
+  await durumButton.click();
+  const popover = member.getByTestId('property-comment-popover');
+  await expect(popover.getByTestId('comment-thread')).toContainText('Durum notu');
+  await expect(popover.getByTestId('property-comment-composer')).toHaveCount(0);
+  await expect(popover.getByTestId('property-comment-new')).toHaveCount(0);
+  await expect(popover.locator('.bn-thread-composer')).toHaveCount(0);
+  await member.keyboard.press('Escape');
+  const oncelik = member.locator(`.row-prop[data-property="${viewOncelik}"]`);
+  await oncelik.hover();
+  await expect(oncelik.getByTestId('property-comment-button')).toHaveCount(0);
+
+  // A guest with `comment` on the page: the title's "Yorum ekle" starts a discussion.
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: GUEST.email, level: 'comment' });
+  const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const guest = await ctx.newPage();
+  watch(guest, 'guest');
+  await recordCloses(guest);
+  try {
+    await signInViaUi(guest, GUEST);
+    await open(guest, `/p/${id}`);
+    await expect(guest.getByTestId('page-discussion').getByTestId('comment-thread')).toContainText('Okuyucu da görsün');
+    await guest.getByTestId('page-discussion-add').click();
+    await guest.getByTestId('page-discussion-composer').locator('[contenteditable="true"]').click();
+    await guest.keyboard.type('Misafirin notu');
+    await guest.keyboard.press('Enter');
+    await expect(guest.getByTestId('page-discussion').getByTestId('comment-thread')).toHaveCount(2);
+    await expect(commentsButton(guest)).toContainText('2');
+    expect(await closes(guest)).not.toContain(4400);
+  } finally {
+    await ctx.close();
+  }
 });

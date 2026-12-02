@@ -1,10 +1,10 @@
 import { CommentsExtension } from '@blocknote/core/comments';
-import { useExtension, useThreads } from '@blocknote/react';
+import { useExtension, useExtensionState, useThreads } from '@blocknote/react';
 import { useEffect, useRef } from 'react';
 import type { PageDetail } from '../api';
 import type { AnyEditor } from '../editor/actions';
 import { closeComments, openComments, useCommentsOpen } from '../page/page-state';
-import { useRoute } from '../router';
+import { dropParam, useRoute } from '../router';
 import { setCommentable, setComposing, setOpenCount, useCommentPage } from './comment-state';
 import { CommentMargin } from './CommentMargin';
 import { CommentsPanel, revealAnchor } from './CommentsPanel';
@@ -69,6 +69,26 @@ export function PageComments(props: { pageId: string; editor: AnyEditor; body: H
       clearTimeout(stop);
     };
   }, [target?.page, target?.thread, pageId, synced]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Once that thread has been shown and then closes (the panel closes, another thread or none is
+  // selected), `?thread=` leaves the address (review round 1, finding 8): a reload does not open it
+  // again, and the same link opens it again. With no `?thread=`, the next one applies afresh.
+  const selectedId = useExtensionState(CommentsExtension, { selector: (s) => s.selectedThreadId });
+  const seen = useRef(false);
+  useEffect(() => {
+    if (!target) {
+      done.current = null;
+      seen.current = false;
+      return;
+    }
+    if (target.page !== pageId || done.current !== target.thread) return;
+    const showing = panelOpen && selectedId === target.thread;
+    if (showing) seen.current = true;
+    else if (seen.current) {
+      seen.current = false;
+      dropParam('thread');
+    }
+  }, [target?.page, target?.thread, panelOpen, selectedId, pageId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const host = panelOpen ? panelHost(pageId) : null;
   return (

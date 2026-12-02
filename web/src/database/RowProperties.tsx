@@ -167,11 +167,11 @@ function PropertyCommentSlot({ pageId, prop, row }: { pageId: string; prop: Prop
   const ref = useRef<HTMLSpanElement>(null);
   const takes = propertyTakesComments(prop);
   const hasValue = hasCommentValue(row.values[prop.id]);
+  // A property that stops taking comments (its type changed to a computed one) drops its place (review round 1, finding 8).
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
-    setPropertySlot(pageId, prop.id, { el, hasValue });
-  }, [pageId, prop.id, hasValue]);
+    setPropertySlot(pageId, prop.id, el && takes ? { el, hasValue } : null);
+  }, [pageId, prop.id, hasValue, takes]);
   useEffect(() => () => setPropertySlot(pageId, prop.id, null), [pageId, prop.id]);
   return takes ? <span ref={ref} className="row-prop-comments" data-testid="row-prop-comments" /> : null;
 }

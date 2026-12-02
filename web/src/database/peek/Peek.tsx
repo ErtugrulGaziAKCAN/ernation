@@ -9,6 +9,7 @@ import { PageView } from '../../page/PageView';
 import { navigate } from '../../router';
 import { copyLink } from '../../shell/actions';
 import { CommentsButton } from '../../shell/Topbar';
+import { COMMENTS_PANEL_WIDTH } from '../../comments/comment-state';
 import { useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
@@ -31,6 +32,7 @@ import {
   peekWidth,
   savedPeekWidth,
   savePeekWidth,
+  sidePeekBeside,
   usePeekSource,
   type Mode,
 } from './peek-nav';
@@ -155,7 +157,19 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+  const commentsOpen = useCommentsOpen(rowId);
   const width = peekWidth(saved, winWidth);
+  // With its comments panel beside it, a side peek gives up the panel's width when both would not
+  // fit in the page area (the panel never starts off the left edge), or takes the panel inside
+  // (review round 1, finding 5). The area is the frame's parent (the page area, `.main`).
+  const [area, setArea] = useState(0);
+  useEffect(() => {
+    const read = () => setArea(ref.current?.parentElement?.clientWidth ?? window.innerWidth);
+    read();
+    window.addEventListener('resize', read);
+    return () => window.removeEventListener('resize', read);
+  }, [commentsOpen]);
+  const beside = sidePeekBeside(width, area || winWidth, commentsOpen && mode === 'side', COMMENTS_PANEL_WIDTH);
   const resizeTo = (px: number, keep: boolean) => {
     const w = peekWidth(Math.max(MIN_PEEK, px), winWidth);
     setSaved(w);
@@ -203,7 +217,6 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const rights = row
     ? rowRights(row, { writable: !row.trashed_at && (!info || dbLive), canAddRows: info ? dbLive && ['edit_content', 'edit', 'full'].includes(info.level) : false })
     : { trash: false, duplicate: false };
-  const commentsOpen = useCommentsOpen(rowId);
   const prevKeys = peekKeys(platform, -1, mp.keysOr);
   const nextKeys = peekKeys(platform, 1, mp.keysOr);
 
@@ -269,8 +282,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       data-testid="peek"
       data-mode={mode}
       data-row={rowId}
-      data-comments={commentsOpen ? 'open' : undefined}
-      style={mode === 'side' ? { width } : undefined}
+      data-comments={commentsOpen ? (beside.inside ? 'inside' : 'open') : undefined}
+      style={mode === 'side' ? { width: beside.width } : undefined}
       onKeyDown={onDialogKey}
     >
       {mode === 'side' && (

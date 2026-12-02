@@ -105,6 +105,21 @@ export function forward() {
 
 export const pagePath = (pageId: string | null) => (pageId ? `/p/${pageId}` : '/');
 
+/** `path` + `search` + `hash` without the query parameter `name`. */
+export function withoutParam(path: string, search: string, hash: string, name: string): string {
+  const q = new URLSearchParams(search);
+  q.delete(name);
+  const rest = q.toString();
+  return `${path}${rest ? `?${rest}` : ''}${hash}`;
+}
+
+/** Drops a query parameter from the address in place (no new history entry), and the route follows (`?thread=` once it was shown). */
+export function dropParam(name: string): void {
+  if (!new URLSearchParams(location.search).has(name)) return;
+  history.replaceState(history.state, '', withoutParam(location.pathname, location.search, location.hash, name));
+  notify();
+}
+
 export function useRoute(): Route {
   return useSyncExternalStore(
     (l) => {

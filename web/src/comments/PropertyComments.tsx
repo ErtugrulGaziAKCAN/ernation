@@ -1,20 +1,20 @@
 import { CommentsExtension, type ThreadData } from '@blocknote/core/comments';
 import { useExtension, useThreads } from '@blocknote/react';
 import { MessageSquare, MessageSquarePlus } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { InEditorUi } from './BlockComments';
 import { useCommentPage } from './comment-state';
 import { CommentThread } from './CommentThread';
-import { NewThreadComposer } from './PageDiscussion';
+import { focusPostedThread, NewThreadComposer } from './NewThread';
 
 // Comments on a row's properties (Plan 6 Task 5, parity "alan yorumları"): on a row page and in the
 // peek, each property that takes comments (not the title, nothing computed) and holds a value shows
 // a comment icon on hover; one with open threads shows their count. A click opens a popover with
-// those threads (the last one with its reply box) or, with none, a composer for a new thread
-// (`{ anchor: 'property', property }`). Drawn by the row's editor into the places RowProperties
+// those threads (the last one with its reply box) and "Yorum ekle…" for another thread, or, with
+// none, the composer of a new thread (`{ anchor: 'property', property }`). Drawn by the row's editor into the places RowProperties
 // keeps for them (comment-state), so the properties never load BlockNote.
 
 /** A property's open (not resolved, not deleted) threads, oldest first. */
@@ -34,9 +34,17 @@ export function PropertyComments({ pageId }: { pageId: string }) {
   const { properties, schema } = useCommentPage(pageId);
   const threads = useThreads();
   const ext = useExtension(CommentsExtension);
-  const canWrite = ext.threadStore.auth.canCreateThread();
+  // The right to comment once the room has synced (comment-state, as the title's "Yorum ekle").
+  const canWrite = useCommentPage(pageId).commentable;
   const open = useMemo(() => byProperty(threads), [threads]);
   const [shown, setShown] = useState<{ property: string; anchor: HTMLElement } | null>(null);
+  // A new thread on a property that has some: "Yorum ekle" under them opens the composer.
+  const [compose, setCompose] = useState(false);
+  const popover = useRef<HTMLDivElement>(null);
+  const show = (next: { property: string; anchor: HTMLElement } | null) => {
+    setCompose(false);
+    setShown(next);
+  };
   const nameOf = (id: string) => schema?.find((p) => p.id === id)?.name ?? '';
 
   const list = shown ? (open.get(shown.property) ?? []) : [];
@@ -58,7 +66,7 @@ export function PropertyComments({ pageId }: { pageId: string }) {
             aria-label={m.commentsPanel.onProperty(label, nameOf(property))}
             title={label}
             aria-expanded={shown?.property === property}
-            onClick={(e) => setShown(shown?.property === property ? null : { property, anchor: e.currentTarget })}
+            onClick={(e) => show(shown?.property === property ? null : { property, anchor: e.currentTarget })}
           >
             {count > 0 ? <MessageSquare size={14} aria-hidden /> : <MessageSquarePlus size={14} aria-hidden />}
             {count > 0 && <span>{count}</span>}
@@ -70,19 +78,31 @@ export function PropertyComments({ pageId }: { pageId: string }) {
       {shown && (
         <Popover
           anchor={shown.anchor}
-          onClose={() => setShown(null)}
+          onClose={() => show(null)}
           width={360}
           label={m.commentsPanel.onProperty(list.length > 0 ? m.commentsPanel.propertyCount(list.length) : m.commentsPanel.add, nameOf(shown.property))}
           className="ern-block-comments"
           placement="bottom-end"
         >
           <InEditorUi>
-            <div className="ern-block-threads" data-testid="property-comment-popover">
+            <div ref={popover} className="ern-block-threads" data-testid="property-comment-popover">
               {list.map((t, i) => (
-                <CommentThread key={t.id} thread={t} selected={i === list.length - 1} />
+                <CommentThread key={t.id} thread={t} selected={!compose && i === list.length - 1} />
               ))}
-              {canWrite && list.length === 0 && shownSlot?.hasValue && (
-                <NewThreadComposer metadata={{ anchor: 'property', property: shown.property }} testId="property-comment-composer" onCancel={() => setShown(null)} />
+              {canWrite && shownSlot?.hasValue && (list.length === 0 || compose) && (
+                <NewThreadComposer
+                  metadata={{ anchor: 'property', property: shown.property }}
+                  testId="property-comment-composer"
+                  // Posted: the new thread (now the last, with its reply box) takes the focus.
+                  onDone={(id) => (setCompose(false), focusPostedThread(ext.threadStore, id, () => popover.current))}
+                  onCancel={() => (list.length > 0 ? setCompose(false) : show(null))}
+                />
+              )}
+              {canWrite && shownSlot?.hasValue && list.length > 0 && !compose && (
+                <button type="button" className="page-discussion-add" data-testid="property-comment-new" onClick={() => setCompose(true)}>
+                  <MessageSquarePlus size={16} aria-hidden />
+                  <span>{m.commentsPanel.addComment}</span>
+                </button>
               )}
             </div>
           </InEditorUi>

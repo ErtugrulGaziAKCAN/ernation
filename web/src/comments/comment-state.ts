@@ -9,6 +9,9 @@ import { useSyncExternalStore } from 'react';
 // peek), whether this reader may comment and whether its threads sit in the margin. The threads
 // themselves stay the room's, read by the editor only.
 
+/** The comments panel's width (theme.css --comments-panel-width): a side peek makes room for it. */
+export const COMMENTS_PANEL_WIDTH = 400;
+
 export type PropertySlot = { el: HTMLElement; hasValue: boolean };
 export type CommentPage = {
   /** Where the page discussion is drawn (PageView: under the title, or under a row's properties). */
