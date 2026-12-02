@@ -104,6 +104,13 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       // The page may be gone from this person's tree: the shell then shows "not found".
       void refreshTree();
     });
+    // The device's copy was made before the room was rolled back: it was dropped, and the page says so.
+    const offDropped = r.dropped.subscribe(() => setRoomView(page.id, { droppedOffline: r.dropped.get() }));
+    if (r.dropped.get()) setRoomView(page.id, { droppedOffline: true });
+    // A copy found stale after it was open: the page starts over without it (its notice shows then).
+    const offStale = r.stale.subscribe(() => {
+      if (r.stale.get()) location.reload();
+    });
     const offCustom = r.onCustom((msg) => {
       // The write right changed (level raised or lowered, page trashed or restored): the page is
       // read again, so the body, the "⋯" options and the lock buttons follow the new level.
@@ -122,6 +129,9 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       offStatus();
       offEnded();
       offCustom();
+      offDropped();
+      r.ackDropped();
+      offStale();
       releaseRoom(page.id);
       closeHistory(page.id);
       clearRoomView(page.id);

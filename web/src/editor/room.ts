@@ -2,6 +2,8 @@ import { FRAGMENT } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
+import { deleteCopy } from '../page/unsynced';
+import { dropCopyEpoch, hasNotice, isStale, loadCopy, noticeDropped, NOTICE_KEY, takeNotice } from './room-epoch';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
@@ -25,6 +27,7 @@ export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
   | ({ type: 'meta' } & PageMeta)
+  | { type: 'hello'; roomsEpoch: string }
   | { type: 'sv'; id: number; sv: Map<number, number> };
 /** Why the room ended for good: the access was taken away, or the page was deleted. */
 export type RoomEnd = 'no_access' | 'deleted';
@@ -131,6 +134,8 @@ export function parseRoomMessage(text: string): RoomMessage | null {
       return null;
     }
   }
+  // The room's first message on a socket: its rooms epoch (a device copy of another epoch is dropped).
+  if (m.type === 'hello') return typeof m.roomsEpoch === 'string' ? { type: 'hello', roomsEpoch: m.roomsEpoch } : null;
   if (m.type !== 'meta') return null;
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
@@ -148,6 +153,12 @@ export type Room = {
   pending: Store<boolean>;
   /** Edits the room does not hold yet, deliverable or not. */
   unsynced: Store<boolean>;
+  /** The device's copy was made under another rooms epoch and was dropped: the editor says so. */
+  dropped: Store<boolean>;
+  /** The editor showed the notice (or left): it is not shown again. */
+  ackDropped(): void;
+  /** A copy found stale after it was open (the room was rolled back while this page was open): the page must reload. */
+  stale: Store<boolean>;
   /** Resolves once the IndexedDB copy (if any) is in the document. */
   loaded: Promise<void>;
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
@@ -318,13 +329,48 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   let local: IndexeddbPersistence | null = null;
   let closed = false;
   const persistAs = opts.persistAs;
+  const dropped = createStore(!!persistAs && hasNotice(persistAs));
+  const stale = createStore(false);
+  // The room's hello (its rooms epoch) decides whether the device's copy may open (room-epoch.ts).
+  let gotHello: (epoch: string) => void = () => {};
+  const hello = new Promise<string | null>((resolve) => (gotHello = resolve));
+  let copyOpen = false;
+  try {
+    if (persistAs && sessionStorage.getItem(NOTICE_KEY) === persistAs) {
+      sessionStorage.removeItem(NOTICE_KEY);
+      noticeDropped(persistAs);
+      dropped.set(true);
+    }
+  } catch {
+    // no session storage: no notice after a reload
+  }
   const loaded =
     persistAs && typeof indexedDB !== 'undefined'
-      ? (opts.ready ?? Promise.resolve()).then(() => {
-          if (closed) return;
-          local = new IndexeddbPersistence(persistAs, doc);
-          return local.whenSynced.then(() => undefined);
-        })
+      ? (opts.ready ?? Promise.resolve()).then(() =>
+          loadCopy({
+            name: persistAs,
+            hello,
+            exists: async () => {
+              try {
+                const dbs = (await indexedDB.databases?.()) ?? null;
+                return dbs === null ? true : dbs.some((d) => d.name === persistAs);
+              } catch {
+                return true;
+              }
+            },
+            drop: () => deleteCopy(persistAs),
+            notice: () => {
+              noticeDropped(persistAs);
+              dropped.set(true);
+            },
+            open: async () => {
+              if (closed) return;
+              local = new IndexeddbPersistence(persistAs, doc);
+              copyOpen = true;
+              await local.whenSynced;
+            },
+          }),
+        )
       : Promise.resolve();
   const provider = withoutUnloadListener(
     () =>
@@ -354,6 +400,27 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     const msg = parseRoomMessage(text);
     if (!msg) return;
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
+    if (msg.type === 'hello') {
+      gotHello(msg.roomsEpoch);
+      // The copy is open already (offline start, or the room was rolled back while this page was
+      // open) and another epoch is told: stop before the sync step, and the page starts over.
+      if (persistAs && copyOpen && isStale(persistAs, msg.roomsEpoch)) {
+        provider.disconnect();
+        void (async () => {
+          await (local as IndexeddbPersistence | null)?.destroy().catch(() => undefined);
+          local = null;
+          await deleteCopy(persistAs);
+          dropCopyEpoch(persistAs);
+          try {
+            sessionStorage.setItem(NOTICE_KEY, persistAs);
+          } catch {
+            // no notice after the reload
+          }
+          stale.set(true);
+        })();
+      }
+      return;
+    }
     // The room drops this connection's updates while it is read-only: nothing to wait for. Refused
     // at its size cap, they could never be taken: the device's copy is not kept either (it would
     // be refused again, and the page read-only again, at every visit).
@@ -384,6 +451,12 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     pending: tracker.pending,
     unsynced: tracker.unsynced,
     loaded,
+    dropped,
+    ackDropped() {
+      if (persistAs) takeNotice(persistAs);
+      dropped.set(false);
+    },
+    stale,
     keepsLocal: () => tracker.unsynced.get() && !refusedFull,
     onCustom(cb) {
       listeners.add(cb);

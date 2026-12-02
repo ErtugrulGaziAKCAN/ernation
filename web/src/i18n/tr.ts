@@ -647,6 +647,7 @@ export const tr = {
     placeholder: "Komutlar için '/' yazın",
     body: 'Sayfa içeriği',
     reconnecting: 'Yeniden bağlanıyor… Değişiklikleriniz bağlantı gelince kaydedilecek.',
+    offlineDropped: 'Çevrimdışı düzenlemeler atıldı: sayfa geri alındı.',
     tooLarge: 'Bu sayfa çok büyük: arama ve dışa aktarma kopyası artık güncellenmiyor. Sayfayı alt sayfalara bölün.',
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',

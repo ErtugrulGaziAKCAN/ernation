@@ -868,6 +868,7 @@ export const en: Messages = {
     placeholder: "Type '/' for commands",
     body: 'Page content',
     reconnecting: 'Reconnecting… Your changes will be saved once you’re back online.',
+    offlineDropped: 'Offline edits dropped: the page was rolled back.',
     tooLarge: 'This page is too large: its search and export copy is no longer updated. Split it into sub-pages.',
     noAccess: 'You no longer have access to this page.',
     deleted: 'This page was deleted for good.',

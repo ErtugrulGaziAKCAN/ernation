@@ -980,3 +980,39 @@ describe('the import lock (Plan 8 Task 1, F6)', () => {
     console.log(`import lock: page write ${write.rows} rows / ${write.calls} calls, refused ${refused.rows}; room upgrade ${open.rows}; recheck ${a.rows}`);
   });
 });
+
+describe('the rooms epoch (Plan 8 Task 5)', () => {
+  it('a room wake reads one extra D1 row for the epoch and a room upgrade none', async () => {
+    const id = await insertPage({ title: 'Epoch', createdBy: owner.id, teamspace: genel });
+    const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(id));
+    const rows = await runInDurableObject(stub, async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env; roomsEpoch: string | null };
+      const live = holder.env;
+      const measure = async (fn: () => Promise<unknown> | unknown) => {
+        const counting = countingDb(env.DB);
+        holder.env = { ...live, DB: counting.db };
+        try {
+          await fn();
+        } finally {
+          holder.env = live;
+        }
+        return counting.rowsRead();
+      };
+      // The state is stored (the room is awake): a wake again loads it and reads D1 for nothing but the epoch.
+      await inst.onLoad(); // the first load stores the page's seed
+      holder.roomsEpoch = null;
+      const wake = await measure(() => inst.onLoad());
+      // The epoch is held: a connection reads nothing from D1.
+      const fake = { id: 'c1', state: undefined, readyState: 1, send() {}, close() {}, setState(v: unknown) { (this as { state: unknown }).state = v; } };
+      const upgrade = await measure(() => { try { inst.onConnect(fake as never, { request: new Request('https://ernation.test/') } as never); } catch { /* no identity: closed */ } });
+      return { wake, upgrade, epoch: holder.roomsEpoch };
+    });
+    // One meta row by its key; D1 counts the key's index entry and the table row, as for any other meta lookup.
+    const lookup = countingDb(env.DB);
+    await lookup.db.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first();
+    expect(rows.wake).toBe(lookup.rowsRead());
+    expect(rows.wake).toBeLessThanOrEqual(2);
+    expect(rows.upgrade).toBe(0);
+    expect(typeof rows.epoch).toBe('string');
+  });
+});

@@ -120,6 +120,11 @@ export async function whileUnused(name: string, fn: () => void | Promise<void>):
 
 /** Deletes an IndexedDB database; resolves when done (or refused). */
 export function deleteCopy(name: string): Promise<void> {
+  try {
+    localStorage.removeItem(`ern.epoch.${name}`); // the copy's rooms epoch (editor/room-epoch.ts)
+  } catch {
+    // no storage
+  }
   return new Promise((resolve) => {
     const req = indexedDB.deleteDatabase(name);
     req.onsuccess = req.onerror = req.onblocked = () => resolve();
