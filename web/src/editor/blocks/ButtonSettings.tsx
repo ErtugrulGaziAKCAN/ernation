@@ -45,7 +45,7 @@ function trimEnd(blocks: Block[]): Block[] {
   return out;
 }
 
-/** The nesting level of block `id` in `blocks` (top level = 1), or 1 when it is not found. */
+/** The nesting level of block `id` in `blocks` (top level = 1), or null when it is not found. */
 function levelOf(blocks: Block[], id: string, level = 1): number | null {
   for (const b of blocks) {
     if (b.id === id) return level;

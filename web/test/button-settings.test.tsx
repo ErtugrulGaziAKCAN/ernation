@@ -97,7 +97,7 @@ describe('the settings of a button block', () => {
     expect(Y.encodeStateAsUpdate(a)).toEqual(before);
   });
 
-  it('a change made in the settings is written once, over what the collaborator saved', async () => {
+  it('a change made in the settings is written (name typed, "Bitti") and the icon and position stay', async () => {
     const doc = new Y.Doc();
     writeBlocks(doc, [para, button], 'replace');
     const editor = await mount(doc);

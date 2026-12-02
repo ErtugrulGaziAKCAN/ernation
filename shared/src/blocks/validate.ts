@@ -176,6 +176,12 @@ function block(v: unknown, parent: BlockType | null, level: number, seen: Set<st
     else if (typeof val !== typeof d || (typeof val === 'number' && !Number.isFinite(val))) throw new Bad();
     else props[k] = val as string | number | boolean;
   }
+  // A button's position and name are corrected, not refused: a room seeds from its saved copy through here, and a
+  // value a client wrote straight into Yjs must never freeze the page (or its duplicates) read-only.
+  if (type === 'button') {
+    props.position = props.position === 'above' ? 'above' : 'below';
+    if (typeof props.name === 'string' && props.name.length > MAX_BUTTON_NAME) props.name = props.name.slice(0, MAX_BUTTON_NAME);
+  }
   for (const k of Object.keys(OPTIONAL_PROPS[type] ?? {})) {
     const val = given[k];
     if (val === undefined || val === null) continue;

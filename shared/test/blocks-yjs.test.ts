@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { copyFragment, FRAGMENT, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks, type Block } from '../src/blocks';
+import { copyFragment, FRAGMENT, hasSubpageBlock, parseBlocks, readBlocks, structureProblem, removeSubpageBlocks, swapRefBlocks, writeBlocks, type Block } from '../src/blocks';
 import { ALL_BLOCKS } from './fixtures/all-blocks';
 
 const para = (id: string, text: string): Block => ({
@@ -33,6 +33,32 @@ describe('Yjs block fragment', () => {
     const other = new Y.Doc();
     Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
     expect(readBlocks(other)).toEqual([para('a', 'Bir'), button]);
+  });
+
+  it('a page holding a bad button position and name written straight into Yjs still loads (corrected on read, never refused)', () => {
+    const live = new Y.Doc();
+    writeBlocks(live, [para('a', 'Bir'), { id: 'btn', type: 'button', props: { name: 'Düğme', icon: '', position: 'below', blocks: '[]' }, children: [] }], 'replace');
+    // A client's edit: attributes the room never validates.
+    const find = (el: Y.XmlElement | Y.XmlFragment): Y.XmlElement | null => {
+      for (const c of el.toArray()) {
+        if (!(c instanceof Y.XmlElement)) continue;
+        if (c.nodeName === 'button') return c;
+        const f = find(c);
+        if (f) return f;
+      }
+      return null;
+    };
+    const el = find(live.getXmlFragment(FRAGMENT))!;
+    el.setAttribute('position', 'left');
+    el.setAttribute('name', 'x'.repeat(500));
+    // The room's saved copy is what readBlocks gives; a room starting from it parses it and writes it (page-room seed).
+    const saved = JSON.parse(JSON.stringify(readBlocks(live)));
+    const parsed = parseBlocks(saved);
+    expect(parsed).not.toBeNull();
+    expect(structureProblem(parsed!)).toBeNull();
+    const fresh = new Y.Doc();
+    expect(() => writeBlocks(fresh, parsed!, 'replace')).not.toThrow();
+    expect(readBlocks(fresh)[1]!.props).toMatchObject({ position: 'below', name: 'x'.repeat(200) });
   });
 
   it('reads an empty document as no blocks', () => {
