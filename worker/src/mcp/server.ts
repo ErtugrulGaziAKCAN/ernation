@@ -171,6 +171,7 @@ export const mcpApi = {
       if (await isBatch(request)) return batchRefused();
       const me = await callerOf(env.DB, ctx.props, ctx.auth);
       if (!me) return invalidToken(origin);
+      if (env.AUTH_PROOF) env.AUTH_PROOF.proven = true; // the rate limit may trust this credential now
       callers.set(request, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p) });
       return await handler(request, env, ctx);
     } catch (e) {

@@ -217,6 +217,8 @@ export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boo
   }
   if (!user) fail(401, 'session_required');
   if (user.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
+  // The rate limit may now count this credential as one that authenticates (rate-limit.ts).
+  if (user.via === 'token' && user.status === 'active' && c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true;
   if (user.via === 'token' && c.req.path.startsWith('/api/')) {
     const granted = user.capabilities;
     const missing = apiCapability(c.req.method, c.req.path).find((cap) => !granted.includes(cap));

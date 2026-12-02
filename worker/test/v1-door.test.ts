@@ -300,13 +300,20 @@ describe('the rate limit', () => {
       },
     };
     const madeUp = () => `ern_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
-    const from = (ip: string, token: string, db: D1Database = env.DB) => {
+    const from = (ip: string, token: string, db: D1Database = env.DB, path = '/v1/users/me', version: string | null = V) => {
       const ctx = createExecutionContext();
-      const req = new Request(`${ORIGIN}/v1/users/me`, { headers: { authorization: `Bearer ${token}`, 'notion-version': V, 'cf-connecting-ip': ip } });
+      const req = new Request(`${ORIGIN}${path}`, {
+        headers: { authorization: `Bearer ${token}`, ...(version ? { 'notion-version': version } : {}), 'cf-connecting-ip': ip },
+      });
       return worker.fetch!(req as never, { ...env, DB: db, API_LIMIT: limiter } as never, ctx).then(async (r) => (await waitOnExecutionContext(ctx), r));
     };
     const good = await mint(owner, 'Aynı adresten');
     expect((await from('203.0.113.7', good)).status).toBe(200); // seen proving someone here
+    // Answers that never authenticate the token prove nothing (rereview-2 m1): health, a 404, a /v1 400.
+    const fake = madeUp();
+    expect((await from('203.0.113.7', fake, env.DB, '/api/health')).status).toBe(200);
+    expect((await from('203.0.113.7', fake, env.DB, '/api/nothing-here')).status).toBe(404);
+    expect((await from('203.0.113.7', fake, env.DB, '/v1/users/me', null)).status).toBe(400);
     for (let i = 0; i < 3; i++) await notionError(await from('203.0.113.7', madeUp()), 401, 'unauthorized', 'session_required');
     expect(keys.filter((k) => k === 'bad:203.0.113.7')).toHaveLength(3);
     // The fourth failure spends the bucket: 429, and the address is refused for a minute.
@@ -315,6 +322,9 @@ describe('the rate limit', () => {
     const refused = await from('203.0.113.7', madeUp(), counted.db);
     await notionError(refused, 429, 'rate_limited', 'rate_limited');
     expect(refused.headers.get('retry-after')).toBe('60');
+    expect(counted.calls()).toBe(0);
+    // The made-up token those free answers saw is refused before D1 too.
+    await notionError(await from('203.0.113.7', fake, counted.db), 429, 'rate_limited', 'rate_limited');
     expect(counted.calls()).toBe(0);
     // A token this isolate saw prove someone still works from that address; other addresses are untouched.
     expect((await from('203.0.113.7', good)).status).toBe(200);
