@@ -612,3 +612,93 @@ describe('review round 1', () => {
     expect(Math.abs(reads[9]! - reads[1]!)).toBeLessThan(50);
   });
 });
+
+describe('review round 3: the empty-query keyset cursor (N1)', () => {
+  const b64 = (v: unknown) => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(v)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  /** Later than any other page of this file: the tie group comes first (descending) or alone (ascending from just before it). */
+  const T = Date.now() + 5_000_000_000;
+  const tie: string[] = [];
+  const dbs: string[] = [];
+  const excluded: Record<'template' | 'trashed' | 'row', string> = { template: '', trashed: '', row: '' };
+
+  /** Every page of the list from `start`, `page_size` 20: the ids in order and how many calls. */
+  async function walk(body: Record<string, unknown>, start?: string) {
+    const ids: string[] = [];
+    let cursor: string | null | undefined = start;
+    let calls = 0;
+    do {
+      const out = await search(memberToken, { page_size: 20, ...body, ...(cursor ? { start_cursor: cursor } : {}) });
+      ids.push(...out.results.map((r: { id: string }) => r.id));
+      cursor = out.next_cursor;
+      calls++;
+      if (calls > 400) throw new Error('no end');
+    } while (cursor);
+    return { ids, calls };
+  }
+
+  beforeAll(async () => {
+    // 120 pages at one edited_at in two ACLs: 60 in the open teamspace, 60 under a page with its own ACL.
+    const own = await pageFor([[member, 'view']], 'Bağ kökü');
+    for (let i = 0; i < 60; i++) tie.push(await insertPage({ title: `Eşit ${i}`, createdBy: owner.id, teamspace: genel }));
+    for (let i = 0; i < 60; i++) tie.push(await insertPage({ title: `Eşit alt ${i}`, createdBy: owner.id, parent: own }));
+    expect(new Set((await e.DB.prepare(`SELECT acl_id FROM pages WHERE id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(tie)).all<{ acl_id: string }>()).results.map((r) => r.acl_id)).size).toBe(2);
+    // Two databases at the same time; a template, a trashed page and a row too, which the list never shows.
+    for (const name of ['Eşit tablo 1', 'Eşit tablo 2']) dbs.push((await newDb(owner, name, [], [[member, 'edit']])).id);
+    const tpl = await send('POST', `/api/databases/${dbs[0]}/templates`, owner, { title: 'Eşit şablon' });
+    excluded.template = ((await tpl.json()) as { template: { id: string } }).template.id;
+    excluded.trashed = await insertPage({ title: 'Eşit çöpte', createdBy: owner.id, teamspace: genel });
+    const made = await send('POST', `/api/databases/${dbs[0]}/rows`, owner, { rows: [{ title: 'Eşit satır' }] });
+    expect(made.status).toBe(201);
+    excluded.row = ((await made.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET edited_at = ?1 WHERE id IN (SELECT value FROM json_each(?2))`).bind(T, JSON.stringify([...tie, ...dbs, ...Object.values(excluded)])),
+      e.DB.prepare('UPDATE pages SET trashed_at = 1 WHERE id = ?').bind(excluded.trashed),
+    ]);
+  });
+
+  it('120 pages sharing one edited_at come once each, newest-first by id, with no skip and no repeat (pages of 20)', async () => {
+    const { ids } = await walk({});
+    const group = ids.slice(0, tie.length + dbs.length);
+    expect(new Set(group)).toEqual(new Set([...tie, ...dbs]));
+    expect(new Set(ids).size).toBe(ids.length);
+    // Ties are ordered by id, descending.
+    expect(group).toEqual([...group].sort().reverse());
+    for (const id of Object.values(excluded)) expect(ids).not.toContain(id);
+  });
+
+  it('ascending from just before the tie walks the same 122 once each, by id ascending, then ends', async () => {
+    const start = b64({ e: T - 1, id: 'ffffffff-ffff-4fff-bfff-ffffffffffff' });
+    const { ids, calls } = await walk({ sort: { timestamp: 'last_edited_time', direction: 'ascending' } }, start);
+    expect(ids).toEqual([...tie, ...dbs].sort());
+    expect(calls).toBe(7);
+    for (const id of Object.values(excluded)) expect(ids).not.toContain(id);
+  });
+
+  it("kinds: filter page walks the 120 pages without the databases; filter data_source gives the 2 databases first", async () => {
+    const pages = await walk({ filter: { property: 'object', value: 'page' } });
+    expect(new Set(pages.ids.slice(0, tie.length))).toEqual(new Set(tie));
+    expect(new Set(pages.ids).size).toBe(pages.ids.length);
+    for (const id of [...dbs, ...Object.values(excluded)]) expect(pages.ids).not.toContain(id);
+    const sources = await walk({ filter: { property: 'object', value: 'data_source' } });
+    expect(sources.ids.slice(0, 2)).toEqual([...dbs].sort().reverse());
+    for (const id of [...tie, ...Object.values(excluded)]) expect(sources.ids).not.toContain(id);
+  });
+
+  it('a cursor at a template, trashed or row page answers exactly like one at a missing id (both directions)', async () => {
+    // Each excluded page at a time no listed page has: a cursor names only a position, never a page.
+    const times = { template: T + 10, trashed: T + 20, row: T + 30 };
+    for (const [k, id] of Object.entries(excluded)) await e.DB.prepare('UPDATE pages SET edited_at = ? WHERE id = ?').bind(times[k as keyof typeof times], id).run();
+    for (const [k, id] of Object.entries(excluded)) {
+      const at = times[k as keyof typeof times];
+      for (const sort of [undefined, { timestamp: 'last_edited_time', direction: 'ascending' }]) {
+        const answer = async (cursorId: string) => {
+          const res = await v1('POST', '/v1/search', memberToken, { page_size: 20, start_cursor: b64({ e: at, id: cursorId }), ...(sort ? { sort } : {}) });
+          return { status: res.status, body: await res.json() };
+        };
+        expect(await answer(id), k).toEqual(await answer(crypto.randomUUID()));
+      }
+    }
+    // A malformed cursor is refused the same way whatever it names.
+    await notionError(await v1('POST', '/v1/search', memberToken, { start_cursor: b64({ e: 'x', id: excluded.template }) }), 400, 'validation_error', 'invalid_cursor');
+  });
+});
