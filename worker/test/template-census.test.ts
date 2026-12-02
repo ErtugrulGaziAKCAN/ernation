@@ -21,6 +21,8 @@ let token = '';
 const tc = { template: '', sub: '', inner: '', row: '' };
 /** An ordinary page the owner may write: moves into template content start here. */
 let plain = '';
+/** The database that holds the template row (visible; its SQL table must not list the template). */
+let census = '';
 const place = { owner: null as unknown as Who, teamspace: '' };
 const { newDb } = dbHelpers(() => place);
 
@@ -127,7 +129,19 @@ const MCP: Record<string, Case[]> = {
   'unshare-page': [{ byId: (id) => tool('unshare-page', { id, principal: owner.id }) }],
   'list-users': [{ lists: () => tool('list-users', {}) }],
   'get-self': [{ lists: () => tool('get-self', {}) }],
-  query: [{ byId: (id) => tool('query', { database: id }) }],
+  query: [
+    { byId: (id) => tool('query', { database: id }) },
+    // Mode sql (Plan 7 Task 8): a template database is no data source, and a table holds no template row.
+    { byId: (id) => tool('query', { mode: 'sql', data_sources: [`collection://${id}`], query: 'SELECT count(*) FROM sqlite_master' }) },
+    { byId: (id) => tool('query', { mode: 'sql', data_sources: [census, id], query: 'SELECT count(*) FROM sqlite_master' }) },
+    {
+      lists: async () => {
+        const r = await tool('query', { mode: 'sql', data_sources: [census], query: `SELECT * FROM "collection://${census}"` });
+        expect(r.status, r.text).toBe('ok');
+        return r;
+      },
+    },
+  ],
   'create-database': [{ byId: (id) => tool('create-database', { parent: { type: 'page', id }, title: 'Ajan' }) }],
   'update-database': [{ byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) }],
   'duplicate-page': [{ byId: (id) => tool('duplicate-page', { id }) }],
@@ -152,6 +166,7 @@ beforeAll(async () => {
   place.teamspace = ts;
   token = await mintToken(owner);
   const db = await newDb(owner, 'Sayım');
+  census = db.id;
   const made = await send('POST', `/api/databases/${db.id}/templates`, owner, { title: 'Şablon sayımı' });
   expect(made.status, await made.clone().text()).toBe(201);
   tc.template = ((await json(made)) as { template: { id: string } }).template.id;

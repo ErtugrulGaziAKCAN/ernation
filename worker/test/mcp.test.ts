@@ -855,6 +855,63 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(await refused(memberToken, 'query', { database: projectRows[0] })).toBe('not_a_database');
   });
 
+  it('query mode sql with data_sources and no database returns columns and rows', async () => {
+    const t = `"collection://${gorevler()}"`;
+    const out = await ok(memberToken, 'query', { mode: 'sql', data_sources: [`collection://${gorevler()}`], query: `SELECT count(*) AS n FROM ${t} WHERE "Durum" = ?`, params: ['Sürüyor'] });
+    expect(out).toEqual({ columns: ['n'], rows: [[1]], has_more: false });
+    // mode may be left out with data_sources; a database id works as a data source too; a join by relation URL.
+    const p = `"collection://${projects.page.id}"`;
+    const joined = await ok(memberToken, 'query', {
+      data_sources: [gorevler(), `collection://${projects.page.id}`],
+      query: `SELECT g."Ad", p."Ad" AS proje, g."Toplam bütçe", g."No", g."date:Tarih:start" FROM ${t} g, json_each(g."Proje") j JOIN ${p} p ON p.url = j.value ORDER BY g."Ad" LIMIT 1`,
+    });
+    expect(joined.columns).toEqual(['Ad', 'proje', 'Toplam bütçe', 'No', 'date:Tarih:start']);
+    expect(joined.rows).toHaveLength(1);
+    // Errors keep their codes.
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: [gorevler()], query: `DELETE FROM ${t}` })).toBe('sql_read_only');
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: [gorevler()], query: 'SELECT * FROM yok' })).toBe('sql_invalid');
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: Array.from({ length: 11 }, () => gorevler()), query: 'SELECT 1' })).toBe('sql_too_many_tables');
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: [projectRows[0]!], query: 'SELECT 1' })).toBe('not_a_database');
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: [`collection://${crypto.randomUUID()}`], query: 'SELECT 1' })).toBe('page_not_found');
+    // A database the caller cannot see is not found, like an unknown one.
+    const made = await send('POST', '/api/databases', owner, { parent: { kind: 'private', id: owner.id }, title: 'Sahibin SQL tablosu' });
+    const secret = ((await made.json()) as { page: { id: string } }).page.id;
+    expect(await refused(memberToken, 'query', { mode: 'sql', data_sources: [gorevler(), secret], query: 'SELECT 1' })).toBe('page_not_found');
+    expect((await ok(ownerToken, 'query', { mode: 'sql', data_sources: [secret], query: `SELECT count(*) FROM "collection://${secret}"` })).rows).toEqual([[0]]);
+    // A data source id that differs from the database id names the table (Plan 8's import keeps them).
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, gorevler()).run();
+    try {
+      const byDs = await ok(memberToken, 'query', { mode: 'sql', data_sources: [`collection://${ds}`], query: `SELECT count(*) > 0 FROM "collection://${ds}"` });
+      expect(byDs.rows).toEqual([[1]]);
+    } finally {
+      await env.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(gorevler()).run();
+    }
+  });
+
+  it('query with both database and data_sources, or neither, → invalid input', async () => {
+    for (const args of [
+      { database: gorevler(), data_sources: [gorevler()], query: 'SELECT 1' },
+      {},
+      { mode: 'sql', database: gorevler(), query: 'SELECT 1' },
+      { mode: 'rows', data_sources: [gorevler()], query: 'SELECT 1' },
+      { mode: 'sql', data_sources: [gorevler()] },
+      { mode: 'sql', data_sources: [gorevler()], query: 'x'.repeat(20_001) },
+      { mode: 'sql', data_sources: [gorevler()], query: 'SELECT ?', params: [{ a: 1 }] },
+    ]) {
+      const r = await call(memberToken, 'query', args);
+      expect(r.isError, JSON.stringify(args)).toBe(true);
+      expect(r.data?.error?.code, JSON.stringify(args)).toBeUndefined();
+    }
+  });
+
+  it('mode rows still answers like Plan 4', async () => {
+    const plain = await ok(memberToken, 'query', { database: gorevler(), page_size: 1 });
+    const rows = await ok(memberToken, 'query', { mode: 'rows', database: gorevler(), page_size: 1 });
+    expect(rows).toEqual(plain);
+    expect(rows).toMatchObject({ total: expect.any(Number), rows: [expect.objectContaining({ id: expect.any(String), url: expect.any(String), properties: expect.any(Object) })] });
+  });
+
   it('query by name sends by_name to the DO; the Worker does not parse the schema', async () => {
     const seen: unknown[] = [];
     const answer = JSON.stringify({ version: 3, total: 1, rows: [{ id: 'r', url: 'u', title: 'T', level: 'edit', properties: { Durum: 'Sürüyor' }, properties_edited_at: null }], next_cursor: null });

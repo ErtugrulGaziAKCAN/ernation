@@ -3,6 +3,7 @@ import type { AuthUser } from './auth/session';
 import type { Workspace } from './databases/workspace-do';
 import type { Files } from './files/files-do';
 import type { PageRoom } from './rooms/page-room';
+import type { SqlRunner } from './databases/sql-runner';
 
 export interface Env {
   DB: D1Database;
@@ -21,6 +22,11 @@ export interface Env {
   FILES: DurableObjectNamespace<Files>;
   /** The one object that owns every database write (databases/workspace-do.ts): `workspace(env)`. */
   WORKSPACE: DurableObjectNamespace<Workspace>;
+  /**
+   * MCP `query` mode `sql` (databases/sql-runner.ts): an in-memory SQLite per call, one object per
+   * caller (`idFromName('sql:' + caller id)`), called only by the Workspace DO. Stores nothing.
+   */
+  SQL_RUNNER: DurableObjectNamespace<SqlRunner>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
   ROOM_FLUSH_MS?: string;
   ROOM_SNAPSHOT_IDLE_MS?: string;

@@ -1883,3 +1883,28 @@ export function notionPage(
     return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
   });
 }
+
+/**
+ * One data source of MCP `query` mode `sql` (Plan 7 Task 8, sql.ts): exactly the rows a query of
+ * `dbId` with no filter gives the reader (matchQuery in Notion's shapes: their visible rows,
+ * masked; a database under a template is not found, P7-R57), with the reader's masked schema, the
+ * data source id that names its table, and what Notion's value model needs to know of the reader
+ * (relation targets, mentions and links they cannot see, people's names: notionCtxOf).
+ * `access.level`: the reader's level on the database, from the Worker's access read.
+ */
+export function sqlSource(
+  ctx: RowsCtx,
+  by: Caller,
+  dbId: string,
+  access: { level: Level },
+  origin: string,
+): Promise<DbResult<{ schema: Schema; dsId: string; rows: NotionRowInput[]; nctx: NotionCtx }>> {
+  return catching(async () => {
+    const m = await matchQuery(ctx, by, dbId, { format: 'notion', origin }, access);
+    if (!m.ok) return m;
+    const { db, vis, result, shown, common, now } = m.value;
+    const list = result.entries.map((e) => shown.get(e.row.id)!);
+    const nctx = await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, list.map((x) => x.row), common.origin), now);
+    return ok({ schema: schemaFor(ctx.store, vis, db.schema), dsId: db.data_source_id ?? db.id, rows: list.map((x) => notionRowOf(x)), nctx });
+  });
+}

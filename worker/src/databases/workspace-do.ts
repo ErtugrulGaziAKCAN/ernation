@@ -10,6 +10,8 @@ import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
+import { runSql, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES, sqlTables } from './sql';
+import { SQL_MAX_PARAMS } from './sql-runner';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
@@ -829,6 +831,31 @@ export class Workspace extends DurableObject {
       this.announce(ctx);
       return r;
     });
+  }
+
+  /**
+   * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25): `query` with `params` over the
+   * tables of `dsIds` (database ids; at most SQL_MAX_SOURCES), each holding exactly the rows and
+   * values a query of it gives `by`. `access.levels[i]`: the caller's level on `dsIds[i]`, from the
+   * Worker's access read (as `query` takes it). The tables are built inside `lock`; the caller's
+   * SqlRunner runs the statement after it, so a slow query never holds the database writes up.
+   * Answers `{ columns, rows, has_more }` as text.
+   */
+  async sql(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
+    if (!Array.isArray(dsIds) || dsIds.length === 0 || !Array.isArray(access?.levels) || access.levels.length !== dsIds.length) return refuse(400, 'invalid_request');
+    if (dsIds.length > SQL_MAX_SOURCES) return refuse(400, 'sql_too_many_tables', { max: SQL_MAX_SOURCES });
+    if (typeof query !== 'string' || query.length > SQL_MAX_QUERY_CHARS || !Array.isArray(params) || params.length > SQL_MAX_PARAMS) return refuse(400, 'invalid_request');
+    const ids = [...new Set(dsIds)];
+    const levels = ids.map((id) => access.levels[dsIds.indexOf(id)]!);
+    const built = await this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await sqlTables(ctx, by, ids, levels, access.origin);
+      this.cache.trim(this.cache.component(ids));
+      this.announce(ctx);
+      return r;
+    });
+    if (!built.ok) return built;
+    return runSql(this.env as unknown as Env, by, built.value, query, params);
   }
 
   /**

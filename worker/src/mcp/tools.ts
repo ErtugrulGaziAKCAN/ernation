@@ -12,6 +12,7 @@ import {
   ROLLUP_FUNCTIONS,
   STATUS_GROUPS,
   type ErrorCode,
+  type Level,
   type PropertyDef,
   type Schema,
   type StatusGroupId,
@@ -33,6 +34,9 @@ import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
 import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../databases/address';
 import { callerOf, workspace } from '../databases/stub';
+import { levelOf } from '../databases/rows';
+import { SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from '../databases/sql';
+import { SQL_MAX_PARAMS } from '../databases/sql-runner';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
@@ -722,23 +726,16 @@ const rowTouched = (ctx: ToolCtx) => (dbId: string) =>
 
 const PROPERTY_NAME = z.string().min(1).max(200);
 
-const queryTool: ToolDef<z.ZodObject<{
-  database: typeof PAGE_ID;
-  filter: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
-  sorts: z.ZodOptional<z.ZodArray<z.ZodObject<{ property: z.ZodOptional<z.ZodString>; timestamp: z.ZodOptional<z.ZodEnum<{ created_time: 'created_time'; last_edited_time: 'last_edited_time' }>>; direction: z.ZodEnum<{ ascending: 'ascending'; descending: 'descending' }> }>>>;
-  group_by: z.ZodOptional<z.ZodObject<{ property: z.ZodString; by: z.ZodOptional<z.ZodUnknown> }>>;
-  view: z.ZodOptional<z.ZodString>;
-  properties: z.ZodOptional<z.ZodArray<z.ZodString>>;
-  page_size: z.ZodOptional<z.ZodNumber>;
-  cursor: z.ZodOptional<z.ZodString>;
-}>> = {
-  name: 'query',
-  capability: 'read_content',
-  title: 'Query a database',
-  description:
-    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match; with `group_by` at most 1000 groups (`groups_truncated`, `groups_total` and a `note` when more were cut). Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
-  inputSchema: z.object({
-    database: PAGE_ID,
+/** A SQL parameter: text, a number, a checkbox (true/false read as '__YES__'/'__NO__') or NULL. */
+const SQL_PARAM = z.union([z.string().max(SQL_MAX_QUERY_CHARS), z.number(), z.boolean(), z.null()]);
+
+const QUERY_IN = z
+  .object({
+    mode: z
+      .enum(['rows', 'sql'])
+      .optional()
+      .describe('rows (default): `database` with filter/sorts/group_by. sql: read-only SQLite over `data_sources` with `query` and `params`. / rows (varsayılan) ya da sql.'),
+    database: PAGE_ID.optional().describe('rows mode: the database (page id, link or collection:// URL). / rows kipi: veritabanı.'),
     filter: z
       .record(z.string(), z.unknown())
       .optional()
@@ -755,22 +752,86 @@ const queryTool: ToolDef<z.ZodObject<{
     properties: z.array(z.string().max(200)).max(100).optional().describe('Return only these properties. / Yalnız bu alanlar.'),
     page_size: z.number().int().min(1).max(100).optional().describe('Rows per call, 1–100 (default 100). / Sayfa boyu.'),
     cursor: z.string().max(400).optional().describe('next_cursor of the previous call. / Önceki çağrının next_cursor değeri.'),
-  }),
+    data_sources: z
+      .array(z.string().min(1).max(500))
+      .min(1)
+      .max(100)
+      .optional()
+      .describe(`sql mode: up to ${SQL_MAX_SOURCES} data sources (collection://<id> as fetch shows it, or a database id/link); each is a table named "collection://<id>". / sql kipi: veri kaynakları.`),
+    query: z
+      .string()
+      .min(1)
+      .max(SQL_MAX_QUERY_CHARS)
+      .optional()
+      .describe('sql mode: one read-only SQLite statement (SELECT / WITH … SELECT), e.g. SELECT "Durum", count(*) FROM "collection://<id>" GROUP BY 1. Quote names with double quotes. / sql kipi: tek salt okunur SQLite sorgusu.'),
+    params: z.array(SQL_PARAM).max(SQL_MAX_PARAMS).optional().describe('sql mode: values for the ? placeholders, in order. / sql kipi: ? yer tutucularının değerleri.'),
+  })
+  .refine((a) => (a.database === undefined) !== (a.data_sources === undefined), { message: 'Give exactly one of `database` (mode rows) and `data_sources` (mode sql).' })
+  .refine((a) => ((a.mode ?? (a.data_sources ? 'sql' : 'rows')) === 'sql') === (a.data_sources !== undefined), { message: 'mode sql takes `data_sources`; mode rows takes `database`.' })
+  .refine((a) => a.data_sources === undefined || a.query !== undefined, { message: 'mode sql needs `query`.' });
+
+/** One `data_sources` argument: a `collection://` URL's id, or a database id or link. */
+function sourceId(v: string): string {
+  return collectionId(v) ?? directId(v) ?? fail(404, 'page_not_found');
+}
+
+/**
+ * MCP `query` mode `sql` (Plan 7 Task 8, spec §8): the caller's level on each data source in one D1
+ * read (a `collection://` id is the database whose `data_source_id` it is, else the database's own
+ * id), checked as the rows mode checks its database (not visible, trashed or template content:
+ * page_not_found; a page that is no database: not_a_database), then one Workspace DO call. The DO
+ * builds the tables of the caller's visible rows and runs the statement in the caller's SqlRunner.
+ */
+async function sqlQuery(ctx: ToolCtx, sources: string[], query: string, params: (string | number | boolean | null)[]): Promise<RawJson> {
+  if (sources.length > SQL_MAX_SOURCES) fail(400, 'sql_too_many_tables', { params: { max: SQL_MAX_SOURCES } });
+  const ids = sources.map(sourceId);
+  const found = await ctx.db
+    .prepare(
+      `SELECT x.key AS i, p.id, p.kind, p.trashed_at, p.template, p.under_template, ${rankOnPageSql('p', '?2')} AS r
+       FROM json_each(?1) x
+       JOIN pages p ON p.id = COALESCE((SELECT d.page_id FROM databases d WHERE d.data_source_id = x.value), x.value)`,
+    )
+    .bind(JSON.stringify(ids), ctx.me.id)
+    .all<{ i: number; id: string; kind: string; trashed_at: number | null; template: number; under_template: number; r: number }>();
+  const byIndex = new Map(found.results.map((f) => [f.i, f] as const));
+  const dbIds: string[] = [];
+  const levels: Level[] = [];
+  for (const i of ids.keys()) {
+    const f = byIndex.get(i);
+    // Hidden, trashed, missing and template content (P7-R57, P7-R68) all answer as a missing page.
+    if (!f || f.r <= 0 || f.trashed_at !== null || f.template || f.under_template) fail(404, 'page_not_found');
+    if (f.kind !== 'database') fail(400, 'not_a_database');
+    dbIds.push(f.id);
+    levels.push(levelOf(f.r));
+  }
+  return new RawJson(unwrap(await workspace(ctx.env).sql(callerOf(ctx.me), dbIds, query, params, { levels, origin: ctx.origin })));
+}
+
+const queryTool: ToolDef<typeof QUERY_IN> = {
+  name: 'query',
+  capability: 'read_content',
+  title: 'Query a database',
+  description:
+    'mode rows (default): the rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match; with `group_by` at most 1000 groups (`groups_truncated`, `groups_total` and a `note` when more were cut). Use for "list/find/count tasks where…". ' +
+    `mode sql: one read-only SQLite statement over up to ${SQL_MAX_SOURCES} data sources (\`data_sources\`), each a table named "collection://<id>" holding the rows you can see: columns \`url\`, \`createdTime\`, then one per property by name (a property named id or url is "userDefined:<name>"; a date is "date:<Name>:start", ":end", ":is_datetime"; a checkbox '__YES__'/'__NO__'; select/status the option name; multi_select, people (ids), relation (row URLs) and files JSON arrays). Answers { columns, rows (at most 100), has_more }; bind values with ? and \`params\`. Use for counts, sums and joins across databases. ` +
+    '/ Türkçe: rows kipi veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (en çok 100 satır, devamı next_cursor ile); sql kipi görebildiğiniz satırlar üzerinde salt okunur SQLite sorgusu çalıştırır.',
+  inputSchema: QUERY_IN,
   annotations: { readOnlyHint: true },
   async run(ctx, args) {
+    if (args.data_sources !== undefined) return sqlQuery(ctx, args.data_sources, args.query!, args.params ?? []);
     // A view by id or name, looked up by D1 in the access batch (the Worker never reads the views).
     const viewStmt = (id: string) =>
       args.view === undefined
         ? []
         : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
     // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
-    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database), viewStmt);
+    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database!), viewStmt);
     const { page, level } = requireLive(access, 'view');
     // A database under a template (P6-R68) is template content: not found, as the DO says too (P7-R57).
     if (page.template || page.under_template) fail(404, 'page_not_found');
     if (page.kind !== 'database') fail(400, 'not_a_database');
     const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));
-    const { database: _db, view: _view, ...rest } = args;
+    const { database: _db, view: _view, mode: _mode, data_sources: _ds, query: _q, params: _p, ...rest } = args;
     // Names go to the DO as they are (P4-R41): it maps them against the schema it holds.
     const input = { ...rest, ...(viewId ? { view_id: viewId } : {}), by_name: true, format: 'agent', origin: ctx.origin };
     return new RawJson(unwrap(await workspace(ctx.env).query(callerOf(ctx.me), id, input, { level })));

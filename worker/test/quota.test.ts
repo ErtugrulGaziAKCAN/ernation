@@ -2,6 +2,7 @@ import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext
 import { ALL_CAPABILITIES, type Schema, type SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
+import { runTool } from '../src/mcp/tools';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
@@ -252,6 +253,43 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(warm.value.ok).toBe(true);
     expect(warm.read).toBeLessThanOrEqual(8);
     expect(warm.calls).toBe(1);
+  });
+
+  it('an MCP SQL query is one DO call in the Worker (Plan 7 Task 8, P7-R32/F25)', async () => {
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    let runnerCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    // The Worker never reaches the runner itself: only the Workspace DO does (with its own env).
+    const runner = { idFromName: () => (runnerCalls++, null), get: () => (runnerCalls++, null) };
+    const me: AuthUser = { id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:sql', label: 'SQL' } };
+    const query = `SELECT count(*) AS n, max("Ad") FROM "collection://${database}"`;
+    const run = (e: Record<string, unknown>, db: D1Database) =>
+      runTool({ db, me, origin: ORIGIN, env: e as unknown as Env, waitUntil: () => {} }, 'query', { mode: 'sql', data_sources: [`collection://${database}`], query });
+    // Warm the DO first.
+    expect((await run({ ...env }, env.DB)).isError).toBe(false);
+    const out = await run({ ...env, DB: counting.db, WORKSPACE: ns, SQL_RUNNER: runner }, counting.db);
+    expect(out.isError, out.content[0]!.text).toBe(false);
+    expect(JSON.parse(out.content[0]!.text)).toEqual({ columns: ['n', 'max("Ad")'], rows: [[500, 'Görev 99']], has_more: false });
+    // One D1 call (the data sources' access, the collection:// lookup in it) and one DO call; /mcp adds its token lookup.
+    expect(counting.calls()).toBe(1);
+    expect(doCalls).toBe(1);
+    expect(runnerCalls).toBe(0);
+    // Measured: 13 rows (the database page, the data source lookup and the member's rank on it, as pageAccess reads).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(16);
+    // The DO's side of a warm SQL query: as a warm query (the version row and the database page), nothing written.
+    const warm = await inDo((inst) => inst.sql({ id: member.id, role: member.role, connection: { id: 't:sql' } }, [database], query, [], { levels: ['edit'], origin: ORIGIN }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(8);
+    expect(warm.calls).toBe(1);
+    expect(warm.written).toBe(0);
   });
 
   it('a title-only /v1 query of rows that mention pages and relate to rows looks up no referenced page: 1 DO D1 call (P7-R58)', async () => {

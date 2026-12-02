@@ -165,5 +165,5 @@ it('counts every subrequest of a run against the free plan’s 50: the room purg
 
 it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
   const mod = await import('../src/index');
-  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'Workspace', 'default']);
+  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'SqlRunner', 'Workspace', 'default']);
 });

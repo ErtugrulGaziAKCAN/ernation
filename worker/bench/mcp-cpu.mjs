@@ -11,6 +11,7 @@
 //
 // Usage: node worker/bench/mcp-cpu.mjs [--runs 30]
 import { build } from 'esbuild';
+import { wasmModules } from './wasm-node.mjs';
 import { readdirSync, readFileSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -32,7 +33,7 @@ await build({
   loader: { '.md': 'text' },
   logLevel: 'error',
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
-  plugins: [{
+  plugins: [wasmModules, {
     name: 'cloudflare-workers-shim',
     setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));
@@ -134,6 +135,8 @@ const workspaceStub = {
   writeValues: async () => ({ ok: true, value: dbAnswers.written }),
   duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
+  // Plan 7 Task 8: MCP query mode sql; the DO builds the tables and its SqlRunner runs the statement.
+  sql: async () => ({ ok: true, value: dbAnswers.sql }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
 // Workers Rate Limiting (Plan 7 Task 1): every call is under the limit here.
@@ -408,6 +411,11 @@ const scenarios = [
   }],
   ['GET /v1/data_sources/:id (12 properties, a relation and a rollup)', () => call(`/v1/data_sources/${gorevler}`, { headers: v1Headers() })],
   ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
+  // Plan 7 Task 8: SQL mode over two data sources: one D1 read (both sources' access) and one DO call.
+  ['query mode sql over 2 data sources (100 rows; DO stubbed)', () => mcp('tools/call', {
+    name: 'query',
+    arguments: { mode: 'sql', data_sources: [`collection://${gorevler}`, `collection://${projeler}`], query: `SELECT g."Ad", count(*) FROM "collection://${gorevler}" g, json_each(g."Proje") j JOIN "collection://${projeler}" p ON p.url = j.value WHERE g."Durum" = ? GROUP BY 1`, params: ['Sürüyor'] },
+  })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

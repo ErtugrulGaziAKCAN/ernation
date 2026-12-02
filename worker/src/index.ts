@@ -18,6 +18,7 @@ import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/re
 export { PageRoom } from './rooms/page-room';
 export { Files } from './files/files-do';
 export { Workspace } from './databases/workspace-do';
+export { SqlRunner } from './databases/sql-runner';
 
 /**
  * Every request goes through the OAuth provider (oauth/provider.ts): it serves

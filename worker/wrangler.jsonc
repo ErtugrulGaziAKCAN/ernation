@@ -44,17 +44,20 @@
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "7faed6d8061c4806948c0b780ab6629d" }],
   // SQLite-backed Durable Objects (the free plan has no other kind): one live Yjs room per page
   // (src/rooms/page-room.ts), the file store (src/files/files-do.ts) and the one Workspace object
-  // that owns every database write (src/databases/workspace-do.ts). `wrangler deploy` applies the
-  // migrations itself. A new class needs a new tag (v3, ...); never edit an applied tag.
+  // that owns every database write (src/databases/workspace-do.ts), and the SQL runner of MCP
+  // `query` mode `sql` (src/databases/sql-runner.ts, one per caller, stores nothing). `wrangler
+  // deploy` applies the migrations itself. A new class needs a new tag (v4, ...); never edit an applied tag.
   "durable_objects": {
     "bindings": [
       { "name": "PAGE_ROOM", "class_name": "PageRoom" },
       { "name": "FILES", "class_name": "Files" },
-      { "name": "WORKSPACE", "class_name": "Workspace" }
+      { "name": "WORKSPACE", "class_name": "Workspace" },
+      { "name": "SQL_RUNNER", "class_name": "SqlRunner" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["PageRoom", "Files"] },
-    { "tag": "v2", "new_sqlite_classes": ["Workspace"] }
+    { "tag": "v2", "new_sqlite_classes": ["Workspace"] },
+    { "tag": "v3", "new_sqlite_classes": ["SqlRunner"] }
   ]
 }
