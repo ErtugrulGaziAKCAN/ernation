@@ -11,7 +11,7 @@ export { formatMentionDate, relativeDay };
 // "Bugün", "Yarın" for those days (drawn again on each render, so the word follows the day).
 
 /** A date mention: "Dün", "Bugün" or "Yarın" for those days (as Notion's relative words), else the date. */
-function DateMention({ date }: { date: string }) {
+export function DateMention({ date }: { date: string }) {
   const locale = useLocale();
   const m = useT().editor.mention;
   const rel = relativeDay(date);

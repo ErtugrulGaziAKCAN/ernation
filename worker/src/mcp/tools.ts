@@ -7,6 +7,7 @@ import {
   markdownToBlocks,
   pageIdOf,
   parseRef,
+  peopleNotify,
   PROPERTY_TYPES,
   randomId,
   ROLLUP_FUNCTIONS,
@@ -16,6 +17,10 @@ import {
   type PropertyDef,
   type Schema,
   type StatusGroupId,
+  MAX_COMMENT_CHARS,
+  normalizeForSearch,
+  SEARCH_SORTS,
+  uuidOf,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
@@ -41,7 +46,13 @@ import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage,
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
 import { searchPages } from '../search/search';
-import { usersJson } from '../users/routes';
+import { maskSnippets } from '../search/snippets';
+import { listableUserSql, usersJson } from '../users/routes';
+import { backlinksStmt } from '../pages/backlinks';
+import {
+  bodyOf, bodyToStore, commentList, commentPlace, commentRowsStmt, inputRefs, markdownOf, maskBody, runOp, threadPlace, visibilityOf, writeAccess,
+  type CommentRow,
+} from '../comments/agent';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
 // connecting person's permissions through the functions the REST routes use
@@ -81,7 +92,8 @@ type ToolDef<S extends z.ZodObject> = {
   /**
    * What an access token must hold to call the tool (Plan 7 Task 1): reads `read_content`, tools
    * that create pages, rows or databases (duplicate-page too; P7-R20) `insert_content`, edits,
-   * moves, trash, restore and shares `update_content`, list-users `read_user_info`. A call without
+   * moves, trash, restore and shares `update_content`, list-users `read_user_info`, get-comments
+   * `read_comments`, the other comment tools `insert_comments` (Plan 7 Task 6). A call without
    * it is the tool error `capability_missing`; tools/list still shows every tool. `null`: none
    * (get-self, the connection's own person, as /v1/users/me).
    */
@@ -104,6 +116,8 @@ const MAX_MOVE = 3;
 const MAX_SEARCH = 20;
 const MAX_CHILDREN = 100;
 const MAX_TOP_PAGES = 100;
+/** Backlinks fetch lists at most (newest first; `backlinks_more` says more exist). */
+const MAX_BACKLINKS = 50;
 
 const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
@@ -261,21 +275,98 @@ function removalOf(raw: string): string | { email: string } {
   return { email: normalizeEmail(v) ?? '' };
 }
 
-const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.ZodNumber> }>> = {
+/** Times as an AI writes them (ISO 8601) in ms; 400 `invalid_request` when one is not a time. */
+const msOf = (v: string | undefined): number | undefined => {
+  if (v === undefined) return undefined;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? ms : fail(400, 'invalid_request');
+};
+
+const SEARCH_INPUT = z.object({
+  query: z.string().min(1).max(200).describe('Words to find (a person’s name or email with query_type users). / Aranacak kelimeler (users ile kişi adı ya da e-postası).'),
+  limit: z.number().int().min(1).max(MAX_SEARCH).optional().describe('At most this many results (default 20). / En çok sonuç (varsayılan 20).'),
+  title_only: z.boolean().optional().describe('Titles only (default false: titles, bodies and row values). / Yalnız başlıklar (varsayılan: başlık, gövde ve satır değerleri).'),
+  filters: z
+    .object({
+      created_by: z.array(z.string().regex(UUID)).max(10).optional().describe('Creator user ids. / Oluşturan kişi kimlikleri.'),
+      teamspaces: z.array(z.string().regex(UUID)).max(10).optional().describe('Teamspace ids. / Teamspace kimlikleri.'),
+      in: z.array(PAGE_ID).max(5).optional().describe('Pages to search in, with everything under them. / İçinde aranacak sayfalar (altlarıyla).'),
+      date: z
+        .object({ field: z.enum(['edited', 'created']), from: z.string().max(64).optional(), to: z.string().max(64).optional() })
+        .optional()
+        .describe('A time range (ISO 8601) on the edit or creation time. / Düzenleme ya da oluşturma zamanı aralığı.'),
+    })
+    .optional(),
+  sort: z.enum(SEARCH_SORTS).optional().describe('best (default), edited_desc, edited_asc, created_desc, created_asc.'),
+  query_type: z.enum(['pages', 'users']).optional().describe('pages (default) or users. / pages (varsayılan) ya da users.'),
+});
+
+/** People search hits at most (query_type users). */
+const MAX_USER_HITS = 20;
+/** Listable people a users search reads at most. */
+const MAX_USER_SCAN = 2000;
+
+/**
+ * query_type users (Plan 7 Task 6): the people the caller may list (listableUserSql, as list-users)
+ * whose folded name has a word starting with the folded query (or starts with it), or, only with
+ * `read_user_email`, whose email starts with it; at most MAX_USER_HITS. Needs `read_user_info`; a
+ * query with an `@` needs `read_user_email` (nobody is found, or confirmed, by an address without it).
+ */
+async function searchUsers({ db, me }: ToolCtx, query: string) {
+  requireCapability(me, 'read_user_info');
+  const email = hasCapability(me, 'read_user_email');
+  const q = query.trim();
+  if (q.includes('@')) requireCapability(me, 'read_user_email');
+  const folded = normalizeForSearch(q);
+  const lower = q.toLowerCase();
+  const rows = (
+    await db
+      .prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', me.role)} ORDER BY u.name, u.id LIMIT ${MAX_USER_SCAN}`)
+      .bind(me.id)
+      .all<{ id: string; name: string; email: string }>()
+  ).results;
+  const hits = rows.filter((u) => {
+    const name = normalizeForSearch(u.name);
+    if (folded !== '' && (name.startsWith(folded) || name.split(/[^\p{L}\p{N}]+/u).some((w) => w.startsWith(folded)))) return true;
+    return email && u.email.toLowerCase().startsWith(lower);
+  });
+  return { users: hits.slice(0, MAX_USER_HITS).map((u) => ({ id: u.id, name: u.name, ...(email ? { email: u.email } : {}) })) };
+}
+
+const search: ToolDef<typeof SEARCH_INPUT> = {
   name: 'search',
   capability: 'read_content',
-  title: 'Search pages',
+  title: 'Search pages or people',
   description:
-    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word, and words in double quotes match that exact phrase. At least 3 letters, or 2 per word with several words (2 for a Chinese, Japanese or Korean word). Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır; tırnak içi tam ifade); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
-  inputSchema: z.object({
-    query: z.string().min(1).max(200).describe('Words of the title. / Başlıktan kelimeler.'),
-    limit: z.number().int().min(1).max(MAX_SEARCH).optional().describe('At most this many results (default 20). / En çok sonuç (varsayılan 20).'),
-  }),
+    'Find pages among the pages you can see by their title, body and database row values (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a word, and words in double quotes match that exact phrase. At least 3 letters, or 2 per word with several words (2 for a Chinese, Japanese or Korean word). Each result has id, title, kind, your level, link, `hit` (title, body or props) and, for a body hit, a `snippet` around the word; title matches come first, newest first. `title_only: true` searches titles only. `filters` narrow by creator ids, teamspace ids, pages to search in (with everything under them) and a date range (ISO 8601) of the edit or creation time; `sort` orders by edit or creation time. Up to 20 results. `query_type: "users"` finds people instead, by the start of a name word or, with email access, of an email (up to 20). Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlık, gövde ve satır değerlerinde arar (Türkçe harfler katlanır; tırnak içi tam ifade); gövde sonucunda kelimenin çevresi `snippet` olarak gelir; `title_only` yalnız başlık; `filters` ve `sort` daraltır ve sıralar; en çok 20 sonuç. `query_type: "users"` kişileri ad ya da e-posta başından bulur.',
+  inputSchema: SEARCH_INPUT,
   annotations: { readOnlyHint: true },
-  async run({ db, me, origin }, { query, limit }) {
-    // The shared search (search/search.ts, F16): title matches, newest first, stopping after
-    // `limit` pages the caller can see; D1 builds this tool's shape ({id, title, icon, kind, level, url}).
-    return new RawJson(await searchPages(db, me, { q: query, title_only: true, limit: limit ?? MAX_SEARCH }, 'mcp', origin));
+  async run(ctx, { query, limit, title_only, filters, sort, query_type }) {
+    if (query_type === 'users') return searchUsers(ctx, query);
+    const { db, me, origin } = ctx;
+    const ids = filters?.in?.length ? await resolveIds(ctx, filters.in) : null;
+    const date = filters?.date ? { field: filters.date.field, from: msOf(filters.date.from), to: msOf(filters.date.to) } : undefined;
+    if (date && date.from !== undefined && date.to !== undefined && date.from > date.to) fail(400, 'invalid_request');
+    // The shared search (search/search.ts, F16): D1 builds this tool's shape ({id, title, icon, kind,
+    // level, url}, with hit and snippet unless title_only), stopping after `limit` visible pages.
+    const text = await searchPages(
+        db,
+        me,
+        {
+          q: query,
+          title_only: title_only ?? false,
+          limit: limit ?? MAX_SEARCH,
+          ...(filters?.created_by?.length ? { created_by: filters.created_by.map((x) => x.toLowerCase()) } : {}),
+          ...(filters?.teamspaces?.length ? { teamspaces: filters.teamspaces.map((x) => x.toLowerCase()) } : {}),
+          ...(ids && filters?.in ? { in: filters.in.map((v) => ids(v)) } : {}),
+          ...(date ? { date } : {}),
+          ...(sort ? { sort } : {}),
+        },
+        'mcp',
+        origin,
+      );
+    // Snippets never show the address or id of a page the caller cannot see (P7-R65, review F4).
+    return new RawJson(title_only ? text : await maskSnippets(db, me, text));
   },
 };
 
@@ -394,6 +485,8 @@ function agentProperties(d: Described): Record<string, unknown>[] {
         break;
       case 'people':
         if (p.config.limit === 1) out.limit = 1;
+        // Who an added person is told by (F44): all, users or none; a schema without it reads all.
+        out.notify = peopleNotify(p.config);
         break;
       case 'formula':
         out.expression = p.config.expression;
@@ -430,7 +523,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   capability: 'read_content',
   title: 'Open a page',
   description:
-    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are; a page you cannot see shows as a placeholder with no id (<hidden-page>Erişilemeyen sayfa</hidden-page>, <page hidden>…): leave it where it is. The copy may trail live typing by up to 30 s. A body over 200,000 characters comes in parts cut between blocks (a part may be shorter when it names many pages you cannot see): then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
+    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, the pages you can see that link to it (`backlinks`, newest 50, `backlinks_more`), and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are; a page you cannot see shows as a placeholder with no id (<hidden-page>Erişilemeyen sayfa</hidden-page>, <page hidden>…): leave it where it is. The copy may trail live typing by up to 30 s. A body over 200,000 characters comes in parts cut between blocks (a part may be shorter when it names many pages you cannot see): then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar, ona bağlanan sayfalar (`backlinks`) ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
   inputSchema: z.object({
     id: PAGE_ID,
     content_offset: z
@@ -458,6 +551,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id),
       contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD),
       db.prepare(describeSql('rollups')).bind(id, me.id),
+      // Pages that link here (Plan 7 Task 6: Plan 6's page_links, masked per reader).
+      backlinksStmt(db, id, me.id, MAX_BACKLINKS),
     ];
     // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
     const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.id), statements);
@@ -483,6 +578,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
           ? { kind: 'teamspace', id: page.space_id, name: page.ts_name }
           : null;
     const kids = (extra[1]?.results ?? []) as PageJson[];
+    // Pages that link here and the caller can see, newest first (Plan 6's page_links, masked per reader).
+    const linking = JSON.parse((extra[4]?.results[0] as { j?: string } | undefined)?.j ?? '[]') as { id: string; title: string }[];
     const out = {
       id: page.id,
       title: page.title,
@@ -495,6 +592,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       breadcrumb: trail,
       children: kids.slice(0, MAX_CHILDREN).map((k) => pageOut(origin, k)),
       more_children: kids.length > MAX_CHILDREN,
+      backlinks: linking.slice(0, MAX_BACKLINKS).map((b) => ({ id: b.id, title: b.title, url: pageUrl(origin, b.id) })),
+      backlinks_more: linking.length > MAX_BACKLINKS,
     };
     if (page.kind === 'database') {
       const d = describedOf(id, extra[3]);
@@ -1362,11 +1461,183 @@ class PartialError extends Error {
   }
 }
 
+// --- comments (Plan 7 Task 6) ------------------------------------------------------------------
+
+/** Comments get-comments answers at most (`more_comments` says more exist; narrow with `discussion`). */
+const MAX_TOOL_COMMENTS = 200;
+const COMMENT_MD = z.string().min(1).max(MAX_COMMENT_CHARS).describe('The comment as markdown: text, **bold**, *italic*, links, lists, <mention-user id="…">Name</mention-user>, <mention-page id="…">. / Yorum (markdown).');
+const DISCUSSION_ID = z.string().min(1).max(100).describe('A discussion (comment thread) id, as get-comments gives it. / Yorum dizisi kimliği.');
+const COMMENT_ID = z.string().min(1).max(100).describe('A comment id, as get-comments gives it. / Yorum kimliği.');
+const idArg = (v: string, missing: 'thread_not_found' | 'comment_not_found') => uuidOf(v.trim()) ?? fail(404, missing);
+
+const createCommentTool: ToolDef<z.ZodObject<{ page: typeof PAGE_ID; discussion: z.ZodOptional<typeof DISCUSSION_ID>; markdown: typeof COMMENT_MD }>> = {
+  name: 'create-comment',
+  capability: 'insert_comments',
+  title: 'Comment on a page',
+  description:
+    'Add a comment to a page you may comment on: a new discussion on the page, or with `discussion` a reply in that discussion. The comment is markdown (paragraphs, lists, bold, italic, links, user and page mentions); it is shown as yours, through this connection, and the people in the discussion are notified. You cannot mention a page you cannot see. Returns the comment id and its discussion. / Türkçe: Sayfaya yorum ekler: yeni bir tartışma ya da `discussion` ile o tartışmaya cevap (markdown); bu bağlantı adıyla görünür, tartışmadakilere bildirim gider.',
+  inputSchema: z.object({ page: PAGE_ID, discussion: DISCUSSION_ID.optional(), markdown: COMMENT_MD }),
+  annotations: { destructiveHint: false, idempotentHint: false },
+  async run(ctx, { page, discussion, markdown }) {
+    const { db, me, env, origin } = ctx;
+    const pageIdOf = await pageId(ctx, page);
+    const parsed = inputRefs({ kind: 'markdown', value: markdown }, origin);
+    const commentId = crypto.randomUUID();
+    if (discussion !== undefined) {
+      const threadId = idArg(discussion, 'thread_not_found');
+      const place = await threadPlace(db, threadId);
+      if (!place || place.page_id !== pageIdOf) fail(404, 'thread_not_found');
+      const { level, visible } = await writeAccess(db, me, pageIdOf, parsed.refs, 'thread_not_found');
+      const t = await runOp(env, me, pageIdOf, level, { op: 'add', thread_id: threadId, comment_id: commentId, body: bodyToStore(parsed, null, visible, origin) });
+      return { id: commentId, discussion: t.id, page: pageIdOf };
+    }
+    const { level, visible } = await writeAccess(db, me, pageIdOf, parsed.refs, 'page_not_found');
+    const t = await runOp(env, me, pageIdOf, level, {
+      op: 'create', thread_id: crypto.randomUUID(), comment_id: commentId, meta: { anchor: 'page' }, body: bodyToStore(parsed, null, visible, origin),
+    });
+    return { id: commentId, discussion: t.id, page: pageIdOf };
+  },
+};
+
+type ToolComment = { id: string; author: { id: string; name: string }; created_at: string; edited_at?: string; markdown: string; reactions?: { emoji: string; count: number }[] };
+type ToolDiscussion = { id: string; anchor: string; block?: string; property?: string; quote?: string; resolved: boolean; comments: ToolComment[] };
+
+const getCommentsTool: ToolDef<z.ZodObject<{ page: typeof PAGE_ID; include_resolved: z.ZodOptional<z.ZodBoolean>; discussion: z.ZodOptional<typeof DISCUSSION_ID> }>> = {
+  name: 'get-comments',
+  capability: 'read_comments',
+  title: 'Read a page’s comments',
+  description:
+    'Read the comment discussions of a page you can see: open discussions first, each with its id, what it is attached to (the page, a block, selected text or a row property), whether it is resolved, and its comments in order (id, author, time, markdown, reactions). Resolved discussions only with `include_resolved: true`; one discussion with `discussion`. At most 200 comments (`more_comments`). A page you cannot see is mentioned as "Erişilemeyen sayfa". / Türkçe: Sayfanın yorum tartışmalarını okur (açıklar önce); çözülmüşler `include_resolved: true` ile; en çok 200 yorum.',
+  inputSchema: z.object({
+    page: PAGE_ID,
+    include_resolved: z.boolean().optional().describe('Also resolved discussions (default false). / Çözülmüş tartışmalar da.'),
+    discussion: DISCUSSION_ID.optional(),
+  }),
+  annotations: { readOnlyHint: true },
+  async run(ctx, { page, include_resolved, discussion }) {
+    const { db, me, origin } = ctx;
+    const id = await pageId(ctx, page);
+    const thread = discussion === undefined ? undefined : idArg(discussion, 'thread_not_found');
+    const rows = commentRowsStmt(db, me, id, { includeResolved: include_resolved === true, thread, limit: MAX_TOOL_COMMENTS });
+    const { access, extra } = await pageAccess(db, me, id, [rows]);
+    // Hidden, gone, trashed or template content: one answer (P7-R57).
+    if (!access || access.level === 'none' || access.page.trashed_at !== null || access.page.template || access.page.under_template) fail(404, 'page_not_found');
+    const list = commentList(extra[0], MAX_TOOL_COMMENTS);
+    const bodies = list.rows.map(bodyOf);
+    const visible = await visibilityOf(db, me, bodies, origin);
+    const quotes = hasCapability(me, 'read_content');
+    const discussions: ToolDiscussion[] = [];
+    list.rows.forEach((r: CommentRow, i) => {
+      let d = discussions[discussions.length - 1];
+      if (!d || d.id !== r.thread_id) {
+        d = {
+          id: r.thread_id,
+          anchor: r.anchor,
+          ...(r.block_id && (r.anchor === 'block' || r.anchor === 'text') ? { block: r.block_id } : {}),
+          ...(r.property_id ? { property: r.property_id } : {}),
+          ...(quotes && r.anchor === 'text' && r.quote ? { quote: r.quote } : {}),
+          resolved: r.resolved === 1,
+          comments: [],
+        };
+        discussions.push(d);
+      }
+      let reactions: { emoji: string; users: unknown[] }[] = [];
+      try {
+        reactions = JSON.parse(r.reactions) as typeof reactions;
+      } catch {
+        // none
+      }
+      d.comments.push({
+        id: r.id,
+        author: { id: r.author_id, name: r.author_name },
+        created_at: iso(r.created_at),
+        ...(r.edited_at !== null ? { edited_at: iso(r.edited_at) } : {}),
+        markdown: markdownOf(maskBody(bodies[i]!, visible, origin, 'tr')),
+        ...(reactions.length ? { reactions: reactions.map((x) => ({ emoji: x.emoji, count: Array.isArray(x.users) ? x.users.length : 0 })) } : {}),
+      });
+    });
+    return { page: id, discussions, more_comments: list.more };
+  },
+};
+
+const updateCommentTool: ToolDef<z.ZodObject<{ comment: typeof COMMENT_ID; markdown: typeof COMMENT_MD }>> = {
+  name: 'update-comment',
+  capability: 'insert_comments',
+  title: 'Edit your comment',
+  description:
+    'Replace the text of one of your own comments with new markdown. A comment that mentions a page you cannot see cannot be edited here (it would lose that mention). / Türkçe: Kendi yorumunuzun metnini yeni markdown ile değiştirir.',
+  inputSchema: z.object({ comment: COMMENT_ID, markdown: COMMENT_MD }),
+  annotations: { destructiveHint: false, idempotentHint: true },
+  async run({ db, me, env, origin }, { comment, markdown }) {
+    const id = idArg(comment, 'comment_not_found');
+    const place = (await commentPlace(db, id)) ?? fail(404, 'comment_not_found');
+    const stored = bodyOf(place);
+    const parsed = inputRefs({ kind: 'markdown', value: markdown }, origin, stored);
+    const { level, visible } = await writeAccess(db, me, place.page_id, parsed.refs, 'comment_not_found');
+    if (place.author_id !== me.id) fail(403, 'forbidden');
+    const t = await runOp(env, me, place.page_id, level, { op: 'edit', thread_id: place.thread_id, comment_id: id, body: bodyToStore(parsed, stored, visible, origin) });
+    const c = t.comments.find((x) => x.id === id);
+    return { id, discussion: place.thread_id, edited_at: c ? iso(c.updatedAt.getTime()) : null };
+  },
+};
+
+const deleteCommentTool: ToolDef<z.ZodObject<{ comment: typeof COMMENT_ID }>> = {
+  name: 'delete-comment',
+  capability: 'insert_comments',
+  title: 'Delete a comment',
+  description:
+    'Delete a comment: your own, or anyone’s on a page you can edit. / Türkçe: Bir yorumu siler: kendinizinkini ya da düzenleyebildiğiniz sayfada herhangi birini.',
+  inputSchema: z.object({ comment: COMMENT_ID }),
+  annotations: { destructiveHint: true, idempotentHint: true },
+  async run({ db, me, env }, { comment }) {
+    const id = idArg(comment, 'comment_not_found');
+    const place = (await commentPlace(db, id)) ?? fail(404, 'comment_not_found');
+    const { level } = await writeAccess(db, me, place.page_id, [], 'comment_not_found');
+    await runOp(env, me, place.page_id, level, { op: 'delete_comment', thread_id: place.thread_id, comment_id: id, soft: true });
+    return { id, discussion: place.thread_id, deleted: true };
+  },
+};
+
+const resolveTool: ToolDef<z.ZodObject<{ discussion: typeof DISCUSSION_ID; resolved: z.ZodBoolean }>> = {
+  name: 'set-discussion-resolved',
+  capability: 'insert_comments',
+  title: 'Resolve or reopen a discussion',
+  description:
+    'Resolve a comment discussion (`resolved: true`) or reopen it (`false`) on a page you may comment on. / Türkçe: Bir yorum tartışmasını çözer ya da yeniden açar.',
+  inputSchema: z.object({ discussion: DISCUSSION_ID, resolved: z.boolean() }),
+  annotations: { destructiveHint: false, idempotentHint: true },
+  async run({ db, me, env }, { discussion, resolved }) {
+    const id = idArg(discussion, 'thread_not_found');
+    const place = (await threadPlace(db, id)) ?? fail(404, 'thread_not_found');
+    const { level } = await writeAccess(db, me, place.page_id, [], 'thread_not_found');
+    const t = await runOp(env, me, place.page_id, level, { op: resolved ? 'resolve' : 'unresolve', thread_id: id });
+    return { discussion: id, resolved: t.resolved };
+  },
+};
+
+const reactionTool: ToolDef<z.ZodObject<{ comment: typeof COMMENT_ID; emoji: z.ZodString; on: z.ZodBoolean }>> = {
+  name: 'set-comment-reaction',
+  capability: 'insert_comments',
+  title: 'React to a comment',
+  description:
+    'Add (`on: true`) or remove (`on: false`) your emoji reaction (one emoji, such as 👍) on a comment. / Türkçe: Bir yoruma emoji tepkinizi ekler ya da kaldırır.',
+  inputSchema: z.object({ comment: COMMENT_ID, emoji: z.string().min(1).max(16), on: z.boolean() }),
+  annotations: { destructiveHint: false, idempotentHint: true },
+  async run({ db, me, env }, { comment, emoji, on }) {
+    const id = idArg(comment, 'comment_not_found');
+    const place = (await commentPlace(db, id)) ?? fail(404, 'comment_not_found');
+    const { level } = await writeAccess(db, me, place.page_id, [], 'comment_not_found');
+    await runOp(env, me, place.page_id, level, { op: on ? 'react' : 'unreact', thread_id: place.thread_id, comment_id: id, emoji });
+    return { id, emoji, on };
+  },
+};
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const TOOLS: ToolDef<any>[] = [
   search, fetchTool, createTool, updateTool, moveTool, trashTool, restoreTool,
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
   queryTool, createDatabaseTool, updateDatabaseTool, duplicateTool,
+  createCommentTool, getCommentsTool, updateCommentTool, deleteCommentTool, resolveTool, reactionTool,
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 

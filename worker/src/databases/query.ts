@@ -68,7 +68,7 @@ import { hideTargets } from './schema-mask';
 import { isZone } from './compute';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
 import type { ActorView } from './schema-ops';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 
 // Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
 // sub-item scope, paging) and row reads, each answered as JSON text the Worker passes through.
@@ -153,7 +153,7 @@ export class Visibility {
   ) {
     this.people.set(by.id, true);
     this.noEmails = by.emails === false;
-    this.noTemplates = by.connection !== undefined;
+    this.noTemplates = noTemplatesFor(by);
   }
 
   /** A database this reader may not know of: under a template, for an agent (P7-R68). */
@@ -1064,7 +1064,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   if (!db) return refuse(400, 'not_a_database');
   // Template content (P6-R68 `under_template`) is read only in its editor: an agent (MCP) and
   // Notion's API (/v1) find no such database, as a missing one (P7-R57).
-  if ((agent || common.format === 'notion') && db.page.under_template) return refuse(404, 'page_not_found');
+  if ((agent || common.format === 'notion' || noTemplatesFor(by)) && db.page.under_template) return refuse(404, 'page_not_found');
   await catchUp(ctx, ensured, comp, SYSTEM);
   computer.touchAll(comp);
   vis.vouch(db.page.acl_id, rank);
@@ -1393,7 +1393,7 @@ async function pickRows(
   ctx: RowsCtx,
   by: Caller,
   wanted: string[],
-  opts: { tz: string; agent: boolean; one: boolean; db?: string; plain?: boolean; noTemplates?: boolean },
+  opts: { tz: string; agent: boolean; one: boolean; db?: string; plain?: boolean },
 ): Promise<DbResult<{ vis: Visibility; comp: Set<string>; visible: Picked[]; listable: Set<string> | undefined; now: number; plain?: PlainPage }>> {
   const { store, computer, d1 } = ctx;
   const vis = new Visibility(store, by);
@@ -1431,8 +1431,8 @@ async function pickRows(
   // A template (F10) is read only as its own page (`one`, its editor) and never by an agent: a list
   // of rows (rows/read, a peek's neighbours) or an agent's fetch finds none, as an unknown id. Nor
   // does an agent find the rows of a database under a template (P6-R68, P7-R57).
-  // `noTemplates`: a token reading by id on /api (P7-R68), which has no connection the DO could tell.
-  const noTemplates = agent || opts.noTemplates === true;
+  // A token caller (P7-R88) or an agent's read: template content is a missing page.
+  const noTemplates = agent || noTemplatesFor(by);
   const templateShown = opts.one && !noTemplates;
   for (const id of wanted) {
     const f = store.findRow(id);
@@ -1469,7 +1469,7 @@ async function pickRows(
     if (notRow && opts.one) {
       const page = found.find((x) => x.kind !== 'row');
       // Template content is no page at all for an agent (P7-R68): not found, as a missing one.
-      if (page && !((by.connection || noTemplates) && (page.template || page.under_template))) {
+      if (page && !(noTemplates && (page.template || page.under_template))) {
         await vis.load(d1, by, [page.acl_id]);
         if (vis.rank(page.acl_id) > 0) {
           // `plain` (property items, review m7): a plain page is answered by its title.
@@ -1497,7 +1497,7 @@ export function readRows(
   ctx: RowsCtx,
   by: Caller,
   ids: unknown,
-  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string; noTemplates?: boolean },
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string },
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
@@ -1505,9 +1505,7 @@ export function readRows(
     const { store, computer } = ctx;
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
-    const loaded = await pickRows(ctx, by, wanted, {
-      tz: common.tz, agent: common.format === 'agent', one: opts.one === true, ...(opts.db !== undefined ? { db: opts.db } : {}), ...(opts.noTemplates ? { noTemplates: true } : {}),
-    });
+    const loaded = await pickRows(ctx, by, wanted, { tz: common.tz, agent: common.format === 'agent', one: opts.one === true, ...(opts.db !== undefined ? { db: opts.db } : {}) });
     if (!loaded.ok) return loaded;
     const { vis, comp, visible, listable, now } = loaded.value;
     const first = visible[0]!;

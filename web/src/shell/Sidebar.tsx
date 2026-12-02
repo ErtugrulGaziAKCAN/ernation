@@ -10,6 +10,7 @@ import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage, useCreatingPage } from './actions';
 import { InboxPanel } from './InboxPanel';
+import { useInbox } from '../inbox/inbox-store';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
 import { clampWidth, SIDEBAR_DEFAULT, sidebarLayout } from './sidebar-prefs';
@@ -122,7 +123,7 @@ export function Sidebar(props: {
           active={activePageId === null}
           onClick={() => navigate('/')}
         />
-        <NavRow icon={<Inbox size={18} />} label={m.sidebar.inbox} onClick={(el) => togglePanel('inbox', el)} />
+        <InboxRow onClick={(el) => togglePanel('inbox', el)} />
       </div>
 
       <div className="sidebar-scroll">
@@ -177,8 +178,18 @@ export function Sidebar(props: {
       {!floating && <ResizeHandle />}
       {panel?.kind === 'workspace' && <WorkspaceMenu anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
       {panel?.kind === 'trash' && <TrashPanel anchor={panel.anchor} model={model} onClose={() => setPanel(null)} />}
-      {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} onClose={() => setPanel(null)} />}
+      {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
     </nav>
+  );
+}
+
+/** "Gelen Kutusu" with the unread count as its badge (≥ 1; "99+" past 99): "Gelen Kutusu, 3 okunmamış" to screen readers. */
+function InboxRow({ onClick }: { onClick: (el: HTMLElement) => void }) {
+  const m = useT();
+  const { unread } = useInbox();
+  const shown = unread > 99 ? m.inbox.many : unread;
+  return (
+    <NavRow icon={<Inbox size={18} />} label={m.sidebar.inbox} onClick={onClick} badge={unread > 0 ? shown : undefined} badgeLabel={unread > 0 ? m.inbox.unread(shown) : undefined} />
   );
 }
 
@@ -189,7 +200,7 @@ export function Sidebar(props: {
  */
 export function NavRow(props: {
   icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean;
-  badge?: number; badgeLabel?: string;
+  badge?: number | string; badgeLabel?: string;
 }) {
   const { icon, label, onClick, active, disabled, title, muted, badge, badgeLabel } = props;
   return (

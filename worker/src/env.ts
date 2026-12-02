@@ -34,6 +34,8 @@ export interface Env {
   ROOM_RECHECK_MS?: string;
   /** The workspace's IANA time zone for write-time formulas and rollups (wrangler.jsonc vars; Europe/Istanbul when unset or invalid). */
   WORKSPACE_TZ?: string;
+  /** 'off' (worker tests): the Workspace DO does not start the backfill by itself after a deploy (`kickBackfill`). */
+  BACKFILL_AUTOSTART?: string;
   /** How long a live database socket stays open before the Workspace DO closes it (ms; 3,600,000 when unset, P4-R43). */
   DB_LIVE_MAX_MS?: string;
   /**

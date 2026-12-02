@@ -11,6 +11,7 @@ import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { LeaveConfirm } from './LeaveConfirm';
 import { setUnsyncedOwner, startUnsyncedFlush } from '../page/unsynced';
 import { Toasts } from '../ui/toast';
+import { CommentFeedback } from '../comments/feedback';
 import { currentPlatform } from '../editor/shortcuts';
 import { openFind } from '../editor/FindBar';
 import { copyLink, createPage, openPage, toggleTheme } from './actions';
@@ -285,6 +286,8 @@ export function Shell({ user }: { user: User }) {
       )}
       <LeaveConfirm />
       <Toasts />
+      {/* The comments' confirm window and live region (Plan 6 Task 4): one for every editor, a peeked row's too. */}
+      <CommentFeedback />
     </div>
   );
 }

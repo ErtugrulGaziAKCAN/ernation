@@ -589,6 +589,8 @@ export function applyTemplate(
         + (plan.guard ? ` AND ${plan.guard}` : ''),
       staged: new Map([[rowId, { db: dbId, insert: false, values: true, title: title !== row.title, row: staged }]]),
       ...(plan.extra ? { extra: plan.extra } : {}),
+      // People the template puts on the row are told, as through createFromTemplate (F20, P6-R72 I1).
+      assign: true,
     };
     const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.after));
     await stageMirrors(ctx, txn, rowId, relations, known);
@@ -611,7 +613,8 @@ export function applyTemplate(
     const rewritten = plan.heavy ? rewriteBody(json, plan.map, (url) => plan.files.url(rowId, url), plan.linkMap) : null;
     const blocks = parseBlocksJson(rewritten?.json ?? json);
     if (blocks.length > 0) {
-      const w = await roomStub(env, rowId).writeContent({ pageId: rowId, mode: 'replace', blocks, actor: by.id, ...(body0 ? { ifUnchangedSince: body0.body_at } : {}) });
+      // Quiet: the template body's mentions notify nobody, as a "Yeni" row's copied body (Task 6 review m2).
+      const w = await roomStub(env, rowId).writeContent({ pageId: rowId, mode: 'replace', blocks, actor: by.id, quiet: true, ...(body0 ? { ifUnchangedSince: body0.body_at } : {}) });
       if (!w.ok) {
         // The copied sub-pages go to the trash with the failed body, so a retry starts clean.
         const copies = [...plan.map.values()].filter((id) => id !== rowId);

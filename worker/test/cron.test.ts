@@ -144,7 +144,9 @@ it('a page purged from the trash is queued and its room emptied by the next cron
 });
 
 it('counts every subrequest of a run against the free plan’s 50: the room purges take what the other jobs and the Files shards leave', async () => {
-  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  // The archived-notification cleanup (Plan 6 Task 7, F48) is one DELETE, counted in the budget.
+  expect(CRON_D1_CALLS.notifications).toBe(1);
   const now = Date.now();
   // A large purge day: 60 rooms queued, all 8 Files shards in use.
   await env.DB.batch([

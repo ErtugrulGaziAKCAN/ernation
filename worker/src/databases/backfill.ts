@@ -1,4 +1,4 @@
-import { blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
+import { blockRefs, blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
 import { CHUNK_JSON, chunks } from './schema-ops';
 
 // The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
@@ -11,9 +11,20 @@ import { CHUNK_JSON, chunks } from './schema-ops';
 // (the UPDATE skips a row whose columns already hold it). Migration 0022 cleared every
 // `search_body`, so a page's body is searched only once this job (or the room's next copy) wrote
 // it without labels (P6-R63). The daily cron starts the job; the DO's alarm runs the steps (F18).
+// From Task 6 (migration 0024, which starts the job again) it also writes each page's baseline
+// `page_links` from `blockRefs` (F17): the links a body holds, never a notification, only while the
+// body is still the one read (a room copy written meanwhile keeps its own); links already there cost
+// no write.
 
 /** When the next backfill step is due (DO storage): one more input to the Workspace DO's `schedule()`. */
 export const BACKFILL_AT_KEY = 'backfill_at';
+/**
+ * The last migration that started the backfill again (0024: baseline `page_links`). The Workspace DO
+ * keeps the one it already kicked under BACKFILL_KICK_KEY, so after the deploy that brings a new one
+ * its first wake starts the job (`kickBackfill`) instead of waiting for the daily cron (Task 6 review m7).
+ */
+export const BACKFILL_KICK = '0024';
+export const BACKFILL_KICK_KEY = 'backfill_kick';
 /** Failed steps in a row (the alarm retries with the pending recompute's backoff). */
 export const BACKFILL_TRIES_KEY = 'backfill_tries';
 /** Bytes of page bodies (`content_json`, UTF-8) one step reads at most (a BLOB length: SQLite reads only the header). */
@@ -77,10 +88,14 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
   const highest = (top?.results[0] as { top: number | null } | undefined)?.top ?? 0;
 
   const small: [string, unknown][] = [];
+  /** Per page whose body links to pages: its content time when read and those pages. */
+  const links: [string, unknown][] = [];
   const large: { id: string; v: { t: string; s: string; sp: string | null; ce: number | null } }[] = [];
   for (const p of read) {
     const blocks = parse(p.json);
     const text = Array.isArray(blocks) ? blocksToSearchText(blocks as Block[]) : '';
+    const to = Array.isArray(blocks) ? blockRefs(blocks as Block[], p.id).pages : [];
+    if (to.length) links.push([p.id, { ce: p.ce, to }]);
     const schema = p.kind === 'row' && p.parent_id ? schemaOf.get(p.parent_id) : null;
     const values = schema ? parse(p.props) : null;
     const sp = schema && values && typeof values === 'object' ? searchPropsText(schema, values as Record<string, unknown>) || null : null;
@@ -113,6 +128,19 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
   const bound: Record<string, string> = { t: '?2', s: '?3', sp: '?4', ce: '?5' };
   for (const { id, v } of large) {
     stmts.push(d1.prepare(`UPDATE pages SET ${set((k) => bound[k]!)} WHERE id = ?1 AND ${changed((k) => bound[k]!)}`).bind(id, v.t, v.s, v.sp, v.ce));
+  }
+  // The links a body holds, only while the body is the one read. Nothing removes links here: a page
+  // whose body changed since its links were written has a newer content time (the room's copy wrote
+  // both), and a copy made D1-side starts with its source's links, so the only links a page lacks are
+  // its baseline ones. Pages without links cost no statement.
+  for (const chunk of chunks(links)) {
+    stmts.push(
+      d1.prepare(
+        `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.key, t.value FROM json_each(?1) j, json_each(j.value, '$.to') t
+         WHERE EXISTS (SELECT 1 FROM pages lp WHERE lp.id = j.key AND lp.content_edited_at IS (j.value ->> '$.ce'))
+           AND t.value IN (SELECT id FROM pages)`,
+      ).bind(chunk),
+    );
   }
   // The last rid done, or 'done' (a 'done' is never moved back here).
   stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
