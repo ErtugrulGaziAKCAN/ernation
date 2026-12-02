@@ -794,8 +794,14 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       emit();
     }, wait);
   };
+  /** Any read that succeeded (a page, a re-read, a new view, search or draft) ends a failure streak and its backoff (round 5 m1). */
   const pageOk = () => {
     pageFailures = 0;
+    if (!pageBackoff) return;
+    pageBackoff = false;
+    if (pageRetryTimer !== undefined) clearTimeout(pageRetryTimer);
+    pageRetryTimer = undefined;
+    loadRetry++;
   };
   /** An automatic load waits while a failed one's backoff runs. */
   const waiting = (opts?: PageLoad) => !!opts?.auto && pageBackoff;
@@ -1256,6 +1262,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         status = 'ready';
         error = null;
         stale = false;
+        pageOk();
       } catch (e) {
         // A first read that fails is the page's error; a later one keeps what is shown, marked stale.
         if (status !== 'ready') {
@@ -1285,6 +1292,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       status = 'ready';
       error = null;
       stale = false;
+      pageOk();
     } catch (e) {
       if (g !== gen) return;
       if (status !== 'ready') {
@@ -1524,7 +1532,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         pages++;
         pageOk();
       } catch (e) {
-        pageFailed(e);
+        // A failure of a request a newer one replaced is no failure of the reader's loads (round 5 m1).
+        if (g === gen) pageFailed(e);
       } finally {
         loadingMore = false;
         emit();
@@ -1574,7 +1583,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         pages = Math.max(pages, 2);
         pageOk();
       } catch (e) {
-        pageFailed(e);
+        // A failure of a request a newer one replaced is no failure of the reader's loads (round 5 m1).
+        if (g === gen) pageFailed(e);
       } finally {
         loadingMore = false;
         emit();
@@ -1646,7 +1656,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         pages = Math.max(pages, 2);
         pageOk();
       } catch (err) {
-        pageFailed(err);
+        if (g === gen) pageFailed(err);
       } finally {
         loadingMore = false;
         emit();
@@ -1990,7 +2000,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: next } : x));
       pageOk();
     } catch (e) {
-      pageFailed(e);
+      if (g === gen) pageFailed(e);
     } finally {
       columnsLoading.delete(key);
       emit();
@@ -2046,7 +2056,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       version = result.version;
       pageOk();
     } catch (err) {
-      pageFailed(err);
+      if (g === gen) pageFailed(err);
     } finally {
       loadingMore = false;
       emit();

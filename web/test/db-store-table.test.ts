@@ -552,6 +552,76 @@ describe('pages within the server cap, and no retry loop (round 4 C1)', () => {
   });
 });
 
+describe('the backoff ends with any successful read, and a replaced request starts none (round 5 m1)', () => {
+  it('a successful notice re-read, and a new search, end the backoff at once', async () => {
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    const ok = server(500);
+    let refuse = false;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (refuse && body.cursor) throw new ApiError(503, 'Geçici hata.', 'content_save_retry');
+      return ok(body);
+    });
+    const store = createDbStore(DB, { query, database: async () => info, connect: (cb) => ((onMessage = cb), () => (onMessage = null)), now: () => 5000, storage: memoryStorage(), report: () => undefined, random: () => 0 }, { viewId: null });
+    store.start();
+    await flush();
+    refuse = true;
+    await store.loadMore(undefined, { auto: true });
+    const calls = () => query.mock.calls.length;
+    let n = calls();
+    await store.loadMore(undefined, { auto: true });
+    expect(calls()).toBe(n);
+    // The server is healthy again: a notice's re-read succeeds and ends the backoff (no 10 s wait).
+    refuse = false;
+    const retry = store.getState().loadRetry;
+    onMessage!({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().loadRetry).toBeGreaterThan(retry);
+    n = calls();
+    await store.loadMore(undefined, { auto: true });
+    expect(calls()).toBe(n + 1);
+    expect(store.getState().rows).toHaveLength(200);
+    // A failure streak again, then a new search (a reset read) ends it too.
+    refuse = true;
+    await store.loadMore(undefined, { auto: true });
+    refuse = false;
+    store.setSearch('r1');
+    await vi.advanceTimersByTimeAsync(250);
+    await flush();
+    n = calls();
+    await store.loadMore(undefined, { auto: true });
+    expect(calls()).toBe(n + 1);
+    store.stop();
+  });
+
+  it('a page load whose request a newer one replaced (a new view or search) starts no backoff', async () => {
+    const ok = server(500);
+    let fail: ((e: unknown) => void) | null = null;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.cursor && !fail) return new Promise<QueryResult>((_, reject) => (fail = reject));
+      return ok(body);
+    });
+    const reported: string[] = [];
+    const store = createDbStore(DB, { query, database: async () => info, connect: () => () => undefined, now: () => 5000, storage: memoryStorage(), report: (t) => reported.push(t), random: () => 0 }, { viewId: null });
+    store.start();
+    await flush();
+    const loading = store.loadMore(undefined, { auto: true });
+    await flush();
+    // The reader searches meanwhile: the page request is replaced, then fails.
+    store.setSearch('r2');
+    await vi.advanceTimersByTimeAsync(250);
+    await flush();
+    fail!(new ApiError(503, 'Geçici hata.', 'content_save_retry'));
+    await loading;
+    expect(reported).toEqual([]);
+    // No backoff: the next automatic load goes out at once.
+    const n = query.mock.calls.length;
+    await store.loadMore(undefined, { auto: true });
+    expect(query.mock.calls.length).toBe(n + 1);
+    store.stop();
+  });
+});
+
 describe('a group cap and "Daha fazla yükle" (round 4 M1)', () => {
   it('after a notice, the next page follows the entries listed, not total: no empty page', async () => {
     let onMessage: ((m: LiveMessage) => void) | null = null;

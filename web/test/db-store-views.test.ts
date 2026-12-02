@@ -331,10 +331,13 @@ describe('db-store views', () => {
   function liveServer(rows: string[]) {
     const offsetOf = (c: string | null | undefined) => (c ? (cursorJson(c) as { o: number }).o : 0);
     return vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      // As the Worker: the page size asked, never over MAX_PAGE_SIZE (round 5 m2).
+      enforcePageCap(body);
       if (body.ids) return { version: 2, total: rows.length, rows: rows.filter((id) => body.ids!.includes(id)).map((id) => row(id)), next_cursor: null };
       const o = offsetOf(body.cursor);
-      const next = o + PAGE_SIZE < rows.length ? btoa(JSON.stringify({ d: DB, o: o + PAGE_SIZE, v: 2 })) : null;
-      return { version: 2, total: rows.length, rows: rows.slice(o, o + PAGE_SIZE).map((id) => row(id)), next_cursor: next };
+      const size = body.page_size ?? PAGE_SIZE;
+      const next = o + size < rows.length ? btoa(JSON.stringify({ d: DB, o: o + size, v: 2 })) : null;
+      return { version: 2, total: rows.length, rows: rows.slice(o, o + size).map((id) => row(id)), next_cursor: next };
     });
   }
   const ids = (n: number) => Array.from({ length: n }, (_, i) => `r${i}`);
