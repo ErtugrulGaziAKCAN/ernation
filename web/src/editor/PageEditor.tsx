@@ -25,7 +25,7 @@ import { commentComponents } from '../comments/CommentEditor';
 import { CommentThread, focusAfterDelete, TextComposer } from '../comments/CommentThread';
 import { ReactionChips } from '../comments/ReactionChips';
 import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
-import { CommentFeedback, confirmDelete } from '../comments/feedback';
+import { confirmDelete } from '../comments/feedback';
 import { CommentsExtension } from '@blocknote/core/comments';
 import type { ThreadMeta } from '@ernation/shared';
 import '../comments/comments.css';
@@ -338,7 +338,6 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
           </ComponentsContext.Provider>
-          <CommentFeedback />
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
         <ConversionStatus />

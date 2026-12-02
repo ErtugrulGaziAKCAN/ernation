@@ -9,7 +9,7 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
@@ -1195,7 +1195,11 @@ export class PageRoom extends YServer {
     const before = Y.encodeStateAsUpdate(this.document);
     const frozen = c.seedRejected;
     const clockBefore = Y.getState(this.document.store, this.document.clientID);
-    copyFragment(old, this.document, origin);
+    // The restored marks follow the threads as they are now, in the same transaction (N5).
+    this.document.transact(() => {
+      copyFragment(old, this.document, origin);
+      reconcileMarks(this.document);
+    }, origin);
     old.destroy();
     const mark = this.updates;
     const editedAt = c.lastEditAt;
@@ -1224,7 +1228,10 @@ export class PageRoom extends YServer {
       // the version of step 1) and refuse.
       const back = new Y.Doc();
       Y.applyUpdate(back, before);
-      copyFragment(back, this.document, origin);
+      this.document.transact(() => {
+        copyFragment(back, this.document, origin);
+        reconcileMarks(this.document);
+      }, origin);
       back.destroy();
       this.saveLocal();
       refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');

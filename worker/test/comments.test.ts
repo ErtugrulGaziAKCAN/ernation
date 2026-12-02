@@ -314,6 +314,49 @@ describe('the comment mark follows the thread (Plan 6 Task 4, I4)', () => {
   });
 });
 
+describe('marks are never stale (round 2 N5)', () => {
+  const place = async (page: string, who: Who, t: string, from: number, to: number, index = 0) => {
+    const sel = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const text = textsOf(inst.document)[index]!;
+      const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(text, i)));
+      return { anchor: rel(from), head: rel(to) };
+    });
+    return call(who, 'POST', path(page, `/${t}/addToDocument`), { selection: { yjs: sel } });
+  };
+  const deltaOf = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[]);
+
+  it('a thread resolved before it is placed is placed orphaned', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Çözülmüş yerleşim')] })).status).toBe(200);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await call(ali, 'POST', path(page, `/${t.id}/resolve`))).status).toBe(200);
+    expect((await place(page, ali, t.id, 0, 8)).status).toBe(200);
+    expect(await deltaOf(page)).toEqual([{ insert: 'Çözülmüş', attributes: { [commentMarkKey(t.id, true)]: { orphan: true, threadId: t.id } } }, { insert: ' yerleşim' }]);
+  });
+
+  it('a version restore brings marks back as the threads are now: a resolved thread\'s orphaned, a deleted thread\'s gone', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Birinci ikinci')] })).status).toBe(200);
+    const a = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    const b = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, a.id, 0, 7)).status).toBe(200);
+    expect((await place(page, ali, b.id, 8, 14)).status).toBe(200);
+    // The version holds both marks open.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    expect((await call(ali, 'POST', path(page, `/${a.id}/resolve`))).status).toBe(200);
+    expect((await call(owner, 'DELETE', path(page, `/${b.id}`))).status).toBe(200);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', markdown: 'Yeni metin.' })).status).toBe(200);
+    const restored = await send('POST', `/api/pages/${page}/history/${version!.id}/restore`, owner, {});
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    expect(await deltaOf(page)).toEqual([
+      { insert: 'Birinci', attributes: { [commentMarkKey(a.id, true)]: { orphan: true, threadId: a.id } } },
+      { insert: ' ikinci' },
+    ]);
+  });
+});
+
 describe('rights (BlockNote DefaultThreadStoreAuth, editor = edit_content)', () => {
   it('a viewer cannot comment (403); a commenter replies, reacts and resolves but cannot delete the thread; an edit_content user can', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'comment'], [cem, 'view'], [dan, 'edit_content']]);

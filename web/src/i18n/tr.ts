@@ -1630,6 +1630,7 @@ export const tr = {
     someone: 'Bir kişi',
     keep: 'Vazgeç',
     deleteThreadConfirm: 'Bu yorum dizisi silinsin mi?',
+    notPlaced: 'Yorum eklenemedi.',
     posted: 'Yorum gönderildi',
     deletedNotice: 'Yorum silindi',
     threadDeleted: 'Yorum dizisi silindi',

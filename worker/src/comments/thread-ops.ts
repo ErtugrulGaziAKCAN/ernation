@@ -617,7 +617,9 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
         yjs: (st) => {
           reconcile(map, threadId, st, now);
           // The map did not show the thread placed (else the stored thread was answered above): the mark.
-          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId)]: COMMENT_MARK_ATTRS(threadId) });
+          // The mark says what the thread is now (resolved or deleted between create and place: orphaned; N5).
+          const orphan = !!st && (st.resolved || !!st.deletedAt);
+          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) });
         },
       };
       break;
@@ -762,4 +764,42 @@ function unmark(doc: Y.Doc, threadId: string): void {
 function markOrphan(doc: Y.Doc, threadId: string, orphan: boolean): void {
   const attrs = { [commentMarkKey(threadId, !orphan)]: null, [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) };
   eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, attrs));
+}
+
+/**
+ * Makes every comment mark of the body match the threads map (a version restore brings back marks
+ * as they were then; round 2 N5): a mark of a thread the map no longer holds goes, one whose
+ * `orphan` is stale is set again. Run inside the restore's own transaction, so no editor's
+ * BlockNote rewrites the body for it later. Marks are found by their `comment--` key and their
+ * `{ orphan, threadId }` value.
+ */
+export function reconcileMarks(doc: Y.Doc): void {
+  const threads = doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
+  while (stack.length > 0) {
+    for (const c of stack.pop()!.toArray()) {
+      if (c instanceof Y.XmlElement) stack.push(c);
+      else if (c instanceof Y.XmlText) {
+        const fixes: [number, number, Record<string, unknown>][] = [];
+        let at = 0;
+        for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
+          const len = typeof d.insert === 'string' ? d.insert.length : 1;
+          for (const [key, value] of Object.entries(d.attributes ?? {})) {
+            if (!key.startsWith('comment--') || !isObj(value) || typeof value.threadId !== 'string') continue;
+            const id = value.threadId;
+            const t = threads.get(id);
+            if (!(t instanceof Y.Map)) {
+              fixes.push([at, len, { [key]: null }]);
+              continue;
+            }
+            const orphan = t.get('resolved') === true || t.get('deletedAt') !== undefined;
+            const want = commentMarkKey(id, orphan);
+            if (key !== want) fixes.push([at, len, { [key]: null, [want]: COMMENT_MARK_ATTRS(id, orphan) }]);
+          }
+          at += len;
+        }
+        for (const [from, len, attrs] of fixes) c.format(from, len, attrs);
+      }
+    }
+  }
 }

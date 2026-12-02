@@ -12,6 +12,8 @@ import { messages } from '../src/i18n';
 
 const toast = vi.hoisted(() => vi.fn());
 vi.mock('../src/ui/toast', () => ({ toast }));
+const said = vi.hoisted(() => [] as string[]);
+vi.mock('../src/comments/feedback', () => ({ announce: (t: string) => void said.push(t), confirmDelete: async () => true }));
 
 const PAGE = '0b7e8f4a-1c2d-4e3f-8a9b-0c1d2e3f4a5b';
 const ANA = 'b1d7c3a2-4f56-4e78-9a01-23456789abcd';
@@ -60,7 +62,10 @@ function seeded(): { doc: Y.Doc; threads: Y.Map<unknown>; thread: ThreadData } {
   return { doc, threads, thread };
 }
 
-beforeEach(() => toast.mockReset());
+beforeEach(() => {
+  toast.mockReset();
+  said.length = 0;
+});
 
 describe('ErnThreadStore', () => {
   it("createThread posts the metadata and both ids, and resolves with the server's thread", async () => {
@@ -221,5 +226,36 @@ describe('ErnThreadStore', () => {
     await store.deleteThread({ threadId: thread.id });
     expect(request.deleteThread).toHaveBeenCalledWith(PAGE, thread.id);
     expect(deleted).toEqual([[thread.id, null, { anchor: 'page' }]]);
+  });
+
+  it('a text comment is announced once placed; refused placement is announced instead, and an editor\'s thread goes even before the room\'s broadcast (N2, N3)', async () => {
+    const doc = new Y.Doc();
+    const fragment = doc.getXmlFragment('document-store');
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('Merhaba dünya')]);
+    fragment.insert(0, [paragraph]);
+    const editor = { prosemirrorState: { [(ySyncPluginKey as unknown as { key: string }).key]: { binding: { type: fragment, mapping: new Map([[paragraph, { nodeSize: 15 }]]) } } } };
+    const request = fakeApi();
+    request.create.mockImplementation(async (_p: string, input: { id: string; initialComment: { id: string } }) => wire(input.id, [{ id: input.initialComment.id, userId: ANA, name: 'Ana', text: 'Not' }]));
+    request.addToDocument.mockResolvedValueOnce(wire('t', [])).mockRejectedValueOnce(new ApiError(400, 'x', 'comment_range_invalid'));
+    request.deleteThread.mockResolvedValue(wire('t', []));
+    // The map never shows the threads here: the room's broadcast has not come.
+    const store = new ErnThreadStore(PAGE, doc.getMap(THREADS_MAP), commentAuth(ANA, 'edit_content'), routes(request));
+    const placed = await store.createThread({ initialComment: { body: body('Not') } });
+    expect(said).toEqual([]);
+    await store.addThreadToDocument({ threadId: placed.id, selection: { anchor: 1, head: 8 }, editor });
+    expect(said).toEqual([messages().comments.posted]);
+    const refused = await store.createThread({ initialComment: { body: body('Not') } });
+    await expect(store.addThreadToDocument({ threadId: refused.id, selection: { anchor: 1, head: 8 }, editor })).rejects.toBeInstanceOf(ApiError);
+    expect(request.deleteThread).toHaveBeenCalledWith(PAGE, refused.id);
+    expect(said).toEqual([messages().comments.posted, messages().comments.notPlaced]);
+    // A block comment is announced at once; a commenter's unplaced thread stays (only editors delete threads).
+    await store.createThread({ initialComment: { body: body('Blok') }, metadata: { anchor: 'block', block: 'b1' } });
+    expect(said.at(-1)).toBe(messages().comments.posted);
+    const commenter = new ErnThreadStore(PAGE, doc.getMap(THREADS_MAP), commentAuth(CAN, 'comment'), routes(request));
+    request.addToDocument.mockRejectedValueOnce(new ApiError(400, 'x', 'comment_range_invalid'));
+    const own = await commenter.createThread({ initialComment: { body: body('Not') } });
+    await expect(commenter.addThreadToDocument({ threadId: own.id, selection: { anchor: 1, head: 8 }, editor })).rejects.toBeInstanceOf(ApiError);
+    expect(request.deleteThread).not.toHaveBeenCalledWith(PAGE, own.id);
   });
 });

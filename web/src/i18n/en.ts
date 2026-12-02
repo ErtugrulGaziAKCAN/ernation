@@ -1789,6 +1789,7 @@ export const en: Messages = {
     someone: 'Someone',
     keep: 'Cancel',
     deleteThreadConfirm: 'Delete this thread?',
+    notPlaced: 'The comment could not be added.',
     posted: 'Comment sent',
     deletedNotice: 'Comment deleted',
     threadDeleted: 'Thread deleted',
