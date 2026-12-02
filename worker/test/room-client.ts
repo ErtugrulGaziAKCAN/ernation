@@ -1,4 +1,5 @@
 import { SELF } from 'cloudflare:test';
+import { FRAGMENT } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as awarenessProtocol from 'y-protocols/awareness';
@@ -216,4 +217,35 @@ export function deletionUpdate(client: number, clock: number, len: number): Uint
   encoding.writeVarUint(e, clock);
   encoding.writeVarUint(e, len);
   return encoding.toUint8Array(e);
+}
+
+/**
+ * Attack C of the threads guard re-review: three body items of client `client` at a clock gap
+ * (its clock `from` is skipped), deleted in the same update, so the update's delete set "covers"
+ * them. With `client` = the room's own client and `from` = the room's next clock, Yjs would park the
+ * items and the deletion as pending, and the deletion would land on what the room writes next (a
+ * thread). `roomState` is the room's document state.
+ */
+export function gapUpdate(roomState: Uint8Array, client: number, fragment = FRAGMENT): Uint8Array {
+  const fake = new Y.Doc();
+  Y.applyUpdate(fake, roomState);
+  fake.clientID = client;
+  const texts: Y.XmlText[] = [];
+  const walk = (el: Y.XmlFragment | Y.XmlElement) => {
+    for (const c of el.toArray()) {
+      if (c instanceof Y.XmlText) texts.push(c);
+      else if (c instanceof Y.XmlElement) walk(c);
+    }
+  };
+  walk(fake.getXmlFragment(fragment));
+  const text = texts[0]!;
+  fake.transact(() => text.insert(text.length, '.')); // the skipped clock (not sent)
+  const before = Y.encodeStateVector(fake);
+  fake.transact(() => {
+    text.insert(1, 'abc'); // next to a held letter: its root resolves to the body
+    text.delete(1, 3);
+  });
+  const update = Y.encodeStateAsUpdate(fake, before);
+  fake.destroy();
+  return update;
 }

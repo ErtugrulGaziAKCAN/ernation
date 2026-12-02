@@ -23,8 +23,10 @@ type Root = string | typeof GONE | typeof UNKNOWN;
  *   document or the update itself (its parent is a root name, a parent item, or for a map entry
  *   or list item the neighbour it was inserted next to, `origin` / `rightOrigin`, which shares
  *   its parent);
- * - a deletion of an item under `threads` that is not deleted yet, or of clocks the room does not
- *   hold and the update does not bring.
+ * - for any client, structs that do not continue from the clock the room holds without a gap
+ *   (Yjs would park them as pending);
+ * - a deletion of an item under `threads` that is not deleted yet, or of clocks past the room's
+ *   state that the update's gap-free run of that client does not bring.
  * Items and deletions the room already holds pass (a sync step 2 after a reconnect repeats them).
  */
 export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
@@ -32,20 +34,33 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
   const { structs, ds } = Y.decodeUpdate(update);
   const threads = doc.share.get(THREADS_MAP);
 
-  // The update's new items by client, sorted by clock; and how far each client's structs reach.
-  const fresh = new Map<number, Y.Item[]>();
-  const sent = new Map<number, { from: number; to: number }[]>();
+  // Per client, the update's structs must continue from the clock the room holds, with no gap
+  // (Yjs would park anything past a gap as pending, and whatever the room later writes at the
+  // missing clocks would complete it). `runEnd`: where that gap-free run ends.
+  const byClient = new Map<number, Struct[]>();
   for (const s of structs as Struct[]) {
-    if (s instanceof Y.Skip) continue;
-    let ranges = sent.get(s.id.client);
-    if (!ranges) sent.set(s.id.client, (ranges = []));
-    ranges.push({ from: s.id.clock, to: s.id.clock + s.length });
-    if (!(s instanceof Y.Item) || s.id.clock + s.length <= Y.getState(store, s.id.client)) continue; // held already
-    let list = fresh.get(s.id.client);
-    if (!list) fresh.set(s.id.client, (list = []));
+    let list = byClient.get(s.id.client);
+    if (!list) byClient.set(s.id.client, (list = []));
     list.push(s);
   }
-  for (const list of fresh.values()) list.sort((a, b) => a.id.clock - b.id.clock);
+  const runEnd = new Map<number, number>();
+  const fresh = new Map<number, Y.Item[]>();
+  for (const [client, list] of byClient) {
+    list.sort((a, b) => a.id.clock - b.id.clock);
+    let at = Y.getState(store, client);
+    for (const s of list) {
+      const end = s.id.clock + s.length;
+      if (end <= at) continue; // held already (or a skip over held clocks)
+      if (s instanceof Y.Skip || s.id.clock > at) return true; // a gap
+      at = end;
+      if (s instanceof Y.Item) {
+        let items = fresh.get(client);
+        if (!items) fresh.set(client, (items = []));
+        items.push(s);
+      }
+    }
+    runEnd.set(client, at);
+  }
 
   /** The new item holding `id` (binary search over its client's new items), or null. */
   const findFresh = (id: Y.ID): Y.Item | null => {
@@ -115,36 +130,25 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
     }
   }
 
-  // Deletions: clocks past what the room holds must be the update's own; held items under
-  // `threads` must be deleted already. New items are checked above, deleted or not.
+  // Deletions: clocks past what the room holds must be the update's own gap-free run; held items
+  // under `threads` must be deleted already. New items are checked above, deleted or not.
   for (const [client, ranges] of ds.clients) {
     const held = Y.getState(store, client);
+    const reach = runEnd.get(client) ?? held;
     for (const r of ranges) {
-      const end = r.clock + r.len;
-      if (end > held && !covered(sent.get(client) ?? [], Math.max(r.clock, held), end)) return true;
+      if (r.clock + r.len > reach) return true;
       if (!threads) continue;
       const structsOf = store.clients.get(client);
-      const heldEnd = Math.min(end, held);
+      const heldEnd = Math.min(r.clock + r.len, held);
       if (!structsOf || r.clock >= heldEnd) continue;
       for (let i = Y.findIndexSS(structsOf, r.clock); i < structsOf.length; i++) {
-        const s = structsOf[i]!;
-        if (s.id.clock >= heldEnd) break;
-        if (s instanceof Y.Item && !s.deleted && rootOfHeld(s) === THREADS_MAP) return true;
+        const st = structsOf[i]!;
+        if (st.id.clock >= heldEnd) break;
+        if (st instanceof Y.Item && !st.deleted && rootOfHeld(st) === THREADS_MAP) return true;
       }
     }
   }
   return false;
-}
-
-/** Whether `ranges` (the update's structs of one client) cover the clocks [from, to) without a gap. */
-function covered(ranges: { from: number; to: number }[], from: number, to: number): boolean {
-  let at = from;
-  for (const r of [...ranges].sort((a, b) => a.from - b.from)) {
-    if (r.from > at) break;
-    if (r.to > at) at = r.to;
-    if (at >= to) return true;
-  }
-  return at >= to;
 }
 
 /**

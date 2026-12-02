@@ -2,7 +2,7 @@ import { FRAGMENT, THREADS_MAP, threadToY, writeBlocks, type Block, type ThreadD
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { clearPending, threadsWriteRefused } from '../src/rooms/threads-guard';
-import { deletionUpdate, forgedChildUpdate } from './room-client';
+import { deletionUpdate, forgedChildUpdate, gapUpdate } from './room-client';
 
 // F2: the page room is the only writer of the `threads` map. A socket update that adds, changes
 // or deletes anything under it is refused; body edits and repeats of what the room holds pass.
@@ -160,6 +160,46 @@ describe('threadsWriteRefused', () => {
     expect(threadsOf(room).has('t2')).toBe(true);
   });
 
+  it('attack C: items at a clock gap with a deletion they "cover" are refused; let in, the deletion would hit the next thread and lock writers out', () => {
+    const { room, client } = setup();
+    const R = room.clientID;
+    const forged = gapUpdate(Y.encodeStateAsUpdate(room), R);
+    expect(threadsWriteRefused(room, forged)).toBe(true);
+    // The same shape under an attacker's own client id would also leave pending state: refused.
+    expect(threadsWriteRefused(room, gapUpdate(Y.encodeStateAsUpdate(room), 9_999_004))).toBe(true);
+
+    // On a copy that applies it: the next thread write sits at the parked clocks, the next honest
+    // update applies the parked deletion (a forged delete), and a writer who synced is locked out.
+    const copy = new Y.Doc();
+    Y.applyUpdate(copy, Y.encodeStateAsUpdate(room));
+    copy.clientID = R;
+    Y.applyUpdate(copy, forged);
+    expect(copy.store.pendingStructs).not.toBeNull();
+    expect(copy.store.pendingDs).not.toBeNull();
+    copy.transact(() => threadsOf(copy).set('t2', threadToY(thread('t2', ['c9']))), SERVER);
+    const intact = JSON.stringify(threadsOf(copy).get('t2')!.toJSON());
+    // A writer who syncs now gets the parked deletion in the state and sends it back: refused.
+    const victim = new Y.Doc();
+    Y.applyUpdate(victim, Y.encodeStateAsUpdate(copy));
+    expect(threadsWriteRefused(copy, Y.encodeStateAsUpdate(victim))).toBe(true);
+    const next = new Y.Doc();
+    Y.applyUpdate(next, Y.encodeStateAsUpdate(room));
+    Y.applyUpdate(copy, updateOf(next, () => (((next.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement)
+      .insert(0, [new Y.XmlText('dürüst')])));
+    expect(JSON.stringify(threadsOf(copy).get('t2')?.toJSON() ?? null)).not.toBe(intact);
+
+    // The room refused it: its thread write stays whole, honest incremental and full updates pass.
+    room.transact(() => threadsOf(room).set('t2', threadToY(thread('t2', ['c9']))), SERVER);
+    Y.applyUpdate(client, Y.encodeStateAsUpdate(room, Y.encodeStateVector(client)));
+    const typing = updateOf(client, () => (((client.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement)
+      .insert(0, [new Y.XmlText('dürüst')]));
+    expect(threadsWriteRefused(room, typing)).toBe(false);
+    Y.applyUpdate(room, typing);
+    expect(threadsWriteRefused(room, Y.encodeStateAsUpdate(client))).toBe(false);
+    expect(JSON.stringify(threadsOf(room).get('t2')!.toJSON())).toBe(intact);
+    expect([room.store.pendingStructs, room.store.pendingDs]).toEqual([null, null]);
+  });
+
   it('clearPending drops what a stored state left pending, so clients synced from it write again', () => {
     const { room, client } = setup();
     const R = room.clientID;
@@ -184,4 +224,134 @@ describe('threadsWriteRefused', () => {
     expect(threadsWriteRefused(loaded, Y.encodeStateAsUpdate(writer))).toBe(false);
     expect(client).toBeDefined();
   });
+});
+
+describe('honest editing never trips the guard (a seeded simulation)', () => {
+  /** mulberry32: a small seeded PRNG, so a failure replays. */
+  function prng(seed: number) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const textsIn = (doc: Y.Doc): Y.XmlText[] => {
+    const out: Y.XmlText[] = [];
+    const walk = (el: Y.XmlFragment | Y.XmlElement) => {
+      for (const c of el.toArray()) {
+        if (c instanceof Y.XmlText) out.push(c);
+        else if (c instanceof Y.XmlElement) walk(c);
+      }
+    };
+    walk(doc.getXmlFragment(FRAGMENT));
+    return out;
+  };
+
+  for (const seed of [11, 2026]) {
+    it(`seed ${seed}: concurrent typing, room thread writes, offline edits, reconnects and reloads under a new client id`, () => {
+      const rnd = prng(seed);
+      const pick = <T>(list: T[]): T => list[Math.floor(rnd() * list.length)]!;
+      const room = new Y.Doc();
+      writeBlocks(room, [para('Bir'), para('İki'), para('Üç')], 'replace', SERVER);
+      type Client = { doc: Y.Doc; online: boolean; out: Uint8Array[]; in: Uint8Array[] };
+      const clients: Client[] = [];
+      const connect = (c: Client) => {
+        // Sync step 1/2 both ways: the room's diff to the client, the client's diff (step 2) to the room.
+        Y.applyUpdate(c.doc, Y.encodeStateAsUpdate(room, Y.encodeStateVector(c.doc)), 'remote');
+        const step2 = Y.encodeStateAsUpdate(c.doc, Y.encodeStateVector(room));
+        expect(threadsWriteRefused(room, step2), `seed ${seed}: a sync step 2`).toBe(false);
+        Y.applyUpdate(room, step2, c);
+        c.online = true;
+      };
+      const listen = (c: Client) => c.doc.on('update', (u: Uint8Array, origin: unknown) => {
+        if (origin !== 'remote' && c.online) c.out.push(u);
+      });
+      room.on('update', (u: Uint8Array, origin: unknown) => {
+        for (const c of clients) if (c.online && origin !== c) c.in.push(u);
+      });
+      for (let i = 0; i < 4; i++) {
+        const c: Client = { doc: new Y.Doc(), online: false, out: [], in: [] };
+        listen(c);
+        clients.push(c);
+        connect(c);
+      }
+      let delivered = 0;
+      let threads = 0;
+      for (let step = 0; step < 1500; step++) {
+        const r = rnd();
+        const c = pick(clients);
+        if (r < 0.35) {
+          // Type, delete or format in one of the client's texts.
+          const texts = textsIn(c.doc);
+          const t = pick(texts);
+          c.doc.transact(() => {
+            const k = rnd();
+            if (k < 0.6 || t.length < 2) t.insert(Math.floor(rnd() * (t.length + 1)), pick(['a', 'bc', 'ğü ', 'xyz']));
+            else if (k < 0.85) {
+              const at = Math.floor(rnd() * (t.length - 1));
+              t.delete(at, 1 + Math.floor(rnd() * Math.min(3, t.length - at - 1)));
+            }
+            else t.format(0, Math.min(t.length, 1 + Math.floor(rnd() * 4)), { bold: rnd() < 0.5 ? {} : null });
+          });
+        } else if (r < 0.6) {
+          // Deliver one queued update each way, in order per socket.
+          const u = c.out.shift();
+          if (u) {
+            expect(threadsWriteRefused(room, u), `seed ${seed}, step ${step}: an update`).toBe(false);
+            Y.applyUpdate(room, u, c);
+            delivered++;
+          }
+          const back = c.in.shift();
+          if (back && c.online) Y.applyUpdate(c.doc, back, 'remote');
+        } else if (r < 0.72) {
+          // The room's own thread writes and comment marks (threadOp).
+          room.transact(() => {
+            const map = threadsOf(room);
+            const ids = [...map.keys()];
+            const k = rnd();
+            if (k < 0.5 || ids.length === 0) map.set(`t${++threads}`, threadToY(thread(`t${threads}`, ['c1', 'c2'])));
+            else if (k < 0.75) {
+              const comments = map.get(pick(ids))!.get('comments') as Y.Array<unknown>;
+              if (comments.length > 0) comments.delete(0, 1);
+            }
+            else map.delete(pick(ids));
+            const t = pick(textsIn(room));
+            if (t.length > 1) t.format(0, 1, { [`comment--${threads}`]: { orphan: false, threadId: `t${threads}` } });
+          }, SERVER);
+        } else if (r < 0.8 && c.online) {
+          // Offline: what is queued is lost both ways; the client keeps editing locally.
+          c.online = false;
+          c.out = [];
+          c.in = [];
+        } else if (r < 0.88 && !c.online) {
+          connect(c);
+        } else if (r < 0.92 && !c.online) {
+          // A reload while offline (y-indexeddb): a new doc with a new client id from the local state.
+          const doc = new Y.Doc();
+          Y.applyUpdate(doc, Y.encodeStateAsUpdate(c.doc), 'remote');
+          c.doc.destroy();
+          c.doc = doc;
+          listen(c);
+        }
+      }
+      // Everyone back online and caught up: all documents agree with the room.
+      for (const c of clients) {
+        if (!c.online) connect(c);
+        for (const u of c.out.splice(0)) {
+          expect(threadsWriteRefused(room, u)).toBe(false);
+          Y.applyUpdate(room, u, c);
+        }
+      }
+      for (const c of clients) {
+        Y.applyUpdate(c.doc, Y.encodeStateAsUpdate(room, Y.encodeStateVector(c.doc)), 'remote');
+        expect(c.doc.getXmlFragment(FRAGMENT).toJSON()).toBe(room.getXmlFragment(FRAGMENT).toJSON());
+        expect(threadsOf(c.doc).toJSON()).toEqual(threadsOf(room).toJSON());
+      }
+      expect([room.store.pendingStructs, room.store.pendingDs]).toEqual([null, null]);
+      expect(delivered).toBeGreaterThan(100);
+    });
+  }
 });

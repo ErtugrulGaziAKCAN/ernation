@@ -11,7 +11,7 @@ import { purgeTrash } from '../src/pages/write';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, NOT_FOUND, send, sha256Hex, type Who } from './helpers';
-import { connectRoom, deletionUpdate, forgedChildUpdate, until, updateMessage } from './room-client';
+import { connectRoom, deletionUpdate, forgedChildUpdate, gapUpdate, until, updateMessage } from './room-client';
 
 // Comment threads (Plan 6 Task 3): REST → PageRoom.threadOp, which writes D1 (comment_threads,
 // comments, notifications) first and then the room's `threads` map; the room is the map's only
@@ -425,6 +425,48 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect((await mapOf(page))[t.id].comments).toHaveLength(1);
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     honest.close();
+  });
+
+  it('items forged as the room at a clock gap, with a deletion they cover, are refused (4400); the next thread stays whole, also after a reload', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
+    await created(ali, page);
+    const attacker = await connectRoom(page, { cookie: bea.cookie });
+    await attacker.synced;
+    const { R, state } = await roomDoc(page);
+    attacker.sendRaw(updateMessage(gapUpdate(state, R)));
+    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
+    expect(attacker.closed!.code).toBe(4400);
+    // The room's next thread takes the clocks the forged deletion aimed at.
+    const t = await created(ali, page, { content: body(text('Bütün kalmalı')) });
+    const whole = (await mapOf(page))[t.id];
+    const honest = await connectRoom(page, { cookie: dan.cookie });
+    await honest.synced;
+    await typeOver(honest, 'yazıyorum');
+    await typeOver(honest, 'bir daha');
+    const late = await connectRoom(page, { cookie: dan.cookie });
+    await late.synced;
+    await typeOver(late, 'sonradan gelen');
+    expect([honest.closed, late.closed]).toEqual([null, null]);
+    expect((await mapOf(page))[t.id]).toEqual(whole);
+    expect(whole.comments[0].body[0].content[0].text).toBe('Bütün kalmalı');
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    // A reload applies the stored state: nothing parked, the thread as D1 has it.
+    const reloaded = await runInDurableObject(roomOf(page), async (inst: PageRoom, ctx) => {
+      await inst.onSave();
+      const chunks = ctx.storage.sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
+      const state = new Uint8Array(chunks.reduce((n, c) => n + c.data.byteLength, 0));
+      let at = 0;
+      for (const c of chunks) {
+        state.set(new Uint8Array(c.data), at);
+        at += c.data.byteLength;
+      }
+      const doc = new Y.Doc();
+      Y.applyUpdate(doc, state);
+      return { thread: doc.getMap(THREADS_MAP).toJSON()[t.id], pending: [doc.store.pendingStructs, doc.store.pendingDs] };
+    });
+    expect(reloaded).toEqual({ thread: whole, pending: [null, null] });
+    for (const c of [honest, late]) c.close();
   });
 
   it('a stored state with something pending is cleaned when the room loads; writers are not locked out', async () => {
