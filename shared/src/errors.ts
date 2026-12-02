@@ -239,6 +239,7 @@ export const ERRORS = {
   upload_not_found: 'Yükleme bulunamadı.',
   upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
   upload_not_ready: 'Dosya henüz gönderilmedi.',
+  file_urls_unavailable: 'Dosya indirme adresleri şu an verilemiyor: sunucuda imza anahtarı (FILE_URL_SECRET) tanımlı değil; çalışma alanı sahibine bildirin.',
   upload_quota: 'Bekleyen yüklemeleriniz en çok {max} MB olabilir; önce onları ekleyin ya da bir saat bekleyin.',
 
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)

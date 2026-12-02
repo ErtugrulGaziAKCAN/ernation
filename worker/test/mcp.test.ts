@@ -1424,20 +1424,38 @@ describe('views, files, versions and favorites (Plan 7 Task 7)', () => {
     expect(await refused(writer, 'get-file-download-urls', { urls: [own] })).toBe('capability_missing');
   });
 
-  it('create-attachment takes at most 2 MB of data_base64 (P7-R81): just under is stored, just over is the tool\'s own file_too_large', async () => {
-    const MB2 = 2 * 1024 * 1024;
+  it('create-attachment takes at most 1 MB of data_base64 (P7-R89): just under is stored, just over is the tool\'s own file_too_large', async () => {
+    const MB1 = 1024 * 1024;
     const b64 = (n: number) => {
       const bytes = new Uint8Array(n);
       let bin = '';
       for (let i = 0; i < n; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
       return btoa(bin);
     };
-    const under = await call(ownerToken, 'create-attachment', { page: place, name: 'iki.bin', data_base64: b64(MB2) });
+    const under = await call(ownerToken, 'create-attachment', { page: place, name: 'bir.bin', data_base64: b64(MB1) });
     expect(under.isError, under.text.slice(0, 300)).toBe(false);
-    expect(under.data.file.size).toBe(MB2);
-    const over = await call(ownerToken, 'create-attachment', { page: place, name: 'fazla.bin', data_base64: b64(MB2 + 3) });
+    expect(under.data.file.size).toBe(MB1);
+    const over = await call(ownerToken, 'create-attachment', { page: place, name: 'fazla.bin', data_base64: b64(MB1 + 3) });
     expect(over.isError).toBe(true);
-    expect(over.data.error).toMatchObject({ code: 'file_too_large', params: { max: 2 } });
+    expect(over.data.error).toMatchObject({ code: 'file_too_large', params: { max: 1 } });
+  });
+
+  it('without FILE_URL_SECRET a production host gives no file addresses: 503 file_urls_unavailable, and nothing is stored (P7-R89)', async () => {
+    const prod = 'https://ernation.example.com';
+    const me = { id: owner.id, email: 'owner@mcp.test', name: 'Sahip', role: 'owner', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Üretim' } } as AuthUser;
+    const ctx = { db: env.DB, me, origin: prod, env: env as unknown as Env, waitUntil: () => {} };
+    const made = await ok(ownerToken, 'create-attachment', { page: place, name: 'var.txt', data_base64: 'dmFy' });
+    const urls = await runTool(ctx, 'get-file-download-urls', { urls: [`/api/files/${place}/${made.file.id}`] });
+    expect(urls.isError).toBe(true);
+    expect(JSON.parse(urls.content[0]!.text).error).toMatchObject({ code: 'file_urls_unavailable', status: 503 });
+    const count = () => env.DB.prepare('SELECT COUNT(*) AS n FROM files WHERE page_id = ?').bind(place).first<number>('n');
+    const before = await count();
+    const att = await runTool(ctx, 'create-attachment', { page: place, name: 'yok.txt', data_base64: 'eW9r' });
+    expect(JSON.parse(att.content[0]!.text).error).toMatchObject({ code: 'file_urls_unavailable', status: 503 });
+    expect(await count()).toBe(before);
+    // The helper /v1 file objects sign with refuses the same way.
+    const { signFileUrls } = await import('../src/files/signed');
+    await expect(signFileUrls(env as unknown as Env, prod, [`/api/files/${place}/${made.file.id}`])).rejects.toMatchObject({ status: 503 });
   });
 
   it('list-versions, get-version (hidden references masked) and restore-version; a page the caller cannot see is page_not_found', async () => {

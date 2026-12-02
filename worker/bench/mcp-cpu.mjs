@@ -269,7 +269,7 @@ dbAnswers.csv = JSON.stringify({
   if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
   console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
 }
-const attachment2mb = Buffer.alloc(2 * 1024 * 1024, 0x5a).toString('base64'); // the 2 MiB cap, decoded
+const attachment2mb = Buffer.alloc(1024 * 1024, 0x5a).toString('base64'); // the 1 MiB cap, decoded (P7-R89)
 const attachmentText = JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'create-attachment', arguments: { page: '@PAGE@', name: 'iki.bin', data_base64: attachment2mb } } });
 let attachmentReady = null;
 // As bytes: the client encodes the text, not the Worker (the runtime hands the Worker a byte stream).
@@ -350,11 +350,11 @@ const scenarios = [
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
-  // Plan 7 Task 7 review (F3, P7-R81): create-attachment at its 2 MB data_base64 cap (a 2.8 MB JSON-RPC body).
-  // The 2.8 MB request text is built once, outside the measured call (the client's work, not the Worker's).
+  // Plan 7 Task 7 review (F3, P7-R81): create-attachment at its 1 MB data_base64 cap (a 1.4 MB JSON-RPC body; P7-R89).
+  // The request text is built once, outside the measured call (the client's work, not the Worker's).
   // Workers hand the Worker the client's Content-Length; Node's Request does not set it, so it is given here.
-  // The Request is built before the measurement (Node copies its 2.8 MB body: the client's work).
-  ['create-attachment data_base64 2 MB (Files stubbed)', 'attachment'],
+  // The Request is built before the measurement (Node copies its body: the client's work).
+  ['create-attachment data_base64 1 MB (Files stubbed)', 'attachment'],
   ['create-attachment data_base64 3 bytes (Files stubbed; the baseline)', () => mcp('tools/call', { name: 'create-attachment', arguments: { page: bodyPage, name: 'kucuk.bin', data_base64: 'YWJj' } })],
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

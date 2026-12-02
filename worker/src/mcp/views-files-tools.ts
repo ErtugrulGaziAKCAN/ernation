@@ -6,7 +6,7 @@ import { agentNamesStatements, agentViewFields } from '../databases/query';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import { addPageFile, cleanMime, fileName, MB, typeOfName } from '../files/routes';
-import { signFileUrl, signFileUrls } from '../files/signed';
+import { requireFileSigning, signFileUrl, signFileUrls } from '../files/signed';
 import { refusedHost } from '../files/link-preview';
 import { agentPage, levelFor, listVersions, restoreVersion } from '../history/routes';
 import { checkLevel } from '../acl/acl';
@@ -227,10 +227,11 @@ const updateViewTool: ToolDef<z.ZodObject<{
 const MAX_ATTACHMENT_MB = 5;
 const MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MB * MB;
 /**
- * create-attachment's limit for `data_base64` (decoded; P7-R81): its base64 and the JSON-RPC envelope
- * stay under the MCP transport's 4 MiB request limit. Larger files go through /v1/file_uploads.
+ * create-attachment's limit for `data_base64` (decoded; P7-R81, P7-R89): 1 MB keeps the request, its
+ * garbage collection included, well inside a Worker's 10 ms CPU (2 MB measured a median of 3.3–4.4 ms
+ * but GC-bound p90s of ~20 ms). Larger files go through /v1/file_uploads.
  */
-const MAX_DATA_MB = 2;
+const MAX_DATA_MB = 1;
 const MAX_DATA_BYTES = MAX_DATA_MB * MB;
 /** How long a url download may take. */
 const DOWNLOAD_MS = 10_000;
@@ -341,6 +342,8 @@ const createAttachmentTool: ToolDef<z.ZodObject<{
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   async run(ctx, args) {
     if ((args.url === undefined) === (args.data_base64 === undefined)) fail(400, 'invalid_request');
+    // Its answer is a signed address: refused before anything is stored when none can be made (P7-R89).
+    requireFileSigning(ctx.env, ctx.origin);
     const name = fileName(args.name) ?? fail(400, 'invalid_file');
     const id = await pageId(ctx, args.page);
     const { access } = await pageAccess(ctx.db, ctx.me, id);
@@ -395,6 +398,7 @@ const downloadUrlsTool: ToolDef<z.ZodObject<{ urls: z.ZodArray<z.ZodString> }>> 
       ).bind(JSON.stringify(pairs), ctx.me.id).all<{ k: string }>();
       for (const row of r.results) found.add(row.k);
     }
+    requireFileSigning(ctx.env, ctx.origin);
     const shown = asked.filter((a) => a.path && found.has(`${a.page}/${a.file}`));
     // Signed addresses (P7-R76): one HMAC each, valid for an hour without a credential.
     const signed = await signFileUrls(ctx.env, ctx.origin, shown.map((a) => a.path!));

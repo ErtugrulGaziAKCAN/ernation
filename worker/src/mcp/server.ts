@@ -164,8 +164,8 @@ const TRANSPORT_LIMIT = 4 * 1024 * 1024;
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /**
- * A create-attachment call with a large `data_base64` (up to 2 MB decoded, P7-R81): the SDK reads
- * and parses a request body twice, which for 2.8 MB of base64 was most of the 10 ms CPU (review
+ * A create-attachment call with a large `data_base64` (up to 1 MB decoded, P7-R81/P7-R89): the SDK reads
+ * and parses a request body twice, which for 2.8 MB of base64 (the earlier 2 MB cap) was most of the 10 ms CPU (review
  * F3). So the argument is cut out of the body text here without parsing it (base64 holds no quote
  * or backslash, so the value ends at the next quote; one with a backslash is left alone), kept in
  * `lifted` (key → value), and the SDK gets the same call with `data_base64:

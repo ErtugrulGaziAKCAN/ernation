@@ -1,4 +1,5 @@
 import { hmacSha256, textEqual, toBase64url } from '../auth/crypto';
+import { fail } from '../auth/http';
 import type { Env } from '../env';
 
 // Signed file addresses (Plan 7 Task 7 review round 1, P7-R76): like Notion's file URLs, an address
@@ -9,7 +10,8 @@ import type { Env } from '../env';
 // moved, purged or staged again is refused). The key is the Worker secret FILE_URL_SECRET (set with
 // `wrangler secret put FILE_URL_SECRET`, at least 32 characters). Without it, only a development
 // host (localhost, *.localhost, *.test: wrangler dev, the e2e server and the tests) signs with a
-// fixed development key; a production host signs nothing and refuses every signed address.
+// fixed development key; a production host signs nothing (503 file_urls_unavailable, P7-R89) and
+// refuses every signed address.
 
 /** How long a signed address works. */
 export const SIGNED_FILE_MS = 3_600_000;
@@ -40,24 +42,29 @@ const signature = async (key: string, page: string, file: string, exp: number) =
 
 export type SignedFile = { url: string; expiry_time: string };
 
+/** Refuses with 503 file_urls_unavailable (logged) when `origin` may not sign: a production Worker without FILE_URL_SECRET (P7-R89). */
+export function requireFileSigning(env: Env, origin: string): string {
+  const key = fileSigningKey(env, origin);
+  if (key !== null) return key;
+  console.error('FILE_URL_SECRET_MISSING');
+  return fail(503, 'file_urls_unavailable');
+}
+
 /**
  * The signed address of file `path` (`/api/files/<page>/<file>`) on `origin`, valid for an hour from
- * `now`. Throws (500, logged) when no key may be used: a production Worker without FILE_URL_SECRET.
+ * `now`. 503 file_urls_unavailable when no key may be used (`requireFileSigning`).
  */
 export async function signFileUrl(env: Env, origin: string, path: string, now = Date.now()): Promise<SignedFile> {
   const m = FILE_PATH.exec(path);
   if (!m) throw new Error('not a file address');
-  const key = fileSigningKey(env, origin);
-  if (key === null) {
-    console.error('FILE_URL_SECRET_MISSING');
-    throw new Error('FILE_URL_SECRET is not set');
-  }
+  const key = requireFileSigning(env, origin);
   const exp = now + SIGNED_FILE_MS;
   return { url: `${origin.replace(/\/+$/, '')}${path}?exp=${exp}&sig=${await signature(key, m[1]!, m[2]!, exp)}`, expiry_time: new Date(exp).toISOString() };
 }
 
 /** Signed addresses of several files (one HMAC each), by path. */
 export async function signFileUrls(env: Env, origin: string, paths: string[], now = Date.now()): Promise<Map<string, SignedFile>> {
+  requireFileSigning(env, origin);
   const unique = [...new Set(paths)];
   const signed = await Promise.all(unique.map((p) => signFileUrl(env, origin, p, now)));
   return new Map(unique.map((p, i) => [p, signed[i]!]));
