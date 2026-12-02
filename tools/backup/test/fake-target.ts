@@ -1,8 +1,13 @@
 // A stand-in for the Worker's backup door over node:sqlite: the `/api/backup` contract of Plan 9 Task 1
-// (catalog, byte-limited row windows in paging-key order, ids, by-id, cell pieces) plus a files map, a
-// lagging-room map and the report sink. Its schema is a small mirror of ErNation's tables.
+// (worker/src/backup/read.ts: catalog, byte-limited row windows in paging-key order, ids, by-id, cell
+// pieces) plus Task 2's files and lagging rooms and Task 3's report sink. Its size rules follow
+// read.ts: a text cell is `$big` when its source or its JSON is over BIG_CELL_BYTES, a blob when its
+// `{"$b":"<HEX>"}` is; blob hex is uppercase; a window holds ≤ 500 rows whose JSON (+1 each) fits
+// WINDOW_BYTES less a 1,024-byte envelope; `next` is null only when fewer than 500 rows came and none
+// was cut; a row too large for a window comes alone with its largest cells as `$big`; ids `bytes` is
+// the row's source bytes. Its schema is a small mirror of ErNation's tables.
 import { DatabaseSync } from 'node:sqlite';
-import { BIG_CELL_BYTES, IDS_PER_ANSWER, PIECE_BYTES, WINDOW_BYTES, WINDOW_ROWS, type Cell, type Cursor, type TableKind } from '@ernation/shared/backup';
+import { BIG_CELL_BYTES, classifyTable, IDS_PER_ANSWER, PIECE_BYTES, WINDOW_BYTES, WINDOW_ROWS, type Cell, type Cursor } from '@ernation/shared/backup';
 import type { Catalog, CatalogTable, LaggingRoom } from '../src/target';
 
 export const FAKE_KEY = 'erb_test-key-for-the-fake-backup-door-0000000';
@@ -20,15 +25,23 @@ CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL);
 INSERT INTO meta (key, value) VALUES ('epoch', 'aaaaaaaa-1111-4111-8111-111111111111'), ('seq', '0');
 `;
 
-const KINDS: Record<string, TableKind> = { changes: 'append', history: 'segment', sessions: 'skip', sqlite_sequence: 'skip' };
+/** Task 1's window budget: WINDOW_BYTES less the answer's envelope. */
+const BUDGET = WINDOW_BYTES - 1024;
+/** The size Task 1 counts for a `{$big}` mark. */
+const BIG_MARK_BYTES = 30;
 
 type Value = null | number | bigint | string | Uint8Array;
 
 export class FakeTarget {
   readonly db = new DatabaseSync(':memory:');
   readonly files = new Map<string, Uint8Array>();
-  readonly rooms = new Map<string, LaggingRoom & { state: Uint8Array }>();
+  /** Lagging rooms; a room without `state` answers 404 `file_not_found` (gone since the list). */
+  readonly rooms = new Map<string, LaggingRoom & { state?: Uint8Array }>();
   readonly reports: unknown[] = [];
+  /** false: a door without Task 2's files and rooms routes (every such path answers 404 `not_found`). */
+  task2Routes = true;
+  /** The next this many reports answer 503. */
+  failReports = 0;
   /** Paths asked, in order (`/catalog`, `/rows/pages?after=…`). */
   readonly asked: string[] = [];
   migrations = ['0001_init.sql', '0002_pages.sql'];
@@ -44,7 +57,8 @@ export class FakeTarget {
   }
 
   get epoch(): string {
-    return String((this.db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get() as { value: string }).value);
+    // Task 1 answers '' when meta has no epoch.
+    return String((this.db.prepare("SELECT value FROM meta WHERE key = 'epoch'").get() as { value: string } | undefined)?.value ?? '');
   }
 
   readonly fetch: typeof fetch = async (input, init) => {
@@ -65,18 +79,27 @@ export class FakeTarget {
       if (method === 'GET' && parts[0] === 'ids' && parts.length === 2) return json(this.ids(this.table(parts[1]!), cursorParam(url, 'after')));
       if (method === 'POST' && parts[0] === 'rows' && parts[2] === 'by-id') return json(this.byId(this.table(parts[1]!), JSON.parse(String(init?.body)) as string[]));
       if (method === 'GET' && parts[0] === 'cell' && parts.length === 3) return this.cell(this.table(parts[1]!), parts[2]!, cursorParam(url, 'key')!, Number(url.searchParams.get('offset')));
-      if (method === 'GET' && parts[0] === 'files' && parts.length === 2) {
-        const bytes = this.files.get(parts[1]!);
-        return bytes ? new Response(bytes) : json({ error: 'no', code: 'not_found' }, 404);
-      }
-      if (method === 'GET' && path === '/rooms') return json({ rooms: [...this.rooms.values()].map(({ page_id, reason }) => ({ page_id, reason })) });
-      if (method === 'GET' && parts[0] === 'rooms' && parts[2] === 'state') {
-        const room = this.rooms.get(parts[1]!);
-        return room ? new Response(room.state) : json({ error: 'no', code: 'not_found' }, 404);
+      if (parts[0] === 'files' || parts[0] === 'rooms') {
+        if (!this.task2Routes) return json({ error: 'Bulunamadı.', code: 'not_found' }, 404);
+        if (method === 'GET' && parts[0] === 'files' && parts.length === 2) {
+          const bytes = this.files.get(parts[1]!);
+          return bytes ? new Response(bytes) : json({ error: 'no', code: 'file_not_found' }, 404);
+        }
+        if (method === 'GET' && path === '/rooms') return json({ rooms: [...this.rooms.values()].map(({ page_id, since, reason }) => ({ page_id, since, reason })) });
+        if (method === 'GET' && parts[0] === 'rooms' && parts[2] === 'state') {
+          const state = this.rooms.get(parts[1]!)?.state;
+          return state ? new Response(state, { headers: { 'content-type': 'application/octet-stream' } }) : json({ error: 'no', code: 'file_not_found' }, 404);
+        }
       }
       if (method === 'POST' && path === '/report') {
-        this.reports.push(JSON.parse(String(init?.body)));
-        return json({ ok: true });
+        if (this.failReports > 0) {
+          this.failReports--;
+          return json({ error: 'down', code: 'unexpected' }, 503);
+        }
+        const body = JSON.parse(String(init?.body)) as unknown;
+        if (!validReport(body)) return json({ error: 'Geçersiz istek.', code: 'invalid_request' }, 400);
+        this.reports.push(body);
+        return json({ ok: true }, 201);
       }
     } catch (e) {
       if (e instanceof Unknown) return json({ error: 'no', code: 'backup_table_unknown' }, 404);
@@ -90,7 +113,7 @@ export class FakeTarget {
     return {
       at: Date.now(),
       epoch: this.epoch,
-      schema_version: String(this.migrations.length),
+      schema_version: this.migrations.at(-1) ?? '',
       migrations: [...this.migrations],
       tables: names.map((n) => this.describe(n)),
       next: null,
@@ -105,7 +128,7 @@ export class FakeTarget {
     const alias = !withoutRowid && pk.length === 1 && pk[0]!.type.toUpperCase() === 'INTEGER' ? pk[0]!.name : null;
     return {
       name,
-      kind: KINDS[name] ?? 'full',
+      kind: classifyTable(name, []).kind,
       columns: info.map((c) => c.name),
       alias,
       key: pk.length > 0 ? pk.map((c) => c.name) : null,
@@ -140,65 +163,79 @@ export class FakeTarget {
   rows(t: CatalogTable, after: Cursor | null): { rows: Cell[][]; next: Cursor | null } {
     const keys = this.keyCols(t);
     const where = after === null ? '' : ` WHERE (${keys.map(q).join(', ')}) > (${keys.map(() => '?').join(', ')})`;
-    const sql = `${this.select(t)}${where} ORDER BY ${keys.map(q).join(', ')} LIMIT ${WINDOW_ROWS + 1}`;
+    const sql = `${this.select(t)}${where} ORDER BY ${keys.map(q).join(', ')} LIMIT ${WINDOW_ROWS}`;
     const raw = this.db.prepare(sql).all(...(after === null ? [] : toArray(after))) as Record<string, Value>[];
-    return this.window(t, raw.map((r) => Object.values(r)), raw.length > WINDOW_ROWS);
+    return this.window(t, raw.map((r) => Object.values(r)));
   }
+
+  /** By-id answers asked, with how many rows each brought. */
+  readonly byIdAnswers: { asked: number; rows: number; next: Cursor | null }[] = [];
 
   private byId(t: CatalogTable, ids: string[]): { rows: Cell[][]; next: Cursor | null } {
     const id = q(t.key![0]!);
-    const sql = `${this.select(t)} WHERE ${id} IN (SELECT value FROM json_each(?)) ORDER BY ${id}`;
+    const sql = `${this.select(t)} WHERE ${id} IN (SELECT value FROM json_each(?)) ORDER BY ${id} LIMIT ${WINDOW_ROWS}`;
     const raw = this.db.prepare(sql).all(JSON.stringify(ids)) as Record<string, Value>[];
-    return this.window(t, raw.map((r) => Object.values(r)), false);
+    const answer = this.window(t, raw.map((r) => Object.values(r)));
+    this.byIdAnswers.push({ asked: ids.length, rows: answer.rows.length, next: answer.next });
+    return answer;
   }
 
-  /** Task 1's window: ≤ 500 rows and ≤ 1,500,000 bytes; big cells as {$big}; an oversized row comes alone. */
-  private window(t: CatalogTable, raw: Value[][], more: boolean): { rows: Cell[][]; next: Cursor | null } {
+  /** Task 1's window over the candidate rows (≤ 500 after the cursor, in key order). */
+  private window(t: CatalogTable, raw: Value[][]): { rows: Cell[][]; next: Cursor | null } {
     const rows: Cell[][] = [];
     let bytes = 0;
-    let cut = more;
-    let lastRaw: Value[] | null = null;
-    for (const r of raw.slice(0, WINDOW_ROWS)) {
-      const row = r.map(toCell);
+    for (const r of raw) {
+      const row = r.map((v) => toCell(v));
       const size = rowBytes(row);
-      if (size > WINDOW_BYTES) {
-        // An oversized row comes alone, with its largest cells as {$big}.
-        if (rows.length === 0) {
-          rows.push(shrink(r, row));
-          lastRaw = r;
-          cut = raw.length > 1 || more;
-        } else cut = true;
-        break;
-      }
-      if (rows.length > 0 && bytes + size > WINDOW_BYTES) {
-        cut = true;
-        break;
-      }
+      if (bytes + size > BUDGET) break;
       rows.push(row);
       bytes += size;
-      lastRaw = r;
     }
-    return { rows, next: cut && lastRaw ? this.cursorOf(t, lastRaw) : null };
+    if (raw.length > 0 && rows.length === 0) {
+      // A row too large for a window comes alone, its largest text and blob cells as {$big}.
+      const first = raw[0]!;
+      const sizes = first.map((v) => cellSize(v));
+      const order = sizes.map((_, i) => i).sort((a, b) => sizes[b]! - sizes[a]!);
+      let total = rowBytes(first.map((v) => toCell(v)));
+      const forced = new Set<number>();
+      for (const i of order) {
+        if (total <= BUDGET || sizes[i]! <= BIG_MARK_BYTES) break;
+        forced.add(i);
+        total -= sizes[i]! - BIG_MARK_BYTES;
+      }
+      rows.push(first.map((v, i) => toCell(v, forced.has(i))));
+      return { rows, next: this.cursorOf(t, first) };
+    }
+    const done = rows.length === raw.length && raw.length < WINDOW_ROWS;
+    const last = raw[rows.length - 1];
+    return { rows, next: done || !last ? null : this.cursorOf(t, last) };
   }
 
   private ids(t: CatalogTable, after: Cursor | null): { ids: [string, number, number][]; next: Cursor | null } {
     const id = q(t.key![0]!);
     const where = after === null ? '' : ` WHERE ${id} > ?`;
-    const raw = this.db.prepare(`SELECT ${id} AS id, bytes, at FROM ${q(t.name)}${where} ORDER BY ${id} LIMIT ${IDS_PER_ANSWER + 1}`).all(...(after === null ? [] : toArray(after))) as {
-      id: string;
-      bytes: number;
-      at: number;
-    }[];
-    const ids = raw.slice(0, IDS_PER_ANSWER).map((r) => [r.id, r.bytes, r.at] as [string, number, number]);
-    return { ids, next: raw.length > IDS_PER_ANSWER ? [ids.at(-1)![0]] : null };
+    const raw = this.db.prepare(`${this.select(t)}${where} ORDER BY ${id} LIMIT ${IDS_PER_ANSWER}`).all(...(after === null ? [] : toArray(after))) as Record<string, Value>[];
+    const idAt = t.columns.indexOf(t.key![0]!);
+    const atAt = t.columns.indexOf('at');
+    const ids = raw.map((r) => {
+      const v = Object.values(r);
+      // The row's source bytes: text and blobs by length, 8 a number, 0 a NULL (read.ts readIds).
+      const bytes = v.reduce<number>((n, x) => n + (x === null ? 0 : typeof x === 'string' ? Buffer.byteLength(x) : typeof x === 'object' ? x.length : 8), 0);
+      return [String(v[idAt]), bytes, atAt < 0 ? 0 : Number(v[atAt])] as [string, number, number];
+    });
+    return { ids, next: raw.length < IDS_PER_ANSWER ? null : [ids.at(-1)![0]] };
   }
 
   /** Cell pieces asked: `[table, column, offset]`. */
   readonly pieces: [string, string, number][] = [];
 
+  /** Called before each piece is read (a test can rewrite the row between pieces). */
+  onPiece: ((offset: number) => void) | null = null;
+
   private cell(t: CatalogTable, column: string, key: Cursor, offset: number): Response {
     if (!t.columns.includes(column)) throw new Unknown();
     this.pieces.push([t.name, column, offset]);
+    this.onPiece?.(offset);
     const keys = this.keyCols(t);
     const sql = `SELECT hex(substr(CAST(${q(column)} AS BLOB), ? + 1, ${PIECE_BYTES})) AS piece, length(CAST(${q(column)} AS BLOB)) AS total FROM ${q(t.name)} WHERE (${keys.map(q).join(', ')}) = (${keys.map(() => '?').join(', ')})`;
     const row = this.db.prepare(sql).get(offset, ...toArray(key)) as { piece: string; total: number } | undefined;
@@ -208,6 +245,25 @@ export class FakeTarget {
 }
 
 class Unknown extends Error {}
+
+/** Task 3's `POST /api/backup/report` body rule; anything else is 400 `invalid_request` there. */
+function validReport(b: unknown): boolean {
+  if (typeof b !== 'object' || b === null || Array.isArray(b)) return false;
+  const r = b as Record<string, unknown>;
+  const allowed = ['kind', 'ok', 'started_at', 'finished_at', 'manifest', 'bytes', 'files', 'code'];
+  if (Object.keys(r).some((k) => !allowed.includes(k))) return false;
+  const count = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) >= 0);
+  return (
+    (r.kind === 'nightly' || r.kind === 'drill') &&
+    typeof r.ok === 'boolean' &&
+    Number.isSafeInteger(r.started_at) &&
+    Number.isSafeInteger(r.finished_at) &&
+    (r.manifest === undefined || (typeof r.manifest === 'string' && /^gece-\d{4}-\d{2}-\d{2}(-\d+)?$/.test(r.manifest))) &&
+    count(r.bytes) &&
+    count(r.files) &&
+    (r.code === undefined || (typeof r.code === 'string' && /^[a-z_]{1,40}$/.test(r.code)))
+  );
+}
 
 function q(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
@@ -222,28 +278,22 @@ function cursorParam(url: URL, name: string): Cursor | null {
   return v === null ? null : (JSON.parse(v) as Cursor);
 }
 
-function toCell(v: Value): Cell {
+/** A cell as read.ts sends it; `forced`: a text or blob cell as {$big} whatever its size. */
+function toCell(v: Value, forced = false): Cell {
   if (v === null) return null;
   if (typeof v === 'bigint') return Number(v);
   if (typeof v === 'number') return v;
   if (typeof v === 'string') {
     const n = Buffer.byteLength(v, 'utf8');
-    return n > BIG_CELL_BYTES ? { $big: n, t: 't' } : v;
+    return forced || n > BIG_CELL_BYTES || Buffer.byteLength(JSON.stringify(v)) > BIG_CELL_BYTES ? { $big: n, t: 't' } : v;
   }
-  return v.length > BIG_CELL_BYTES ? { $big: v.length, t: 'b' } : { $b: Buffer.from(v).toString('hex') };
+  return forced || v.length * 2 + 9 > BIG_CELL_BYTES ? { $big: v.length, t: 'b' } : { $b: Buffer.from(v).toString('hex').toUpperCase() };
 }
 
-/** Cells of a row whose total is over the window turn into {$big}, largest first, until it fits. */
-function shrink(raw: Value[], row: Cell[]): Cell[] {
-  const out = row.slice();
-  const order = raw
-    .map((v, i) => ({ i, n: v === null || typeof v === 'number' || typeof v === 'bigint' ? 0 : typeof v === 'string' ? Buffer.byteLength(v) : v.length, t: typeof v === 'string' ? 't' : 'b' }))
-    .sort((a, b) => b.n - a.n);
-  for (const c of order) {
-    if (rowBytes(out) <= WINDOW_BYTES || c.n === 0) break;
-    out[c.i] = { $big: c.n, t: c.t as 't' | 'b' };
-  }
-  return out;
+/** The bytes a cell's JSON takes in a window (its `$big` mark's when it travels as one). */
+function cellSize(v: Value): number {
+  const c = toCell(v);
+  return c !== null && typeof c === 'object' && '$big' in c ? BIG_MARK_BYTES : Buffer.byteLength(JSON.stringify(c));
 }
 
 function rowBytes(row: Cell[]): number {

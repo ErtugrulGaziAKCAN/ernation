@@ -1,6 +1,19 @@
 // The plain manifest of one nightly backup set (`gece-YYYY-MM-DD[-n]/manifest.json.gz`). It names every
 // encrypted part a restore needs and the hashes that prove the parts; it never holds a cell value, a page
 // title or a file name (those live only inside the age-encrypted parts).
+//
+// It does hold plaintext SHA-256 values (tables, append parts, files, room states). Anyone who can read
+// the store can test a guessed file or a small table against them; the store is a private repo, and
+// a keyed hash would close this (Plan 9 review T4-4m, for docs/YEDEK.md).
+//
+// What the restore check compares (`tables[]`), per kind; NDJSON is one JSON array per row in paging-key
+// order, big cells resolved, blobs as {"$b": "<UPPERCASE HEX>"}:
+// - full: `rows` and `plain_sha256` of the table's NDJSON (d1/<table>.ndjson).
+// - segment: `rows` = live ids, `plain_sha256` = SHA-256 of d1/<table>.ids (`[id, bytes, at]` per line,
+//   id order, `bytes` = the row's source bytes); each restored item row is compared with its part's row.
+// - append: `rows` = the chain's rows through `appends[].through`; `plain_sha256` = SHA-256 of the
+//   concatenated `plain_sha256` hex of the chain's parts, in part order. Re-dump the table through
+//   `through`, split it at each part's `first`/`through` and hash each piece's NDJSON.
 import { z } from 'zod';
 
 /** One uploaded, age-encrypted object; `sha256` is of the ciphertext. */
@@ -8,6 +21,8 @@ export type Asset = { set: string; name: string; bytes: number; sha256: string }
 /** One row of a segment part: its id, its `at` and its size in bytes, as the door's `ids` answer named them. */
 export type SegmentItem = [id: string, at: number, bytes: number];
 export type ManifestTableKind = 'full' | 'append' | 'segment';
+/** One part of an append chain: its rows, their first and last paging key, and the SHA-256 of its plain NDJSON. */
+export type AppendPart = Asset & { rows: number; first: number; through: number; plain_sha256: string };
 
 export type Manifest = {
   v: 1;
@@ -25,7 +40,7 @@ export type Manifest = {
   /** tar.gz.age: d1/<table>.ndjson for every full table and d1/<table>.ids for every segment table (F10) */
   d1: Asset;
   tables: { name: string; kind: ManifestTableKind; rows: number; plain_sha256: string }[];
-  appends: { table: string; epoch: string; through: number; parts: Asset[] }[];
+  appends: { table: string; epoch: string; through: number; parts: AppendPart[] }[];
   segments: { table: string; parts: (Asset & { items: SegmentItem[]; total_bytes: number })[] }[];
   files: { id: string; page_id: string; size: number; sha256: string; part: string }[];
   file_parts: (Asset & { total_bytes: number })[];
@@ -53,7 +68,14 @@ export const manifestSchema: z.ZodType<Manifest> = z.strictObject({
   store_sets: count,
   d1: asset,
   tables: z.array(z.strictObject({ name, kind: z.enum(['full', 'append', 'segment']), rows: count, plain_sha256: sha256 })),
-  appends: z.array(z.strictObject({ table: name, epoch: name, through: z.number().int().nonnegative(), parts: z.array(asset) })),
+  appends: z.array(
+    z.strictObject({
+      table: name,
+      epoch: name,
+      through: z.number().int().nonnegative(),
+      parts: z.array(asset.extend({ rows: count, first: z.number().int(), through: z.number().int(), plain_sha256: sha256 }).strict()),
+    }),
+  ),
   segments: z.array(
     z.strictObject({
       table: name,

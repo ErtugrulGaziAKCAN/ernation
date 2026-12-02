@@ -7,12 +7,12 @@ import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
-import { manifestSchema, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
+import { manifestSchema, type AppendPart, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
 import { encryptFile, tar, tarGz } from './crypt';
 import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
 import { migrationHashes } from './migrations';
 import type { BackupStore, SetInfo } from './store/types';
-import type { CatalogTable, Target } from './target';
+import { REPORT_CODE, type CatalogTable, type Target } from './target';
 
 /** A part stays under 1.9 GiB (a GitHub release asset holds at most 2 GiB). */
 export const PART_LIMIT_BYTES = Math.floor(1.9 * 1024 ** 3);
@@ -41,7 +41,6 @@ export class BackupError extends Error {
 
 /** Table names, file ids and page ids become file names inside the parts. */
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
-const CODE = /^[a-z][a-z0-9_]*$/;
 
 type FileEntry = Manifest['files'][number];
 type SegmentPart = Manifest['segments'][number]['parts'][number];
@@ -49,8 +48,11 @@ type FileRow = { id: string; page_id: string; size: number };
 
 export async function nightly(ctx: NightlyContext): Promise<Manifest> {
   const started = performance.now();
+  const finishedAt = () => ctx.now + Math.round(performance.now() - started);
   const { target, store, previous } = ctx;
   let rowsRead = 0;
+  /** The night's set is whole (manifest stored): a failure after this is the report's, not the night's. */
+  let stored = false;
   try {
     await mkdir(ctx.tmp, { recursive: true });
     const sets = await store.listSets();
@@ -72,6 +74,8 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
 
     // 1. Catalog, full tables and the segment tables' live ids → d1.tar.gz.age.
     const catalog = await target.catalog();
+    // Checked before anything is read or uploaded: the manifest names the epoch its change-log chain is on.
+    if (!catalog.epoch) throw new BackupError('catalog_epoch_missing');
     const migrations = await migrationHashes(catalog.migrations, ctx.repoDir);
     ctx.log(`katalog: ${catalog.tables.length} tablo, şema ${catalog.schema_version}, ${migrations.length} göç`);
     const d1Root = join(ctx.tmp, 'd1');
@@ -106,21 +110,27 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     for (const table of catalog.tables.filter((t) => t.kind === 'append')) {
       if (!SAFE_NAME.test(table.name)) throw new BackupError('table_name_invalid');
       const chain = previous?.epoch === catalog.epoch ? previous.appends.find((a) => a.table === table.name) : undefined;
-      const parts = chain ? [...chain.parts] : [];
+      const parts: AppendPart[] = chain ? [...chain.parts] : [];
       const out = new NdjsonWriter(join(ctx.tmp, `${table.name}.ndjson`));
-      const { last } = await dumpRows(target, table, out, chain ? { after: chain.through } : {});
+      const { first, last } = await dumpRows(target, table, out, chain ? { after: chain.through } : {});
       const written = await out.close();
-      if (last !== null && typeof last !== 'number') throw new BackupError('append_cursor_invalid');
+      if ((last !== null && typeof last !== 'number') || (first !== null && typeof first !== 'number')) throw new BackupError('append_cursor_invalid');
       const through = last ?? chain?.through ?? 0;
       if (written.rows > 0) {
         const name = `${table.name}-${catalog.epoch.slice(0, 8)}-${parts.length + 1}.ndjson.gz.age`;
         const gz = `${out.path}.gz`;
         await gzipFile(out.path, gz);
-        parts.push(await seal(gz, name));
+        parts.push({ ...(await seal(gz, name)), rows: written.rows, first: first!, through, plain_sha256: written.sha256 });
       }
       await rm(out.path, { force: true });
       appends.push({ table: table.name, epoch: catalog.epoch, through, parts });
-      tables.push({ name: table.name, kind: 'append', rows: written.rows, plain_sha256: written.sha256 });
+      // The chain's coverage (manifest.ts: what the restore check compares).
+      tables.push({
+        name: table.name,
+        kind: 'append',
+        rows: parts.reduce((n, p) => n + p.rows, 0),
+        plain_sha256: createHash('sha256').update(parts.map((p) => p.plain_sha256).join('')).digest('hex'),
+      });
       rowsRead += written.rows;
       ctx.log(`${table.name}: ${chain ? 'zincir sürüyor' : 'yeni zincir'}, ${written.rows} yeni satır`);
     }
@@ -263,15 +273,31 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     } satisfies Manifest);
     const manifestFile = join(ctx.tmp, 'manifest.json.gz');
     await writeFile(manifestFile, gzipSync(JSON.stringify(manifest)));
-    await store.put(id, 'manifest.json.gz', manifestFile);
+    const manifestAsset = await store.put(id, 'manifest.json.gz', manifestFile);
+    stored = true;
     ctx.log(`yüklendi: ${id}/manifest.json.gz`);
-    await target.report({ ok: true, id, created_at: manifest.created_at, stats: manifest.stats });
+    try {
+      await target.report({
+        kind: 'nightly',
+        ok: true,
+        started_at: ctx.now,
+        finished_at: finishedAt(),
+        manifest: id,
+        bytes: namedBytes(manifest) + manifestAsset.bytes,
+        files: manifest.files.length,
+      });
+    } catch (e) {
+      // The night is stored; an `ok: false` now would record a failure that did not happen.
+      ctx.log(`rapor gönderilemedi: ${errorCode(e)}`);
+      throw e;
+    }
     return manifest;
   } catch (e) {
+    if (stored) throw e;
     const code = errorCode(e);
     ctx.log(`yedek başarısız: ${code}`);
     try {
-      await target.report({ ok: false, code });
+      await target.report({ kind: 'nightly', ok: false, started_at: ctx.now, finished_at: finishedAt(), code });
     } catch {
       // The door is down too; the Worker's staleness alert covers a night with no report.
     }
@@ -354,7 +380,14 @@ async function saveBody(res: Response, file: string): Promise<{ bytes: number; s
   return { bytes, sha256: hash.digest('hex') };
 }
 
-function errorCode(e: unknown): string {
+/** A failure's code as Task 3's report takes it (`[a-z_]`, ≤ 40), else `backup_failed`. */
+export function errorCode(e: unknown): string {
   const code = (e as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && CODE.test(code) ? code : 'backup_failed';
+  return typeof code === 'string' && REPORT_CODE.test(code) ? code : 'backup_failed';
+}
+
+/** Bytes of every asset the manifest names (a restore needs them all), carried parts of older sets included. */
+function namedBytes(m: Manifest): number {
+  const assets: Asset[] = [m.d1, ...m.appends.flatMap((a) => a.parts), ...m.segments.flatMap((s) => s.parts), ...m.file_parts, ...(m.rooms_part ? [m.rooms_part] : [])];
+  return assets.reduce((n, a) => n + a.bytes, 0);
 }

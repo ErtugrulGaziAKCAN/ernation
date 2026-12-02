@@ -107,6 +107,12 @@ describeAge('nightly', () => {
     await untarGz(await open(asset), out);
     return join(out, 'd1');
   };
+  const sha = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+  /** The plain NDJSON bytes of an age + gzip part. */
+  const plainOf = async (asset: Asset): Promise<Buffer> => gunzipSync(await readFile(await open(asset)));
+  /** Bytes of every stored asset of these sets. */
+  const setBytes = async (...sets: string[]) =>
+    (await store.listSets()).filter((s) => sets.includes(s.name)).reduce((n, s) => n + s.assets.reduce((a, x) => a + x.bytes, 0), 0);
   const storedManifest = async (id: string): Promise<Manifest> =>
     manifestSchema.parse(JSON.parse(gunzipSync(await readFile(join(dir, 'store', id, 'manifest.json.gz'))).toString('utf8')));
 
@@ -146,7 +152,13 @@ describeAge('nightly', () => {
     expect(m.id).toBe('gece-2026-12-02');
     expect(m.stats.first_night).toBe(true);
     expect(m.store_sets).toBe(0);
-    expect(m.appends).toEqual([{ table: 'changes', epoch: fake.epoch, through: 5, parts: [expect.objectContaining({ name: `changes-${e8}-1.ndjson.gz.age` })] }]);
+    const part = m.appends[0]!.parts[0]!;
+    expect(m.appends).toEqual([
+      { table: 'changes', epoch: fake.epoch, through: 5, parts: [expect.objectContaining({ name: `changes-${e8}-1.ndjson.gz.age`, rows: 5, first: 1, through: 5 })] },
+    ]);
+    // Each append part carries the hash of its plain NDJSON; the table's hash chains the parts' hashes.
+    expect(part.plain_sha256).toBe(sha(await plainOf(part)));
+    expect(m.tables.find((t) => t.name === 'changes')).toEqual({ name: 'changes', kind: 'append', rows: 5, plain_sha256: sha(part.plain_sha256) });
     expect(m.segments[0]!.parts[0]!.items.map((i) => i[0])).toEqual(['h-001', 'h-002', 'h-003']);
     expect(m.files).toHaveLength(2);
     expect(m.rooms).toEqual([]);
@@ -155,7 +167,11 @@ describeAge('nightly', () => {
     // Each asset's recorded hash is of the stored ciphertext.
     const stored = await readFile(join(dir, 'store', m.d1.set, m.d1.name));
     expect(m.d1.sha256).toBe(createHash('sha256').update(stored).digest('hex'));
-    expect(fake.reports).toEqual([{ ok: true, id: m.id, created_at: NIGHT_1, stats: m.stats }]);
+    // Task 3's report body: the night's set, the bytes of every asset it names and its file count.
+    expect(fake.reports).toEqual([
+      { kind: 'nightly', ok: true, started_at: NIGHT_1, finished_at: expect.any(Number), manifest: m.id, bytes: await setBytes(m.id, 'parca-2026-12-02'), files: 2 },
+    ]);
+    expect((fake.reports[0] as { finished_at: number }).finished_at).toBeGreaterThanOrEqual(NIGHT_1);
     // The run's temporary folder is gone.
     await expect(readdir(join(dir, 'night'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -184,7 +200,18 @@ describeAge('nightly', () => {
     expect(chain.parts.map((p) => p.name)).toEqual([`changes-${e8}-1.ndjson.gz.age`, `changes-${e8}-2.ndjson.gz.age`]);
     expect(chain.parts[0]).toEqual(first.appends[0]!.parts[0]);
     expect((await ndjson(chain.parts[1]!)).map((r) => r[0])).toEqual([6, 7, 8]);
-    expect(m.tables.find((t) => t.name === 'changes')!.rows).toBe(3);
+    expect(chain.parts[1]).toMatchObject({ rows: 3, first: 6, through: 8, plain_sha256: sha(await plainOf(chain.parts[1]!)) });
+    // The table entry covers the whole chain: its rows and the hash of its parts' hashes, in part order.
+    expect(m.tables.find((t) => t.name === 'changes')).toEqual({
+      name: 'changes',
+      kind: 'append',
+      rows: 8,
+      plain_sha256: sha(chain.parts[0]!.plain_sha256 + chain.parts[1]!.plain_sha256),
+    });
+    // The report's bytes count the carried parts of older sets too.
+    const named = [m.d1, ...chain.parts, ...m.segments.flatMap((x) => x.parts), ...m.file_parts].reduce((n, a) => n + a.bytes, 0);
+    const manifestBytes = (await readFile(join(dir, 'store', m.id, 'manifest.json.gz'))).length;
+    expect(fake.reports.at(-1)).toMatchObject({ ok: true, manifest: m.id, bytes: named + manifestBytes, files: 3 });
 
     const history = m.segments[0]!.parts;
     expect(history).toHaveLength(2);
@@ -215,6 +242,14 @@ describeAge('nightly', () => {
     expect(m.appends[0]!.through).toBe(6);
     expect(m.appends[0]!.parts.map((p) => p.name)).toEqual(['changes-bbbbbbbb-1.ndjson.gz.age']);
     expect((await ndjson(m.appends[0]!.parts[0]!)).map((r) => r[0])).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(m.tables.find((t) => t.name === 'changes')).toMatchObject({ rows: 6, plain_sha256: sha(m.appends[0]!.parts[0]!.plain_sha256) });
+  });
+
+  it('a night with no new change rows adds no part and keeps the chain total', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    const m = await nightly(ctx(first, NIGHT_1 + DAY));
+    expect(m.appends).toEqual(first.appends);
+    expect(m.tables.find((t) => t.name === 'changes')).toEqual(first.tables.find((t) => t.name === 'changes'));
   });
 
   it("the night's live history ids are in d1.tar.gz.age as d1/history.ids; an item deleted since an older part is not in them", async () => {
@@ -226,7 +261,10 @@ describeAge('nightly', () => {
     const m = await nightly(ctx(first, NIGHT_1 + DAY));
     const d1 = await d1Files(m.d1);
     const ids = (await readFile(join(d1, 'history.ids'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as [string, number, number]);
-    const live = fake.db.prepare('SELECT id, bytes, at FROM history ORDER BY id').all() as { id: string; bytes: number; at: number }[];
+    // `bytes` is the row's source bytes (Task 1): text and blobs by length, 8 a number.
+    const live = fake.db
+      .prepare('SELECT id, length(CAST(id AS BLOB)) + length(CAST(page_id AS BLOB)) + 8 + length(snapshot) + 8 AS bytes, at FROM history ORDER BY id')
+      .all() as { id: string; bytes: number; at: number }[];
     expect(ids).toEqual(live.map((r) => [r.id, r.bytes, r.at]));
     expect(ids.map((i) => i[0])).not.toContain('h-002');
     // The dead item stays in its older part (pruned with it); nothing was fetched again.
@@ -243,9 +281,9 @@ describeAge('nightly', () => {
     const m = await nightly(ctx(first, NIGHT_1 + DAY));
     const parts = m.segments[0]!.parts;
     expect(parts).toHaveLength(2);
-    expect(parts[1]!.items).toEqual([['h-001', 99, snapshot.length]]);
+    expect(parts[1]!.items).toEqual([['h-001', 99, 'h-001'.length + 'page-0001'.length + 8 + snapshot.length + 8]]);
     const rows = await ndjson(parts[1]!);
-    expect(rows).toEqual([['h-001', 'page-0001', 99, { $b: snapshot.toString('hex') }, snapshot.length]]);
+    expect(rows).toEqual([['h-001', 'page-0001', 99, { $b: snapshot.toString('hex').toUpperCase() }, snapshot.length]]);
     // The older version stays keyed by its own at.
     expect(parts[0]!.items[0]).toEqual(['h-001', 10, expect.any(Number)]);
   });
@@ -275,7 +313,7 @@ describeAge('nightly', () => {
     fake.migrations = [...fake.migrations, '0004_unknown.sql'];
     fake.reports.length = 0;
     await expect(nightly(ctx(m, NIGHT_1 + DAY))).rejects.toMatchObject({ code: 'migration_unknown' });
-    expect(fake.reports).toEqual([{ ok: false, code: 'migration_unknown' }]);
+    expect(fake.reports).toEqual([{ kind: 'nightly', ok: false, started_at: NIGHT_1 + DAY, finished_at: expect.any(Number), code: 'migration_unknown' }]);
     expect((await store.listSets()).map((s) => s.name)).toEqual(['gece-2026-12-02', 'parca-2026-12-02']);
   });
 
@@ -285,7 +323,21 @@ describeAge('nightly', () => {
     expect(m.dangling.files).toEqual([purged.id]);
     expect(m.files.map((f) => f.id)).not.toContain(purged.id);
     expect(m.files).toHaveLength(2);
-    expect(fake.reports).toEqual([expect.objectContaining({ ok: true })]);
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: true, files: 2 })]);
+  });
+
+  it('only a 404 file_not_found means purged: a door without the files route fails the run', async () => {
+    fake.task2Routes = false;
+    await expect(nightly(ctx(null, NIGHT_1))).rejects.toMatchObject({ code: 'not_found' });
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: false, code: 'not_found' })]);
+    expect((await store.listSets()).filter((s) => s.name.startsWith('gece-'))).toEqual([]);
+  });
+
+  it('a lagging room whose state answers 404 file_not_found is skipped; the others are kept', async () => {
+    fake.rooms.set('page-0005', { page_id: 'page-0005', since: 1, reason: 'retrying' });
+    fake.rooms.set('page-0006', { page_id: 'page-0006', since: 2, reason: 'too_large', state: Buffer.from('durum') });
+    const m = await nightly(ctx(null, NIGHT_1));
+    expect(m.rooms).toEqual([{ page_id: 'page-0006', sha256: sha('durum') }]);
   });
 
   it('a target that answers 503 four times fails the run, reports ok false with target_unavailable, and leaves no gece set', async () => {
@@ -293,7 +345,7 @@ describeAge('nightly', () => {
     await expect(nightly(ctx(null, NIGHT_1))).rejects.toMatchObject({ code: 'target_unavailable' });
     expect(sleeps).toEqual([2_000, 4_000, 8_000]);
     expect(fake.asked.filter((p) => p === '/catalog')).toHaveLength(4);
-    expect(fake.reports).toEqual([{ ok: false, code: 'target_unavailable' }]);
+    expect(fake.reports).toEqual([{ kind: 'nightly', ok: false, started_at: NIGHT_1, finished_at: expect.any(Number), code: 'target_unavailable' }]);
     expect((await store.listSets()).filter((s) => s.name.startsWith('gece-'))).toEqual([]);
     expect(log.at(-1)).toBe('yedek başarısız: target_unavailable');
 
@@ -303,10 +355,55 @@ describeAge('nightly', () => {
     const m = await nightly(ctx(null, NIGHT_1));
     expect(sleeps).toEqual([2_000, 4_000, 8_000]);
     expect(m.id).toBe('gece-2026-12-02');
+
+    // A refusal without a usable code reports `target_refused` (report codes are [a-z_] only).
+    const teapot = new Target(FAKE_ORIGIN, FAKE_KEY, async () => new Response('çaydanlık', { status: 418 }));
+    await expect(teapot.catalog()).rejects.toMatchObject({ code: 'target_refused' });
+  });
+
+  it('a success report that fails after the night is stored fails the run without an ok false report', async () => {
+    fake.failReports = 4;
+    await expect(nightly(ctx(null, NIGHT_1))).rejects.toMatchObject({ code: 'target_unavailable' });
+    expect(fake.reports).toEqual([]);
+    expect(await storedManifest('gece-2026-12-02')).toMatchObject({ id: 'gece-2026-12-02' });
+    expect(log.at(-1)).toBe('rapor gönderilemedi: target_unavailable');
+  });
+
+  it('a catalog without an epoch fails before anything is uploaded', async () => {
+    fake.db.prepare("DELETE FROM meta WHERE key = 'epoch'").run();
+    await expect(nightly(ctx(null, NIGHT_1))).rejects.toMatchObject({ code: 'catalog_epoch_missing' });
+    expect(store.puts).toEqual([]);
+  });
+
+  it('large history rows cut the by-id windows; the re-asks bring every wanted item exactly once', async () => {
+    fake.db.prepare('DELETE FROM history').run();
+    // 20 snapshots of 150 KB (300 KB of hex each: 4 fit a window), one of 700 KB ({$big}, read in pieces),
+    // and 1,000 small ones (by-id batches of 500 ids: the second is all small, and its 500-row answer has a
+    // non-null next, which the tool must not take as more to ask for).
+    const big = new Map<string, Buffer>();
+    for (let i = 0; i < 20; i++) big.set(`b-${String(i).padStart(2, '0')}`, randomBytes(150_000));
+    big.set('b-99', randomBytes(700_000));
+    const insert = fake.db.prepare('INSERT INTO history (id, page_id, at, snapshot, bytes) VALUES (?, ?, ?, ?, ?)');
+    for (const [id, snap] of big) insert.run(id, 'page-0001', 7, snap, snap.length);
+    for (let i = 0; i < 1000; i++) insert.run(`s-${String(i).padStart(4, '0')}`, 'page-0002', i, Buffer.from([i % 256]), 1);
+
+    const m = await nightly(ctx(null, NIGHT_1));
+    const part = m.segments[0]!.parts[0]!;
+    const rows = await ndjson(part);
+    const ids = rows.map((r) => r[0] as string);
+    expect(ids).toHaveLength(1021);
+    expect(new Set(ids).size).toBe(1021);
+    expect(part.items.map((i) => i[0])).toEqual(ids);
+    for (const r of rows.filter((r) => String(r[0]).startsWith('b-'))) expect(r[3]).toEqual({ $b: big.get(r[0] as string)!.toString('hex').toUpperCase() });
+    // Windows were cut by bytes (fewer rows than asked, next set) and asked again for the rest.
+    const cut = fake.byIdAnswers.filter((a) => a.next !== null && a.rows < a.asked);
+    expect(cut.length).toBeGreaterThanOrEqual(3);
+    expect(fake.byIdAnswers.some((a) => a.rows === 500 && a.next !== null)).toBe(true);
+    expect(fake.pieces.filter(([t]) => t === 'history').length).toBe(Math.ceil(700_000 / 500_000) + 1);
   });
 
   it('the log never holds a cell value', async () => {
-    fake.rooms.set('page-0002', { page_id: 'page-0002', reason: 'too_large', state: Buffer.from(marker('room')) });
+    fake.rooms.set('page-0002', { page_id: 'page-0002', since: 1, reason: 'too_large', state: Buffer.from(marker('room')) });
     const first = await nightly(ctx(null, NIGHT_1));
     addPages(2);
     addVersion('h-009', 90);
@@ -323,8 +420,8 @@ describeAge('nightly', () => {
 
   it('the manifest validates with manifestSchema and holds no title or file name', async () => {
     const state = Buffer.from(`${marker('room')} oda durumu`);
-    fake.rooms.set('page-0003', { page_id: 'page-0003', reason: 'unreadable', state });
-    fake.rooms.set('page-0004', { page_id: 'page-0004', reason: 'retrying', state: Buffer.from('ikinci') });
+    fake.rooms.set('page-0003', { page_id: 'page-0003', since: 1, reason: 'unreadable', state });
+    fake.rooms.set('page-0004', { page_id: 'page-0004', since: 2, reason: 'retrying', state: Buffer.from('ikinci') });
     const m = await nightly(ctx(null, NIGHT_1));
     const stored = await storedManifest(m.id);
     expect(manifestSchema.safeParse(stored).success).toBe(true);

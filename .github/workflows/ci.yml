@@ -28,7 +28,11 @@ jobs:
         env:
           REQUIRE_AGE: '1'
       - run: npm run build -w web
-  desktop:
+      # The backup manifest's zod schema stays out of every web chunk, lazy ones included
+      # (web/test/first-load.test.ts guards only the first load's static imports).
+      - name: No zod in the web bundle
+        run: |
+          if grep -l 'ZodError' web/dist/assets/*.js; then echo 'zod reached the web bundle (@ernation/shared/backup?)'; exit 1; fi
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

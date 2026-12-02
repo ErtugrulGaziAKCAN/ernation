@@ -35,22 +35,43 @@ export async function resolveRow(target: Target, table: CatalogTable, row: Cell[
     const column = table.columns[i - offset];
     if (column === undefined) throw new TargetError('target_answer_invalid');
     const bytes = await readCell(target, table.name, column, key, cell.$big);
-    out[i] = cell.t === 't' ? bytes.toString('utf8') : { $b: bytes.toString('hex') };
+    // Blob hex in uppercase, as the door sends a small blob: a value's NDJSON is the same either way.
+    out[i] = cell.t === 't' ? utf8(bytes) : { $b: bytes.toString('hex').toUpperCase() };
   }
   return out;
 }
 
+/**
+ * A big cell's bytes, read in pieces (separate requests: there is no snapshot across them). A cell
+ * rewritten meanwhile shows as a changed size, a changed first piece (read again at the end when there
+ * were several) or, for text, bytes that are not UTF-8: all `cell_changed`. An edit of the same size
+ * that leaves the first piece alone and stays valid UTF-8 is not seen; the next night reads it again.
+ */
 async function readCell(target: Target, table: string, column: string, key: Cursor, size: number): Promise<Buffer> {
   const pieces: Buffer[] = [];
   let read = 0;
   while (read < size) {
     const piece = await target.cell(table, column, key, read);
-    if (piece.total !== size || piece.bytes.length === 0) throw new TargetError('cell_size_mismatch');
+    if (piece.total !== size || piece.bytes.length === 0) throw new TargetError('cell_changed');
     pieces.push(piece.bytes);
     read += piece.bytes.length;
   }
-  if (read !== size) throw new TargetError('cell_size_mismatch');
+  if (read !== size) throw new TargetError('cell_changed');
+  if (pieces.length > 1) {
+    const again = await target.cell(table, column, key, 0);
+    if (again.total !== size || !again.bytes.equals(pieces[0]!)) throw new TargetError('cell_changed');
+  }
   return Buffer.concat(pieces, size);
+}
+
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+function utf8(bytes: Buffer): string {
+  try {
+    return UTF8.decode(bytes);
+  } catch {
+    throw new TargetError('cell_changed');
+  }
 }
 
 /** An NDJSON file being written: counts rows and bytes and hashes every line. */
@@ -88,15 +109,16 @@ export class NdjsonWriter {
 
 /**
  * Writes every row of `table` after `after` (all rows when undefined) to `out`, resolved. `onRow` sees each
- * resolved row; returns the last row's paging key (null when no row came).
+ * resolved row; returns the first and last rows' paging keys (null when no row came).
  */
 export async function dumpRows(
   target: Target,
   table: CatalogTable,
   out: NdjsonWriter,
   options: { after?: Cursor; onRow?: (row: Cell[]) => void } = {},
-): Promise<{ last: Cursor | null }> {
+): Promise<{ first: Cursor | null; last: Cursor | null }> {
   let after = options.after;
+  let first: Cursor | null = null;
   let last: Cursor | null = null;
   for (;;) {
     const answer = await target.rows(table.name, after);
@@ -106,9 +128,10 @@ export async function dumpRows(
       options.onRow?.(resolved);
       lines.push(resolved);
       last = keyOf(table, row);
+      first ??= last;
     }
     await out.write(lines);
-    if (answer.next === null) return { last };
+    if (answer.next === null) return { first, last };
     if (answer.rows.length === 0) throw new TargetError('target_answer_invalid');
     after = answer.next;
   }

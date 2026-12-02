@@ -28,10 +28,19 @@ export type Catalog = {
 export type RowsAnswer = { rows: Cell[][]; next: Cursor | null };
 /** `[id, bytes, at]` of each live item of a segment table, in id order. */
 export type IdsAnswer = { ids: [id: string, bytes: number, at: number][]; next: Cursor | null };
-export type LaggingRoom = { page_id: string; reason: 'too_large' | 'unreadable' | 'retrying' };
+export type LaggingRoom = { page_id: string; since: number; reason: 'too_large' | 'unreadable' | 'retrying' };
+/**
+ * Task 3's `POST /api/backup/report` body: the night's set, the bytes of every asset its manifest names
+ * (the manifest included) and its file count; or the failure's code (`[a-z_]`, ≤ 40 characters).
+ */
 export type BackupReport =
-  | { ok: true; id: string; created_at: number; stats: { requests: number; rows: number; seconds: number; first_night: boolean } }
-  | { ok: false; code: string };
+  | { kind: 'nightly'; ok: true; started_at: number; finished_at: number; manifest: string; bytes: number; files: number }
+  | { kind: 'nightly'; ok: false; started_at: number; finished_at: number; code: string };
+
+/** A report code: Task 3 takes `[a-z_]{1,40}` only. */
+export const REPORT_CODE = /^[a-z_]{1,40}$/;
+/** The 404 code of a file or room gone since it was listed (Task 2); any other 404 fails the run. */
+export const PURGED_CODE = 'file_not_found';
 
 export class TargetError extends Error {
   readonly code: string;
@@ -48,7 +57,6 @@ type FetchFn = typeof fetch;
 export type TargetOptions = { sleep?: (ms: number) => Promise<void> };
 
 const RETRY_DELAYS_MS = [2_000, 4_000, 8_000];
-const CODE = /^[a-z][a-z0-9_]*$/;
 
 export class Target {
   /** Requests sent, retries included (the manifest's `stats.requests`). */
@@ -102,7 +110,7 @@ export class Target {
     return { bytes: Buffer.from(hex, 'hex'), total };
   }
 
-  /** A stored file's bytes as a stream; null when the door answers 404 (purged since the files table was read). */
+  /** A stored file's bytes as a stream; null when the door answers 404 `file_not_found` (purged since the files table was read). */
   async file(id: string): Promise<Response | null> {
     return this.#send(`/files/${encodeURIComponent(id)}`, {}, true);
   }
@@ -112,7 +120,7 @@ export class Target {
     return (await this.#json<{ rooms: LaggingRoom[] }>('/rooms')).rooms;
   }
 
-  /** A lagging room's whole state; null when the door answers 404. */
+  /** A lagging room's whole state; null when the door answers 404 `file_not_found` (gone since the list). */
   async roomState(pageId: string): Promise<Buffer | null> {
     const res = await this.#send(`/rooms/${encodeURIComponent(pageId)}/state`, {}, true);
     return res ? Buffer.from(await res.arrayBuffer()) : null;
@@ -136,8 +144,11 @@ export class Target {
     }
   }
 
-  /** Sends one request with retries; a 404 gives null when `allow404`. Never puts the key in an error. */
-  async #send(path: string, init: RequestInit = {}, allow404 = false): Promise<Response | null> {
+  /**
+   * Sends one request with retries; a 404 `file_not_found` gives null when `allowPurged` (any other 404,
+   * such as a route this door does not have, fails). Never puts the key in an error.
+   */
+  async #send(path: string, init: RequestInit = {}, allowPurged = false): Promise<Response | null> {
     const url = `${this.origin}/api/backup${path}`;
     const headers = { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${this.#key}` };
     for (let attempt = 0; ; attempt++) {
@@ -150,11 +161,9 @@ export class Target {
       }
       if (res && res.status < 500) {
         if (res.ok) return res;
-        if (res.status === 404 && allow404) {
-          await res.body?.cancel();
-          return null;
-        }
-        throw new TargetError(await errorCode(res), res.status);
+        const code = await errorCode(res);
+        if (res.status === 404 && allowPurged && code === PURGED_CODE) return null;
+        throw new TargetError(code, res.status);
       }
       await res?.body?.cancel();
       const delay = RETRY_DELAYS_MS[attempt];
@@ -168,14 +177,15 @@ function afterQuery(after: Cursor | undefined): string {
   return after === undefined ? '' : `?after=${encodeURIComponent(JSON.stringify(after))}`;
 }
 
+/** The door's error code when it is a report code; otherwise `target_refused`. */
 async function errorCode(res: Response): Promise<string> {
   try {
     const body = (await res.json()) as { code?: unknown };
-    if (typeof body.code === 'string' && CODE.test(body.code)) return body.code;
+    if (typeof body.code === 'string' && REPORT_CODE.test(body.code)) return body.code;
   } catch {
     // not a JSON error body
   }
-  return `target_http_${res.status}`;
+  return 'target_refused';
 }
 
 /**

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { ConfigError, readConfig } from '../src/cli';
+import { ConfigError, readConfig, sweepStaleRuns } from '../src/cli';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const TSX = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url));
@@ -43,5 +43,26 @@ describe('cli', () => {
     expect(String((err as Error).message)).not.toContain(SECRETISH);
     const ok = await readConfig(args, { AGE_RECIPIENTS: `# owner\n${RECIPIENT}\n\n` }, async () => SECRETISH);
     expect(ok).toMatchObject({ origin: 'https://ernation.test', key: SECRETISH, recipients: [RECIPIENT] });
+  });
+});
+
+describe('stale runs', () => {
+  it('a run folder whose process is gone (or that has no pid) is removed; a live run is kept', async () => {
+    const { mkdir, mkdtemp, readdir, rm, writeFile } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const root = fileURLToPath(new URL('../.tmp/', import.meta.url));
+    await mkdir(root, { recursive: true });
+    const dir = await mkdtemp(join(root, 'sweep-'));
+    try {
+      for (const [name, pid] of [['run-live', String(process.pid)], ['run-dead', '2147483646'], ['run-nopid', null], ['other', null]] as const) {
+        await mkdir(join(dir, name, 'night'), { recursive: true });
+        await writeFile(join(dir, name, 'night', 'pages.ndjson'), '["düz metin"]\n');
+        if (pid) await writeFile(join(dir, name, 'pid'), pid);
+      }
+      expect((await sweepStaleRuns(dir)).sort()).toEqual(['run-dead', 'run-nopid']);
+      expect((await readdir(dir)).sort()).toEqual(['other', 'run-live']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

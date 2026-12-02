@@ -6,12 +6,12 @@
 // none). A missing setting stops the run before anything is read, naming the setting, never a value.
 // Exit 0: the night's set is stored and reported; 1: the run failed (reported `ok: false` when the door
 // could be reached).
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { AGE_RECIPIENT } from './crypt';
-import { loadPrevious, nightly } from './nightly';
+import { errorCode, loadPrevious, nightly } from './nightly';
 import { DirStore } from './store/dir';
 import type { BackupStore } from './store/types';
 import { loadBackupKey, Target } from './target';
@@ -82,9 +82,11 @@ async function main(): Promise<number> {
     }
     throw e;
   }
-  await mkdir(TMP_ROOT, { recursive: true });
+  await sweepStaleRuns(TMP_ROOT);
   const tmp = await mkdtemp(join(TMP_ROOT, 'run-'));
+  await writeFile(join(tmp, RUN_PID), String(process.pid));
   const log = (line: string) => console.log(line);
+  const now = Date.now();
   try {
     const target = new Target(config.origin, config.key);
     let previous;
@@ -92,7 +94,8 @@ async function main(): Promise<number> {
       previous = await loadPrevious(config.store, join(tmp, 'previous'));
     } catch (e) {
       // nightly() reports its own failures; this one happens before it starts.
-      await target.report({ ok: false, code: errorCode(e, 'previous_manifest_invalid') }).catch(() => undefined);
+      const code = e instanceof Error && 'code' in e ? errorCode(e) : 'previous_manifest_invalid';
+      await target.report({ kind: 'nightly', ok: false, started_at: now, finished_at: Date.now(), code }).catch(() => undefined);
       throw e;
     }
     const manifest = await nightly({
@@ -100,7 +103,7 @@ async function main(): Promise<number> {
       store: config.store,
       recipients: config.recipients,
       previous,
-      now: Date.now(),
+      now,
       tmp: join(tmp, 'night'),
       repoDir: config.repoDir,
       log,
@@ -108,16 +111,39 @@ async function main(): Promise<number> {
     log(`tamam: ${manifest.id}, ${manifest.stats.rows} satır, ${manifest.stats.requests} istek, ${manifest.stats.seconds} sn`);
     return 0;
   } catch (e) {
-    console.error(`Yedek başarısız: ${errorCode(e, 'backup_failed')}`);
+    console.error(`Yedek başarısız: ${errorCode(e)}`);
     return 1;
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }
 }
 
-function errorCode(e: unknown, fallback: string): string {
-  const code = (e as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && /^[a-z][a-z0-9_]*$/.test(code) ? code : fallback;
+const RUN_PID = 'pid';
+
+/**
+ * Removes the `run-*` folders of runs that are no longer alive (killed, cancelled or crashed: their
+ * `finally` never ran), so no plaintext dump outlives its run. A run's folder holds its pid.
+ */
+export async function sweepStaleRuns(root: string): Promise<string[]> {
+  await mkdir(root, { recursive: true });
+  const removed: string[] = [];
+  for (const name of await readdir(root)) {
+    if (!name.startsWith('run-')) continue;
+    const pid = Number(await readFile(join(root, name, RUN_PID), 'utf8').catch(() => ''));
+    if (Number.isSafeInteger(pid) && pid > 0 && alive(pid)) continue;
+    await rm(join(root, name), { recursive: true, force: true });
+    removed.push(name);
+  }
+  return removed;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

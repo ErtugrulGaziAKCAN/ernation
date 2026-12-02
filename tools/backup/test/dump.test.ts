@@ -63,6 +63,29 @@ describe('dump', () => {
     ]);
   });
 
+  it('a table of exactly 500 rows ends with an empty answer (Task 1: a full window has a next)', async () => {
+    const insert = fake.db.prepare('INSERT INTO page_links (from_id, to_id) VALUES (?, ?)');
+    for (let i = 0; i < 500; i++) insert.run('a', `b-${String(i).padStart(3, '0')}`);
+    const links = await dumpTable(target, fake.describe('page_links'), join(dir, 'links.ndjson'));
+    expect(links.rows).toBe(500);
+    expect(fake.asked.filter((p) => p.startsWith('/rows/page_links'))).toHaveLength(2);
+  });
+
+  it('a big cell rewritten between its pieces fails with cell_changed', async () => {
+    const before = randomBytes(1_200_000);
+    fake.db.prepare('INSERT INTO notes (body, data) VALUES (?, ?)').run('x', before);
+    fake.onPiece = (offset) => {
+      if (offset === 500_000) fake.db.prepare('UPDATE notes SET data = ?').run(randomBytes(1_200_000));
+    };
+    await expect(dumpTable(target, fake.describe('notes'), join(dir, 'notes.ndjson'))).rejects.toMatchObject({ code: 'cell_changed' });
+  });
+
+  it('a big text cell that is not valid UTF-8 fails with cell_changed', async () => {
+    // A text cell whose bytes end inside a character (as when a piece is torn by an edit).
+    fake.db.prepare('INSERT INTO notes (body, data) VALUES (CAST(? AS TEXT), NULL)').run(Buffer.concat([Buffer.from('ğ'.repeat(300_000)), Buffer.from([0xc4])]));
+    await expect(dumpTable(target, fake.describe('notes'), join(dir, 'notes.ndjson'))).rejects.toMatchObject({ code: 'cell_changed' });
+  });
+
   it('a $big text cell (1.7 MB CJK) and a $big blob cell (1.8 MB) are resolved to their full values through 500,000-byte pieces', async () => {
     const cjk = '漢字かな交じり文한국어'.repeat(Math.ceil(1_700_000 / 33)).slice(0, 566_667);
     const blob = randomBytes(1_800_000);
@@ -73,13 +96,14 @@ describe('dump', () => {
     const notes = await dumpTable(target, fake.describe('notes'), join(dir, 'notes.ndjson'));
     const rows = await lines(join(dir, 'notes.ndjson'));
     expect(notes.rows).toBe(2);
-    expect(rows[1]).toEqual([2, cjk, { $b: blob.toString('hex') }]);
-    expect(fake.pieces.filter(([t, c]) => t === 'notes' && c === 'body').map(([, , o]) => o)).toEqual([0, 500_000, 1_000_000, 1_500_000]);
-    expect(fake.pieces.filter(([t, c]) => t === 'notes' && c === 'data').map(([, , o]) => o)).toEqual([0, 500_000, 1_000_000, 1_500_000]);
+    expect(rows[1]).toEqual([2, cjk, { $b: blob.toString('hex').toUpperCase() }]);
+    expect(fake.pieces.filter(([t, c]) => t === 'notes' && c === 'body').map(([, , o]) => o)).toEqual([0, 500_000, 1_000_000, 1_500_000, 0]);
+    expect(fake.pieces.filter(([t, c]) => t === 'notes' && c === 'data').map(([, , o]) => o)).toEqual([0, 500_000, 1_000_000, 1_500_000, 0]);
     expect(fake.asked.filter((p) => p.startsWith('/cell/notes/body')).every((p) => decodeURIComponent(p).includes('key=2&'))).toBe(true);
 
     await dumpTable(target, fake.describe('pages'), join(dir, 'pages.ndjson'));
     expect((await lines(join(dir, 'pages.ndjson')))[0]).toEqual([7, 'p-7', 'Büyük sayfa', cjk, 1]);
-    expect(fake.pieces.filter(([t]) => t === 'pages').length).toBe(Math.ceil(Buffer.byteLength(cjk) / PIECE_BYTES));
+    // Every piece once, and the first again at the end (a rewrite between pieces shows there).
+    expect(fake.pieces.filter(([t]) => t === 'pages').length).toBe(Math.ceil(Buffer.byteLength(cjk) / PIECE_BYTES) + 1);
   });
 });
