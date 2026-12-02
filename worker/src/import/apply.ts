@@ -183,8 +183,23 @@ export const IMPORT_TAKE_BYTES = 1_000_000;
  * are packed up to it, and a body column bigger than it is bound in pieces joined with `||`.
  */
 export const PARAM_BYTES = 900_000;
-const encoder = new TextEncoder();
-const bytesOf = (s: string) => (s.length * 3 <= PARAM_BYTES ? s.length : encoder.encode(s).byteLength);
+/**
+ * The exact UTF-8 size of a string, without encoding it (review round 3: a character count undercounts
+ * CJK text 3× and emoji 2×): 1 byte below U+0080, 2 below U+0800, 4 for a surrogate pair, else 3.
+ */
+export function bytesOf(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+}
 
 // --- lines -------------------------------------------------------------------------------------------
 

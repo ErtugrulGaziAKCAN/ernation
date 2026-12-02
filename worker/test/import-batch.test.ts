@@ -1030,6 +1030,25 @@ describe('review round 2 (P8-R85)', () => {
     });
   });
 
+  it('R2-1: bytesOf is the exact UTF-8 size (ASCII, Turkish, CJK, emoji, lone surrogates)', async () => {
+    const { bytesOf } = await import('../src/import/apply');
+    for (const text of ['', 'abc', 'çğıöşü İ', '漢字かな', '😀👍🏽', 'a\ud800b', '\udc00', 'x😀漢ç'.repeat(1000)]) {
+      expect(bytesOf(text), text.slice(0, 12)).toBe(new TextEncoder().encode(text).byteLength);
+    }
+  });
+
+  for (const [script, char, length] of [['CJK (3 bytes)', '漢', 60_000], ['emoji (4 bytes)', '😀', 30_000]] as const) {
+    it(`R2-1: pages of ${script} text are packed by UTF-8 bytes: no bound parameter over 900 KB`, async () => {
+      await withField('importTakeBytes', 2_000_000, async () => {
+        const pages = Array.from({ length: 3 }, () => pageRec(uuid(), { kind: 'teamspace', id: TS }, { content: [paragraph(char.repeat(length))] }));
+        const p = await probed(() => batch(pages));
+        expect(p.out.applied, JSON.stringify(p.out.results.map((r) => r.params))).toBe(3);
+        expect(p.maxParam).toBeLessThanOrEqual(900_000);
+        expect(JSON.parse((await pageRow((pages[2] as { id: string }).id))!.content_json)[0].content[0].text).toBe(char.repeat(length));
+      });
+    });
+  }
+
   it('N6: a move counts its statements: a batch that cannot hold them defers the move', async () => {
     const p = uuid();
     const rec = pageRec(p, { kind: 'teamspace', id: TS }, { title: 'Sığmayan taşıma' });
