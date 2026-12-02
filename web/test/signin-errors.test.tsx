@@ -207,7 +207,10 @@ describe('GoogleButton in the desktop app', () => {
       });
       await vi.waitFor(() => expect(host.textContent).toBe('app'), { timeout: 15_000 });
       // The shell drops the attempt (desktop/test/signin.test.js: its hand-back is then ignored) and tells the server.
-      expect(calls.cancels).toBe(1);
+      // The sign-in's answer lands outside act (the key takes ~0.2 s to derive), so React commits the
+      // new page first and runs the Google button's unmount effect (googleCancel) in a later task:
+      // asserted once it ran, not on the same tick as the commit (under load that task comes later).
+      await vi.waitFor(() => expect(calls.cancels).toBe(1), { timeout: 5_000 });
     } finally {
       vi.unstubAllGlobals();
     }
