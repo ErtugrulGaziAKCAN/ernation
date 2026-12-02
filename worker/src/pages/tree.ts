@@ -55,14 +55,15 @@ export const pageJson = (p: string, rank: string, uid: string) =>
 /**
  * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view options (font,
  * small_text, full_width), the body's own edit time and editor (content_edited_*, else the
- * creation: the value an AI passes back as if_unchanged_since) and trashed_at.
+ * creation: the value an AI passes back as if_unchanged_since), trashed_at and `template` (a
+ * database template's page, Plan 6 Task 8).
  */
 export const pageDetailJson = (p: string, rank: string, uid: string) =>
   `json_insert(${pageJson(p, rank, uid)}, '$.font', ${p}.font,
      '$.small_text', json(CASE WHEN ${p}.small_text THEN 'true' ELSE 'false' END),
      '$.full_width', json(CASE WHEN ${p}.full_width THEN 'true' ELSE 'false' END),
      '$.edited_at', COALESCE(${p}.content_edited_at, ${p}.created_at), '$.edited_by', COALESCE(${p}.content_edited_by, ${p}.created_by),
-     '$.trashed_at', ${p}.trashed_at)`;
+     '$.trashed_at', ${p}.trashed_at, '$.template', json(CASE WHEN ${p}.template THEN 'true' ELSE 'false' END))`;
 
 /**
  * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open,

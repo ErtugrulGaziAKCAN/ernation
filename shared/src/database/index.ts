@@ -8,3 +8,14 @@ export { convertValue, type ConvertCtx, type Converted } from './convert';
 export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, zonedValue, type DisplayCtx, type Locale } from './display';
 export { fromAgentValue, pageIdOf, toAgentValue, type AgentCtx } from './agent';
 export { MAX_SEARCH_PROPS, SEARCHED_TYPES, searchPropsText } from './search-props';
+export {
+  isTemplateToken,
+  normalizeTemplateValue,
+  resolveTemplateValues,
+  TEMPLATE_MAX,
+  TEMPLATE_MAX_SUBPAGES,
+  TEMPLATE_ME,
+  TEMPLATE_NOW,
+  TEMPLATE_TODAY,
+  usableTemplateValues,
+} from './templates';

@@ -301,8 +301,17 @@ function build(schema: Schema, input: unknown, types: FormulaTypes): FullView {
     },
     chart: input.chart === undefined || input.chart === null ? (type === 'chart' ? defaultChart() : null) : chart(input.chart, props, types),
     form: input.form === undefined || input.form === null ? (type === 'form' ? defaultForm(schema) : null) : form(input.form, schema, props),
+    default_template:
+      input.default_template === undefined || input.default_template === null
+        ? null
+        : typeof input.default_template === 'string' && TEMPLATE_ID.test(input.default_template)
+          ? input.default_template
+          : bad('default_template'),
   };
 }
+
+/** A view's default template: a page id (lowercase UUID v4; the DO checks it names a template of the database). */
+const TEMPLATE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
  * An untrusted view as a FullView: every field Plan 4 rows lack gets its default (Plan 4 views load

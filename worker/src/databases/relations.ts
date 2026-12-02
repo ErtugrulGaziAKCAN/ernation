@@ -5,8 +5,8 @@ import type { PropertyDef, Schema } from '@ernation/shared';
 // partner property of every target it gained or lost, in the same D1 batch, whatever the writer's
 // level on those rows (a mirror, as in Notion).
 
-/** A row's stored values as the write sees them (staged ones first), with its database's schema. */
-export type RowLookup = (id: string) => { db: string; schema: Schema; values: Record<string, unknown> } | null;
+/** A row's stored values as the write sees them (staged ones first), with its database's schema; `template`: a database template (F10). */
+export type RowLookup = (id: string) => { db: string; schema: Schema; values: Record<string, unknown>; template?: boolean } | null;
 
 const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
@@ -23,16 +23,17 @@ function withList(values: Record<string, unknown>, prop: string, list: string[])
  * row id → that row's new values. Each target gained lists `rowId` in the partner property (a
  * partner with `limit: 1` replaces its old value, and the row it pointed at loses the target);
  * each target lost no longer lists it. A self relation that is its own partner mirrors in the
- * same property. Targets that are not live (`get` gives null) are skipped.
+ * same property. Targets that are not live (`get` gives null) and templates are skipped.
  */
 export function mirror(rowId: string, before: string[], after: string[], prop: PropertyDef, get: RowLookup): Map<string, Record<string, unknown>> {
   const out = new Map<string, Record<string, unknown>>();
   if (prop.type !== 'relation' || prop.config.partner === null) return out;
   const partnerId = prop.config.partner;
+  // A template is never a partner (Plan 6 Task 8, F10): its relation presets name rows, no row lists it back.
   const read = (id: string) => {
     const known = out.get(id);
     const at = get(id);
-    return at ? { ...at, values: known ?? at.values } : null;
+    return at && !at.template ? { ...at, values: known ?? at.values } : null;
   };
   const was = new Set(before);
   const now = new Set(after);

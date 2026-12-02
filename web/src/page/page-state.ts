@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { api, type PageDetail, type PagePatch, type TreePage } from '../api';
 import type { PageMeta, RoomEnd, RoomStatus } from '../editor/room';
 import { errorText } from '../i18n';
-import { canEditContent } from '../shell/tree-model';
+import { canEdit, canEditContent } from '../shell/tree-model';
 import { toast } from '../ui/toast';
 
 // What the open page shows besides the tree row: its detail (GET /api/pages/:id: cover,
@@ -10,7 +10,8 @@ import { toast } from '../ui/toast';
 // too large, ended) and "Bana aç" (this tab only, in memory). PageView, the lazy editor and
 // the topbar's "⋯" menu share it here, so the shell does not load the editor to read it.
 
-export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null };
+/** `empty`: the synced body holds no content (only empty paragraphs); null until the editor knows (an empty row offers its templates, Plan 6 Task 8). */
+export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null; empty?: boolean | null };
 export type PageState = { detail: PageDetail | null; failed: boolean; room: RoomView; unlocked: boolean };
 
 const NO_ROOM: RoomView = { status: 'connecting', readonly: false, tooLarge: false, ended: null };
@@ -85,6 +86,8 @@ export function bodyEditable(page: TreePage, s: PageState): boolean {
   // The detail's level: read on open and again whenever the room says the write right changed
   // (the tree row can trail by a poll interval).
   if (!s.detail || s.detail.id !== page.id || !canEditContent(s.detail) || s.detail.trashed_at !== null) return false;
+  // A database template's body is the database's to change: `edit` (P6-R65 I1; the room says the same).
+  if (s.detail.template && !canEdit(s.detail)) return false;
   if (s.room.readonly || s.room.ended) return false;
   return !s.detail.locked || s.unlocked;
 }
@@ -117,5 +120,6 @@ export const useHistoryOpen = (id: string | null): boolean =>
  * room's read-only state do not hide it: a restore is how a frozen room is repaired.
  */
 export function historyAllowed(s: PageState): boolean {
-  return !!s.detail && s.detail.kind !== 'database' && canEditContent(s.detail) && s.detail.trashed_at === null && !s.room.ended;
+  // A database template's versions are restored with `edit` (P6-R65 I1).
+  return !!s.detail && s.detail.kind !== 'database' && (s.detail.template ? canEdit(s.detail) : canEditContent(s.detail)) && s.detail.trashed_at === null && !s.room.ended;
 }

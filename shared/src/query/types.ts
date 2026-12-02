@@ -24,6 +24,8 @@ export type QueryRow = {
   computed: Record<string, Computed>;
   /** The row's parent in the sub-item tree (`schema.sub_items`), or null. */
   parent_item: string | null;
+  /** A database template (Plan 6 Task 8): kept with the rows, never one of a query's (F10). */
+  template?: true;
 };
 
 export const TEXT_CONDITIONS = ['equals', 'does_not_equal', 'contains', 'does_not_contain', 'starts_with', 'ends_with', 'is_empty', 'is_not_empty'] as const;

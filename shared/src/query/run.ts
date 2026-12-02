@@ -223,8 +223,11 @@ function scoped(rows: readonly QueryRow[], parent: Map<string, string | null>, s
  * hide groups and their rows, drop empty groups, order the rest; `max_groups` and
  * `max_sub_groups` cut what is left (`groups_truncated`, `sub_groups_truncated`). A calendar's
  * `range` and `no_date` (Plan 5 Task 13) keep rows as the filter does, on the same masked rows.
+ * Templates (`template: true`) are left out before anything runs.
  */
-export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ctx: QueryCtx, opts: QueryOptions = {}): QueryResult {
+export function runQuery(schema: Schema, all: readonly QueryRow[], q: Query, ctx: QueryCtx, opts: QueryOptions = {}): QueryResult {
+  // A template (Plan 6 Task 8, F10) is no row of any view, count, calculation, group, chart or calendar.
+  const rows = all.some((r) => r.template) ? all.filter((r) => !r.template) : all;
   const props = propsOf(schema);
   const today = todayIn(ctx.now, ctx.tz);
   const mctx: MatchCtx = { props, tz: ctx.tz, today, week_start: ctx.week_start, me: ctx.me, titles: ctx.titles };

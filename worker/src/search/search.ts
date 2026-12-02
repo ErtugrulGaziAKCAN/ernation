@@ -58,23 +58,22 @@ type Shape = 'rest' | 'mcp';
 type Cursor = { p: 1 | 2; id: string } | { o: number };
 
 /**
- * Templates (Task 8, `pages.template = 1`) and every page under one are left out like trashed pages:
- * the condition over the page row aliased `p` (null while the column does not exist on this branch).
+ * Templates (Task 8, `pages.template = 1`) and every page under one (`under_template = 1`) are left out
+ * like trashed pages: the condition over the page row aliased `p`. The index leaves them out already
+ * (`search_acl` NULL, 0026); this guards every page row a search reads.
  */
-export function notTemplate(_p: string): string | null {
-  return null;
+export function notTemplate(p: string): string {
+  return `${p}.template = 0 AND ${p}.under_template = 0`;
 }
 
 /**
- * The expression of the generated column `pages.search_acl` (migration 0022): the page's ACL as one FTS5
- * token, NULL in the trash, so neither hidden nor trashed pages take places in a search's caps.
- * `templates`: Task 8's form, which also gives NULL to templates and the pages under them (the
- * `template` column of 0025; how a page under a template is marked is Task 8's). Task 8's migration
- * re-creates the column (and the FTS triggers, then `rebuild`) with that form: search.test.ts checks
- * that the stored column matches `searchAclSql(<pages has a template column>)`.
+ * The expression of the generated column `pages.search_acl`: the page's ACL as one FTS5 token, NULL in
+ * the trash (0022) and on templates and the pages under them (0026, after Task 8's 0025), so none of
+ * them is a result or takes a place in a search's caps. `templates`: whether the database has 0025's
+ * columns (search.test.ts checks the stored column against it).
  */
 export function searchAclSql(templates: boolean): string {
-  const live = templates ? 'trashed_at IS NULL AND template = 0' : 'trashed_at IS NULL';
+  const live = templates ? 'trashed_at IS NULL AND template = 0 AND under_template = 0' : 'trashed_at IS NULL';
   return `CASE WHEN ${live} THEN replace(replace(acl_id, ':', ''), '-', '') END`;
 }
 
@@ -162,7 +161,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
    * recursive walk, where `+` keeps SQLite on the walk's own lookups, not idx_pages_trashed (P4-R83 I2).
    */
   const visibleSql = (a: string, walk = false) =>
-    [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, `${a}.acl_id IN (SELECT acl_id FROM my_acl)`, notTemplate(a)].filter(Boolean).join(' AND ');
+    [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, `${a}.acl_id IN (SELECT acl_id FROM my_acl)`, notTemplate(a)].join(' AND ');
   /** The filters over columns named by `col` (a page row, or the `in` walk's copy of them). */
   const filtersSql = (q: Params, col: (name: 'created_by' | 'space_kind' | 'space_id' | 'edited_at' | 'created_at') => string) => {
     const conds: string[] = [];
@@ -247,7 +246,8 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
   if (within) {
     const q = new Params();
     // A child either inherits its parent's ACL or has its own ('c:<its id>'): the walk seeks a node's
-    // children under the node's ACL in idx_pages_acl (0022: pages by ACL, parent, trash state and id),
+    // children under the node's ACL in idx_pages_acl (0022, 0026: pages by ACL, parent, trash state,
+    // template flag and id; the walk never steps into a template, so never reaches a page under one),
     // and takes the children with their own ACL from `own`, the reader's 'c:' ACLs read once (scanned only
     // under a node that is the parent of one: the IN test runs on a Bloom filter first). Hidden and
     // trashed children are never read, and a node costs the same however many ACLs the reader holds, so
@@ -264,7 +264,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
         WHERE r.id IN (SELECT value FROM json_each(${q.p(JSON.stringify(input.in))})) AND ${visibleSql('r', true)}
         UNION SELECT c.id, c.rid, c.acl_id
         FROM sub CROSS JOIN pages c INDEXED BY idx_pages_acl ON c.acl_id = sub.acl AND c.parent_id = sub.id
-        WHERE ${['c.trashed_at IS NULL', notTemplate('c')].filter(Boolean).join(' AND ')}
+        WHERE c.trashed_at IS NULL AND c.template = 0
         UNION SELECT k.id, k.rid, k.acl FROM sub CROSS JOIN own k ON k.parent = sub.id WHERE sub.id IN (SELECT parent FROM own)
         LIMIT ${SEARCH_SUBTREE_CAP + 1})`;
     // Filters and date keys read the matching pages' rows; a plain best needs their rowids only.

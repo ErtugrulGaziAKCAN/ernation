@@ -86,6 +86,7 @@ describe('normalizeView', () => {
       calendar: { date_property: 'tarih', mode: 'month', show_weekends: true },
       chart: null,
       form: null,
+      default_template: null,
     });
   });
 

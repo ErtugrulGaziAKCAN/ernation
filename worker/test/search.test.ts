@@ -224,38 +224,86 @@ describe('who sees what', () => {
     expect(idsOf(await find(owner, { q: 'lavantali', in: [root] }))).toEqual([direct]);
   });
 
-  it('pages.search_acl is the expression searchAclSql gives (Task 8 re-creates it with templates left out)', async () => {
+  it('pages.search_acl is the expression searchAclSql gives (0026 re-creates it with templates left out)', async () => {
     const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
     const table = (await e.DB.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pages'`).first<string>('sql'))!;
     const squash = (x: string) => x.replace(/\s+/g, ' ');
     expect(squash(table)).toContain(squash(`search_acl TEXT GENERATED ALWAYS AS (${searchAclSql(cols.includes('template'))}) VIRTUAL`));
   });
 
-  it('a template and the pages under it take no place in the index (search_acl NULL; Task 8: on once pages.template exists)', async (ctx) => {
-    const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
-    if (!cols.includes('template')) ctx.skip();
+  /** A template through Task 8's route, and a page under it (under_template = 1, kept by page create). */
+  async function template(db: string, title: string) {
+    const res = await send('POST', `/api/databases/${db}/templates`, owner, { title });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const tpl = ((await json(res)) as { template: { id: string } }).template.id;
+    const made = await send('POST', '/api/pages', owner, { parent: { kind: 'page', id: tpl }, title: `${title} alt sayfası`, subpage_block: false });
+    expect(made.status, await made.clone().text()).toBe(201);
+    return { tpl, under: ((await json(made)) as { page: { id: string } }).page.id };
+  }
+  const searchAcl = (id: string) => e.DB.prepare('SELECT search_acl FROM pages WHERE id = ?').bind(id).first<string | null>('search_acl');
+
+  it('a template and the pages under it take no place in the index (search_acl NULL), and newer ones use up no cap', async () => {
     const { id: db } = await newDb(owner, 'Şablon dizini', [], [[member, 'view']]);
-    const [tpl] = await rows(owner, db, [{ title: 'Ardıçlı şablon' }]);
-    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl.id).run();
-    expect(await e.DB.prepare('SELECT search_acl FROM pages WHERE id = ?').bind(tpl.id).first('search_acl')).toBeNull();
-    const fts = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages_fts WHERE pages_fts MATCH '"ardicli"*' AND rowid = (SELECT rid FROM pages WHERE id = ?)`).bind(tpl.id).first<number>('n');
-    expect(fts).toBe(1); // still indexed by its text
-    expect(idsOf(await find(owner, { q: 'ardicli' }))).toEqual([]);
+    const [old] = await rows(owner, db, [{ title: 'Ardıçlı eski satır' }]);
+    const { tpl, under } = await template(db, 'Ardıçlı şablon');
+    expect([await searchAcl(tpl), await searchAcl(under)]).toEqual([null, null]);
+    expect(await searchAcl(old.id)).not.toBeNull();
+    // Still indexed by its text: only the reader's ACL clause leaves it out.
+    const fts = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages_fts WHERE pages_fts MATCH '"ardicli"*' AND rowid = (SELECT rid FROM pages WHERE id = ?)`).bind(tpl).first<number>('n');
+    expect(fts).toBe(1);
+    // 1,000 newer templates' matches would fill a filtered best's or a date sort's cap: none is read.
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+       INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, template)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Ardıçlı şablon ' || i, 'ardicli sablon ' || i, '', ?2, 9, ?2, 9, 1
+       FROM n, pages d WHERE d.id = ?1`,
+    ).bind(db, owner.id).run();
+    for (const input of [{ sort: 'edited_desc' }, { created_by: [owner.id] }, { sort: 'created_asc', created_by: [owner.id] }]) {
+      expect(await find(member, { q: 'ardicli', ...input }), JSON.stringify(input)).toEqual({ results: [expect.objectContaining({ id: old.id })], next_cursor: null, truncated: false });
+    }
   });
 
-  it('templates and the pages under them are never found (Task 8: on once pages.template exists)', async (ctx) => {
-    const cols = (await e.DB.prepare('PRAGMA table_info(pages)').all<{ name: string }>()).results.map((c) => c.name);
-    if (!cols.includes('template')) ctx.skip();
+  it('templates and the pages under them are never found; their copies and the rows made from them stay right in the index', async () => {
     const { id: db } = await newDb(owner, 'Şablonlu', [], [[member, 'view']]);
-    const [tpl, row] = await rows(owner, db, [{ title: 'Ardıç şablonu' }, { title: 'Ardıç satırı' }]);
-    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl.id).run();
-    const under = await insertPage({ title: 'Ardıç alt sayfası', createdBy: owner.id, parent: tpl.id });
-    for (const sort of ['best', 'edited_desc']) {
-      expect(idsOf(await find(owner, { q: 'ardic', sort })), sort).toEqual([row.id]);
-      expect(idsOf(await find(owner, { q: 'ardic', sort, created_by: [owner.id] })), sort).toEqual([row.id]);
-      expect(idsOf(await find(owner, { q: 'ardic', sort, in: [db] })), sort).toEqual([row.id]);
-    }
-    void under;
+    const [row] = await rows(owner, db, [{ title: 'Defne satırı' }]);
+    const { tpl, under } = await template(db, 'Defne şablonu');
+    const only = async (expected: string[]) => {
+      for (const sort of ['best', 'edited_desc']) {
+        for (const extra of [{}, { created_by: [owner.id] }, { in: [db] }]) {
+          const got = (await find(owner, { q: 'defne', sort, ...extra })).results.map((h) => `${h.id} ${h.title}`);
+          expect(new Set(got), `${sort} ${JSON.stringify(extra)}`).toEqual(new Set(await Promise.all(expected.map(async (id) => `${id} ${(await e.DB.prepare('SELECT title FROM pages WHERE id = ?').bind(id).first<string>('title'))}`))));
+        }
+      }
+    };
+    await only([row.id]);
+    // A row made from the template is a row: found (its sub-page copy is a page under a row, not a template).
+    const used = await send('POST', `/api/databases/${db}/rows/from-template`, owner, { template: tpl, tz: 'Europe/Istanbul' });
+    expect(used.status, await used.clone().text()).toBe(201);
+    const fromTpl = await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND template = 0 AND id <> ?`).bind(db, row.id).first<string>('id');
+    const copiedUnder = await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND title = 'Defne şablonu alt sayfası'`).bind(fromTpl).first<string>('id');
+    expect(await searchAcl(fromTpl!)).not.toBeNull();
+    if (copiedUnder) expect(await searchAcl(copiedUnder)).not.toBeNull();
+    await only([row.id, fromTpl!, ...(copiedUnder ? [copiedUnder] : [])]);
+    // A duplicated database copies its template: the copy is a template again, out of the index.
+    const dup = await send('POST', `/api/pages/${db}/duplicate`, owner, {});
+    expect(dup.status, await dup.clone().text()).toBe(201);
+    const copy = ((await json(dup)) as { page: { id: string } }).page.id;
+    const copyTpl = await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND template = 1`).bind(copy).first<string>('id');
+    expect(copyTpl).not.toBeNull();
+    expect(await searchAcl(copyTpl!)).toBeNull();
+    const copyUnder = await e.DB.prepare(`SELECT id, under_template FROM pages WHERE parent_id = ?`).bind(copyTpl).first<{ id: string; under_template: number }>();
+    expect(copyUnder?.under_template).toBe(1);
+    expect(await searchAcl(copyUnder!.id)).toBeNull();
+    // A page moved out from under the template comes back into the index; moved back, it leaves again.
+    expect((await send('POST', `/api/pages/${under}/move`, owner, { parent: { kind: 'teamspace', id: genel } })).status).toBe(200);
+    expect(await searchAcl(under)).not.toBeNull();
+    expect(idsOf(await find(owner, { q: 'defne sablonu alt' }))).toContain(under);
+    expect((await send('POST', `/api/pages/${under}/move`, owner, { parent: { kind: 'page', id: tpl } })).status).toBe(200);
+    expect(await searchAcl(under)).toBeNull();
+    expect(idsOf(await find(owner, { q: 'defne sablonu alt' }))).not.toContain(under);
+    // The FTS index matches the pages table (external content) after all of it.
+    expect(await e.DB.prepare(`INSERT INTO pages_fts (pages_fts, rank) VALUES ('integrity-check', 1)`).run()).toBeTruthy();
   });
 
   it('a page shared directly with a guest under a private parent has parent null', async () => {
