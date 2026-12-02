@@ -1,5 +1,5 @@
 import { bumpSeq, changeRows } from '../changes';
-import { claimPlaceholder, placeholderIdSql } from '../import/users';
+import { claimPlaceholder, isClaimLost, placeholderIdSql } from '../import/users';
 import type { Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { newSession } from './session';
@@ -106,7 +106,8 @@ export async function createPendingUser(db: D1Database, input: PendingInput, ip:
   const create = facts.ph_id
     ? claimPlaceholder(
         db,
-        { id: userId, email: input.email, role: 'guest', status: 'pending', pwSalt: input.pwSalt, pwHash: input.pwHash, googleSub: input.googleSub, via: input.via, now },
+        // A password sign-up is unverified: it takes only a row that is still a placeholder.
+        { id: userId, email: input.email, role: 'guest', status: 'pending', pwSalt: input.pwSalt, pwHash: input.pwHash, googleSub: input.googleSub, via: input.via, now, verified: input.via === 'google' },
         limits(10),
         [MAX_PENDING, day, key, SIGNUP_PER_IP],
       )
@@ -143,8 +144,15 @@ export async function createPendingUser(db: D1Database, input: PendingInput, ip:
   } catch (e) {
     const msg = String(e);
     if (msg.includes('UNIQUE')) return { ok: false, reason: msg.includes('google_sub') ? 'sub_taken' : 'exists' };
+    // The placeholder claim did not happen and nothing was written: another claim took the row
+    // (`exists`), or a limit stopped it (the row is still a placeholder).
+    if (isClaimLost(e)) {
+      const still = await db.prepare('SELECT 1 AS p FROM users WHERE id = ?1 AND placeholder = 1').bind(userId).first();
+      return { ok: false, reason: still ? 'limited' : 'exists' };
+    }
     throw e;
   }
-  if (results[0]?.meta.changes !== 1) return { ok: false, reason: 'limited' };
+  // A claim that did not happen failed the batch above; an insert the limits stopped wrote nothing.
+  if (!facts.ph_id && results[0]?.meta.changes !== 1) return { ok: false, reason: 'limited' };
   return { ok: true, userId, sessionToken: session.token, status: 'pending' };
 }

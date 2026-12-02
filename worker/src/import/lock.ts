@@ -9,10 +9,10 @@ import type { DbResult } from '../databases/result';
 //   1. the permission engine: `checkLevel` (and `requireLive`, `requireLevel` on top of it) refuses
 //      any level above `view` on an imported page, and `rankOnPageSql` / `hasFullSql` cap it at
 //      `view` in SQL, so a write batched before its check writes nothing;
-//   2. the Workspace DO: every write op refuses an imported subject on the access row it reads
-//      (`isImportLocked`, before the rank check: that rank is capped at view), schema ops also any
-//      imported partner database, and `commit` (every row write) runs `guardWritable` over every
-//      database and row the write staged (new rows, values, relation mirrors, new options);
+//   2. the Workspace DO: every write path calls `guardWritable` with its databases and rows (cached)
+//      and the page rows it read from D1 (its subject, before the rank check: that rank is capped at
+//      view; a link's host; schema ops' partner databases), and `commit` (every row write) runs it
+//      over everything the write staged (new rows, values, relation mirrors, new options);
 //   3. page rooms: the room's level comes from `rankOnPageSql` (view), so no edits, no threads.
 // The import key's own writes (Plan 8 Tasks 3–4) go through `Workspace.importBatch`, the one op that
 // skips it. Closing the run clears the marker (D1, the DO cache, rooms within one recheck).
@@ -44,12 +44,21 @@ export const importLocked = (): { ok: false; status: number; code: 'import_locke
 export const importCapSql = (p: string, rank: string) => `MIN(${rank}, CASE WHEN ${p}.import_run IS NULL THEN 5 ELSE 1 END)`;
 
 /**
- * The Workspace DO's lock check (F6): 409 import_locked when any of `dbIds` (as cached: the op's
- * databases, partner databases of schema ops included) or `rowIds` (cached rows) belongs to the open
- * import run; null otherwise. rows.ts `commit` calls it after its read (which brought these
- * databases up to date) and before its write; `importBatch` (Plan 8 Task 3) is the only writer that skips it.
+ * The Workspace DO's lock check (F6), called by every DO write path after its read and before its
+ * write (P8-R74): 409 import_locked when any of `dbIds` (as cached: the op's databases, partner
+ * databases of schema ops included), `rowIds` (cached rows) or `seen` (the page rows the op read
+ * from D1: its subject, a link's host, a partner) belongs to the open import run; null otherwise.
+ * `cache`: the DO's cache (null where an op reads D1 only). `importBatch` (Plan 8 Task 3) is the
+ * only writer that skips it.
  */
-export function guardWritable(cache: DbCacheStore, dbIds: Iterable<string>, rowIds: Iterable<string> = []): DbResult<never> | null {
+export function guardWritable(
+  cache: DbCacheStore | null | undefined,
+  dbIds: Iterable<string>,
+  rowIds: Iterable<string> = [],
+  seen: Iterable<Importable | null | undefined> = [],
+): DbResult<never> | null {
+  for (const page of seen) if (page && isImportLocked(page)) return importLocked();
+  if (!cache) return null;
   for (const id of dbIds) {
     const db = cache.get(id);
     if (db && isImportLocked(db.page)) return importLocked();

@@ -3,12 +3,13 @@
 -- stored as their SHA-256 only (as access tokens); `import_items` maps each Notion object to what
 -- it became here (the import key reaches only these, F7); `import_files` deduplicates file uploads.
 -- `pages.import_run` marks pages, databases and rows the open run created: they are read-only
--- until the run closes (P8-R2, F6); everything else stays writable.
+-- until the run closes (P8-R2, F6); everything else stays writable. A run is 'closing' from the
+-- close's first step until its last: a retry finishes what is left, then it is 'closed' (P8-R73).
 -- Plan 7 holds 0028–0032 (P7-R53); this file is 0033. The people columns (placeholder, source,
 -- claim_email) are Plan 8 Task 2's own migration (P8-R67).
 CREATE TABLE import_runs (
   id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'notion',
-  state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'closing', 'closed')),
   created_by TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER
 );
 CREATE TABLE import_keys (
@@ -20,6 +21,7 @@ CREATE TABLE import_items (
   hash TEXT NOT NULL, run_id TEXT NOT NULL, at INTEGER NOT NULL
 );
 CREATE INDEX import_items_target ON import_items (target_id);
+CREATE INDEX import_items_run_kind ON import_items (run_id, kind);
 CREATE TABLE import_files (
   source_key TEXT PRIMARY KEY, file_id TEXT NOT NULL, page_id TEXT NOT NULL, size INTEGER NOT NULL
 );

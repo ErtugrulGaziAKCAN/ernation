@@ -3,7 +3,7 @@ import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
 import type { GoogleRefusal } from '@ernation/shared';
-import { placeholderIdSql } from '../import/users';
+import { claimTargetSql } from '../import/users';
 import { cleanName, normalizeEmail, type Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { authPage, cancelledPage, cancelLookup, desktopRefusal, setDesktopFlowCookie } from './desktop';
@@ -158,8 +158,9 @@ google.get('/callback', async (c) => {
   const [jwksRow, userRes, placeholderRes, inviteRes, cancelRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
     db.prepare('SELECT id, email, name, role, google_sub, disabled_at, status, signup_via FROM users WHERE email = ?').bind(email),
-    // A placeholder waiting for this email (Notion import): a first sign-in claims it in place.
-    db.prepare(placeholderIdSql('?1')).bind(email),
+    // The imported row this email claims (Notion import): a placeholder, or an unverified pending
+    // request of one, which a verified sign-in with a live invite takes over.
+    db.prepare(claimTargetSql('?1')).bind(email),
     // Several live invites for one email: the widest role wins (a later guest
     // invite must not downgrade a pending member invite), then the newest.
     db.prepare(
@@ -181,8 +182,12 @@ google.get('/callback', async (c) => {
   const sub = claims.sub as string;
 
   const user = userRes?.results[0] as UserRow | undefined;
+  const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null; role: Role } | undefined;
+  const placeholderId = (placeholderRes?.results[0] as { id: string } | undefined)?.id ?? null;
   let sessionToken: string;
-  if (user) {
+  // An unverified pending request of an imported row, with a live invite: the verified Google owner
+  // claims it as the invite's account (below), not as the pending takeover.
+  if (user && !(inv && user.id === placeholderId)) {
     if (user.disabled_at !== null) return refuse('hesap-kapali');
     // Account takeover guard: once linked, only that Google account signs in.
     if (user.google_sub !== null && user.google_sub !== sub) return refuse('google-hesap-farkli');
@@ -222,8 +227,6 @@ google.get('/callback', async (c) => {
     if (inserted?.meta.changes !== 1) return refuse('google-hesap-farkli');
     sessionToken = session.token;
   } else {
-    const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null; role: Role } | undefined;
-    const placeholderId = (placeholderRes?.results[0] as { id: string } | undefined)?.id ?? null;
     const name = cleanName(claims.name) ?? cleanName(email.slice(0, email.indexOf('@'))) ?? email;
     if (!inv) {
       // No account and no invite: self sign-up, a pending account (spec §7); a placeholder

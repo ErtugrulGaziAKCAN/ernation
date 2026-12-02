@@ -176,6 +176,7 @@ export const tr = {
       hint: "Notion çalışma alanını taşıma aracı (tools/migrate) bu anahtarla yükler. Taşıma bir kez yapılır; Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur.",
       none: 'Taşıma başlatılmadı.',
       open: 'Taşıma sürüyor.',
+      closing: 'Taşımanın bitirilmesi yarım kaldı; yeniden bitirin.',
       closed: 'Taşıma tamamlandı.',
       start: 'Taşımayı başlat',
       startConfirm: "Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur; çalışma alanının geri kalanı kullanılabilir.",

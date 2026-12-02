@@ -1,12 +1,13 @@
-import { env, runInDurableObject } from 'cloudflare:test';
+import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import { readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
+import worker from '../src/index';
 import type { Env } from '../src/env';
 import { IMPORT_KEY_DAYS } from '../src/import/door';
 import type { PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
-import { bootstrapOwner, mintToken, newUser, send, sha256Hex, type Who } from './helpers';
+import { bootstrapOwner, mintToken, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 import { codeOf, importFixture, LOCKED, workspaceStub, type ImportFixture } from './import-helpers';
 import { connectRoom, until, type RoomClient } from './room-client';
 
@@ -74,13 +75,6 @@ describe('runs and keys (in order: one run, then closed for good)', () => {
 
   it('builds the fixture: what the run made (P, D, R) next to ordinary content (Q, E, S)', async () => {
     fx = await importFixture(owner, 'Takım', { run });
-    // The import writes no version history while it runs (F9).
-    await e.DB.prepare(`DELETE FROM history WHERE format = 'database'`).run();
-    await runInDurableObject(workspaceStub(), (inst: Workspace) => {
-      const sql = (inst as unknown as { ctx: DurableObjectState }).ctx.storage.sql;
-      sql.exec('DELETE FROM snapshot_due');
-      sql.exec('DELETE FROM snapshot_last');
-    });
     const status = await json(await withKey('GET', '/api/import/status'));
     expect(status).toMatchObject({ run: { id: run, state: 'open' }, counts: { pages: 1, databases: 1, rows: 1, users: 0 }, locked_pages: 3 });
   });
@@ -119,7 +113,70 @@ describe('runs and keys (in order: one run, then closed for good)', () => {
     // A malformed or unknown key.
     expect(await codeOf(await withKey('GET', '/api/import/status', `eri_${'x'.repeat(43)}`))).toEqual({ status: 401, code: 'import_key_invalid' });
   });
+
+  it('a key belongs to the run: it works while any owner is enabled, and another owner may mint one after the opener stepped down (P8-R75)', async () => {
+    const second = await newUser(owner, 'ikinci@tasima.test', 'owner');
+    await e.DB.prepare(`UPDATE users SET role = 'member' WHERE id = ?`).bind(owner.id).run();
+    // The opener is no owner now: the run's key still works for the run, and the other owner mints a new one.
+    expect((await withKey('GET', '/api/import/status')).status).toBe(200);
+    const res = await send('POST', `/api/import/runs/${run}/keys`, second, {});
+    expect(res.status).toBe(201);
+    key = (await json(res)).key as string;
+    expect((await withKey('GET', '/api/import/manifest')).status).toBe(200);
+    // No enabled owner at all: every key stops.
+    await e.DB.prepare(`UPDATE users SET disabled_at = 1 WHERE id = ?`).bind(second.id).run();
+    expect(await codeOf(await withKey('GET', '/api/import/status'))).toEqual({ status: 401, code: 'import_key_invalid' });
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE users SET disabled_at = NULL WHERE id = ?`).bind(second.id),
+      e.DB.prepare(`UPDATE users SET role = 'owner' WHERE id = ?`).bind(owner.id),
+    ]);
+    expect((await withKey('GET', '/api/import/status')).status).toBe(200);
+  });
+
+  it('a key’s last use is written at most once a minute', async () => {
+    const hash = await sha256Hex(key);
+    const lastUsed = async () => (await e.DB.prepare('SELECT last_used_at FROM import_keys WHERE key_hash = ?').bind(hash).first<number | null>('last_used_at'));
+    await e.DB.prepare('UPDATE import_keys SET last_used_at = NULL WHERE key_hash = ?').bind(hash).run();
+    expect((await withKey('GET', '/api/import/manifest')).status).toBe(200);
+    const first = await lastUsed();
+    expect(first).toBeGreaterThan(0);
+    expect((await withKey('GET', '/api/import/manifest')).status).toBe(200);
+    expect(await lastUsed()).toBe(first);
+    await e.DB.prepare('UPDATE import_keys SET last_used_at = ?1 WHERE key_hash = ?2').bind(first! - 61_000, hash).run();
+    expect((await withKey('GET', '/api/import/manifest')).status).toBe(200);
+    expect(await lastUsed()).toBeGreaterThan(first! - 61_000);
+  });
 });
+
+/** POST /api/import/runs/:id/close through the Worker with a D1 whose batches fail when they move the change-log epoch. */
+async function closeWithEpochFailure(id: string): Promise<Response> {
+  const epoch = new WeakSet<object>();
+  const failing = new Proxy(e.DB, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          const stmt = target.prepare(sql);
+          if (!/UPDATE meta SET value = \?1 WHERE key = 'epoch'/.test(sql)) return stmt;
+          const bind = stmt.bind.bind(stmt);
+          return Object.assign(stmt, { bind: (...v: unknown[]) => { const b = bind(...v); epoch.add(b); return b; } });
+        };
+      }
+      if (prop === 'batch') {
+        return (stmts: D1PreparedStatement[]) => (stmts.some((x) => epoch.has(x)) ? Promise.reject(new Error('D1 unavailable (test)')) : target.batch(stmts));
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}/api/import/runs/${id}/close`, { method: 'POST', headers: { cookie: owner.cookie, 'content-type': 'application/json' }, body: '{}' }),
+    { ...env, DB: failing } as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
 
 describe('close (F8)', () => {
   let room: RoomClient;
@@ -131,13 +188,39 @@ describe('close (F8)', () => {
     room = await connectRoom(fx.P, { cookie: owner.cookie });
     await room.synced;
     const versionsOf = async () => (await e.DB.prepare(`SELECT COUNT(*) AS n FROM history WHERE format = 'database' AND page_id = ?`).bind(fx.D).first<number>('n')) ?? 0;
+    // None before: observed, nothing deleted (the import writes no version history while it runs, F9).
     expect(await versionsOf()).toBe(0);
     const epochBefore = (await json(await send('GET', '/api/changes?since=0', owner))).epoch;
     const seqBefore = (await e.DB.prepare(`SELECT MAX(seq) AS s FROM changes`).first<number>('s')) ?? 0;
+    const stateOf = async () => e.DB.prepare('SELECT state FROM import_runs WHERE id = ?').bind(run).first<string>('state');
 
+    // 1. The Workspace DO step fails: 500; the run is 'closing' (D1 unlocked, keys revoked), nothing else done.
+    await runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      inst.importCloseFailures = 1;
+    });
+    const failed = await send('POST', `/api/import/runs/${run}/close`, owner, {});
+    expect(failed.status).toBe(500);
+    expect(await stateOf()).toBe('closing');
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run IS NOT NULL').first('n')).toBe(0);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM import_keys WHERE run_id = ? AND revoked_at IS NULL').bind(run).first('n')).toBe(0);
+    expect(await versionsOf()).toBe(0);
+    expect((await json(await send('GET', '/api/changes?since=0', owner))).epoch).toBe(epochBefore);
+    expect(await json(await send('GET', '/api/import/status', owner))).toMatchObject({ run: { id: run, state: 'closing' } });
+    // A closing run is neither re-opened nor re-keyed.
+    expect(await codeOf(await send('POST', `/api/import/runs/${run}/keys`, owner, {}))).toEqual({ status: 409, code: 'import_closed' });
+
+    // 2. The retry gets past the DO (its baseline written once) and fails on the epoch: still 'closing'.
+    const epochFailed = await closeWithEpochFailure(run);
+    expect(epochFailed.status).toBe(500);
+    expect(await stateOf()).toBe('closing');
+    expect(await versionsOf()).toBe(1);
+    expect((await json(await send('GET', '/api/changes?since=0', owner))).epoch).toBe(epochBefore);
+
+    // 3. The last retry finishes: the epoch moves and the run is closed, still one baseline version.
     const res = await send('POST', `/api/import/runs/${run}/close`, owner, {});
     expect(res.status, await res.clone().text()).toBe(200);
-    expect(await json(res)).toMatchObject({ run: { id: run, state: 'closed' }, pages: 3, databases: 1, versions: 1 });
+    expect(await json(res)).toMatchObject({ run: { id: run, state: 'closed' }, databases: 1 });
+    expect(await stateOf()).toBe('closed');
 
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run IS NOT NULL').first('n')).toBe(0);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM import_keys WHERE run_id = ? AND revoked_at IS NULL').bind(run).first('n')).toBe(0);

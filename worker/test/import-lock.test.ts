@@ -73,6 +73,23 @@ describe('ordinary content stays writable', () => {
     const database = await json(await send('GET', `/api/databases/${fx.D}`, owner));
     expect(database.database).toMatchObject({ level: 'view', imported: true });
   });
+
+  it('the lock caps writes only: the trash lists imported pages and their history stays readable (P8-R74)', async () => {
+    const trash = await json(await send('GET', '/api/trash', owner));
+    expect(trash.pages.map((p: { id: string }) => p.id)).toContain(trashedImported);
+    expect((await send('GET', `/api/pages/${fx.P}/history`, owner)).status).toBe(200);
+    expect((await send('GET', `/api/pages/${fx.D}/history`, owner)).status).toBe(200);
+  });
+
+  it('MCP fetch reports an imported page at view, marked imported (P8-R74)', async () => {
+    const token = await mintToken(owner);
+    await initialize(token);
+    const page = await mcpOk(token, 'fetch', { id: fx.P });
+    expect(page).toMatchObject({ level: 'view', imported: true });
+    const ordinary = await mcpOk(token, 'fetch', { id: fx.Q });
+    expect(ordinary.level).toBe('full');
+    expect(ordinary.imported).toBeUndefined();
+  });
 });
 
 describe('an imported page is read-only on every REST path', () => {
@@ -107,6 +124,9 @@ describe('an imported page is read-only on every REST path', () => {
 
   it('a new page cannot go under an imported page and nothing moves into or out of one', async () => {
     expect(await codeOf(await send('POST', '/api/pages', owner, { parent: { kind: 'page', id: fx.P }, title: 'Alt' }))).toEqual(LOCKED);
+    expect(await codeOf(await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: fx.P }, title: 'Alt tablo' }))).toEqual(LOCKED);
+    // The inserts ride in the batch before the check: the capped SQL guard kept them out.
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(fx.P).first('n')).toBe(0);
     expect(await codeOf(await send('POST', `/api/pages/${fx.Q}/move`, owner, { parent: { kind: 'page', id: fx.P } }))).toEqual(LOCKED);
     expect(await codeOf(await send('POST', `/api/pages/${fx.P}/move`, owner, { parent: { kind: 'teamspace', id: fx.teamspace } }))).toEqual(LOCKED);
     expect(await e.DB.prepare('SELECT parent_id FROM pages WHERE id = ?').bind(fx.Q).first('parent_id')).toBe(fx.teamspace);

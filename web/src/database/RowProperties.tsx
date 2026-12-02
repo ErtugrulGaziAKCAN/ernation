@@ -28,8 +28,7 @@ export function RowProperties({ page }: { page: TreePage }) {
   const ml = m.database.rowLayout;
   const detail = usePageState(page.id).detail;
   const base = useCellCtx();
-  // A template's page (Plan 6 Task 8): its cells offer "Ben", "Bugün" and "Şimdi".
-  const ctx = detail?.template ? { ...base, template: true } : base;
+  // A template's page (Plan 6 Task 8): its cells offer "Ben", "Bugün" and "Şimdi" (ctx below).
   const dbId = page.parent_id ?? '';
   const [more, setMore] = useState(false);
   /** The hidden databases of relations holding rows the reader sees (the last read's `relation_targets`, F19). */
@@ -56,7 +55,7 @@ export function RowProperties({ page }: { page: TreePage }) {
       query: async () => {
         const r = stash ?? (await read());
         stash = null;
-        return { version: 0, total: 1, rows: [r.row], next_cursor: null };
+        return { version: 0, total: 1, rows: [r.row], next_cursor: null, people: r.people };
       },
       // Notices need `view` on the database; a reader of this row alone reads it on every open. A
       // row page shows no views, so the store leaves `views` notices: here they mean the layout moved.
@@ -76,6 +75,8 @@ export function RowProperties({ page }: { page: TreePage }) {
     return () => store.stop();
   }, [store]);
   const state = useDbState(store);
+  // People the reader may not list (placeholders of the Notion import) are named from the read's `people`.
+  const ctx = useMemo((): CellCtx => ({ ...(detail?.template ? { ...base, template: true } : base), names: state.people }), [base, detail?.template, state.people]);
   const row = state.rows.find((r) => r.id === page.id);
   const schema = state.info?.schema;
   const props = schema?.properties.filter((p) => p.type !== 'title') ?? [];

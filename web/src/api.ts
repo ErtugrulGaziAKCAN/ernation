@@ -59,7 +59,8 @@ export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 export type After = string | null | undefined;
 
 /** The Notion import run (Plan 8): opened once, closed for good at cutover. */
-export type ImportRun = { id: string; state: 'open' | 'closed'; created_at: number; closed_at?: number | null };
+/** `closing`: a close started and did not finish; "Taşımayı bitir" again finishes it (P8-R73). */
+export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at?: number | null };
 /** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
 export type ImportStatus = {
   run: ImportRun | null;
@@ -251,6 +252,8 @@ export type RowProperties = {
   titles?: Record<string, string>;
   /** Relation property → its database, for relations whose database the schema leaves unnamed but which hold rows the reader sees (F19). */
   relation_targets?: Record<string, string>;
+  /** Names of the people the row names whom the reader may not list (as a query's `people`). */
+  people?: Record<string, string>;
 };
 /** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
 export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };

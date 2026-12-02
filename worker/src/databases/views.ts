@@ -18,7 +18,7 @@ import { insertChangesSql } from '../changes';
 import { targetsOfSchema, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { formulaTypes } from './schema-ops';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // View sets (spec §4, Plan 5 Task 1), written only by the Workspace DO under its lock: a
@@ -183,7 +183,8 @@ export async function updateViews(
     const page = res[0]?.results[0] as DbRead | undefined;
     if (!page || page.r <= 0 || page.trashed_at !== null) return refuse(404, 'page_not_found');
     if (page.kind !== 'database' || page.schema === null) return refuse(400, 'not_a_database');
-    if (isImportLocked(page)) return importLocked();
+    const locked = guardWritable(store, [dbId], [], [page]);
+    if (locked) return locked;
     if (page.r < EDIT) return refuse(403, 'forbidden');
     if (page.locked) return refuse(409, 'page_locked');
     const schema = parseSchema(page.schema);
@@ -237,7 +238,8 @@ export async function updateViews(
   // A host or database the caller cannot see answers as a link that does not exist (neither is named).
   if (!l || l.hr <= 0 || l.dr <= 0 || l.h_trashed !== null || l.d_trashed !== null) return refuse(404, 'page_not_found');
   // A link's views live on its host: a host of the open import run is read-only (Plan 8 F6); a link of an imported database elsewhere is not.
-  if (isImportLocked(l)) return importLocked();
+  const hostLocked = guardWritable(store, [], [], [l]);
+  if (hostLocked) return hostLocked;
   if (l.hr < EDIT) return refuse(403, 'forbidden');
   if (l.h_locked) return refuse(409, 'page_locked');
   const schema = parseSchema(l.schema);
@@ -292,7 +294,7 @@ export type NewLink = { host: string; block: string; database: string; copy_from
  * database (otherwise the database's first view). Needs `edit` on the host (unlocked, live) and
  * `view` on the database (live); at most 50 links on a host. Answers `{ link }`.
  */
-export async function createLinkedView(d1: D1Database, by: Caller, input: NewLink): Promise<DbResult<string>> {
+export async function createLinkedView(d1: D1Database, by: Caller, input: NewLink, store?: DbCacheStore): Promise<DbResult<string>> {
   const { host, block, database } = input;
   if (!UUID.test(host) || !UUID.test(database)) return refuse(404, 'page_not_found');
   const copyFrom = input.copy_from !== undefined && UUID.test(input.copy_from) ? input.copy_from : null;
@@ -324,7 +326,8 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
     return ok(`{"link":${maskViewsIn(existing.j, idsOf(res[4]))}}`);
   }
   if (existing && existing.database_id !== database) return refuse(409, 'page_conflict');
-  if (isImportLocked(h)) return importLocked();
+  const locked = guardWritable(store, [], [], [h]);
+  if (locked) return locked;
   if (h.r < EDIT) return refuse(403, 'forbidden');
   if (h.locked) return refuse(409, 'page_locked');
   if (h.n >= MAX_LINKED_VIEWS_PER_HOST) return refuse(400, 'linked_view_limit', { max: MAX_LINKED_VIEWS_PER_HOST });
@@ -404,7 +407,7 @@ async function reviveLink(d1: D1Database, by: Caller, input: NewLink, unseen: Re
  * host (unlocked, live); no such live row, or a host the caller cannot see → 404 page_not_found.
  * Logs one 'schema' change on the host. One D1 call. Answers `{ ok: true }`.
  */
-export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
+export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }, store?: DbCacheStore): Promise<DbResult<string>> {
   if (!UUID.test(linkId) || !UUID.test(at.host)) return refuse(404, 'page_not_found');
   const now = Date.now();
   const mine = `l.id = ?1 AND l.block_id = ?4 AND l.host_id = ?5 AND l.deleted_at IS NULL`;
@@ -425,7 +428,8 @@ export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: strin
   ]);
   const h = res[0]?.results[0] as { trashed_at: number | null; locked: number; import_run: string | null; hr: number } | undefined;
   if (!h || h.hr <= 0 || h.trashed_at !== null) return refuse(404, 'page_not_found');
-  if (isImportLocked(h)) return importLocked();
+  const locked = guardWritable(store, [], [], [h]);
+  if (locked) return locked;
   if (h.hr < EDIT) return refuse(403, 'forbidden');
   if (h.locked) return refuse(409, 'page_locked');
   if ((res[2]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
