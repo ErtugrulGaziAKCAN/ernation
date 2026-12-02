@@ -29,8 +29,22 @@ export type ThreadOp =
   | { op: 'resolve' | 'unresolve'; thread_id: string }
   | { op: 'react' | 'unreact'; thread_id: string; comment_id: string; emoji: string };
 
-/** Who writes: the Worker read their level on the page (`pageAccess`) just before the call. */
-export type ThreadActor = { id: string; name: string; level: Level };
+/**
+ * Who writes: the Worker read their level on the page (`pageAccess`) just before the call.
+ * `connection`: the agent connection the write came through (`'t:<token id>'` or `'o:<grant id>'`,
+ * AuthUser.connection.id; P7-R19/F12), stored as `comments.via`; absent for the web session.
+ */
+export type ThreadActor = { id: string; name: string; level: Level; connection?: string };
+
+/** A connection id as comments.via stores it (the shape changes.via takes, changes.ts). */
+const VIA = /^[to]:[A-Za-z0-9_-]{1,64}$/;
+
+/** comments.via as an SQL literal: the strict connection id shape only, else a refusal (never SQL). */
+function viaSql(by: ThreadActor): string {
+  if (by.connection === undefined) return 'NULL';
+  if (!VIA.test(by.connection)) refuse(400, 'invalid_request');
+  return `'${by.connection}'`;
+}
 
 export type ThreadOpResult = { ok: true; thread: ThreadData } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
 
@@ -317,6 +331,7 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
   const yComments = () => (yThread?.get('comments') as Y.Array<Y.Map<unknown>> | undefined)?.toArray() ?? [];
   const yComment = (id: string) => yComments().find((c) => c.get('id') === id);
   const editor = atLeast(by.level, 'edit_content');
+  const via = viaSql(by);
   const stored = () => ({ ok: true as const, thread: yToThread(map.get(threadId)!) });
 
   // ?1 … ?9; the op adds its own from ?10.
@@ -358,8 +373,8 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
                     CASE WHEN ?11 = 'text' THEN '' END, ?12, ?4, ?6, ?6
              WHERE ${fresh} AND ${LIVE} AND ${mentionsOk()} AND ${anchorOk}`),
           // Only into the thread this batch created (a reused thread id gets nothing).
-          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at)
-             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6 FROM comment_threads t
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at, via)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6, ${via} FROM comment_threads t
              WHERE t.id = ?2 AND t.page_id = ?1 AND t.created_by = ?4 AND t.created_at = ?6
                AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?2 OR id = ?3)`),
           // After the comment: only when this batch wrote it.
@@ -396,8 +411,8 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
         AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3) AND ${space} AND ${LIVE} AND ${mentionsOk()}`;
       plan = {
         writes: [
-          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at)
-             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6 FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at, via)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6, ${via} FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
           // After the comment, only when this batch wrote it (a retry's comment has an older time).
           s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2
              AND EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND author_id = ?4 AND created_at = ?6)`),

@@ -7,6 +7,8 @@ import { call, initialize, ok, refused, rpc } from './mcp-helpers';
 import { ALL_CAPABILITIES, blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
+import { flushStatements } from '../src/rooms/flush';
+import type { RoomClock } from '../src/rooms/schedule';
 
 // The MCP connector (Task 17, spec §8): every tool runs with the connecting
 // person's permissions, through the same functions as the REST routes. A page
@@ -17,6 +19,7 @@ const EXPECTED_TOOLS = [
   'search', 'fetch', 'create-pages', 'update-page', 'move-pages', 'trash-page', 'restore-page',
   'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
   'query', 'create-database', 'update-database', 'duplicate-page',
+  'create-comment', 'get-comments', 'update-comment', 'delete-comment', 'set-discussion-resolved', 'set-comment-reaction',
 ];
 
 let owner: Who;
@@ -1316,5 +1319,136 @@ describe('search is bounded and never crowded out by hidden pages', () => {
       expect(counting.rowsRead(), query).toBeLessThan(max);
       expect(n).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('comments, full search and backlinks (Plan 7 Task 6)', () => {
+  async function tokenWith(who: Who, capabilities: string[]) {
+    const res = await send('POST', '/api/tokens', who, { label: 'Görev 6', capabilities });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { token: string }).token;
+  }
+  const para = (t: string): Block => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: t, styles: {} }], children: [] });
+  const setBody = (id: string, blocks: Block[]) =>
+    env.DB.batch(flushStatements(env.DB, id, blocks, { lastEditAt: Date.now(), lastEditBy: owner.id } as RoomClock));
+
+  it('search finds a body word with a snippet (title_only defaults to false); title_only: true keeps the title search', async () => {
+    const page = await insertPage({ title: 'Toplantı notları', createdBy: owner.id, teamspace: genel });
+    await setBody(page, [para('Bu hafta zeytinyağı tedarikini konuştuk ve karar verdik.')]);
+    const found = await ok(memberToken, 'search', { query: 'zeytinyagi' });
+    const hit = found.results.find((r: { id: string }) => r.id === page);
+    expect(hit).toMatchObject({ id: page, title: 'Toplantı notları', hit: 'body', url: `${ORIGIN}/p/${page}` });
+    expect(hit.snippet).toContain('zeytinyağı');
+    expect((await ok(memberToken, 'search', { query: 'zeytinyagi', title_only: true })).results).toEqual([]);
+    // Filters and a sort reach the shared search.
+    expect((await ok(memberToken, 'search', { query: 'zeytinyagi', filters: { teamspaces: [genel], created_by: [owner.id] }, sort: 'edited_desc' })).results.map((r: { id: string }) => r.id)).toEqual([page]);
+    expect((await ok(memberToken, 'search', { query: 'zeytinyagi', filters: { created_by: [member.id] } })).results).toEqual([]);
+    // A body word of a page the caller cannot see: nothing, not even a snippet.
+    const secret = await insertPage({ title: 'Sahibin notu', createdBy: owner.id, privateOf: owner.id });
+    await setBody(secret, [para('Gizli kestaneşekeri tarifi.')]);
+    expect((await ok(memberToken, 'search', { query: 'kestanesekeri' })).results).toEqual([]);
+  });
+
+  it('search query_type users finds a person by email prefix (read_user_info; email only with read_user_email)', async () => {
+    const people = await ok(memberToken, 'search', { query: 'viewer@mcp', query_type: 'users' });
+    expect(people.users).toEqual([{ id: viewer.id, name: expect.any(String), email: 'viewer@mcp.test' }]);
+    // By a folded name prefix.
+    await env.DB.prepare(`UPDATE users SET name = 'Şükrü İnce' WHERE id = ?`).bind(viewer.id).run();
+    expect((await ok(memberToken, 'search', { query: 'ince', query_type: 'users' })).users.map((u: { id: string }) => u.id)).toEqual([viewer.id]);
+    expect((await ok(memberToken, 'search', { query: 'sukru', query_type: 'users' })).users.map((u: { id: string }) => u.id)).toEqual([viewer.id]);
+    const blind = await tokenWith(member, ['read_content', 'read_user_info']);
+    const named = await ok(blind, 'search', { query: 'sukru', query_type: 'users' });
+    expect(named.users).toEqual([{ id: viewer.id, name: 'Şükrü İnce' }]);
+    // Without read_user_email nobody is found by email (the address is never confirmed).
+    expect(await refused(blind, 'search', { query: 'viewer@mcp', query_type: 'users' })).toBe('capability_missing');
+    expect(await refused(await tokenWith(member, ['read_content']), 'search', { query: 'sukru', query_type: 'users' })).toBe('capability_missing');
+  });
+
+  it('fetch lists backlinks: visible linking pages, newest first, hidden ones never named', async () => {
+    const target = await insertPage({ title: 'Hedef sayfa', createdBy: owner.id, teamspace: genel });
+    const a = await insertPage({ title: 'Bağlayan A', createdBy: owner.id, teamspace: genel });
+    const b = await insertPage({ title: 'Bağlayan B', createdBy: owner.id, teamspace: genel });
+    const hidden = await insertPage({ title: 'Gizli bağlayan', createdBy: owner.id, privateOf: owner.id });
+    await env.DB.batch([
+      ...[a, b, hidden].map((f) => env.DB.prepare('INSERT INTO page_links (from_id, to_id) VALUES (?, ?)').bind(f, target)),
+      env.DB.prepare('UPDATE pages SET edited_at = 1000 WHERE id = ?').bind(a),
+      env.DB.prepare('UPDATE pages SET edited_at = 2000 WHERE id = ?').bind(b),
+    ]);
+    const page = await ok(memberToken, 'fetch', { id: target });
+    expect(page.backlinks).toEqual([
+      { id: b, title: 'Bağlayan B', url: `${ORIGIN}/p/${b}` },
+      { id: a, title: 'Bağlayan A', url: `${ORIGIN}/p/${a}` },
+    ]);
+    expect(page.backlinks_more).toBe(false);
+    expect(JSON.stringify(page)).not.toContain(hidden);
+    // Over 50: the newest 50 and backlinks_more.
+    const many = await insertPage({ title: 'Çok bağlanan', createdBy: owner.id, teamspace: genel });
+    const linkers: string[] = [];
+    for (let i = 0; i < 51; i++) linkers.push(await insertPage({ title: `Bağ ${i}`, createdBy: owner.id, teamspace: genel }));
+    await env.DB.batch(linkers.map((f) => env.DB.prepare('INSERT INTO page_links (from_id, to_id) VALUES (?, ?)').bind(f, many)));
+    const big = await ok(memberToken, 'fetch', { id: many });
+    expect(big.backlinks).toHaveLength(50);
+    expect(big.backlinks_more).toBe(true);
+  });
+
+  it('create-comment then set-discussion-resolved hides it from get-comments without include_resolved', async () => {
+    const page = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Yorum masası' }] })).pages[0].id;
+    const made = await ok(memberToken, 'create-comment', { page, markdown: 'İlk **önemli** not' });
+    expect(made).toMatchObject({ id: expect.any(String), discussion: expect.any(String), page });
+    const reply = await ok(memberToken, 'create-comment', { page, discussion: made.discussion, markdown: 'Cevap' });
+    expect(reply.discussion).toBe(made.discussion);
+    const listed = await ok(memberToken, 'get-comments', { page });
+    expect(listed.discussions).toHaveLength(1);
+    expect(listed.discussions[0]).toMatchObject({ id: made.discussion, resolved: false });
+    expect(listed.discussions[0].comments.map((c: { id: string; markdown: string }) => [c.id, c.markdown])).toEqual([[made.id, 'İlk **önemli** not'], [reply.id, 'Cevap']]);
+    expect(listed.discussions[0].comments[0].author).toEqual({ id: member.id, name: expect.any(String) });
+    await ok(memberToken, 'set-discussion-resolved', { discussion: made.discussion, resolved: true });
+    expect((await ok(memberToken, 'get-comments', { page })).discussions).toEqual([]);
+    expect((await ok(memberToken, 'get-comments', { page, include_resolved: true })).discussions[0]).toMatchObject({ id: made.discussion, resolved: true });
+    expect((await ok(memberToken, 'get-comments', { page, discussion: made.discussion, include_resolved: true })).discussions).toHaveLength(1);
+    // Edit, react and delete one's own comment.
+    await ok(memberToken, 'update-comment', { comment: reply.id, markdown: 'Cevap, düzeltildi' });
+    await ok(memberToken, 'set-comment-reaction', { comment: reply.id, emoji: '👍', on: true });
+    const after = (await ok(memberToken, 'get-comments', { page, include_resolved: true })).discussions[0].comments[1];
+    expect(after).toMatchObject({ markdown: 'Cevap, düzeltildi', reactions: [{ emoji: '👍', count: 1 }] });
+    await ok(memberToken, 'delete-comment', { comment: reply.id });
+    expect((await ok(memberToken, 'get-comments', { page, include_resolved: true })).discussions[0].comments.map((c: { id: string }) => c.id)).toEqual([made.id]);
+  });
+
+  it('get-comments never names a page the caller cannot see (mention, link and its id in the text: P7-R65); create-comment cannot mention one', async () => {
+    const page = (await ok(ownerToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Bahisli yorumlar' }] })).pages[0].id;
+    const secret = await insertPage({ title: 'Gizli Maaşlar', createdBy: owner.id, privateOf: owner.id });
+    const body = [{ type: 'paragraph', content: [
+      { type: 'text', text: 'Bak ', styles: {} },
+      { type: 'mention', props: { kind: 'page', id: secret, label: 'Gizli Maaşlar', date: '' } },
+      { type: 'text', text: ' ve ', styles: {} },
+      { type: 'link', href: `${ORIGIN}/p/${secret}`, content: [{ type: 'text', text: `${ORIGIN}/p/${secret}`, styles: {} }] },
+      { type: 'text', text: ' ile ', styles: {} },
+      { type: 'link', href: `/p/${secret}`, content: [{ type: 'text', text: 'şu belge', styles: {} }] },
+    ] }];
+    expect((await send('POST', `/api/pages/${page}/threads`, owner, { initialComment: { body }, metadata: { anchor: 'page' } })).status).toBe(200);
+    const read = await ok(memberToken, 'get-comments', { page });
+    const text = JSON.stringify(read);
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain('Maaş');
+    expect(read.discussions[0].comments[0].markdown).toBe('Bak Erişilemeyen sayfa ve Erişilemeyen sayfa ile şu belge');
+    // The owner, who sees it, reads the mention.
+    expect(JSON.stringify(await ok(ownerToken, 'get-comments', { page }))).toContain(secret);
+    expect(await refused(memberToken, 'create-comment', { page, markdown: `Bak <mention-page id="${secret}"></mention-page>` })).toBe('hidden_reference_changed');
+  });
+
+  it('comment tools need read_comments / insert_comments; a page or comment the caller cannot see is not found', async () => {
+    const page = (await ok(ownerToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Sahibin yorumlu sayfası' }] })).pages[0].id;
+    const mine = await ok(ownerToken, 'create-comment', { page, markdown: 'Sahip yazdı' });
+    expect(await refused(memberToken, 'get-comments', { page })).toBe('page_not_found');
+    expect(await refused(memberToken, 'get-comments', { page: crypto.randomUUID() })).toBe('page_not_found');
+    expect(await refused(memberToken, 'create-comment', { page, markdown: 'x' })).toBe('page_not_found');
+    expect(await refused(memberToken, 'update-comment', { comment: mine.id, markdown: 'x' })).toBe('comment_not_found');
+    expect(await refused(memberToken, 'update-comment', { comment: crypto.randomUUID(), markdown: 'x' })).toBe('comment_not_found');
+    expect(await refused(memberToken, 'delete-comment', { comment: mine.id })).toBe('comment_not_found');
+    expect(await refused(memberToken, 'set-discussion-resolved', { discussion: mine.discussion, resolved: true })).toBe('thread_not_found');
+    const reader = await tokenWith(owner, ['read_content']);
+    expect(await refused(reader, 'get-comments', { page })).toBe('capability_missing');
+    expect(await refused(reader, 'create-comment', { page, markdown: 'x' })).toBe('capability_missing');
   });
 });

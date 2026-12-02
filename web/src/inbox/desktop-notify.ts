@@ -20,7 +20,8 @@ export function shouldNotify(item: InboxItem, s: NotifyState): boolean {
 }
 
 /** The notification's title: "{actor} · {page}". */
-export const notifyTitle = (item: InboxItem): string => `${item.actor.name || messages().inbox.someone} · ${item.page.title || messages().untitled}`;
+export const notifyTitle = (item: InboxItem): string =>
+  `${item.actor.name || messages().inbox.someone}${item.actor.via ? ` (${item.actor.via})` : ''} · ${item.page.title || messages().untitled}`;
 
 /** Shows `item` as a system notification; a click brings the window forward and opens the item. */
 export function desktopNotify(item: InboxItem, open: (item: InboxItem) => void = (i) => openItem(i)): Notification | null {

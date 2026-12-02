@@ -85,7 +85,8 @@ export type InboxItem = {
   block_id: string | null;
   property_id: string | null;
   property_name: string | null;
-  actor: { id: string; name: string; avatar: string | null };
+  /** `via`: the agent connection a comment came through (a token's label, an OAuth client), null from the browser. */
+  actor: { id: string; name: string; avatar: string | null; via?: string | null };
   snippet: string;
   created_at: number;
   read: boolean;

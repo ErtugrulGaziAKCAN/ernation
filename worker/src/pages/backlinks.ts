@@ -47,3 +47,16 @@ export async function pageBacklinks(db: D1Database, me: AuthUser, id: string): P
   checkLevel(access, 'view');
   return `{"pages":${(extra[0]?.results[0] as { j: string } | undefined)?.j ?? '[]'}}`;
 }
+
+/**
+ * The MCP `fetch`'s backlinks (Plan 7 Task 6): the newest `limit` + 1 visible linking pages of `id`
+ * for `uid` as `[{ id, title }]` (the extra one says more exist), the same masking as the list
+ * above. Rides in fetch's access batch.
+ */
+export function backlinksStmt(db: D1Database, id: string, uid: string, limit: number): D1PreparedStatement {
+  return db.prepare(
+    `WITH ${VISIBLE_LINKS}
+     SELECT (SELECT json_group_array(json_object('id', id, 'title', title))
+       FROM (SELECT * FROM bl ORDER BY edited_at DESC, id LIMIT ${limit + 1})) AS j`,
+  ).bind(id, uid);
+}

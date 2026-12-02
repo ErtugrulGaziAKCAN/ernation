@@ -1043,19 +1043,32 @@ describe('where comments may go', () => {
     expect(await create(ali, db)).toMatchObject({ status: 400, body: { code: 'database_has_no_content' } });
   });
 
-  it('a token caller\'s thread write → account_session_required; its GET /:t answers', async () => {
+  it("a token's thread write over /api with insert_comments succeeds; without it → 403 capability_missing", async () => {
     const page = await pageFor([[ali, 'comment']]);
     const t = await created(ali, page);
+    const asToken = (token: string, method: string, p: string, b?: unknown) => send(method, p, null, b, { authorization: `Bearer ${token}` });
     const token = await mintToken(ali);
-    const auth = { authorization: `Bearer ${token}` };
-    const asToken = (method: string, p: string, b?: unknown) => send(method, p, null, b, auth);
-    const refused = await asToken('POST', path(page), { initialComment: { body: body(text('x')) }, metadata: { anchor: 'page' } });
-    expect(refused.status).toBe(403);
-    expect(((await refused.json()) as { code: string }).code).toBe('account_session_required');
-    expect((await asToken('POST', path(page, `/${t.id}/resolve`))).status).toBe(403);
-    const got = await asToken('GET', path(page, `/${t.id}`));
+    const tokenId = (await e.DB.prepare('SELECT id FROM api_tokens WHERE token_hash = ?').bind(await sha256Hex(token)).first<{ id: string }>())!.id;
+    const made = await asToken(token, 'POST', path(page), { initialComment: { body: body(text('Ajandan')) }, metadata: { anchor: 'page' } });
+    const thread = (await made.json()) as ThreadData;
+    expect(made.status, JSON.stringify(thread)).toBe(200);
+    // Attributed to its connection (comments.via, P7-R19/F12); the room's map holds it like any comment.
+    expect(await rowsOf('SELECT author_id, via FROM comments WHERE thread_id = ?', thread.id)).toEqual([{ author_id: ali.id, via: `t:${tokenId}` }]);
+    expect((await mapOf(page))[thread.id]).toBeTruthy();
+    expect((await asToken(token, 'POST', path(page, `/${t.id}/resolve`))).status).toBe(200);
+    const got = await asToken(token, 'GET', path(page, `/${t.id}`));
     expect(got.status).toBe(200);
     expect(((await got.json()) as { thread: { id: string } }).thread.id).toBe(t.id);
+    // Without insert_comments the capability gate refuses first.
+    const reader = (await (await send('POST', '/api/tokens', ali, { label: 'Okur', capabilities: ['read_content', 'read_comments'] })).json()) as { token: string };
+    const refused = await asToken(reader.token, 'POST', path(page), { initialComment: { body: body(text('x')) }, metadata: { anchor: 'page' } });
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ code: 'capability_missing', params: { capability: 'insert_comments' } });
+    // A writer without read_comments learns nothing of the thread it wrote to but its id.
+    const writer = (await (await send('POST', '/api/tokens', ali, { label: 'Yazar', capabilities: ['insert_comments'] })).json()) as { token: string };
+    const blind = await asToken(writer.token, 'POST', path(page, `/${t.id}/comments`), { comment: { body: body(text('Kör cevap')) } });
+    expect(blind.status).toBe(200);
+    expect(await blind.json()).toEqual({ id: t.id });
   });
 });
 
