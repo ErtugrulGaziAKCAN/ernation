@@ -818,6 +818,32 @@ describe('database description and self relation pairs (P7-R78)', () => {
     await v1err(await v1('PATCH', `/v1/databases/${db}`, memberToken, { description: 'düz' }), 400, 'validation_error', 'invalid_rich_text');
   });
 
+  it('a GET → PATCH round trip of every property, pairs included, is a no-op; both sides of a new self pair in one PATCH make it once (F2)', async () => {
+    const db = await newDb(owner, 'Gidiş dönüş', [{ name: 'Puan', type: 'number' }, { name: 'Durum', type: 'status' }, { name: 'Seç', type: 'select', config: { options: [{ name: 'A', color: 'red' }] } }, { name: 'Kod', type: 'unique_id', config: { prefix: 'GDN' } }], [[member, 'edit']]);
+    await ops(owner, db.id, [
+      { op: 'add', property: { name: 'Bağımlı', type: 'relation', config: { target: db.id }, two_way: true, partner_name: 'Bekleyen' } },
+      { op: 'add', property: { name: 'İlgili', type: 'relation', config: { target: db.id }, two_way: true } },
+      { op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler.id }, two_way: true, partner_name: 'Gidiş dönüşler' } },
+      { op: 'add', property: { name: 'Tek', type: 'relation', config: { target: projeler.id } } },
+    ]);
+    const before = await env.DB.prepare('SELECT schema, schema_version FROM databases WHERE page_id = ?').bind(db.id).first<{ schema: string; schema_version: number }>();
+    const read = await v1ok('GET', `/v1/data_sources/${db.id}`, memberToken);
+    const back = await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, { properties: read.properties });
+    expect(back.properties).toEqual(read.properties);
+    const after = await env.DB.prepare('SELECT schema, schema_version FROM databases WHERE page_id = ?').bind(db.id).first<{ schema: string; schema_version: number }>();
+    expect(after).toEqual(before);
+    // A new pair sent from both ends in one PATCH: the second key is the partner the first one made.
+    const pair = {
+      'Alt Ekranlar': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Üst Ekran' } } },
+      'Üst Ekran': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Alt Ekranlar' } } },
+    };
+    const made = (await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, { properties: pair })).properties;
+    expect(made['Alt Ekranlar'].relation.dual_property).toEqual({ synced_property_id: made['Üst Ekran'].id, synced_property_name: 'Üst Ekran' });
+    expect(made['Üst Ekran'].relation.dual_property).toEqual({ synced_property_id: made['Alt Ekranlar'].id, synced_property_name: 'Alt Ekranlar' });
+    // Naming another property as the partner of an existing two-way relation is still refused.
+    await v1err(await v1('PATCH', `/v1/data_sources/${db.id}`, memberToken, { properties: { Bağımlı: { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Başka' } } } } }), 400, 'validation_error', 'invalid_request');
+  });
+
   it('a self relation pair: dual_property names the partner; PATCH data source with synced_property_name makes the pair, its own name a self-partner', async () => {
     const db = await newDb(owner, 'Mekanikler', [], [[member, 'edit']]);
     const out = await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, {

@@ -999,7 +999,8 @@ function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, wanted: string | un
   const target = prop.config.target === A.id ? A : ctx.work.get(prop.config.target);
   if (!target || target.r === 0 || (on && target.trashed)) return stop('page_not_found');
   if (on === (prop.config.partner !== null)) {
-    if (on && wanted !== undefined) stop('invalid_request');
+    // A partner name only names a partner being made, or the one it has (a read written back, P7-R92 F2).
+    if (on && wanted !== undefined && cleanName(wanted) !== partnerOf(ctx, A, prop)?.prop.name && !(prop.config.partner === prop.id && cleanName(wanted) === prop.name)) stop('invalid_request');
     return;
   }
   if (on) {

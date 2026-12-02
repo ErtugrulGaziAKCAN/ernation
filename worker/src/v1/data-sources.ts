@@ -114,10 +114,21 @@ const typeless = (v: Record<string, unknown>) => !Object.keys(v).some((k) => k =
  * adds a property the schema does not have, updates one of the same type (its config, a new name,
  * two-way) or changes its type (then renames). Keys name a property by id or name.
  */
-function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Parameters<typeof fromNotionPropertyInput>[2]): Record<string, unknown>[] {
+function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Parameters<typeof fromNotionPropertyInput>[2], selfId: string): Record<string, unknown>[] {
   const ops: Record<string, unknown>[] = [];
+  // The other sides of self pairs this PATCH makes (P7-R92 F2): a key naming one is that partner, sent from its end.
+  const partnersMade = new Map<string, string>();
   for (const [key, v] of Object.entries(props)) {
     const cur = schema.properties.find((p) => p.id === key) ?? schema.properties.find((p) => p.name === key);
+    if (!cur && partnersMade.has(key) && isObj(v) && !typeless(v)) {
+      const r = fromNotionPropertyInput(key, v, ctx);
+      if (!r.ok) fail(400, r.code);
+      // The partner as made: a two-way relation to this database naming the property that made it.
+      if (r.input.type !== 'relation' || (r.input.config as { target?: unknown })?.target !== selfId || r.input.two_way !== true || (r.input.partner_name ?? key) !== partnersMade.get(key)) {
+        fail(409, 'property_name_taken', { params: { property: key.slice(0, 200) } });
+      }
+      continue;
+    }
     if (v === null) {
       if (!cur) fail(404, 'property_not_found', { params: { property: key.slice(0, 200) } });
       ops.push({ op: 'delete', id: cur.id });
@@ -137,10 +148,13 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
     const twoWay = { ...(two_way !== undefined ? { two_way } : {}), ...(partner_name !== undefined ? { partner_name } : {}) };
     if (!cur) {
       ops.push({ op: 'add', property: r.input });
+      if (type === 'relation' && two_way === true && partner_name !== undefined && (config as { target?: unknown })?.target === selfId && partner_name !== name) partnersMade.set(partner_name, name);
       continue;
     }
     if (type === cur.type) {
-      ops.push({ op: 'update', id: cur.id, ...(name !== cur.name ? { name } : {}), ...(config ? { config } : {}), ...(description !== undefined ? { description } : {}), ...twoWay });
+      // A title has no config: a read written back sends `{}`, which changes nothing.
+      const cfg = config && type !== 'title' ? { config } : {};
+      ops.push({ op: 'update', id: cur.id, ...(name !== cur.name ? { name } : {}), ...cfg, ...(description !== undefined ? { description } : {}), ...twoWay });
     } else {
       ops.push({ op: 'change_type', id: cur.id, type, ...(config ? { config } : {}), ...twoWay });
       if (name !== cur.name) ops.push({ op: 'update', id: cur.id, name });
@@ -181,7 +195,7 @@ v1DataSources.patch('/:id', async (c) => {
     dbOf: (ds) => sources.get(ds) ?? ds,
     schema,
     schemaOf: (t) => (t === id ? schema : related.get(t)?.schema ?? null),
-  });
+  }, id);
   if (ops.length > 0) unwrap(await workspace(c.env).updateSchema(callerOf(me), id, ops));
   if (title !== undefined || description !== undefined) {
     const fields = { ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description } : {}) };
