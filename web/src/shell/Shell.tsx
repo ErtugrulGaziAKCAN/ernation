@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, type TreePage, type User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
@@ -24,6 +24,7 @@ import { ignoresRepeat, modalBlocks, shellShortcut, type ShellAction } from './s
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
+import { refTitles } from '../editor/blocks/ref-titles-store';
 import { ancestors, type Model } from './tree-model';
 import { parseIcon } from '../page/icons';
 import { useOffTreePage } from './off-tree';
@@ -132,6 +133,9 @@ export function Shell({ user }: { user: User }) {
   const inTree = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
   const offTree = useOffTreePage(model && active.pageId && !inTree ? active.pageId : null);
   const page = inTree ?? offTree.page;
+  // The titles asked for references the tree lacks live for one page view (P5b-R46).
+  // A layout effect: it runs before the passive effects in which the new page's references ask for theirs.
+  useLayoutEffect(() => refTitles.reset(), [active.pageId]);
   // A row address that resolved to nothing: not found, and no tab holds it.
   const [unresolved, setUnresolved] = useState<string | null>(null);
 

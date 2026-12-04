@@ -9,6 +9,7 @@ import {
   parseBlocks,
   structureProblem,
   pmDocToBlocks,
+  stripRefTitles,
   type Block,
   type BlockType,
   type InlineContent,
@@ -26,7 +27,8 @@ function b(type: BlockType, content?: InlineContent[] | string, props: Block['pr
 
 describe('ErNation markdown', () => {
   it('the fixture is in the form BlockNote reads back', () => {
-    expect(pmDocToBlocks(blocksToPmDoc(ALL_BLOCKS))).toEqual(ALL_BLOCKS);
+    // A page reference goes in and comes out by id only (P5b-R45).
+    expect(pmDocToBlocks(blocksToPmDoc(ALL_BLOCKS))).toEqual(stripRefTitles(ALL_BLOCKS));
   });
 
   it('every block, style and inline type survives markdown out and back', () => {

@@ -1,4 +1,5 @@
 import { atLeast, betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
+import { pairsOf, ROW_ACCESS_MAX_GRANTS, rowAccessPairsLeavingTemplateStatement } from '../databases/row-access';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
@@ -11,7 +12,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
-import { requireNotImported } from '../import/lock';
+import { importCapSql, requireNotImported } from '../import/lock';
 import { pageDetailWithBacklinksSql } from './backlinks';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
@@ -193,17 +194,17 @@ export function requireLive(access: PageAccess | null, need: Level): PageAccess 
 }
 
 /** SQL true while the user ?<uid> may add pages at the top of teamspace ?<ts>: a member with `edit` on it. */
-export const teamspaceWriteSql = (ts: string, uid: string) =>
+export const teamspaceWriteSql = (ts: string, uid: string, need = EDIT) =>
   `(EXISTS (SELECT 1 FROM teamspace_members wm WHERE wm.teamspace_id = ${ts} AND wm.user_id = ${uid})
-    AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${EDIT})`;
+    AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${need})`;
 
 type TeamspaceTarget = { access: string; archived_at: number | null; member: number; r: number };
 
 /** 404 / 409 / 403 for a teamspace the caller wants to add a page to. */
-function checkTeamspaceTarget(me: Pick<AuthUser, 'role'>, t: TeamspaceTarget | undefined) {
+function checkTeamspaceTarget(me: Pick<AuthUser, 'role'>, t: TeamspaceTarget | undefined, need = EDIT) {
   if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, 'teamspace_not_found');
   if (t.archived_at !== null) fail(409, 'teamspace_archived');
-  if (!t.member || t.r < EDIT) fail(403, 'forbidden');
+  if (!t.member || t.r < need) fail(403, 'forbidden');
 }
 
 const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
@@ -288,7 +289,11 @@ export async function createPage(env: Env, db: D1Database, me: AuthUser, body: R
  * `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5);
  * `description`: its description's JSON (P7-R78), null for none.
  */
-export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean; description?: string | null };
+export type NewDatabase = {
+  kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean; description?: string | null;
+  /** The schema grants row access (a people property's `row_access`, Plan 5b): creating it needs `full` on the parent (P5b-R3). */
+  grants?: boolean;
+};
 
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
@@ -332,6 +337,10 @@ export async function createPages(
     const parentAccess = requireLive(access, isDb ? 'edit_content' : 'edit');
     // Under a template (or a database in one): template content, `edit` and the web session (P6-R68).
     requireTemplateWrite(me, parentAccess);
+    // A row grant never adds children: the child lands under the database's ACL, which the holder is not on (R10, Task 2 ruling).
+    requireAclLevel(parentAccess, isDb ? 'edit_content' : 'edit');
+    // A database that hands out row access is made by someone who could share the page it sits under (P5b-R3).
+    if (database?.grants) requireAclLevel(parentAccess, 'full');
     const { page } = parentAccess;
     // A database is a page, never a row of another database.
     if (isDb && database) fail(400, 'invalid_parent');
@@ -352,13 +361,14 @@ export async function createPages(
     checkTemplateRoom(extra[1], fields.length);
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
-      AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
+      AND ${importCapSql('pp', aclRankSql('pp', '?12'))} >= ${rankOf(isDb ? 'edit_content' : database?.grants ? 'full' : 'edit')})`;
     slotRes = extra[0];
   } else if (parent.kind === 'teamspace') {
     const [t, s] = await db.batch([teamspaceTargetStmt(db, parent.id, me.id), slot]);
-    checkTeamspaceTarget(me, t?.results[0] as TeamspaceTarget | undefined);
+    const need = database?.grants ? rankOf('full') : EDIT;
+    checkTeamspaceTarget(me, t?.results[0] as TeamspaceTarget | undefined, need);
     [parentKind, spaceKind, spaceId, aclId] = ['teamspace', 'teamspace', parent.id, `t:${parent.id}`];
-    guard = teamspaceWriteSql('?2', '?12');
+    guard = teamspaceWriteSql('?2', '?12', need);
     slotRes = s;
   } else {
     if (me.role === 'guest') fail(403, 'forbidden');
@@ -539,25 +549,37 @@ const SUBTREE = `WITH RECURSIVE sub(id) AS (
 /**
  * SQL true when a page below ?1 (trashed or not) with its own permissions gives
  * the caller ?2 less than `full`. Its inheriting descendants share its ACL, and
- * the rest of the subtree shares ?1's, so this covers every page below ?1.
+ * the rest of the subtree shares ?1's, so this covers every page below ?1. ACL-only (the import
+ * cap kept): a row grant never moves a subtree (R10/F5).
  */
 const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (SELECT id FROM sub) AND d.id <> ?1 AND d.perm_custom = 1
-    AND ${rankOnPageSql('d', '?2')} < 5)`;
+    AND ${importCapSql('d', aclRankSql('d', '?2'))} < 5)`;
 
 /**
- * SQL true while user ?2 may trash or restore page ?1: `full`, or `edit_content` on an unlocked
- * row (spec §7, P4-R14; a locked row needs `full`, P4-R60 M6).
+ * SQL true while user ?2 may trash or restore the non-row page ?1: ACL `full` (`hasFullSql`). Both
+ * statements that use it leave `kind = 'row'` out: a row's trash and restore go through the
+ * Workspace DO, guarded by `rowRightSql` (`edit_content` on an unlocked row, `full` on a locked
+ * one; ACL-only, so a row grant never trashes or restores: R10/F5, D10, P4-R14, P4-R60 M6).
  */
-const TRASH_RIGHT = (allowTrashed: boolean) => `(${hasFullSql('?1', '?2', { allowTrashed })}
-  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND tr.locked = 0 AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
+const TRASH_RIGHT = (allowTrashed: boolean) => hasFullSql('?1', '?2', { allowTrashed });
+
+/**
+ * The rights a row grant never gives (sharing, moves, trash, restore, purge: R10/F5): 403 when the
+ * caller's ACL-only level (`aclLevel`) is below `need`, as the SQL guard (`hasFullSql`, the ACL rank)
+ * refuses it. After `checkLevel`/`requireLive`, so a hidden page stays 404 and an imported one 409.
+ */
+function requireAclLevel(access: PageAccess, need: Level): PageAccess {
+  if (!atLeast(access.aclLevel, need)) fail(403, 'forbidden');
+  return access;
+}
 
 /** SQL (over page ?1) that keeps an agent's write off a template's tree (P6-R68): its batch writes before the check reads. */
 const agentTemplateRule = (me: AuthUser) =>
   isAgent(me) ? ` AND NOT EXISTS (SELECT 1 FROM pages tt WHERE tt.id = ?1 AND (tt.template = 1 OR tt.under_template = 1))` : '';
 
-/** A row below `full` cannot trash or restore it while it is locked (409 page_locked). */
+/** A row below `full` (ACL-only: a grant never trashes) cannot trash or restore it while it is locked (409 page_locked). */
 function checkRowLock(access: PageAccess): void {
-  if (access.page.kind === 'row' && access.page.locked && access.level !== 'full') fail(409, 'page_locked');
+  if (access.page.kind === 'row' && access.page.locked && access.aclLevel !== 'full') fail(409, 'page_locked');
 }
 
 /**
@@ -585,8 +607,10 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     )}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
-  const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const need = access?.page.kind === 'row' ? 'edit_content' : 'full';
+  const checked = requireLive(access, need);
   requireTemplateWrite(me, checked);
+  requireAclLevel(checked, need);
   checkRowLock(checked);
   if (checked.page.kind === 'row') {
     if (!env) throw new Error('trashPage: a row needs env');
@@ -638,8 +662,10 @@ export async function restorePage(
     db.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?3, edited_by = ?2 WHERE id = ?1 AND ${guard}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
-  const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const need = access?.page.kind === 'row' ? 'edit_content' : 'full';
+  const checked = checkLevel(access, need);
   requireTemplateWrite(me, checked);
+  requireAclLevel(checked, need);
   const { page } = checked;
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);
@@ -657,7 +683,7 @@ export async function restorePage(
 type PageTarget = {
   under_tpl: number;
   import_run: string | null;
-  kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null;
+  kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ar: number; ts_access: string | null;
 };
 
 /** Who moves a page: the AuthUser, or the plain copy of it the Workspace DO gets over RPC (`moverOf`). */
@@ -728,7 +754,7 @@ export async function movePage(
   const targetStmt =
     parent.kind === 'page'
       ? db.prepare(
-          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, tp.import_run, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, tp.import_run, ${rankOnPageSql('tp', '?2')} AS r, ${importCapSql('tp', aclRankSql('tp', '?2'))} AS ar, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
                   (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
            FROM pages tp WHERE tp.id = ?1`,
         ).bind(parent.id, me.id)
@@ -756,6 +782,8 @@ export async function movePage(
   const moving = requireLive(access, 'full');
   // Out of a template's tree or into one: template content, never an agent's (P6-R68).
   requireTemplateWrite(me, moving);
+  // ACL `full`, as the write's guard (hasFullSql): a row grant never moves a page (R10/F5).
+  requireAclLevel(moving, 'full');
   const { page } = moving;
   // Nothing moves out of a page of the open import run (Plan 8 F6) …
   requireNotImported({ import_run: page.parent_import_run });
@@ -768,7 +796,15 @@ export async function movePage(
     if (t.under_tpl && isAgent(me)) fail(404, 'page_not_found');
     // … nor into one (its rank is capped at view: the lock answers first).
     requireNotImported(t);
-    if (t.r < EDIT) fail(403, 'forbidden');
+    if (t.ar < EDIT) fail(403, 'forbidden');
+  }
+  // Out of a template's tree into ordinary pages: the rows of its inline databases stop being template
+  // content in one walk, and each person they list in a granting property becomes a row grant. The
+  // pairs are counted first and a move past ROW_ACCESS_MAX_GRANTS is refused (P5b-R15/F10, review F1).
+  if (page.under_template && !(parent.kind === 'page' && t!.under_tpl)) {
+    const [counted] = await db.batch([rowAccessPairsLeavingTemplateStatement(db, id)]);
+    const steps = pairsOf(counted);
+    if (steps > ROW_ACCESS_MAX_GRANTS) fail(400, 'too_many_steps', { params: { steps, max: ROW_ACCESS_MAX_GRANTS } });
   }
   const into = parent.kind === 'page' && t!.kind === 'database';
   // A caller that named the parent's kind (MCP move-pages' `type`): a page parent that is a
@@ -814,7 +850,7 @@ export async function movePage(
     closedTarget = t!.space_kind === 'teamspace' && t!.ts_access !== 'open';
     parentKind = into && !wrap ? 'database' : 'page';
     targetGuard = `EXISTS (SELECT 1 FROM pages tp WHERE tp.id = ?13 AND tp.trashed_at IS NULL AND tp.kind ${into ? `= 'database'` : `<> 'database'`} AND tp.acl_id = ?14
-      AND tp.space_kind = ?9 AND tp.space_id = ?10 AND ${rankOnPageSql('tp', '?2')} >= ${EDIT})`;
+      AND tp.space_kind = ?9 AND tp.space_id = ?10 AND ${importCapSql('tp', aclRankSql('tp', '?2'))} >= ${EDIT})`;
   } else if (parent.kind === 'teamspace') {
     const ts = extra[0]?.results[0] as TeamspaceTarget | undefined;
     checkTeamspaceTarget(me, ts);
@@ -1219,8 +1255,11 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   if (!UUID.test(id)) fail(404, 'page_not_found');
   const now = Date.now();
   const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
-  // A token finds no template content (P7-R68): the statements below run in the access check's own
-  // batch, so their SQL refuses a template root itself (final review F2: a token's 404 had purged it).
+  // ACL-only, as every right a row grant never gives (R10/F5): the root needs ACL `full`
+  // (hasFullSql) and `blocked` ranks the subtree's ACLs (aclRankSql), so a row's `full` grant never
+  // purges it or a subtree. A token finds no template content (P7-R68): the statements below run in
+  // the access check's own batch, so their SQL refuses a template root itself (final review F2: a
+  // token's 404 had purged it).
   const tokenRule = isAgent(me) ? ` AND ${templateFreeSql('r')}` : '';
   const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}${tokenRule}`);
   const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND +s.trashed_at IS NULL)`;
@@ -1258,7 +1297,8 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
     ).bind(id, now),
     ...purgeStatements(db, set, [id, now], now),
   ]);
-  if (!access || access.readLevel !== 'full') fail(404, 'page_not_found');
+  // The ACL level, uncapped (the root guard's hasFullSql): a `full` row grant gets the answer anyone below full gets.
+  if (!access || access.aclLevel !== 'full') fail(404, 'page_not_found');
   // A page of the open import run is never deleted (Plan 8 F25): the batch's guard (hasFullSql) held it already.
   requireNotImported(access.page);
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');

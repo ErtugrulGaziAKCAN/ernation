@@ -7,12 +7,15 @@ import {
   ROLLUP_FUNCTIONS_BY_TYPE,
   rollupResultType,
   peopleNotify,
+  rowAccessChanged,
+  rowAccessSpec,
   validateSchema,
   type PeopleConfig,
   type FType,
   type PropertyDef,
   type Schema,
 } from '../src/database';
+import { isGrantLevel } from '../src/permissions';
 import { DB_ID, PROPS, SCHEMA } from './fixtures/database';
 
 const TARGETS = new Map<string, Schema>([[DB_ID, SCHEMA]]);
@@ -265,11 +268,71 @@ describe('rollup result types', () => {
 describe('people notify (F44)', () => {
   it('a missing notify is all; users and none are kept; anything else is refused', () => {
     const people = (config: unknown) => ok(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]), new Map()).properties[1]!.config;
-    expect(people(undefined)).toEqual({ limit: null, notify: 'all' });
-    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users' });
-    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none' });
+    expect(people(undefined)).toEqual({ limit: null, notify: 'all', row_access: null });
+    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users', row_access: null });
+    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none', row_access: null });
     expect(validateSchema(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config: { notify: 'groups' } }]), new Map()).ok).toBe(false);
     expect(peopleNotify({ limit: null } as PeopleConfig)).toBe('all');
-    expect(peopleNotify({ limit: null, notify: 'none' })).toBe('none');
+    expect(peopleNotify({ limit: null, notify: 'none', row_access: null })).toBe('none');
+  });
+});
+
+describe('people row_access (Plan 5b Task 1, R18/F13)', () => {
+  const raw = (config: unknown) => input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]);
+  const people = (config: unknown) => ok(raw(config), new Map()).properties[1]!.config;
+
+  it('people config keeps row_access and defaults it to null', () => {
+    expect(people({ limit: null })).toEqual({ limit: null, notify: 'all', row_access: null });
+    expect(people({ row_access: 'edit' })).toEqual({ limit: null, notify: 'all', row_access: 'edit' });
+    expect(people({ row_access: null })).toEqual({ limit: null, notify: 'all', row_access: null });
+    for (const level of ['view', 'comment', 'edit_content', 'edit', 'full'] as const) expect(people({ row_access: level })).toMatchObject({ row_access: level });
+    for (const bad of ['none', 'owner', 1, true, {}]) {
+      expect(validateSchema(raw({ row_access: bad }), new Map()), JSON.stringify(bad)).toEqual({ ok: false, code: 'invalid_schema' });
+    }
+  });
+
+  it('normalizing keeps notify', () => {
+    expect(people({ notify: 'none', row_access: 'view' })).toEqual({ limit: null, notify: 'none', row_access: 'view' });
+  });
+
+  it('isGrantLevel accepts every level but none', () => {
+    expect(['view', 'comment', 'edit_content', 'edit', 'full'].every(isGrantLevel)).toBe(true);
+    expect([undefined, null, 'none', 'owner', 3].some(isGrantLevel)).toBe(false);
+  });
+});
+
+describe('rowAccessChanged and rowAccessSpec (Plan 5b Task 5)', () => {
+  const person = (id: string, row_access: unknown, type = 'people') => ({ id, name: id, type, config: type === 'people' ? { row_access } : {} });
+  const make = (...props: unknown[]) => ok(input([titleProp, ...props]), new Map());
+
+  it('rowAccessSpec lists the granting people properties in schema order, null for none', () => {
+    expect(rowAccessSpec(make())).toBeNull();
+    expect(rowAccessSpec(make(person('kisi0001', null)))).toBeNull();
+    expect(rowAccessSpec(make(person('kisi0001', 'edit')))).toEqual([['kisi0001', 'edit']]);
+    expect(rowAccessSpec(make(person('kisi0001', 'view'), { id: 'metin001', name: 'M', type: 'rich_text' }, person('kisi0002', 'full')))).toEqual([['kisi0001', 'view'], ['kisi0002', 'full']]);
+  });
+
+  it('rowAccessChanged: a level change, a new granting property, an unset one', () => {
+    const none = make(person('kisi0001', null));
+    const view = make(person('kisi0001', 'view'));
+    const edit = make(person('kisi0001', 'edit'));
+    expect(rowAccessChanged(none, none)).toBe(false);
+    expect(rowAccessChanged(view, view)).toBe(false);
+    expect(rowAccessChanged(none, view)).toBe(true);
+    expect(rowAccessChanged(view, edit)).toBe(true);
+    expect(rowAccessChanged(view, none)).toBe(true);
+    // new in `after`: only a granting one counts
+    expect(rowAccessChanged(make(), make(person('kisi0009', 'view')))).toBe(true);
+    expect(rowAccessChanged(make(), make(person('kisi0009', null)))).toBe(false);
+    // limit and notify never count
+    expect(rowAccessChanged(view, make({ ...person('kisi0001', 'view'), config: { row_access: 'view', limit: 1, notify: 'none' } }))).toBe(false);
+  });
+
+  it('a deleted property, or one retyped away from people, is ignored (P5b-R3)', () => {
+    const view = make(person('kisi0001', 'view'));
+    expect(rowAccessChanged(view, make())).toBe(false);
+    expect(rowAccessChanged(view, make({ id: 'kisi0001', name: 'kisi0001', type: 'rich_text' }))).toBe(false);
+    // retyped TO people with row_access set: a new grant
+    expect(rowAccessChanged(make({ id: 'kisi0001', name: 'x', type: 'rich_text' }), view)).toBe(true);
   });
 });

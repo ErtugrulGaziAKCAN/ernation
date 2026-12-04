@@ -8,10 +8,13 @@
 // until Task 9). editor-open.test.tsx opens a page in the real editor and checks the room's
 // document is left byte for byte as it was.
 import { ServerBlockNoteEditor } from '@blocknote/server-util';
-import { BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, EDITOR_SCHEMA_VERSION, FRAGMENT, INLINE_SPECS, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { stripRefTitles, BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, EDITOR_SCHEMA_VERSION, FRAGMENT, INLINE_SPECS, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+import { ALL_BLOCKS as ALL_BLOCKS_WITH_TITLES, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+
+// A page body names pages by id only (P5b-R45): what a room's document holds is the fixture without page titles.
+const ALL_BLOCKS = stripRefTitles(ALL_BLOCKS_WITH_TITLES);
 import { knownLanguage } from '../src/editor/blocks/languages';
 import { editorSchema } from '../src/editor/schema';
 

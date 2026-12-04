@@ -9,11 +9,11 @@ import {
   type PropertyDef,
   type RowMove,
 } from '@ernation/shared';
-import { aclRankSql, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, rankOnPageSql, rowGrantRankSql, UUID } from '../acl/acl';
 import { isRow, parentItemOf, type CachedRow } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import {
-  answerAcls,
+  answerScope,
   answerPeople,
   applyValues,
   catching,
@@ -55,15 +55,36 @@ import type { Caller } from './stub';
 /** A moved row as the refusals read it, with the caller's rank on it. */
 type RowAccess = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; acl_id: string; r: number; template?: number | null };
 /**
- * The moved rows (`?1`, a JSON id list) read once (`AS MATERIALIZED`), and the caller's (?2) rank
- * once per distinct (ACL, space) of them: a rank depends only on those columns of a page
- * (`rankOnPageSql`), and a database's rows nearly always share one (P5-R49 M3). `where` narrows
- * the rows (the write guard's per-row rule).
+ * The moved rows (`?1`, a JSON id list) read once (`AS MATERIALIZED`), and the caller's (?2) ACL
+ * rank once per distinct (ACL, space) of them: an ACL rank depends only on those columns of a page
+ * (`aclRankSql`), and a database's rows nearly always share one (P5-R49 M3). A row's own grant
+ * (Plan 5b, `rowGrantRankSql`) is per row: each moved row is ranked with the higher of the two
+ * (`movedBelowSql`), never its siblings with its grant. `where` narrows the rows (the write guard's
+ * per-row rule).
  */
 const movedSql = (where = '1') =>
-  `WITH mr AS MATERIALIZED (SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.acl_id, p.space_kind, p.space_id, p.template FROM pages p
+  `WITH mr AS MATERIALIZED (SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.acl_id, p.space_kind, p.space_id, p.template, p.under_template FROM pages p
      WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${where}),
    mt AS (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM mr) t)`;
+
+/**
+ * SQL true when a moved row ranks below `min`: the higher of its tuple's ACL rank and its own grant.
+ * The ACL ranks are computed once per tuple (`mt`), and only a tuple below `min` looks at its rows'
+ * grants (a row without one costs its primary-key probe, no read), so a caller with the rank on the
+ * database's ACL reads what it read before grants existed.
+ */
+const movedBelowSql = (min: number) =>
+  `EXISTS (SELECT 1 FROM mt WHERE mt.r < ${min} AND EXISTS (
+     SELECT 1 FROM mr WHERE mr.acl_id = mt.acl_id AND mr.space_kind = mt.space_kind AND mr.space_id IS mt.space_id
+       AND ${rowGrantRankSql('mr', '?2')} < ${min}))`;
+
+/**
+ * The write guard of a move, over ?1 the moved ids, ?2 the caller, ?4 the database: every row is live,
+ * unlocked, a non-template row of that database, and ranks at least edit_content (its ACL tuple's rank
+ * or its own grant). Exported so a test can evaluate it without the TypeScript refusals in front.
+ */
+export const moveGuardSql = () => `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
+      SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT ${movedBelowSql(EDIT_CONTENT)})`;
 
 const groupOf = (v: unknown): RowMove['group'] => {
   if (v === undefined) return undefined;
@@ -127,25 +148,31 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // database's rows nearly always share one), not once per row (P5-R49 M3).
     const access = ctx.d1
       .prepare(
-        `${movedSql()} SELECT id, kind, parent_id, trashed_at, locked, acl_id, space_kind, space_id, template, NULL AS r FROM mr
-         UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, acl_id, space_kind, space_id, NULL, r FROM mt`,
+        `${movedSql()} SELECT id, kind, parent_id, trashed_at, locked, acl_id, space_kind, space_id, template, NULL AS r, ${rowGrantRankSql('mr', '?2')} AS g FROM mr
+         UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, acl_id, space_kind, space_id, NULL, r, NULL FROM mt`,
       )
       .bind(JSON.stringify(ids), by.id);
     // The ranks the answer needs and those of every row ACL (neighbour positions come only from rows the writer can see, M1).
-    const acls = cachedDb ? [...new Set([...answerAcls(ctx.store, cachedRows.map((row) => ({ row, schema: cachedDb.schema })), refIds, cachedDb.page.acl_id), ...rowAclsOf(cachedDb)])] : [];
-    const r = await read(ctx, by, dbId, [dbId], [access, ...refStatements(ctx.d1, by, refIds, undefined, undefined, people)], acls);
+    const answers = cachedDb ? answerScope(ctx.store, cachedRows.map((row) => ({ row, schema: cachedDb.schema })), refIds, cachedDb.page.acl_id) : { acls: [], dbs: [] };
+    // The writer's grants in this database matter only for rows under another ACL.
+    const rowAcls = cachedDb ? rowAclsOf(cachedDb) : [];
+    const scope = cachedDb ? { acls: [...new Set([...answers.acls, ...rowAcls])], dbs: [...new Set([...answers.dbs, ...(rowAcls.length ? [dbId] : [])])] } : answers;
+    const r = await read(ctx, by, dbId, [dbId], [access, ...refStatements(ctx.d1, by, refIds, undefined, undefined, people)], scope);
     const dbAccess = r.access;
     if (!dbAccess || dbAccess.r <= 0 || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
+    // As createRows: no row under another ACL, so the writer's grants add nothing in this database.
+    if (cachedDb && rowAcls.length === 0) r.ranks.dbs.add(dbId);
     if (dbAccess.kind !== 'database') return refuse(400, 'not_a_database');
     // Rows of the open import run's database (Plan 8 F6); their per-ACL ranks are not capped.
     const imported = guardWritable(ctx.store, [dbId], ids, [dbAccess]);
     if (imported) return imported;
     // The statement's rows, then its (ACL, space) triples with their rank, joined here (a join in SQL read more).
-    type Part = Omit<RowAccess, 'r' | 'id'> & { id: string | null; space_kind: string; space_id: string; r: number | null };
+    type Part = Omit<RowAccess, 'r' | 'id'> & { id: string | null; space_kind: string; space_id: string; r: number | null; g: number | null };
     const parts = (r.others[0]?.results ?? []) as Part[];
     const key = (x: Part) => JSON.stringify([x.acl_id, x.space_kind, x.space_id]);
     const rankOf = new Map(parts.filter((x) => x.id === null).map((x) => [key(x), x.r ?? 0]));
-    const rowsAccess = new Map(parts.filter((x) => x.id !== null).map((x): [string, RowAccess] => [x.id!, { ...x, id: x.id!, r: rankOf.get(key(x)) ?? 0 }]));
+    // Each row: the higher of its tuple's ACL rank and its own grant (movedBelowSql's rule).
+    const rowsAccess = new Map(parts.filter((x) => x.id !== null).map((x): [string, RowAccess] => [x.id!, { ...x, id: x.id!, r: Math.max(rankOf.get(key(x)) ?? 0, x.g ?? 0) }]));
     // Every row, then the refusal of the first that fails: unseen or elsewhere, then below edit_content, then locked.
     const list = ids.map((id) => rowsAccess.get(id));
     // A template is no row to move (F10): as an unknown id.
@@ -176,16 +203,16 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     const now = Date.now();
     const draft = new SchemaDraft(db);
     // Every moved row live, unlocked and in this database, and the caller's rank at least
-    // edit_content on each distinct (ACL, space) of them: the read's rule, once per triple (M3).
+    // edit_content on each of them: the read's rule, the ACL rank once per triple (M3) and each
+    // row's own grant (movedBelowSql).
     // `+` keeps the lookup on the ids: an index on parent_id or trashed_at would walk the database.
-    const guard = `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
-      SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT EXISTS (SELECT 1 FROM mt WHERE mt.r < ${EDIT_CONTENT}))`;
+    const guard = moveGuardSql();
     // A row moved into a person's column (a board or a group by person) tells that person (F20).
     const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     // Neighbours only among the rows the writer can see: a move's key never hints at a hidden row (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, r.ranks, { acl: db.page.acl_id, rank: dbAccess.r });
     // Templates are no neighbours: an anchor naming one is refused as an unknown row (F10).
-    const keys = new Map([...db.rows.values()].filter((row) => isRow(row) && (seen.get(row.acl_id) ?? 0) > 0).map((row) => [row.id, row.position]));
+    const keys = new Map([...db.rows.values()].filter((row) => isRow(row) && seen(row) > 0).map((row) => [row.id, row.position]));
     for (const m of moves) {
       const row: CachedRow | undefined = txn.staged.get(m.id)?.row ?? db.rows.get(m.id);
       if (!row) return refuse(404, 'page_not_found');
@@ -232,10 +259,13 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     if (!out.ok) return out;
     const after = ids.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
     // The answer is masked as the caller sees it: the read batch gave the rank on every moved row's ACL.
+    // The ACL ranks the neighbour lookup found join the answer's (ACL entries only: a grant is on a page).
     const known = knownRanks(r.ranks, refs);
-    for (const [a, rank] of seen) if (!known.has(a)) known.set(a, rank);
+    const acls = new Map(known.acls);
+    for (const [a, rank] of seen.acls) if (!acls.has(a)) acls.set(a, rank);
+    const knownAll = { ...known, acls };
     const asked: KnownPeople = { asked: [...refIds, ...people], listable: refs.users };
-    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, after, { acl: db.page.acl_id, rank: dbAccess.r }, known, asked, draft.schema);
+    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, after, { kind: 'acl', acl: db.page.acl_id, rank: dbAccess.r }, knownAll, asked, draft.schema);
     return ok(`{"rows":[${shown.map((x) => JSON.stringify(x)).join(',')}]}`);
   });
 }

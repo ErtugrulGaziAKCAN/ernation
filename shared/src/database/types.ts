@@ -3,6 +3,7 @@
 // normalizeValue (values.ts) turn untrusted JSON into these shapes.
 import { BLOCK_COLORS } from '../blocks/spec';
 import type { InlineContent } from '../blocks/types';
+import type { GrantLevel } from '../permissions';
 
 export const PROPERTY_TYPES = [
   'title', 'rich_text', 'number', 'select', 'multi_select', 'status', 'date', 'people', 'files', 'checkbox', 'url',
@@ -58,7 +59,12 @@ export type StatusConfig = { options: Option[]; groups: { id: StatusGroupId; opt
  */
 export const PEOPLE_NOTIFY = ['all', 'users', 'none'] as const;
 export type PeopleNotify = (typeof PEOPLE_NOTIFY)[number];
-export type PeopleConfig = { limit: 1 | null; notify?: PeopleNotify };
+/**
+ * `row_access` (Plan 5b, R18/F13): the level the people listed in this property get on the row's page
+ * (Notion's row access); `null` grants nothing. The `row_access` table is derived from it by 0036's
+ * triggers. Schemas stored before it have none: read as `null`.
+ */
+export type PeopleConfig = { limit: 1 | null; notify?: PeopleNotify; row_access: GrantLevel | null };
 /** A people property's `notify`, a missing one read as 'all'. */
 export const peopleNotify = (config: { notify?: unknown }): PeopleNotify =>
   config.notify === 'users' || config.notify === 'none' ? config.notify : 'all';

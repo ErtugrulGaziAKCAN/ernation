@@ -10,6 +10,7 @@ import {
   MAX_COMMENT_CHARS,
   MAX_COMMENTS_PER_THREAD,
   MAX_THREADS_MAP_BYTES,
+  stripRefTitles,
   MAX_THREADS_PER_PAGE,
   type Block,
   type InlineContent,
@@ -93,7 +94,8 @@ function body(c: NotionComment, thread: string, ctx: ThreadsCtx): Block[] | null
     if (url === '') return [];
     return [mk(a.category === 'image' ? 'image' : 'file', uuidv5(`${c.id}:attachment:${n}`), { url: `ernfile:${fileSourceKey(url)}`, name: fileName(url) })];
   });
-  const make = (content: InlineContent[]) => [mk('paragraph', uuidv5(`${c.id}:body`), {}, content), ...files];
+  // A page mention keeps its page's id only (P5b-R45): comment bodies sit in the page's shared document.
+  const make = (content: InlineContent[]) => stripRefTitles([mk('paragraph', uuidv5(`${c.id}:body`), {}, content), ...files]);
   const whole = make(inline);
   if (fits(whole)) return isEmpty(whole) ? null : whole;
   // The longest start of the text that fits both caps (a longer start never fits when a shorter one does not).

@@ -939,7 +939,8 @@ describe('row freshness (0018 triggers)', () => {
     expect(measured.calls).toBeLessThanOrEqual(3);
     // The bulk update looks each row up by id (a join the other way read 250,000 rows).
     // Migration 0042's relation_refs triggers read each rewritten row's old and new values (6,064-6,881 measured).
-    expect(measured.read).toBeLessThanOrEqual(14 * 500);
+    // 0042's relation_refs triggers and Plan 5b's 0036 row_access triggers together (7,383 measured).
+    expect(measured.read).toBeLessThanOrEqual(15 * 500);
   });
 });
 

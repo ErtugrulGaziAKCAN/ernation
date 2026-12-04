@@ -49,6 +49,7 @@ export {
   type RefView,
 } from './markdown-edit';
 export { blocksToSearchText, blocksToText, inlineSearchText } from './text';
+export { fillMarkdownTitles, fillRefTitles, holdsRefTitles, placeholdersWithoutIds, propsWithoutTitles, stripDocTitles, stripElementTitles, stripRefTitles, templateWithoutTitles, titledElements } from './ref-titles';
 export { parseBlocks, parseInline, structureProblem } from './validate';
 export { buttonTemplate, cloneWithNewIds } from './button';
 export { fileRefs } from './file-refs';

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { copyFragment, FRAGMENT, hasSubpageBlock, parseBlocks, readBlocks, structureProblem, removeSubpageBlocks, swapRefBlocks, writeBlocks, type Block } from '../src/blocks';
+import { copyFragment, FRAGMENT, hasSubpageBlock, parseBlocks, readBlocks, structureProblem, removeSubpageBlocks, stripRefTitles, swapRefBlocks, writeBlocks, type Block } from '../src/blocks';
 import { ALL_BLOCKS } from './fixtures/all-blocks';
 
 const para = (id: string, text: string): Block => ({
@@ -15,11 +15,15 @@ describe('Yjs block fragment', () => {
   it('writeBlocks then readBlocks returns the same blocks', () => {
     const doc = new Y.Doc();
     writeBlocks(doc, ALL_BLOCKS, 'replace');
-    expect(readBlocks(doc)).toEqual(ALL_BLOCKS);
+    // Page references by id only (P5b-R45): the document never holds a target's title.
+    const stored = stripRefTitles(ALL_BLOCKS);
+    expect(stored).not.toBe(ALL_BLOCKS);
+    expect(readBlocks(doc)).toEqual(stored);
+    expect(new TextDecoder().decode(Y.encodeStateAsUpdate(doc))).not.toContain('Bağlı');
     // Through an encoded update too, the way the room stores it.
     const other = new Y.Doc();
     Y.applyUpdate(other, Y.encodeStateAsUpdate(doc));
-    expect(readBlocks(other)).toEqual(ALL_BLOCKS);
+    expect(readBlocks(other)).toEqual(stored);
     // A second replace leaves only the new blocks.
     writeBlocks(doc, [para('r', 'Yeni')], 'replace');
     expect(readBlocks(doc)).toEqual([para('r', 'Yeni')]);
@@ -105,7 +109,7 @@ describe('Yjs block fragment', () => {
     const origins: unknown[] = [];
     to.on('update', (_u: Uint8Array, origin: unknown) => origins.push(origin));
     copyFragment(from, to, 'restore');
-    expect(readBlocks(to)).toEqual(ALL_BLOCKS);
+    expect(readBlocks(to)).toEqual(stripRefTitles(ALL_BLOCKS));
     expect(origins).toEqual(['restore']);
     expect(to.getXmlFragment(FRAGMENT).length).toBe(from.getXmlFragment(FRAGMENT).length);
   });
@@ -179,9 +183,9 @@ describe('database ref blocks (Plan 5 Task 10, F13: an inline database block is 
     expect(out[1]!.children[0]).toMatchObject({ id: 's2', type: 'database', props: { databaseId: 'd-1', linkId: '' } });
     expect(out[2]).toMatchObject({ id: 'l', type: 'database', props: { databaseId: 'd-1', linkId: 'link-1' } });
     expect(out[3]).toMatchObject({ id: 'o', type: 'subpage' });
-    // And back: the label is the title given.
+    // And back: by id only, the title given is not stored (P5b-R45).
     expect(swapRefBlocks(doc, 'd-1', 'subpage', 'Görevler')).toBe(2);
-    expect(readBlocks(doc)[0]).toMatchObject({ id: 's1', type: 'subpage', props: { pageId: 'd-1', label: 'Görevler' } });
+    expect(readBlocks(doc)[0]).toMatchObject({ id: 's1', type: 'subpage', props: { pageId: 'd-1', label: '' } });
     expect(readBlocks(doc)[2]).toMatchObject({ id: 'l', type: 'database', props: { linkId: 'link-1' } });
   });
 

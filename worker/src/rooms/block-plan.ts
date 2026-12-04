@@ -92,15 +92,6 @@ export function newBlocksRefused(blocks: Block[], view: RefView): Block | null {
   return null;
 }
 
-/** Page-link labels a write leaves empty take the target's title (what the app shows until it reads the page). */
-function labelled(blocks: Block[], titleOf: (id: string) => string | undefined): Block[] {
-  return blocks.map((b) => ({
-    ...b,
-    props: b.type === 'pageLink' && !b.props.label ? { ...b.props, label: titleOf(String(b.props.pageId)) ?? '' } : b.props,
-    children: labelled(b.children, titleOf),
-  }));
-}
-
 /** The id a children list shows for a block: a sub-page or inline database block is its page. */
 const listedId = (b: Block): string =>
   b.type === 'subpage' ? String(b.props.pageId) : b.type === 'database' && !b.props.linkId ? String(b.props.databaseId) : b.id;
@@ -114,7 +105,7 @@ const paragraph = (): Block => ({ id: crypto.randomUUID(), type: 'paragraph', pr
  * hold blocks, a layout BlockNote cannot hold), 400 `table_has_merged_cells`, 400 `invalid_request`
  * (`after` not a child of the parent), 409 `hidden_reference_changed`, 413 `page_content_full` (the D1 copy would not fit).
  */
-export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, titleOf: (id: string) => string | undefined = () => undefined): BlockPlan {
+export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView): BlockPlan {
   let blocks = current;
   const out: YBlockOp[] = [];
   const touched: BlockTouched[] = [];
@@ -138,7 +129,8 @@ export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, ti
       if (op.listFormats && listFormatRefused(op.blocks, childrenDepth(blocks, op.parent), op.listFormats)) return refuse(400, 'list_format_by_depth');
       const bad = newBlocksRefused(op.blocks, view);
       if (bad) return hiddenChanged(bad);
-      const added = labelled(freshIds(op.blocks, blocks), titleOf);
+      // A page link keeps its page's id only (P5b-R45): the room's writeBlocks stores no title.
+      const added = freshIds(op.blocks, blocks);
       const insert = (list: Block[]) => {
         const at = afterBlock === undefined ? list.length : list.findIndex((b) => b.id === afterBlock.id) + 1;
         return [...list.slice(0, at), ...added, ...list.slice(at)];

@@ -644,7 +644,8 @@ describe('D1 cost (spec §12)', () => {
       expect(m.calls).toBe(2);
       // Migration 0042: each partner value is also one relation_refs entry (2,008 measured, was 1,009).
       expect(m.written).toBeLessThanOrEqual(2 * 1000 + 30);
-      // Reads: the relation_refs triggers read each rewritten row's old and new values (6,100-8,300 measured, was 2,623).
+      // Reads: the relation_refs triggers read each rewritten row's old and new values (6,100-8,300 measured),
+      // plus Plan 5b Task 1 (0036): +1 read per partner row whose props change (~+500).
       expect(m.read).toBeLessThanOrEqual(10 * 1000);
     }
   });

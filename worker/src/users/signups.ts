@@ -87,7 +87,9 @@ signups.post('/:id/reject', async (c) => {
     changeRows(db, me, now, [['', 'workspace', 'w']], `NOT EXISTS (SELECT 1 FROM users WHERE id = ?1 AND status = 'pending')`, [id]),
     bumpSeq(db),
   ]);
-  if ((results[1]?.meta.changes ?? 0) + (results[2]?.meta.changes ?? 0) !== 1) fail(404, 'not_found');
+  // The two are exclusive (a placeholder reverts, any other row goes). D1's `changes` counts trigger
+  // writes too (0036's row_access_users_ad), so only "neither acted" is tested.
+  if ((results[1]?.meta.changes ?? 0) + (results[2]?.meta.changes ?? 0) === 0) fail(404, 'not_found');
   return c.json({ ok: true });
 });
 

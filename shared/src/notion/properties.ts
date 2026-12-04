@@ -280,7 +280,7 @@ function schemaConfig(type: PropertyType, c: Record<string, unknown>): PropertyD
     case 'last_edited_time':
       return { date_format: 'full', time_format: '24' };
     case 'people':
-      return { limit: null };
+      return { limit: null, row_access: null };
     case 'relation': {
       const target = typeof c.data_source_id === 'string' ? c.data_source_id : bad();
       const dual = c.type === 'dual_property' && isObj(c.dual_property) && typeof c.dual_property.synced_property_id === 'string' ? c.dual_property.synced_property_id : null;

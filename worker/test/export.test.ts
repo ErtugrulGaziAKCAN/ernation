@@ -253,7 +253,8 @@ describe('export pages and visible', () => {
     const unknown = crypto.randomUUID();
     const withHidden = await (await visibleOf(bea, [ids[0]!, hidden])).text();
     const withUnknown = await (await visibleOf(bea, [ids[0]!, unknown])).text();
-    expect(JSON.parse(withHidden)).toEqual({ visible: [ids[0]] });
+    // With the visible pages' titles (P5b-R45: a body names pages by id only).
+    expect(JSON.parse(withHidden)).toEqual({ visible: [ids[0]], titles: { [ids[0]!]: 'Gövde 0' } });
     expect(withHidden).toBe(withUnknown);
     expect(((await json(await visibleOf(ali, [ids[0]!, hidden, unknown]))) as { visible: string[] }).visible.sort()).toEqual([ids[0]!, hidden].sort());
     expect(await refusal(await visibleOf(bea, Array.from({ length: 1001 }, () => unknown)))).toEqual({ status: 400, code: 'invalid_request' });

@@ -26,19 +26,20 @@ import {
   peopleNotify,
   usableTemplateValues,
 } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, rowGrantEntriesSql, rowGrantRankSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
 import { noticeStatements, snippetOf, type Notice } from '../comments/notify';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
 import { addressesStmt, addressOf, type AddressRow } from './address';
-import { aclsOf, emailsReadOf, isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
+import { emailsReadOf, isRow, parentItemOf, scopeOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type Scope } from './cache';
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
+import { newGrantPairs, ROW_ACCESS_MAX_GRANTS, tooManyGrants } from './row-access';
 import { chunks } from './schema-ops';
-import { guardWritable, isImportLocked } from '../import/lock';
+import { guardWritable, importCapSql, isImportLocked } from '../import/lock';
 import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { noTemplatesFor, type Caller } from './stub';
 
@@ -96,18 +97,34 @@ export function templateContentRefusal(db: { page: { under_template?: number } }
 export const USERS_TTL_MS = 5 * 60_000;
 
 /**
+ * A rank an access check already gave (Plan 5b Task 4). `'acl'` is only for a rank computed without
+ * row grants: a database page's access, or a referenced page's `ar`. `'page'` is for a subject row's
+ * `rankOnPageSql`, which includes the row's own grant: it counts for that page alone, never for the
+ * other rows of its ACL.
+ */
+export type Vouch = { kind: 'acl'; acl: string; rank: number } | { kind: 'page'; id: string; acl: string; rank: number };
+
+/**
+ * The ranks a write's read batch already looked up: by ACL (uncapped, never including a row grant)
+ * and by page (the reader's row grants in `dbs` and each referenced page's own rank). `dbs`: the
+ * databases whose grants of the reader were looked up, so a presenter asks for no grant twice (a
+ * database absent from it counts as "no grant", the fail-closed side).
+ */
+export type Known = { acls: ReadonlyMap<string, number>; pages: ReadonlyMap<string, number>; dbs: ReadonlySet<string> };
+
+/**
  * Rows as one reader may see them (query.ts `presentRows`: relation values without the rows they
- * cannot see, `restricted` for computed values that read such a row). `vouched`: the ACL whose
- * rank the caller's access check already gave.
+ * cannot see, `restricted` for computed values that read such a row). `vouched`: the rank the
+ * caller's access check already gave.
  */
 export type Presenter = (
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
+  vouched: Vouch,
   schema: Schema,
-  /** The writer's rank on ACLs the write's read batch already looked up. */
-  known: ReadonlyMap<string, number>,
+  /** The writer's ranks on ACLs and pages the write's read batch already looked up. */
+  known: Known,
   /** Whom of the people the write's read batch asked about the writer may list (emails values read, P4-R67). */
   people: KnownPeople,
 ) => Promise<RowOut[]>;
@@ -115,26 +132,42 @@ export type Presenter = (
 /** People a read batch asked about (P4-R67): `listable` holds those of `asked` the caller may list. */
 export type KnownPeople = { asked: Iterable<string>; listable: ReadonlySet<string> };
 
-/** The caller's rank on `acls`: one row per ACL they can see (what masking reads, query.ts). */
-export function aclRanksStatement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
-  return d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`).bind(by.id, JSON.stringify(acls));
+/**
+ * The caller's rank on `acls`: one row per ACL they can see (what masking reads, query.ts), and every
+ * `r:<row>` entry of the caller's own row grants in the databases `dbs` (a grant is read only for the
+ * databases the answer shows or reads; none when `dbs` is empty).
+ */
+export function aclRanksStatement(d1: D1Database, by: Caller, acls: string[], dbs: string[] = []): D1PreparedStatement {
+  const aclPart = `SELECT acl_id, r FROM (${myAclsSql('?1', 'none')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`;
+  // Only the grants when no ACL is asked: a warm read that has every ACL rank reads no other arm of the rule.
+  const grantPart = rowGrantEntriesSql('?1', '?3');
+  if (dbs.length === 0) return d1.prepare(aclPart).bind(by.id, JSON.stringify(acls));
+  if (acls.length === 0) return d1.prepare(grantPart).bind(by.id, '[]', JSON.stringify(dbs));
+  return d1.prepare(`${aclPart} UNION ALL ${grantPart}`).bind(by.id, JSON.stringify(acls), JSON.stringify(dbs));
 }
 
-/** aclRanksStatement's result as ACL → rank (an asked ACL the caller cannot see: 0). */
-export function ranksOf(asked: Iterable<string>, result: D1Result | undefined): Map<string, number> {
-  const out = new Map<string, number>();
-  for (const a of asked) out.set(a, 0);
-  for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) out.set(r.acl_id, r.r);
-  return out;
+/** What `aclRanksStatement` read: ranks by ACL (an asked ACL the caller cannot see: 0) and by row id (the caller's row grants; an asked database with none gives nothing but counts as known). */
+export type Ranks = { acls: Map<string, number>; grants: Map<string, number>; dbs: Set<string> };
+
+/** aclRanksStatement's result. */
+export function ranksOf(asked: Scope, result: D1Result | undefined): Ranks {
+  const acls = new Map<string, number>();
+  const grants = new Map<string, number>();
+  for (const a of asked.acls) acls.set(a, 0);
+  for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) {
+    if (r.acl_id.startsWith('r:')) grants.set(r.acl_id.slice(2), r.r);
+    else acls.set(r.acl_id, r.r);
+  }
+  return { acls, grants, dbs: new Set(asked.dbs) };
 }
 /** Rows as an agent reads them (query.ts `agentRow`: values by name, pages as links under `origin`), masked the same way. */
 export type AgentPresenter = (
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
+  vouched: Vouch,
   schema: Schema,
-  known: ReadonlyMap<string, number>,
+  known: Known,
   origin: string,
   /** The people the writer may list (read with the write); null: the presenter reads them. */
   listable: ReadonlySet<string> | null,
@@ -201,8 +234,8 @@ function presentAgent(
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
-  known: ReadonlyMap<string, number>,
+  vouched: Vouch,
+  known: Known,
   origin: string,
   listable: ReadonlySet<string>,
   schema: Schema = db.schema,
@@ -217,8 +250,8 @@ export function present(
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
-  known: ReadonlyMap<string, number>,
+  vouched: Vouch,
+  known: Known,
   people: KnownPeople,
   schema: Schema = db.schema,
 ): Promise<RowOut[]> {
@@ -276,18 +309,19 @@ function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string
   return [...out];
 }
 
-type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number };
+type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number; ar?: number };
 /** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
 /** `import_run`: the open Notion import run that made the page (Plan 8): read-only (`r` is capped at view). */
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null; acl_id?: string; g?: number };
 
 /**
  * One read batch: the subject page with the caller's rank on it, `others`, the relation edges
  * when the DO has not read them yet, account names when formulas or an agent's answer may need them, the caller's rank
- * on `acls` (what masking the answer needs, known from the cache beforehand, P4-R62 M5), and the
+ * on `scope` (what masking the answer needs, known from the cache beforehand, P4-R62 M5; its ACLs, and the
+ * reader's row grants in its databases), and the
  * catch-up of the databases linked to `seed`.
  */
-export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], acls: string[] = [], opts: { users?: boolean } = {}) {
+export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], scope: Scope = { acls: [], dbs: [] }, opts: { users?: boolean } = {}) {
   const { store, d1 } = ctx;
   const needEdges = !store.hasEdges();
   const comp = needEdges ? new Set(seed) : store.component(seed);
@@ -296,22 +330,27 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
   const usersStmt =
     !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare(USERS_SQL)] : [];
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
-  const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
+  const asked = scope.acls.length > 0 || scope.dbs.length > 0;
+  const aclStmt = asked ? [aclRanksStatement(d1, by, scope.acls, scope.dbs)] : [];
   const res = await d1.batch([
-    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
+    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, p.acl_id, ${rankOnPageSql('p', '?2')} AS r, ${rowGrantRankSql('p', '?2')} AS g FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
     ...others, ...edgeStmt, ...usersStmt, ...aclStmt, ...ens.stmts,
   ]);
   const access = (res[0]?.results[0] as Access | undefined) ?? null;
   let at = 1 + others.length;
   if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
   if (usersStmt.length) setUsers(ctx, res[at++]);
-  const ranks = acls.length ? ranksOf(acls, res[at++]) : new Map<string, number>();
+  const ranks = asked ? ranksOf(scope, res[at++]) : ranksOf(scope, undefined);
+  // The subject's ACL rank without a lookup: its page rank `r` is the higher of its ACL's and the
+  // reader's grant `g` on it (then the import cap), so a rank above the grant is the ACL's. Equal to
+  // a grant, the ACL's is not known (presentation asks for it, only for a grant holder's write).
+  if (access?.acl_id !== undefined && !ranks.acls.has(access.acl_id) && (access.g === 0 || access.r > (access.g ?? 0))) ranks.acls.set(access.acl_id, access.r);
   const ensured = ens.apply(res.slice(at));
   return { access, others: res.slice(1, 1 + others.length), ensured, comp, ranks };
 }
 
 /**
- * The ACLs masking a write's answer will need, as far as the cache knows before the write: those
+ * The scope (ACLs, and the databases whose row grants of the reader count) masking a write's answer will need, as far as the cache knows before the write: those
  * of the rows `rows` relate to or read, and those of each page the write references with what it
  * relates to and reads (a value's touched set is transitive, so what a new target reads is in
  * it). `own`: the ACL the write's access check covers. Nothing on a cold cache: the references'
@@ -322,20 +361,26 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
  * ACL) needs ranks nobody predicted: then even a warm write's answer costs a third D1 call
  * (presentRows' `vis.load`). It stays correctly masked; only the cost differs (Task 7 N1).
  */
-export function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
-  const out = new Set<string>();
-  for (const { row, schema } of rows) for (const a of aclsOf(store, schema, [row])) out.add(a);
+export function answerScope(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined, home?: string): Scope {
+  const acls = new Set<string>();
+  const dbs = new Set<string>();
+  const take = (scope: Scope) => {
+    for (const a of scope.acls) acls.add(a);
+    for (const d of scope.dbs) dbs.add(d);
+  };
+  for (const { row, schema } of rows) take(scopeOf(store, schema, [row], undefined, home));
   for (const id of refIds) {
     const f = store.findRow(id);
-    if (f) for (const a of aclsOf(store, f.db.schema, [f.row])) out.add(a);
+    if (f) take(scopeOf(store, f.db.schema, [f.row]));
   }
-  if (own !== undefined) out.delete(own);
-  return [...out];
+  // The subject's own ACL needs no lookup (a database's vouch, or the one `read` derives for a row).
+  if (own !== undefined) acls.delete(own);
+  return { acls: [...acls], dbs: [...dbs] };
 }
 
 /**
  * The people whose emails the answer's values read, as far as the cache knows before the write
- * (answerAcls' rows and referenced pages; P4-R67): which of them the writer may list rides in the
+ * (answerScope's rows and referenced pages; P4-R67): which of them the writer may list rides in the
  * write's read batch. A value that reads a new email after the write is looked up when presented.
  */
 export function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
@@ -347,11 +392,20 @@ export function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: str
   return [...out];
 }
 
-/** The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own rank. */
-export function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
-  const out = new Map(ranks);
-  for (const p of refs.pages.values()) if (!out.has(p.acl_id)) out.set(p.acl_id, p.r);
-  return out;
+/**
+ * The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own.
+ * A page's `ar` (its ACL's rank, without any row grant) goes under its ACL; its `r` (the rank with
+ * the reader's grant on that page) under the page's id, so a grant on one row never lands on the
+ * ACL its siblings share (Review Focus 1). A page the batch gave no `ar` (an address) adds no ACL rank.
+ */
+export function knownRanks(ranks: Ranks, refs: Refs): Known {
+  const acls = new Map(ranks.acls);
+  const pages = new Map(ranks.grants);
+  for (const p of refs.pages.values()) {
+    if (p.ar !== undefined && !acls.has(p.acl_id)) acls.set(p.acl_id, p.ar);
+    pages.set(p.id, Math.max(pages.get(p.id) ?? 0, p.r));
+  }
+  return { acls, pages, dbs: ranks.dbs };
 }
 
 /** The ACLs of a database's rows other than its own (a row shared on its own has one). */
@@ -361,17 +415,29 @@ export function rowAclsOf(db: DbCache): string[] {
   return [...out];
 }
 
+/** The writer's rank on a row of the database (`acls`: the ACL ranks the lookup found, to share with the answer's masking). */
+export type RowRanks = ((row: { id: string; acl_id: string }) => number) & { acls: ReadonlyMap<string, number> };
+
 /**
- * The writer's rank on every row ACL of `db`, for neighbour positions taken only from rows they
- * can see (P5-R49 M1): the read batch's ranks (`known`), the database's own (`own`), then one
- * lookup for the rest, which only a cold write or a row new to the DO needs.
+ * The writer's rank on every row of `db`, for neighbour positions taken only from rows they can see
+ * (P5-R49 M1): the higher of the row's ACL rank and the writer's grant on it. The read batch's ranks
+ * (`ranks`), the database's own (`own`), then one lookup for the rest (the row ACLs, and the writer's
+ * grants in `db` when the batch did not read them), which only a cold write or a row new to the DO needs.
  */
-export async function rowRanks(ctx: RowsCtx, by: Caller, db: DbCache, known: ReadonlyMap<string, number>, own: { acl: string; rank: number }): Promise<Map<string, number>> {
-  const out = new Map(known);
-  out.set(own.acl, own.rank);
-  const missing = rowAclsOf(db).filter((a) => !out.has(a));
-  if (missing.length > 0) for (const [a, r] of ranksOf(missing, await aclRanksStatement(ctx.d1, by, missing).all())) out.set(a, r);
-  return out;
+export async function rowRanks(ctx: RowsCtx, by: Caller, db: DbCache, ranks: Ranks, own: { acl: string; rank: number }): Promise<RowRanks> {
+  const acls = new Map(ranks.acls);
+  const grants = new Map(ranks.grants);
+  acls.set(own.acl, own.rank);
+  const others = rowAclsOf(db);
+  const missing = others.filter((a) => !acls.has(a));
+  // Rows under the database's own ACL are seen through `own`; a grant matters only on a row under another.
+  const grantsKnown = ranks.dbs.has(db.id) || others.length === 0;
+  if (missing.length > 0 || !grantsKnown) {
+    const found = ranksOf({ acls: missing, dbs: grantsKnown ? [] : [db.id] }, await aclRanksStatement(ctx.d1, by, missing, grantsKnown ? [] : [db.id]).all());
+    for (const [a, r] of found.acls) acls.set(a, r);
+    for (const [id, r] of found.grants) grants.set(id, r);
+  }
+  return Object.assign((row: { id: string; acl_id: string }) => Math.max(acls.get(row.acl_id) ?? 0, grants.get(row.id) ?? 0), { acls });
 }
 
 export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
@@ -867,11 +933,18 @@ export function createRows(
     // An agent's write and built rows read every person the writer may list (names and emails).
     const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent || opts.build ? { addresses: named.addresses } : undefined, people);
     const cachedDb = ctx.store.get(dbId);
-    const acls = [...new Set([...answerAcls(ctx.store, [], refIds, cachedDb?.page.acl_id), ...(cachedDb ? rowAclsOf(cachedDb) : [])])];
-    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, acls, {
+    const answers = answerScope(ctx.store, [], refIds, cachedDb?.page.acl_id);
+    // The writer's grants in this database matter only for rows under another ACL (rows under the
+    // database's own are seen through the rank this write is checked by).
+    const rowAcls = cachedDb ? rowAclsOf(cachedDb) : [];
+    const scope: Scope = { acls: [...new Set([...answers.acls, ...rowAcls])], dbs: [...new Set([...answers.dbs, ...(rowAcls.length ? [dbId] : [])])] };
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, scope, {
       users: opts.agent !== undefined,
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
+    // A database whose cached rows all sit under its own ACL: the rank this write is checked by covers
+    // every one of them, so the writer's grants add nothing there (an uncached one is looked up when presented).
+    if (cachedDb && rowAcls.length === 0) ranks.dbs.add(dbId);
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
     const imported = guardWritable(ctx.store, [dbId], [], [access]);
     if (imported) return imported;
@@ -910,7 +983,7 @@ export function createRows(
     let nextNum = db.next_unique_id;
     // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, ranks, { acl: db.page.acl_id, rank: access.r });
-    const keys = [...db.rows.values()].filter((r) => isRow(r) && (seen.get(r.acl_id) ?? 0) > 0).map((r) => r.position).sort();
+    const keys = [...db.rows.values()].filter((r) => isRow(r) && seen(r) > 0).map((r) => r.position).sort();
     let prevAfter: string | null | undefined | symbol = Symbol('none');
     let prevKey: string | null = null;
     const made: string[] = [];
@@ -984,7 +1057,8 @@ export function createRows(
     // A form's submitter learns only the new row's id (F11).
     if (opts.form) return ok(JSON.stringify({ row: { id: made[0] } }));
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
-    const vouched = { acl: db.page.acl_id, rank: access.r };
+    // The subject is a database: its rank is the ACL's alone (no row grant), vouched as an ACL's.
+    const vouched: Vouch = { kind: 'acl', acl: db.page.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
     const shown = opts.agent
       ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, new Set(refs.accounts.map((a) => a.id)), draft.schema)
@@ -1009,7 +1083,7 @@ export function refStatements(
   people: string[] = [],
 ): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
-  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, p.template, ${rankOnPageSql('p', '?1')} AS r`;
+  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, p.template, ${rankOnPageSql('p', '?1')} AS r, ${importCapSql('p', aclRankSql('p', '?1'))} AS ar`;
   const pages = before
     ? d1.prepare(
         `SELECT ${cols} FROM pages p WHERE p.id IN (
@@ -1229,8 +1303,9 @@ export function writeValues(
     const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
     const people = cached && !opts.agent ? answerPeople(ctx.store, [cached.row], refIds) : [];
     const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
-    const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
-    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
+    // The row's own ACL needs no lookup: `read` derives it from the access row (its vouch is the page's, with the grant).
+    const scope = cached ? answerScope(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : undefined;
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, scope, { users: opts.agent !== undefined });
     const refusal = rowRefusal(access, ctx.store);
     if (refusal) return refusal;
     const dbId = access!.parent_id!;
@@ -1243,7 +1318,7 @@ export function writeValues(
     if (inTemplate && !row.template) return inTemplate;
     // A template's values (Plan 6 Task 8) are written by `template` (templates.ts writeTemplateValues): no recompute, mirror or notice.
     if (row.template) return opts.template ? opts.template() : refuse(404, 'page_not_found');
-    const vouched = { acl: row.acl_id, rank: access!.r };
+    const vouched: Vouch = { kind: 'page', id: row.id, acl: row.acl_id, rank: access!.r };
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     const known = knownRanks(ranks, refs);
@@ -1363,6 +1438,19 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   // row or option, and no relation mirrors into it (a staged partner row), whoever's op staged it.
   const locked = guardWritable(store, [...[...txn.staged.values()].map((s) => s.db), ...txn.schemas.keys()], txn.staged.keys());
   if (locked) return locked;
+  // The grant cap (Plan 5b Task 5, P5b-R15/F10): every row writer ends here (createRows with its
+  // imports, forms and templates, writeValues, moveRows, duplicateRow, template apply), and a people
+  // property with `row_access` makes a grant per person added. Past ROW_ACCESS_MAX_GRANTS in one
+  // write, nothing is written.
+  let grants = 0;
+  for (const s of txn.staged.values()) {
+    if (s.trashed || s.row.template || !(s.insert || s.values)) continue;
+    const db = store.get(s.db);
+    const schema = txn.schemas.get(s.db) ?? db?.schema;
+    if (!schema) continue;
+    grants += newGrantPairs(schema, s.row.values, s.insert ? undefined : db?.rows.get(s.row.id)?.values);
+  }
+  if (grants > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(grants);
   // Values the run reads from other rows bring those rows' touched sets along: make them known first.
   computer.touchAll(comp);
   // Rows in the trash are written but are no row of any database: formulas never see them.
