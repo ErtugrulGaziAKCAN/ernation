@@ -668,11 +668,17 @@ export async function prefetchMirrors(ctx: RowsCtx, txn: Txn, ids: Iterable<stri
   return out;
 }
 
+/**
+ * Rows ?1 (a JSON list) in the trash. `+` keeps SQLite on the ids, not the trashed_at index, which
+ * read every trashed page of the workspace (Plan 8 Task 12; pinned in worker/test/hint-pins.test.ts).
+ */
+export const TRASHED_ROWS_SQL = `SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
+              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND +trashed_at IS NOT NULL`;
+
 /** Rows `ids` in the trash whose database is cached, as stageMirrors writes them. */
 async function trashedRows(ctx: RowsCtx, ids: string[]): Promise<{ id: string; db: string; row: CachedRow }[]> {
   const res = await ctx.d1
-    .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
-              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
+    .prepare(TRASHED_ROWS_SQL)
     .bind(JSON.stringify(ids))
     .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
   const out: { id: string; db: string; row: CachedRow }[] = [];

@@ -5,11 +5,14 @@
 -- `pages.import_run` marks pages, databases and rows the open run created: they are read-only
 -- until the run closes (P8-R2, F6); everything else stays writable. A run is 'closing' from the
 -- close's first step until its last: a retry finishes what is left, then it is 'closed' (P8-R73).
+-- An open run the owner throws away is 'discarding' while its items are deleted for good, then
+-- 'discarded' (Plan 8 Task 12, P8-R97: never reopened; a new run may then start). 0033 is not live
+-- yet (Plan 8 goes live in Task 13): this CHECK is edited in place, as P8-R73 did.
 -- Plan 7 holds 0028–0032 (P7-R53); this file is 0033. The people columns (placeholder, source,
 -- claim_email) are Plan 8 Task 2's own migration (P8-R67).
 CREATE TABLE import_runs (
   id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'notion',
-  state TEXT NOT NULL CHECK (state IN ('open', 'closing', 'closed')),
+  state TEXT NOT NULL CHECK (state IN ('open', 'closing', 'closed', 'discarding', 'discarded')),
   created_by TEXT NOT NULL, created_at INTEGER NOT NULL, closed_at INTEGER
 );
 CREATE TABLE import_keys (

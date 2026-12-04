@@ -737,6 +737,8 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
       previousPositions: new Map(Object.entries(positions)),
       loaded: (k) => ctx.ledger.get(k)?.stage === 'loaded',
       ...(ctx.gone ? { gone: ctx.gone } : {}),
+      // F11: the prefixes the user picked after preflight listed Notion's.
+      ...(Object.keys(ctx.config.uidPrefixes ?? {}).length > 0 ? { uidPrefixes: new Map(Object.entries(ctx.config.uidPrefixes)) } : {}),
     },
     extras,
   );
@@ -791,14 +793,26 @@ export const CLOSE_RELATIONS_FILE = 'close-relations-dropped.json';
 /**
  * The close answer's `relations_dropped` (Task 4: relation ids that still named no page at close,
  * dropped by the server) into `report/close-relations-dropped.json` for verify and the owner. The
- * answer comes from the owner's close in Settings, saved to a file. Returns how many were dropped.
+ * answer comes from the owner's close in Settings ("JSON'u kopyala"), saved to a file. Returns how many
+ * were dropped. Refused (review round 1): an answer that is not a closed run's, a malformed
+ * `relations_dropped`, and the answer of another run than the one preflight saw open on this run's
+ * target (`map/import-run.json`), so staging's answer never lands in the live run's report.
  */
 export async function recordCloseAnswer(dir: string, answer: unknown): Promise<number> {
-  const raw = (answer as { relations_dropped?: { count?: unknown; items?: unknown } } | null)?.relations_dropped;
-  const dropped = {
-    count: typeof raw?.count === 'number' && Number.isInteger(raw.count) && raw.count >= 0 ? raw.count : 0,
-    items: Array.isArray(raw?.items) ? raw.items : [],
-  };
+  const a = answer as { run?: { id?: unknown; state?: unknown }; relations_dropped?: { count?: unknown; items?: unknown } | null } | null;
+  if (!a || typeof a !== 'object' || typeof a.run?.id !== 'string' || a.run.state !== 'closed') {
+    throw new MigrateError('close_answer_invalid', "Kapatma yanıtı kapanmış bir taşımanın değil: Ayarlar › Notion'dan taşıma › JSON'u kopyala ile alınmalı.");
+  }
+  const raw = a.relations_dropped ?? null;
+  if (raw !== null && (typeof raw !== 'object' || !(typeof raw.count === 'number' && Number.isInteger(raw.count) && raw.count >= 0) || !Array.isArray(raw.items))) {
+    throw new MigrateError('close_answer_invalid', 'Kapatma yanıtının relations_dropped alanı bozuk.');
+  }
+  const seen = join(dir, 'map', 'import-run.json');
+  if (existsSync(seen)) {
+    const run = (JSON.parse(readFileSync(seen, 'utf8')) as { run?: string }).run;
+    if (run && run !== a.run.id) throw new MigrateError('close_answer_other_run', `Kapatma yanıtı başka bir taşımanın (${a.run.id}); bu çalıştırmanın taşıması ${run}.`);
+  }
+  const dropped = { count: raw ? (raw.count as number) : 0, items: raw ? (raw.items as unknown[]) : [] };
   await mkdir(join(dir, 'report'), { recursive: true, mode: 0o700 });
   await writePrivate(join(dir, 'report', CLOSE_RELATIONS_FILE), `${JSON.stringify(dropped, null, 2)}\n`);
   return dropped.count;

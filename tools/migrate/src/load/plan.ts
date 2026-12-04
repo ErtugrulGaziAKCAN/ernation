@@ -110,7 +110,7 @@ export function cutBody(pageId: string, blocks: Block[], report: ReportSink, sla
 
 // --- the extract -----------------------------------------------------------------------------------
 
-function readAll<T>(dir: string, kind: string): Map<string, T> {
+export function readAll<T>(dir: string, kind: string): Map<string, T> {
   const folder = join(dir, 'extract', kind);
   const out = new Map<string, T>();
   if (!existsSync(folder)) return out;
@@ -314,38 +314,15 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const migrated = new Set([...plain.keys(), ...liveDbs.keys(), ...rows.keys()]);
 
   // Schemas (F3, F11, F12): unique-id prefixes in capitals, self two-way pairs as one pair.
-  const uidPrefixes = new Map(ctx.uidPrefixes ?? []);
-  for (const [dbId, { ds }] of liveDbs) {
-    if (uidPrefixes.has(dbId)) continue;
-    const uid = Object.values(ds.properties).find((p) => p.type === 'unique_id');
-    const prefix = (uid?.unique_id as { prefix?: unknown } | undefined)?.prefix;
-    if (typeof prefix === 'string' && prefix !== '' && prefix.toUpperCase() !== prefix) uidPrefixes.set(dbId, prefix.toUpperCase());
-  }
   const tctx: TransformCtx = createTransformCtx({
     origin: ctx.origin,
     people: new Map(ctx.people),
     migrated,
     report: ctx.report,
     inventory: { templates: inventory.templates, ...(inventory.date_formats ? { date_formats: inventory.date_formats } : {}) },
-    uidPrefixes,
+    uidPrefixes: uidPrefixesFor(liveDbs, ctx.uidPrefixes),
   });
-  indexDataSources([...liveDbs.values()].map((x) => x.ds), tctx);
-  const phaseA = new Map<string, Schema>();
-  const full = new Map<string, Schema>();
-  const prefixes = new Map<string, string | null>();
-  for (const [dbId, { ds }] of liveDbs) {
-    const s = transformSchema(ds, tctx);
-    phaseA.set(dbId, s.phaseA);
-    full.set(dbId, s.full);
-    prefixes.set(dbId, s.uidPrefix);
-  }
-  pairPartners(full, liveDbs);
-  // Unique ids stay in step with the full schema's prefix (the DO checks them equal).
-  for (const [dbId, s] of full) {
-    const uid = s.properties.find((p) => p.type === 'unique_id');
-    const a = phaseA.get(dbId)!.properties.find((p) => p.type === 'unique_id');
-    if (uid && a) a.config = uid.config;
-  }
+  const { phaseA, full, prefixes } = transformSchemas(liveDbs, tctx);
 
   // Where every block lives, and the original synced blocks.
   const blockOwner = new Map<string, string>();
@@ -777,7 +754,55 @@ function sortedRows(rows: Map<string, { page: ExtractPage; db: string }>) {
  * target (ids and names differ in encoding across Notion's answers); a self two-way relation is one
  * pair whose sides name each other (P7 Task 9b gives ErNation distinct self partners), never two.
  */
-function pairPartners(full: Map<string, Schema>, dbs: Map<string, { ds: NotionDataSource }>): void {
+/**
+ * Database id → its unique-id prefix: the one the user picked (`migrate.config.json` `uidPrefixes`,
+ * F11), else Notion's in capitals when Notion's has lower-case letters (a prefix kept as it is needs
+ * no entry). Shared by buildRecords and preflight.
+ */
+export function uidPrefixesFor(dbs: ReadonlyMap<string, { ds: NotionDataSource }>, picked?: ReadonlyMap<string, string>): Map<string, string> {
+  const out = new Map(picked ?? []);
+  for (const [dbId, { ds }] of dbs) {
+    if (out.has(dbId)) continue;
+    const uid = Object.values(ds.properties).find((p) => p.type === 'unique_id');
+    const prefix = (uid?.unique_id as { prefix?: unknown } | undefined)?.prefix;
+    if (typeof prefix === 'string' && prefix !== '' && prefix.toUpperCase() !== prefix) out.set(dbId, prefix.toUpperCase());
+  }
+  return out;
+}
+
+/**
+ * The Phase A and full schema of every database in `dbs` (ErNation id → its data source, every data
+ * source of the run registered by this call), self two-way pairs as one pair, Phase A's unique id in
+ * step with the full schema's prefix (the DO checks them equal), and each database's transform
+ * warnings (what preflight stops on). `tctx.uidPrefixes` comes from uidPrefixesFor. Shared by
+ * buildRecords and preflight, so both judge the same schemas.
+ */
+export function transformSchemas(
+  dbs: ReadonlyMap<string, { ds: NotionDataSource }>,
+  tctx: TransformCtx,
+): { phaseA: Map<string, Schema>; full: Map<string, Schema>; prefixes: Map<string, string | null>; warnings: Map<string, string[]> } {
+  indexDataSources([...dbs.values()].map((x) => x.ds), tctx);
+  const phaseA = new Map<string, Schema>();
+  const full = new Map<string, Schema>();
+  const prefixes = new Map<string, string | null>();
+  const warnings = new Map<string, string[]>();
+  for (const [dbId, { ds }] of dbs) {
+    const s = transformSchema(ds, tctx);
+    phaseA.set(dbId, s.phaseA);
+    full.set(dbId, s.full);
+    prefixes.set(dbId, s.uidPrefix);
+    if (s.warnings.length > 0) warnings.set(dbId, s.warnings);
+  }
+  pairPartners(full, dbs);
+  for (const [dbId, s] of full) {
+    const uid = s.properties.find((p) => p.type === 'unique_id');
+    const a = phaseA.get(dbId)!.properties.find((p) => p.type === 'unique_id');
+    if (uid && a) a.config = uid.config;
+  }
+  return { phaseA, full, prefixes, warnings };
+}
+
+function pairPartners(full: Map<string, Schema>, dbs: ReadonlyMap<string, { ds: NotionDataSource }>): void {
   for (const [dbId, schema] of full) {
     const raw = dbs.get(dbId)!.ds.properties;
     for (const p of schema.properties) {

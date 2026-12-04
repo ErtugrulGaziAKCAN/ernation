@@ -15,5 +15,16 @@
   "durable_objects": {
     "bindings": [{ "name": "SQL_RUNNER", "class_name": "SqlRunner" }]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SqlRunner"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SqlRunner"] }],
+  // Staging (Plan 8 Task 12, F38): `ernation-sql-staging`, bound by wrangler.jsonc `env.staging`'s
+  // SQL_RUNNER, so the staging Worker never calls production's SqlRunner. Deploy it first, by hand
+  // (`--env staging`). Bindings are not inherited by an environment; the DO migration is.
+  "env": {
+    "staging": {
+      "name": "ernation-sql-staging",
+      "durable_objects": {
+        "bindings": [{ "name": "SQL_RUNNER", "class_name": "SqlRunner" }]
+      }
+    }
+  }
 }

@@ -141,32 +141,37 @@ export function countingDb(db: D1Database) {
   let rows = 0;
   let written = 0;
   let calls = 0;
-  const record = (r: D1Result | D1Response) => {
+  /** Each statement run, with its SQL and its own rows read and written (Plan 8 Task 12's planner audit). */
+  const log: { sql: string; rowsRead: number; rowsWritten: number }[] = [];
+  const sqlOf = new WeakMap<D1PreparedStatement, string>();
+  const record = (r: D1Result | D1Response, sql = '') => {
     rows += r.meta.rows_read ?? 0;
     written += r.meta.rows_written ?? 0;
+    log.push({ sql, rowsRead: r.meta.rows_read ?? 0, rowsWritten: r.meta.rows_written ?? 0 });
   };
-  const wrap = (s: D1PreparedStatement): D1PreparedStatement => {
+  const wrap = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    sqlOf.set(s, sql);
     const bind = s.bind.bind(s);
     const all = s.all.bind(s);
     const run = s.run.bind(s);
     Object.assign(s, {
-      bind: (...v: unknown[]) => wrap(bind(...v)),
+      bind: (...v: unknown[]) => wrap(bind(...v), sql),
       all: async () => {
         calls++;
         const r = await all();
-        record(r);
+        record(r, sql);
         return r;
       },
       run: async () => {
         calls++;
         const r = await run();
-        record(r);
+        record(r, sql);
         return r;
       },
       first: async (col?: string) => {
         calls++;
         const r = await all<Record<string, unknown>>();
-        record(r);
+        record(r, sql);
         const row = r.results[0];
         return row === undefined ? null : col === undefined ? row : (row[col] ?? null);
       },
@@ -175,12 +180,12 @@ export function countingDb(db: D1Database) {
   };
   const counted = new Proxy(db, {
     get(target, prop) {
-      if (prop === 'prepare') return (sql: string) => wrap(target.prepare(sql));
+      if (prop === 'prepare') return (sql: string) => wrap(target.prepare(sql), sql);
       if (prop === 'batch') {
         return async (stmts: D1PreparedStatement[]) => {
           calls++;
           const results = await target.batch(stmts);
-          for (const r of results) record(r);
+          results.forEach((r, i) => record(r, sqlOf.get(stmts[i]!) ?? ''));
           return results;
         };
       }
@@ -188,7 +193,7 @@ export function countingDb(db: D1Database) {
       return typeof v === 'function' ? v.bind(target) : v;
     },
   });
-  return { db: counted, rowsRead: () => rows, rowsWritten: () => written, calls: () => calls };
+  return { db: counted, rowsRead: () => rows, rowsWritten: () => written, calls: () => calls, statements: () => [...log] };
 }
 
 /** Bindings with every subrequest counted (a cron run's or a request's): D1 calls, room RPCs and Files RPCs. */

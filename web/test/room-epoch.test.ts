@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, judgeHello, lastEpoch, loadCopy, noteStaleReload,
+  addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, holdStaleReloads, judgeHello, lastEpoch, loadCopy, noteStaleReload,
   noticeDropped, peekCopy, rememberEpoch, shouldReloadForStale, STALE_RELOAD_WINDOW_MS, takeNotice, takeNoticeName,
 } from '../src/editor/room-epoch';
 import { parseRoomMessage } from '../src/editor/room';
@@ -226,6 +226,27 @@ describe('the reload loop guard per page (O3)', () => {
     }
     expect(shouldReloadForStale(t(3), 'p1')).toBe(false);
     expect(shouldReloadForStale(t(10), 'p1')).toBe(true); // ten minutes after the first
+  });
+});
+
+// The owner's room reset in Settings (P8-R101 item 3) closes this tab's own open rooms with 4410: a
+// tab reload would end the reset's loop, so while it runs a stale page reopens in place instead.
+describe('the reload hold while this tab resets the rooms', () => {
+  beforeEach(() => {
+    vi.stubGlobal('sessionStorage', memoryStorage());
+    vi.stubGlobal('history', { state: null, replaceState: () => undefined });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('refuses a reload while held, allows it once every hold is released; a release twice counts once', () => {
+    const a = holdStaleReloads();
+    const b = holdStaleReloads();
+    expect(shouldReloadForStale(1_000, 'p1')).toBe(false);
+    a();
+    a();
+    expect(shouldReloadForStale(1_000, 'p1')).toBe(false);
+    b();
+    expect(shouldReloadForStale(1_000, 'p1')).toBe(true);
   });
 });
 

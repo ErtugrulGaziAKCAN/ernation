@@ -163,6 +163,34 @@ describe('migrate CLI', () => {
     expect(existsSync(join(dir, 'report', 'close-relations-dropped.json'))).toBe(true);
     expect(await cli('close-report', '--run', 'r')).toBe(EXIT_USAGE);
   });
+
+  it('preflight prints every check and exits 2 while one fails, without printing a secret (Task 12)', async () => {
+    runDir('r', base);
+    const code = await main(['preflight', '--run', 'r'], {
+      out: (l) => out.push(l),
+      err: (l) => err.push(l),
+      base,
+      secret: async (service) => {
+        throw Object.assign(new Error('missing'), { code: 'secret_missing', service });
+      },
+    });
+    expect(code).toBe(2);
+    expect(err).toEqual([]);
+    const text = out.join('\n');
+    for (const label of ['Anahtar zinciri', 'Notion bağlantısı', 'Envanter ve bağlantılar', 'Kişiler', 'ErNation taşıması', 'Tahmin ve disk']) expect(text).toContain(label);
+    expect(text).toContain('report/preflight.json');
+  });
+
+  it('rehearse-sql takes --state; other commands do not', () => {
+    expect(parseArgs(['rehearse-sql', '--run', 'r', '--state', '/x'])).toEqual({ command: 'rehearse-sql', run: 'r', target: 'local', state: '/x' });
+    expect(parseArgs(['load', '--run', 'r', '--state', '/x'])).toBeNull();
+  });
+
+  it('rehearse-sql without a local rehearsal says where it looked and exits 1', async () => {
+    runDir('r', base);
+    expect(await cli('rehearse-sql', '--run', 'r')).toBe(1);
+    expect(err[0]).toMatch(/^rehearsal_d1_missing:/);
+  });
 });
 
 /** The invented workspace extracted into `dir` through the in-memory Notion. */

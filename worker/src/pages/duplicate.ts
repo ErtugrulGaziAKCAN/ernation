@@ -628,7 +628,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
        SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
          ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs,
          ${BODY_SQL}
-       FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
+       FROM sub CROSS JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
     ).bind(rootId, by.id, max + 1),
   ];
 }
@@ -666,7 +666,7 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
        WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
      SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
        ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs, ${BODY_SQL}
-     FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
+     FROM sub CROSS JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
   ).bind(JSON.stringify(rows), by.id, max + 1);
 }
 
@@ -725,6 +725,14 @@ export function underTemplateOf(pages: SubRow[], base: (p: SubRow) => boolean): 
  * is nothing to read. `files` notes the rows' `files` values here, before its rows are read.
  * `under`: the copies' destination is a template's tree (P6-R68 `under_template`); deeper pages follow `underTemplateOf`.
  */
+/**
+ * The rows outside a copied subtree that its rows' values name (?1, a JSON list), live and visible to
+ * ?2. `+` keeps SQLite on the ids, not the trashed_at index, which read every live page (Plan 8 Task
+ * 12; pinned in worker/test/hint-pins.test.ts).
+ */
+export const EXTERNAL_ROWS_SQL = () =>
+  `SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL AND p.kind = 'row' AND p.template = 0 AND ${rankOnPageSql('p', '?2')} > 0`;
+
 export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[], map: ReadonlyMap<string, string>, files: FileCopies, hosts: string[], under: boolean) {
   const dbIds = pages.filter((p) => p.kind === 'database').map((p) => p.id);
   for (const p of pages) if (p.kind === 'row') files.noteFilesValues(map.get(p.id)!, parseValues(p.props));
@@ -734,8 +742,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
   const reads = [
     ...(dbIds.length ? [d1.prepare(`SELECT page_id, schema, default_template FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds))] : []),
     ...(external.size
-      ? [d1.prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row' AND p.template = 0 AND ${rankOnPageSql('p', '?2')} > 0`)
-          .bind(JSON.stringify([...external]), by.id)]
+      ? [d1.prepare(EXTERNAL_ROWS_SQL()).bind(JSON.stringify([...external]), by.id)]
       : []),
     d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(linkHosts)),
@@ -963,7 +970,7 @@ export async function duplicatePages(
   const second = await d1.batch([
     d1.prepare(`SELECT page_id, schema, default_template FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds)),
     d1.prepare(
-      `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row'`,
+      `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL AND p.kind = 'row'`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
     // The linked views of the copied bodies (F16): each copy gets its own, with a new id.

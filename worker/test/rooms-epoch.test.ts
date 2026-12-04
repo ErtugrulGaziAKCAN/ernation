@@ -1,3 +1,4 @@
+import { bumpRoomsEpoch } from '../src/changes';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
 import { FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
@@ -54,9 +55,11 @@ describe('the rooms epoch in the hello', () => {
     const id = await insertPage({ title: 'Oda', createdBy: owner.id, teamspace: ts });
     const first = await hello(id);
     expect(first.custom[0]).toEqual({ type: 'hello', roomsEpoch: '1' });
-    await e.DB.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'`).run();
+    await bumpRoomsEpoch(e.DB).run();
+    const bumped = (await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value'))!;
+    expect(bumped).toMatch(/^[0-9a-f]{16}$/);
     const second = await hello(id);
-    expect(second.custom[0]).toEqual({ type: 'hello', roomsEpoch: '2' });
+    expect(second.custom[0]).toEqual({ type: 'hello', roomsEpoch: bumped });
     first.close();
     second.close();
   });

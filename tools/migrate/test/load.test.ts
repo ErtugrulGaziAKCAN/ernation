@@ -9,6 +9,7 @@ import { deltaSince, extract } from '../src/extract/walk';
 import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
+import { loadWaiting, ROLLOVER_MARGIN_MS } from '../src/load/wait';
 import { delta } from '../src/load/delta';
 import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
 import { BatchSizer, ErnationClient, LoadStop, load, packRecords, recordCloseAnswer, sendRecords, type LoadResult } from '../src/load/send';
@@ -313,6 +314,38 @@ describe('load', () => {
     for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
   });
 
+  it('P8-R106: at the day\'s budget `load` waits for 00:00 UTC (03:00 TSİ) and goes on in the same run, never exiting; --no-wait exits 75', async () => {
+    await extracted();
+    const ern = fake({ rowsWritten: () => 2 });
+    // The evening of a UTC day (21:00 TSİ): the load starts on that day's budget.
+    const clock = { t: Date.parse('2026-11-26T18:00:00.000Z') };
+    const budget = { d1WriteBudget: 40, batchWriteReserve: 26 };
+    const wakes: number[] = [];
+    const lines: string[] = [];
+    const wait = (on: boolean) =>
+      loadWaiting(() => runLoad(ern, { clock, config: budget }), {
+        wait: on,
+        now: () => clock.t,
+        sleep: async (ms) => {
+          wakes.push(clock.t + ms);
+          clock.t += ms;
+        },
+        log: (line) => lines.push(line),
+      });
+    // --no-wait: as before, one day's share and exit 75.
+    expect(await wait(false)).toMatchObject({ exitCode: 75, stoppedForBudget: true });
+    expect(wakes).toEqual([]);
+    // Waiting: it sleeps to each UTC rollover (plus a margin), then goes on, until everything is loaded.
+    const done = await wait(true);
+    expect(done.exitCode).toBe(0);
+    expect(wakes.length).toBeGreaterThan(0);
+    // Each wake is a UTC rollover plus the margin: the first at 03:05 TSİ the next morning.
+    expect(wakes[0]).toBe(Date.parse('2026-11-27T00:00:00.000Z') + ROLLOVER_MARGIN_MS);
+    for (const at of wakes) expect(at % 86_400_000).toBe(ROLLOVER_MARGIN_MS);
+    expect(lines.some((l) => l.includes('00:00 UTC'))).toBe(true);
+    for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
+  });
+
   it('the rehearsal\'s volume spreads over days under the 70,000 a day budget', async () => {
     // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, about
     // 100 comment threads (one comment each), 236 container blocks; every file on its own page (the
@@ -591,6 +624,18 @@ function relatedInRow(ws: FakeWorkspace): { ALT_DB: string; ALT_ROW: string } {
   return { ALT_DB, ALT_ROW };
 }
 
+describe('unique-id prefixes the user picked (Plan 8 Task 12, F11)', () => {
+  it('migrate.config.json uidPrefixes is the prefix the database loads with', async () => {
+    const ws = workspace();
+    ws.dataSources.get(IDS.dataSource)!.properties.ID = { id: 'uid', name: 'ID', type: 'unique_id', unique_id: { prefix: 'ÇOK-UZUN-ÖNEK' } };
+    await extracted({ ws });
+    const ern = fake();
+    const result = await runLoad(ern, { config: { uidPrefixes: { [IDS.database]: 'GRV2' } } });
+    expect(result.failures).toEqual([]);
+    expect(ern.dbs.get(IDS.database)?.prefix).toBe('GRV2');
+  });
+});
+
 describe('review round 1', () => {
   it('I1: a file the files route cannot place is listed as pending, the run exits 2, and a later run loads it', async () => {
     await extracted();
@@ -724,6 +769,17 @@ describe('review round 1', () => {
     expect(readJson('report', 'close-relations-dropped.json')).toEqual(answer.relations_dropped);
     await recordCloseAnswer(dir, { run: { id: id(0xc10), state: 'closed' } });
     expect(readJson('report', 'close-relations-dropped.json')).toEqual({ count: 0, items: [] });
+  });
+
+  it('a close answer that is no closed run\'s, a malformed one, or another run\'s is refused (review round 1)', async () => {
+    const code = (a: unknown) => recordCloseAnswer(dir, a).then(() => 'ok', (e: { code?: string }) => e.code);
+    expect(await code({ run: { id: id(0xc10), state: 'open' } })).toBe('close_answer_invalid');
+    expect(await code({ relations_dropped: { count: 1, items: [] } })).toBe('close_answer_invalid');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 'iki', items: [] } })).toBe('close_answer_invalid');
+    // Preflight saw run c10 open on this run's target: staging's answer (c11) is not this run's.
+    writeFileSync(join(dir, 'map', 'import-run.json'), JSON.stringify({ target: FAKE_ORIGIN, run: id(0xc10) }));
+    expect(await code({ run: { id: id(0xc11), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('close_answer_other_run');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('ok');
   });
 
   it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
