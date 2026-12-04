@@ -9,7 +9,7 @@
 // must be accepted by name (accepted.json). Values never leave this module: the report keeps ids.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type Computed, type PropertyDef, type Schema } from '@ernation/shared';
+import { MAX_TITLE, stripInvisible, type Computed, type PropertyDef, type Schema } from '@ernation/shared';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 import { INVENTORY_FILE, readInventory } from '../inventory';
@@ -21,9 +21,9 @@ import type { NotionClient } from '../notion/client';
 import { REPORT_KEYS, ReportSink, kindFor, type ReportClass, type ReportItem, type ReportKey } from '../report-keys';
 import { OWN_DATA_SOURCE, formulaTokens, propertyNames } from '../transform/formula';
 import { ernationComputed, ernationValue, notionComputed, notionValue, sameCanon, type Canon, type NormalizeCtx } from './normalize';
-import { commentFiles, expectedObjects, iconFile, propertyFiles, rawBodyText, syncedOriginals, treeFiles, type Overrides, type RawRefs } from './raw';
+import { commentFiles, ernStructure, expectedObjects, iconFile, propertyFiles, rawBodyText, rawCommentText, rawStructure, syncedOriginals, treeFiles, type Overrides, type RawRefs } from './raw';
 
-export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time';
+export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time' | 'block' | 'title' | 'parent' | 'comment_text';
 
 export type Diff = {
   database?: string;
@@ -169,8 +169,32 @@ async function readBack(client: ErnationClient) {
     }
     return rows;
   };
-  return { manifest, values };
+  /** Run items in Notion's shape (P8-R103: POST /api/import/notion), 25 a call. */
+  const notion = async (ids: string[]): Promise<Map<string, NotionItem>> => {
+    const out = new Map<string, NotionItem>();
+    for (let i = 0; i < ids.length; i += 25) {
+      const res = await client.call('POST', '/api/import/notion', { json: { ids: ids.slice(i, i + 25) } });
+      if (res.status === 404) {
+        // Some of these are not run items (missing: counted as such): read them one by one.
+        for (const id of ids.slice(i, i + 25)) {
+          const one = await client.call('POST', '/api/import/notion', { json: { ids: [id] } });
+          if (one.status === 200) for (const it of (one.body.items as NotionItem[]) ?? []) out.set(it.source_id, it);
+        }
+        continue;
+      }
+      if (res.status !== 200) throw new MigrateError('verify_read_failed', `ErNation sayfaları okunamadı (HTTP ${res.status}).`);
+      for (const it of (res.body.items as NotionItem[]) ?? []) out.set(it.source_id, it);
+    }
+    return out;
+  };
+  return { manifest, values, notion };
 }
+
+/** A run item as POST /api/import/notion gives it. */
+type NotionItem = {
+  source_id: string; id: string; kind: string; title: string; parent: { kind: string; id: string | null };
+  blocks?: unknown[]; schema?: { properties: PropertyDef[] } | null; comments: { thread: string; block: string | null; author: string; text: string }[];
+};
 
 /** Every report item of the run: what the transforms give again, the load's and the extract's notes. */
 function allItems(dir: string, rebuilt: ReportSink, unknownNotes: { key: string; id: string }[] = []): ReportItem[] {
@@ -322,6 +346,8 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     raw: rawRefs,
   };
   const rawDatabases = readDir<{ id: string; icon?: unknown; cover?: unknown }>(dir, 'databases');
+  /** ErNation's schemas as it shows them (the values are compared over these, P8-R103). */
+  const ernSchemas = new Map<string, Schema>();
   const originals = syncedOriginals(readDir<unknown>(dir, 'blocks').values());
   const overrides = (inventory.overrides ?? {}) as Overrides;
 
@@ -350,6 +376,67 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   for (const m of back.manifest) {
     if ((m.kind === 'page' || m.kind === 'database' || m.kind === 'row' || m.kind === 'thread') && !kinds.has(m.source_id) && !trashedIds.has(m.source_id)) {
       diffs.push({ page: m.source_id, kind: 'extra', notion: null, ernation: m.kind });
+    }
+  }
+
+  // --- ErNation in Notion's shape: titles, parents, block structure, comments, schemas (P8-R103) ---
+  const shaped = await back.notion([...expected.kinds.keys()].filter((id) => manifest.has(id)));
+  const rawDbs = rawDatabases;
+  const sc = { refs: rawRefs, overrides, originals, copies: expected.copies, databases: new Set([...expected.kinds].filter(([, k]) => k === 'database').map(([id]) => id)) };
+  const cutBodies = new Set(items.filter((i) => i.what === 'content:cut' && /^\d+$/.test(i.detail ?? '')).map((i) => i.object));
+  const plainTitle = (rt: unknown) => (Array.isArray(rt) ? rt.map((x) => (typeof x === 'object' && x !== null ? String((x as { plain_text?: unknown }).plain_text ?? '') : '')).join('') : '');
+  const cleanTitle = (t: string) => Array.from(stripInvisible(t).trim()).slice(0, MAX_TITLE).join('');
+  for (const [id, kind] of expected.kinds) {
+    const it = shaped.get(id);
+    if (!it) continue;
+    // Title (pages and databases; a row's title is its title value).
+    if (kind !== 'row') {
+      let want: string | null = null;
+      const page = pages.get(id);
+      if (page) want = cleanTitle(plainTitle(Object.values(page.properties).find((p) => p.type === 'title')?.title));
+      else {
+        const dbObj = rawDbs.get(id) as { title?: unknown; data_sources?: { id: string; name?: string }[] } | undefined;
+        const owner = dbObj ?? ([...rawDbs.values()].find((d) => ((d as { data_sources?: { id: string }[] }).data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === id)) as typeof dbObj);
+        if (owner) {
+          const title = cleanTitle(plainTitle(owner.title));
+          if (kind === 'page' || (owner.data_sources ?? []).length <= 1) want = title;
+          else {
+            const ref = (owner.data_sources ?? []).find((r) => (uuidOf(r.id) ?? r.id) === expected.sourceOf.get(id));
+            const ds = dataSources.get(expected.sourceOf.get(id) ?? '') as { title?: unknown } | undefined;
+            const dsName = (ref?.name ?? '').trim() || cleanTitle(plainTitle(ds?.title)) || 'Adsız';
+            want = Array.from(`${title} — ${dsName}`).slice(0, MAX_TITLE).join('');
+          }
+        }
+      }
+      if (want !== null && cleanTitle(it.title) !== want) diffs.push({ page: id, kind: 'title', notion: want, ernation: it.title });
+    }
+    // Parent: a root at the top of its space, anything else under its Notion parent.
+    const at = expected.parents.get(id);
+    if (at) {
+      const ok = at.kind === 'root' ? it.parent.kind === 'teamspace' || it.parent.kind === 'private' : it.parent.kind === at.kind && it.parent.id === at.id;
+      if (!ok) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'parent', notion: at.kind === 'root' ? 'root' : at.id, ernation: it.parent.id ?? it.parent.kind });
+    }
+    // Block structure, text, links and states.
+    if (kind !== 'database' && !cutBodies.has(id)) {
+      const want = rawStructure(expected.bodies.get(id) ?? [], sc);
+      const got = ernStructure(it.blocks ?? [], TZ);
+      const first = want.findIndex((x, i) => x !== got[i]);
+      if (first >= 0 || want.length !== got.length) diffs.push({ page: id, kind: 'block', notion: { blocks: want.length, at: first < 0 ? want.length : first }, ernation: { blocks: got.length } });
+    }
+    // Comment text and authors.
+    const listed = comments.get(id) ?? [];
+    const rawComments = listed.map((c) => `${people.get((c as { created_by?: { id?: string } }).created_by?.id ?? '') ?? `notion:${(c as { created_by?: { id?: string } }).created_by?.id ?? ''}`}|${rawCommentText(c, rawRefs)}`).sort();
+    const ernComments = it.comments.map((c) => `${c.author}|${c.text}`).sort();
+    if (JSON.stringify(rawComments) !== JSON.stringify(ernComments)) diffs.push({ page: id, kind: 'comment_text', notion: { comments: rawComments.length }, ernation: { comments: ernComments.length } });
+    // Every property Notion's data source has is in ErNation's schema (P8-R103).
+    if (kind === 'database') {
+      const ds = dataSources.get(expected.sourceOf.get(id) ?? '');
+      const have = new Set((it.schema?.properties ?? []).map((p) => p.id));
+      for (const p of Object.values(ds?.properties ?? {})) {
+        if (idForms(p.id).some((f) => have.has(f))) continue;
+        diffs.push({ database: id, property: p.id, kind: 'missing', notion: p.type, ernation: null });
+      }
+      if (it.schema) ernSchemas.set(id, { properties: it.schema.properties, sub_items: null } as Schema);
     }
   }
 
@@ -510,7 +597,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   for (const r of records) {
     if (r.kind !== 'database') continue;
     const db = r.id;
-    const schema = schemas.get(db)!;
+    const schema = ernSchemas.get(db) ?? schemas.get(db)!;
     const ds = dsOfDb(db);
     const expected = (expected_.rowsOf.get(ds) ?? []).map((id) => ({ id }));
     if (!manifest.has(db)) {

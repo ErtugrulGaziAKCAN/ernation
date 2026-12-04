@@ -60,6 +60,14 @@ export function readAccepted(path: string): Accepted {
 export const covers = (accepted: Accepted, i: ReportItem) =>
   accepted.accepted.some((a) => a.what === i.what && a.objects.includes(i.object) && (a.detail === undefined || a.detail === i.detail));
 
+/**
+ * The differences left once the owner's acceptance is applied: only a Notion property ErNation's
+ * schema lacks can be accepted, by `property:dropped` naming `<database id>:<property id>` (P8-R103).
+ */
+export function openDiffs(r: CompareResult, accepted: Accepted): Diff[] {
+  return r.diffs.filter((d) => !(d.kind === 'missing' && d.database && d.property && covers(accepted, { kind: 'unsupported', what: 'property:dropped', object: `${d.database}:${d.property}` })));
+}
+
 export type Verdict = { exitCode: number; problems: string[]; unaccepted: Map<string, number> };
 
 /**
@@ -71,7 +79,8 @@ export function verdict(r: CompareResult, accepted: Accepted, strict = false): V
   const problems: string[] = [];
   const unaccepted = new Map<string, number>();
   for (const i of r.unsupported) if (!covers(accepted, i)) unaccepted.set(i.what, (unaccepted.get(i.what) ?? 0) + 1);
-  if (r.diffs.length > 0) problems.push(`fark: ${r.diffs.length}`);
+  const left = openDiffs(r, accepted);
+  if (left.length > 0) problems.push(`fark: ${left.length}`);
   if (r.paritySensitive.length > 0) problems.push(`eşitlik kuralına duyarlı formül farkı: ${r.paritySensitive.length}`);
   for (const [what, n] of [...unaccepted].sort()) problems.push(`kabul edilmemiş desteklenmeyen öğe: ${what} ×${n}`);
   if (strict && r.timeDependent.length > 0) problems.push(`zamana bağlı formül farkı: ${r.timeDependent.length} (--strict)`);

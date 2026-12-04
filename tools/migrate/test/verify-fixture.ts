@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { blocksToSearchText, type Block, type Computed } from '@ernation/shared';
+import { blocksToSearchText, notionChildren, toNotionBlock, type Block, type BlockCtx, type Computed } from '@ernation/shared';
 import { expect } from 'vitest';
 import { DEFAULT_CONFIG } from '../src/config';
 import { extract } from '../src/extract/walk';
@@ -96,7 +96,7 @@ export type Row = {
   id: string; title: string; values: Record<string, unknown>; computed: Record<string, Computed>; unique_num: number | null; created_by: string; created_at: number;
   edited_by: string; edited_at: number; content_chars: number; trashed: boolean;
 };
-export type Mirror = { items: Map<string, Item>; rows: Map<string, Row[]>; at: Map<string, Record<string, Computed>>; atAsked: number[] };
+export type Mirror = { items: Map<string, Item>; rows: Map<string, Row[]>; at: Map<string, Record<string, Computed>>; atAsked: number[]; notion: Map<string, Record<string, unknown>> };
 
 /** Notion's formula value as ErNation's computed value. */
 export function computedOf(v: { type: string; [k: string]: unknown } | undefined): Computed {
@@ -166,7 +166,44 @@ export function mirror(): Mirror {
       },
     ]);
   }
-  return { items, rows, at: new Map(), atAsked: [] };
+  // POST /api/import/notion as the server answers it: Plan 7's /v1 renderer over each body.
+  const notion = new Map<string, Record<string, unknown>>();
+  const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
+  for (const r of byId.values()) {
+    if (r.kind === 'page' || r.kind === 'row') refs.set(r.id, { title: r.title, kind: r.kind, has_body: ((r.content ?? []) as Block[]).length > 0 });
+    if (r.kind === 'database') refs.set(r.id, { title: r.title, kind: 'database', has_body: false });
+  }
+  const threadsOf = new Map<string, { thread: string; block: string | null; author: string; text: string }[]>();
+  for (const r of sent) {
+    if (r.kind !== 'thread') continue;
+    const block = r.anchor.kind === 'block' ? r.anchor.block : null;
+    for (const c of r.comments) threadsOf.set(r.page, [...(threadsOf.get(r.page) ?? []), { thread: r.id, block, author: c.author, text: blocksToSearchText(c.body as Block[]) }]);
+  }
+  const schemaOf = new Map<string, unknown>();
+  for (const r of sent) {
+    if (r.kind === 'database' && !schemaOf.has(r.id)) schemaOf.set(r.id, r.schema);
+    if (r.kind === 'schemas') for (const x of r.schemas) schemaOf.set(x.db, x.schema);
+  }
+  for (const r of byId.values()) {
+    if (r.kind !== 'page' && r.kind !== 'database' && r.kind !== 'row') continue;
+    const times = { created_at: r.created_at, edited_at: r.edited_at, created_by: r.created_by, edited_by: r.edited_by };
+    const ctx: BlockCtx = {
+      origin: ORIGIN, now: Date.now(), tz: 'Europe/Istanbul', lang: 'en', dataSourceOf: (x) => x, visible: (x) => x === r.id || refs.has(x), ref: (x) => refs.get(x) ?? null, pageId: r.id, times,
+    };
+    const tree = (list: Block[], parentId: string | null): Record<string, unknown>[] =>
+      list.map((b) => {
+        const nb = toNotionBlock(b, { ...ctx, parentId }) as Record<string, unknown>;
+        if (nb.has_children && nb.id === b.id) nb.children = b.type === 'table' ? notionChildren(b, { ...ctx, parentId }) : tree(b.children ?? [], b.id);
+        return nb;
+      });
+    const parent = r.kind === 'row' ? { kind: 'database', id: r.db } : r.parent.kind === 'private' ? { kind: 'private', id: r.parent.owner } : { kind: r.parent.kind, id: r.parent.id };
+    notion.set(r.id, {
+      source_id: r.id, id: r.id, kind: r.kind, title: r.title, parent,
+      ...(r.kind === 'database' ? { schema: schemaOf.get(r.id) } : { blocks: tree((r.content ?? []) as Block[], null) }),
+      comments: threadsOf.get(r.id) ?? [],
+    });
+  }
+  return { items, rows, at: new Map(), atAsked: [], notion };
 }
 
 /** The import key's read-backs over the mirror. */
@@ -176,6 +213,11 @@ export function serve(m: Mirror): typeof fetch {
     expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${KEY}`);
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     if (url.pathname === '/api/import/manifest') return json({ items: [...m.items.values()], next: null });
+    if (url.pathname === '/api/import/notion') {
+      const ids = (JSON.parse(String(init?.body ?? '{}')) as { ids: string[] }).ids;
+      if (ids.some((x) => !m.notion.has(x))) return new Response(JSON.stringify({ code: 'page_not_found' }), { status: 404 });
+      return json({ items: ids.map((x) => m.notion.get(x)) });
+    }
     const db = /^\/api\/import\/values\/([0-9a-f-]{36})$/.exec(url.pathname)?.[1];
     if (db) {
       const at = url.searchParams.get('at');
@@ -189,7 +231,16 @@ export function serve(m: Mirror): typeof fetch {
 
 /** Notion's answer for targets outside the extract: the fixture's other data source and related pages are in Notion's trash. */
 export const trashed: Probe = async () => 'trashed';
-export const run = (m: Mirror, probe: Probe = trashed) => compare(dir, ORIGIN, KEY, { referenceTime: Date.parse(READ), fetch: serve(m), probe });
+/**
+ * compare over the mirror. The fixture's relation into a data source outside the extract (PROP.related)
+ * is a dropped property, a difference verify always reports (P8-R103; pinned by its own test): the
+ * other tests look past it.
+ */
+export const runAll = (m: Mirror, probe: Probe = trashed) => compare(dir, ORIGIN, KEY, { referenceTime: Date.parse(READ), fetch: serve(m), probe });
+export const run = async (m: Mirror, probe: Probe = trashed) => {
+  const r = await runAll(m, probe);
+  return { ...r, diffs: r.diffs.filter((d) => !(d.kind === 'missing' && d.property === PROP.related)) };
+};
 export const rowOf = (m: Mirror, rid: string) => m.rows.get(IDS.database)!.find((r) => r.id === rid)!;
 export const kinds = (r: CompareResult) => r.diffs.map((d) => d.kind).sort();
 

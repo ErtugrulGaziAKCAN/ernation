@@ -15,7 +15,7 @@ import { id, IDS, PROP, RELATED, text } from './fixtures/workspace';
 // read-backs (manifest, values). Each test changes the mirror or the workspace in one way.
 // Nothing here reaches a network, the Keychain, Notion or a real ErNation.
 
-import { AT_READ, ERN, extended, extracted, KEY, kinds, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, RUNS, serve, setDir } from './verify-fixture';
+import { AT_READ, ERN, extended, extracted, KEY, kinds, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, runAll, RUNS, serve, setDir } from './verify-fixture';
 
 let base: string;
 let dir: string;
@@ -49,6 +49,17 @@ describe('verify', () => {
     expect(r.dropped.length).toBeGreaterThan(0);
     expect(r.dropped.every((d) => d.excused === 'trashed')).toBe(true);
     expect(r.toShare).toEqual([]);
+  });
+
+  // P8-R103: every property of Notion's data source is in ErNation's schema, or a difference until
+  // accepted by its own id.
+  it('a Notion property ErNation\'s schema lacks is a missing diff, accepted only by its own database and property id', async () => {
+    await extracted(extended().ws);
+    const r = await runAll(mirror());
+    expect(r.diffs).toEqual([{ database: IDS.database, property: PROP.related, kind: 'missing', notion: 'relation', ernation: null }]);
+    expect(verdict(r, { accepted: [] }).problems).toContain('fark: 1');
+    expect(verdict(r, { accepted: [{ what: 'property:dropped', objects: [`${IDS.database}:${PROP.related}`], by: 't', at: 't' }] }).problems).not.toContain('fark: 1');
+    expect(verdict(r, { accepted: [{ what: 'property:dropped', objects: [`${IDS.database}:başka`], by: 't', at: 't' }] }).problems).toContain('fark: 1');
   });
 
   it('a missing row, a changed number, a formula off by 1, a 3-character body loss, a changed unique number and a wrong author each produce one diff of the right kind', async () => {

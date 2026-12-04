@@ -32,6 +32,11 @@ export const REPORT_KEYS = {
   'view:map': 'phase2',
   'view:feed': 'phase2',
   'view:dashboard': 'phase2',
+  /**
+   * Verify's own key, never a transform's (P8-R103): a Notion property ErNation's schema does not
+   * hold is a difference unless accepted.json names it by `<database id>:<property id>`.
+   */
+  'property:dropped': 'phase2',
   /** A view's quick filters (the filter bar): ErNation has no place for them yet (review 13). */
   'view:quick_filters': 'phase2',
   'block:synced_link': 'phase2',

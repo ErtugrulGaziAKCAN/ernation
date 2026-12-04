@@ -14,7 +14,7 @@ const EXPECTED = {
     'cover:notion_gallery',
   ],
   phase2: [
-    'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'view:quick_filters', 'block:synced_link', 'block:template', 'icon:custom_emoji',
+    'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'property:dropped', 'view:quick_filters', 'block:synced_link', 'block:template', 'icon:custom_emoji',
     'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'property:unknown', 'code:language',
   ],
   mapped: [

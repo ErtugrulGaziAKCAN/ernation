@@ -329,6 +329,12 @@ export type Expected = {
   aliases: Map<string, string>;
   /** Plain pages and rows whose body ErNation holds, with their trees. */
   bodies: Map<string, unknown>;
+  /** Linked databases → the data sources they show (one linked view each). */
+  copies: Map<string, string[]>;
+  /** Each ErNation database → the Notion data source it holds. */
+  sourceOf: Map<string, string>;
+  /** Every ErNation id → the Notion object it came from (a database's second data source → that database). */
+  parents: Map<string, { kind: 'root' | 'page' | 'database'; id: string | null }>;
 };
 
 /**
@@ -437,6 +443,7 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
     if (trees.has(p.id)) bodies.set(p.id, trees.get(p.id));
   }
   const aliases = new Map<string, string>();
+  const sourceOf = new Map<string, string>();
   for (const db of databases.values()) {
     if (!live(db.id)) continue;
     if (copies.has(db.id)) {
@@ -450,7 +457,346 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
       continue;
     }
     const leftOut = partial.get(db.id);
-    (db.data_sources ?? []).filter((r) => !leftOut?.has(uuidOf(r.id) ?? r.id)).forEach((r, i) => kinds.set(i === 0 ? db.id : (uuidOf(r.id) ?? r.id), 'database'));
+    (db.data_sources ?? []).filter((r) => !leftOut?.has(uuidOf(r.id) ?? r.id)).forEach((r, i) => {
+      const ern = i === 0 ? db.id : (uuidOf(r.id) ?? r.id);
+      kinds.set(ern, 'database');
+      sourceOf.set(ern, uuidOf(r.id) ?? r.id);
+    });
   }
-  return { kinds, rowsOf, aliases, bodies };
+  // Where each object sits in ErNation: under its Notion parent (a block's page; a row's database by
+  // its data source: the first data source keeps the database's id, the others their own), a root at
+  // the top of its space.
+  const ernOfSource = (ds: string): string => {
+    for (const db of databases.values()) {
+      if (copies.has(db.id) || partial.get(db.id)?.has(ds)) continue;
+      const left = partial.get(db.id);
+      const refs = (db.data_sources ?? []).filter((r) => !left?.has(uuidOf(r.id) ?? r.id));
+      const i = refs.findIndex((r) => (uuidOf(r.id) ?? r.id) === ds);
+      if (i >= 0) return i === 0 ? db.id : ds;
+    }
+    return ds;
+  };
+  const parents = new Map<string, { kind: 'root' | 'page' | 'database'; id: string | null }>();
+  for (const [id, kind] of kinds) {
+    const o = pages.get(id) ?? databases.get(id);
+    if (roots.has(id)) parents.set(id, { kind: 'root', id: null });
+    else if (kind === 'row' && o) parents.set(id, { kind: 'database', id: ernOfSource(rowSource(o)) });
+    else if (o) parents.set(id, { kind: 'page', id: parentOf(o) });
+    else {
+      // A database's second data source: where its database is.
+      const owner = [...databases.values()].find((d) => (d.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === id));
+      if (owner) parents.set(id, roots.has(owner.id) ? { kind: 'root', id: null } : { kind: 'page', id: parentOf(owner) });
+    }
+  }
+  return { kinds, rowsOf, aliases, bodies, copies, sourceOf, parents };
+}
+
+// --- Block structure, text, links and states (P8-R103) ------------------------------------------------
+// The body is compared as a list of block signatures in document order: depth, the Notion type ErNation
+// shows for it, its text as runs of text and annotation flags (links by address, mentions by what they
+// name), a to-do's state, a bookmark's or link block's target, an equation, a media caption and name.
+// Raw side: Notion's block JSON with the rules S1–S9; ErNation side: its Notion-shaped read-back.
+//   S1 heading_4 shows as heading_3; a mermaid code block, a table of contents and a breadcrumb show as
+//      `unsupported` (ErNation's Notion shape has none of them); a code block's text is one plain run;
+//   S2 a synced block and a template show their children in their place (R10);
+//   S3 an embed or link preview with an address is a bookmark; its caption (a bookmark's too) is a
+//      paragraph after it;
+//   S4 a block ErNation cannot hold, an unknown or refused media payload are a callout with the
+//      import's warning; an empty media placeholder is nothing (R8, R9);
+//   S5 a link block to a page ErNation lacks is a paragraph linking to the page's notion.so address;
+//   S6 a database block ErNation has no database for shows as a child page; a linked database shows as
+//      one `unsupported` block per data source;
+//   S7 a callout's text colour is the colour of every run that has none;
+//   S8 a media caption is one plain run; a file block names its file;
+//   S9 a mention is compared by what it names (a user by the people map, a page by id, a date by its
+//      stored date), never by its label;
+//  S10 a column list nested in a column gives its columns' blocks in that column (the editor has no
+//      nested columns); an empty column holds an empty paragraph; a list of one column is its blocks.
+
+type Run = [string, string];
+const mergeRuns = (pieces: { text: string; marks: string }[]): Run[] => {
+  const out: Run[] = [];
+  for (const p of pieces) {
+    const text = p.marks.startsWith('mention=') ? '' : p.text;
+    if (text === '' && !p.marks.startsWith('mention=')) continue;
+    const last = out[out.length - 1];
+    if (last && last[1] === p.marks && !p.marks.startsWith('mention=')) last[0] += text;
+    else out.push([text, p.marks]);
+  }
+  return out;
+};
+const dateKey = (start: string, tz: string) => (mentionDate(start, tz) ?? start).slice(0, 16);
+
+/** Notion rich text (raw) as runs for the structure: S9. */
+function rawRuns(rt: unknown, refs: RawRefs, tint?: string): Run[] {
+  return mergeRuns(
+    rawPieces(rt, refs).map((p) => {
+      let marks = p.marks;
+      if (marks.startsWith('mention=date:')) marks = `mention=date:${marks.slice(13).slice(0, 16)}`;
+      if (tint && !marks.startsWith('mention=') && marks !== 'equation' && !/textColor=/.test(marks)) marks = [...marks.split(',').filter(Boolean), `textColor=${tint}`].sort().join(',');
+      return { text: p.text, marks };
+    }),
+  );
+}
+
+/** ErNation's Notion-shaped rich text as runs. */
+function ernRuns(rt: unknown, tz: string): Run[] {
+  const pieces: { text: string; marks: string }[] = [];
+  for (const item of Array.isArray(rt) ? rt : []) {
+    if (!isObj(item)) continue;
+    if (item.type === 'mention' && isObj(item.mention)) {
+      const m = item.mention;
+      const kind = str(m.type);
+      const inner = isObj(m[kind]) ? (m[kind] as Record<string, unknown>) : {};
+      if (kind === 'date') pieces.push({ text: '', marks: `mention=date:${dateKey(str(inner.start), tz)}` });
+      else pieces.push({ text: '', marks: `mention=${kind}:${str(inner.id)}` });
+      continue;
+    }
+    if (item.type === 'equation') {
+      pieces.push({ text: str(isObj(item.equation) ? item.equation.expression : '') || str(item.plain_text), marks: 'equation' });
+      continue;
+    }
+    const href = str(item.href) || (isObj(item.text) && isObj(item.text.link) ? str(item.text.link.url) : '');
+    pieces.push({ text: str(item.plain_text) || (isObj(item.text) ? str(item.text.content) : ''), marks: marksOf(item.annotations, href ? [`link=${href}`] : []) });
+  }
+  return mergeRuns(pieces);
+}
+
+const sig = (depth: number, type: string, extra: unknown = null) => `${depth}|${type}|${JSON.stringify(extra)}`;
+const plainRun = (text: string): Run[] => (text === '' ? [] : [[text, '']]);
+
+/** What the raw structure reader needs beyond RawRefs: linked databases, databases ErNation has. */
+export type StructureCtx = { refs: RawRefs; overrides: Overrides; originals: Originals; copies: ReadonlyMap<string, string[]>; databases: ReadonlySet<string> };
+
+/** The raw body as block signatures (S1–S9). */
+export function rawStructure(tree: unknown, sc: StructureCtx): string[] {
+  const out: string[] = [];
+  const { refs } = sc;
+  const walk = (list: unknown, depth: number) => {
+    for (const b of Array.isArray(list) ? (list as RawBlock[]) : []) {
+      if (!isObj(b)) continue;
+      const id = uuidOf(b.id) ?? b.id;
+      const shown = childrenOf(b, sc.originals);
+      const kids = Array.isArray(shown) ? shown : [];
+      const p = isObj(b[b.type]) ? (b[b.type] as Record<string, unknown>) : {};
+      const o = sc.overrides[id];
+      if (o) {
+        if (o.type === 'bookmark') out.push(sig(depth, 'bookmark', WEB(str(o.url)) ? str(o.url).trim() : ''));
+        else if (o.type === 'linked_view') out.push(sig(depth, 'unsupported'));
+        continue;
+      }
+      const copy = sc.copies.get(id);
+      if (copy && b.type === 'child_database') {
+        for (let i = 0; i < copy.length; i++) out.push(sig(depth, 'unsupported'));
+        continue;
+      }
+      const color = str(p.color);
+      switch (b.type) {
+        case 'paragraph':
+        case 'bulleted_list_item':
+        case 'numbered_list_item':
+        case 'toggle':
+        case 'quote':
+          out.push(sig(depth, b.type, rawRuns(p.rich_text, refs)));
+          walk(kids, depth + 1);
+          break;
+        case 'callout':
+          out.push(sig(depth, 'callout', rawRuns(p.rich_text, refs, COLORS.has(color) ? color : undefined)));
+          walk(kids, depth + 1);
+          break;
+        case 'to_do':
+          out.push(sig(depth, 'to_do', { checked: p.checked === true, runs: rawRuns(p.rich_text, refs) }));
+          walk(kids, depth + 1);
+          break;
+        case 'heading_1':
+        case 'heading_2':
+        case 'heading_3':
+        case 'heading_4':
+          out.push(sig(depth, b.type === 'heading_4' ? 'heading_3' : b.type, rawRuns(p.rich_text, refs)));
+          walk(kids, depth + 1);
+          break;
+        case 'code':
+          if (str(p.language).toLowerCase() === 'mermaid') out.push(sig(depth, 'unsupported'));
+          else out.push(sig(depth, 'code', plainRun(plainOf(p.rich_text))));
+          break;
+        case 'equation':
+          out.push(sig(depth, 'equation', str(p.expression)));
+          break;
+        case 'divider':
+          out.push(sig(depth, 'divider'));
+          break;
+        case 'table_of_contents':
+        case 'breadcrumb':
+          out.push(sig(depth, 'unsupported'));
+          break;
+        case 'table': {
+          const rows = kids.filter((r) => isObj(r) && r.type === 'table_row');
+          out.push(sig(depth, 'table'));
+          for (const r of rows) {
+            const cells = (isObj(r.table_row) && Array.isArray(r.table_row.cells) ? r.table_row.cells : []) as unknown[];
+            out.push(sig(depth + 1, 'table_row', cells.map((c) => rawRuns(c, refs))));
+          }
+          break;
+        }
+        case 'column_list': {
+          // S10: a column list of two or more columns; each column's own column lists give their
+          // columns' blocks in its place, an empty column an empty paragraph; fewer than two columns
+          // give their blocks in place; other blocks under the list follow it.
+          const cols = kids.filter((c) => isObj(c) && c.type === 'column') as RawBlock[];
+          const others = kids.filter((c) => !(isObj(c) && c.type === 'column'));
+          if (cols.length < 2) for (const c of cols) walk(flattenColumns(childrenOf(c, sc.originals), sc.originals), depth);
+          else {
+            out.push(sig(depth, 'column_list'));
+            for (const c of cols) {
+              out.push(sig(depth + 1, 'column'));
+              const inner = flattenColumns(childrenOf(c, sc.originals), sc.originals);
+              if (inner.length === 0) out.push(sig(depth + 2, 'paragraph', []));
+              else walk(inner, depth + 2);
+            }
+          }
+          walk(others, depth);
+          break;
+        }
+        case 'column':
+          // A column outside a column list: its blocks in its place.
+          walk(kids, depth);
+          break;
+        case 'synced_block':
+        case 'template':
+          walk(kids, depth);
+          break;
+        case 'child_page':
+          out.push(sig(depth, 'child_page'));
+          break;
+        case 'child_database':
+          out.push(sig(depth, sc.databases.has(id) ? 'child_database' : 'child_page'));
+          break;
+        case 'link_to_page': {
+          const target = (uuidOf(str(p.page_id) || str(p.database_id)) ?? '').toLowerCase();
+          if (target === '') out.push(sig(depth, 'callout', plainRun(warning(b.type))));
+          else if (refs.page(target)) out.push(sig(depth, 'link_to_page', refs.resolve(target)));
+          else {
+            const href = `https://www.notion.so/${target.replace(/-/g, '')}`;
+            out.push(sig(depth, 'paragraph', [[href, `link=${href}`]]));
+          }
+          break;
+        }
+        case 'bookmark':
+        case 'embed':
+        case 'link_preview': {
+          const url = str(p.url).trim();
+          if (b.type === 'bookmark' || url !== '') out.push(sig(depth, 'bookmark', WEB(url) ? url : ''));
+          const caption = rawRuns(p.caption, refs);
+          if (caption.length > 0) out.push(sig(depth, 'paragraph', caption));
+          break;
+        }
+        default: {
+          if (MEDIA.has(b.type)) {
+            const kind = str(p.type);
+            const source = kind === 'file' ? str(isObj(p.file) ? p.file.url : '') : kind === 'external' ? str(isObj(p.external) ? p.external.url : '').trim() : '';
+            if (kind !== 'file' && kind !== 'external') out.push(sig(depth, 'callout', plainRun(warning(b.type))));
+            else if (source === '') continue;
+            else if (kind === 'external' && !WEB(source)) out.push(sig(depth, 'callout', plainRun(warning(b.type))));
+            else out.push(sig(depth, b.type, { caption: plainRun(plainOf(p.caption)), ...(b.type === 'file' ? { name: str(p.name) || lastSegment(source) } : {}) }));
+            continue;
+          }
+          const inner = b.type === 'unsupported' ? str(p.block_type) : '';
+          const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+          const label = b.type === 'button' ? plainOf(p.rich_text) || str(p.name) || str(p.label) : '';
+          out.push(sig(depth, 'callout', plainRun(warning(type, label ? ` Düğmenin adı: «${label}».` : ''))));
+          walk(kids, depth + 1);
+        }
+      }
+    }
+  };
+  walk(tree, 0);
+  return out;
+}
+
+const EMPTY_PARAGRAPH: RawBlock = { id: '', type: 'paragraph', paragraph: { rich_text: [] }, children: [] };
+
+/** A column's blocks as the import keeps them (S10): a column list among them gives its columns' blocks. */
+function flattenColumns(list: unknown, originals: Originals): RawBlock[] {
+  const out: RawBlock[] = [];
+  for (const x of Array.isArray(list) ? (list as RawBlock[]) : []) {
+    if (!isObj(x)) continue;
+    if (x.type !== 'column_list') {
+      out.push(x);
+      continue;
+    }
+    const kids = (Array.isArray(x.children) ? x.children : []) as RawBlock[];
+    const cols = kids.filter((c) => isObj(c) && c.type === 'column');
+    for (const c of cols) {
+      const inner = flattenColumns(childrenOf(c, originals), originals);
+      out.push(...(inner.length === 0 && cols.length >= 2 ? [EMPTY_PARAGRAPH] : inner));
+    }
+    out.push(...kids.filter((c) => !(isObj(c) && c.type === 'column')));
+  }
+  return out;
+}
+
+/** ErNation's Notion-shaped body (the read-back) as block signatures. */
+export function ernStructure(tree: unknown, tz: string): string[] {
+  const out: string[] = [];
+  const walk = (list: unknown, depth: number) => {
+    for (const b of Array.isArray(list) ? (list as RawBlock[]) : []) {
+      if (!isObj(b)) continue;
+      const p = isObj(b[b.type]) ? (b[b.type] as Record<string, unknown>) : {};
+      const kids = Array.isArray(b.children) ? b.children : [];
+      switch (b.type) {
+        case 'to_do':
+          out.push(sig(depth, 'to_do', { checked: p.checked === true, runs: ernRuns(p.rich_text, tz) }));
+          walk(kids, depth + 1);
+          break;
+        case 'code':
+          out.push(sig(depth, 'code', plainRun((Array.isArray(p.rich_text) ? p.rich_text : []).map((i) => (isObj(i) ? str(i.plain_text) : '')).join(''))));
+          break;
+        case 'equation':
+          out.push(sig(depth, 'equation', str(p.expression)));
+          break;
+        case 'divider':
+        case 'unsupported':
+        case 'child_page':
+        case 'child_database':
+          out.push(sig(depth, b.type));
+          break;
+        case 'table':
+          out.push(sig(depth, 'table'));
+          for (const r of kids) {
+            const cells = (isObj(r.table_row) && Array.isArray(r.table_row.cells) ? r.table_row.cells : []) as unknown[];
+            out.push(sig(depth + 1, 'table_row', cells.map((c) => ernRuns(c, tz))));
+          }
+          break;
+        case 'column_list':
+        case 'column':
+          out.push(sig(depth, b.type));
+          walk(kids, depth + 1);
+          break;
+        case 'link_to_page':
+          out.push(sig(depth, 'link_to_page', str(p.page_id) || str(p.database_id)));
+          break;
+        case 'bookmark':
+          out.push(sig(depth, 'bookmark', str(p.url)));
+          break;
+        default:
+          if (MEDIA.has(b.type)) {
+            const caption = (Array.isArray(p.caption) ? p.caption : []).map((i) => (isObj(i) ? str(i.plain_text) : '')).join('');
+            out.push(sig(depth, b.type, { caption: plainRun(caption), ...(b.type === 'file' ? { name: str(p.name) } : {}) }));
+            continue;
+          }
+          out.push(sig(depth, b.type, ernRuns(p.rich_text, tz)));
+          walk(kids, depth + 1);
+      }
+    }
+  };
+  walk(tree, 0);
+  return out;
+}
+
+/** A comment as compared (P8-R103): its author (ErNation id) and its text as ErNation keeps it. */
+export function rawCommentText(c: unknown, refs: RawRefs): string {
+  if (!isObj(c)) return '';
+  const lines = [searchText(c.rich_text, refs)];
+  for (const a of Array.isArray(c.attachments) ? c.attachments : []) if (isObj(a) && isObj(a.file)) lines.push(lastSegment(str(a.file.url)));
+  return lines.filter((l) => l !== '').join('\n');
 }
