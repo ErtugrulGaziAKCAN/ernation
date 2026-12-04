@@ -1,9 +1,6 @@
-import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION } from '@ernation/shared';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, holdAfterRefusals, REFUSAL_STABLE_MS, REFUSED_FIRST_MS, REFUSED_MAX_MS, refusedDelay } from '@ernation/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  holdAfterRefusals, parseRoomMessage, reconnectNow, REFUSED_FIRST_MS, REFUSED_MAX_MS, refusedDelay, ROOM_PARAMS, trackStatus,
-  type ProviderEvents, type RoomStatus,
-} from '../src/editor/room';
+import { parseRoomMessage, reconnectNow, ROOM_PARAMS, trackStatus, type ProviderEvents, type RoomStatus } from '../src/editor/room';
 
 // The editor's connection state (spec §14: "WebSocket koparsa editör 'yeniden bağlanıyor'
 // gösterir, Yjs yerelde biriktirir ve bağlanınca birleştirir"), from the y-partyserver
@@ -117,40 +114,64 @@ describe('reconnects after a refused threads write (close 4400)', () => {
     p._reconnectWS = () => void p.reconnects++;
     return p;
   }
-  /** The provider's close: its event, then (≥ 100 ms later) its own reconnect. */
-  const close = (p: ReturnType<typeof holdable>, code: number) => {
-    p.emit('connection-close', { code });
+  /**
+   * One refused attempt in the room's real order (P6-R79 B): the socket opens, the room answers the
+   * client's sync step 1 (the provider is synced), then reads the client's step 2 and closes it with
+   * 4400; the provider then calls its own reconnect.
+   */
+  const refused = (p: ReturnType<typeof holdable>) => {
+    p.emit('status', { status: 'connected' });
+    p.emit('sync', true);
+    p.emit('connection-close', { code: 4400 });
+    p.emit('sync', false);
+    p.emit('status', { status: 'disconnected' });
     p._reconnectWS();
+  };
+  /** Runs one refusal and returns how long the next attempt waited. */
+  const waitAfter = (p: ReturnType<typeof holdable>) => {
+    const before = p.reconnects;
+    refused(p);
+    let waited = 0;
+    while (p.reconnects === before && waited < 120_000) {
+      vi.advanceTimersByTime(500);
+      waited += 500;
+    }
+    return waited;
   };
 
   it('the delay starts at 1 s and doubles up to 30 s', () => {
     expect([1, 2, 3, 4, 5, 6, 7, 20].map(refusedDelay)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
     expect(REFUSED_FIRST_MS).toBe(1000);
     expect(REFUSED_MAX_MS).toBe(30_000);
+    expect(REFUSAL_STABLE_MS).toBe(10_000);
   });
 
-  it('each 4400 in a row waits longer before the next attempt; a sync ends the backoff', () => {
+  it('the room’s sync reply before each 4400 does not end the backoff: it doubles to 30 s', () => {
     vi.useFakeTimers();
     const p = holdable();
     const hold = holdAfterRefusals(p);
-    for (const wait of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
-      const before = p.reconnects;
-      close(p, 4400);
-      expect(hold.held()).toBe(true);
-      vi.advanceTimersByTime(wait - 1);
-      expect(p.reconnects, `after ${wait - 1} ms`).toBe(before);
-      vi.advanceTimersByTime(1);
-      expect(p.reconnects).toBe(before + 1);
-      expect(hold.held()).toBe(false);
-    }
-    // The room took the copy (the reset was handled): synced, and the next refusal starts at 1 s again.
-    p.emit('sync', true);
-    const before = p.reconnects;
-    close(p, 4400);
-    vi.advanceTimersByTime(999);
-    expect(p.reconnects).toBe(before);
-    vi.advanceTimersByTime(1);
-    expect(p.reconnects).toBe(before + 1);
+    expect([1, 2, 3, 4, 5, 6, 7].map(() => waitAfter(p))).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+    hold.stop();
+  });
+
+  it('the backoff ends once the room accepts a write, or after 10 s open with no 4400', () => {
+    vi.useFakeTimers();
+    const p = holdable();
+    const hold = holdAfterRefusals(p);
+    expect([waitAfter(p), waitAfter(p), waitAfter(p)]).toEqual([1000, 2000, 4000]);
+    // The room confirmed this client's edits (its `sv` answer covers them).
+    hold.accepted();
+    expect(waitAfter(p)).toBe(1000);
+    expect(waitAfter(p)).toBe(2000);
+    // A socket that stays open 10 s without a refusal: stable again.
+    p.emit('status', { status: 'connected' });
+    vi.advanceTimersByTime(REFUSAL_STABLE_MS - 1);
+    p.emit('connection-close', { code: 1006 });
+    p._reconnectWS();
+    expect(waitAfter(p)).toBe(4000); // 9.999 s was not stable
+    p.emit('status', { status: 'connected' });
+    vi.advanceTimersByTime(REFUSAL_STABLE_MS);
+    expect(waitAfter(p)).toBe(1000);
     hold.stop();
   });
 
@@ -158,16 +179,20 @@ describe('reconnects after a refused threads write (close 4400)', () => {
     vi.useFakeTimers();
     const p = holdable();
     const hold = holdAfterRefusals(p);
-    close(p, 1006);
+    p.emit('connection-close', { code: 1006 });
+    p._reconnectWS();
     expect(p.reconnects).toBe(1);
     expect(hold.held()).toBe(false);
-    close(p, 4400);
+    p.emit('connection-close', { code: 4400 });
+    p._reconnectWS();
+    expect(hold.held()).toBe(true);
     p.shouldConnect = false; // destroyed or ended meanwhile
     vi.advanceTimersByTime(60_000);
     expect(p.reconnects).toBe(1);
     // stop() gives the provider its own reconnect back and drops a waiting attempt.
     p.shouldConnect = true;
-    close(p, 4400);
+    p.emit('connection-close', { code: 4400 });
+    p._reconnectWS();
     hold.stop();
     vi.advanceTimersByTime(60_000);
     expect(p.reconnects).toBe(1);

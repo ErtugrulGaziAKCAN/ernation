@@ -16,3 +16,4 @@ export * from './query';
 export * from './views';
 export * from './comments';
 export * from './io';
+export * from './rooms';

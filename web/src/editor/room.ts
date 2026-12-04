@@ -1,4 +1,4 @@
-import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, FRAGMENT, THREADS_MAP } from '@ernation/shared';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, FRAGMENT, holdAfterRefusals, THREADS_MAP, type RefusalProvider } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
@@ -12,7 +12,8 @@ import { reloadForUpdate } from './update-reload';
 // `meta` (cover, lock, view options or comment options changed). Close code 4403 (no access any more),
 // 4404 (the page was deleted for good) and 4426 (the room needs a newer editor: the URL carries
 // EDITOR_SCHEMA_VERSION, P6-R77; the tab reloads, update-reload.ts) are final: no reconnect loop.
-// A refused threads write (4400) reconnects after 1 s, doubling to 30 s, until the room syncs again.
+// A refused threads write (4400) reconnects after 1 s, doubling to 30 s, until the room accepts this
+// client's edits or a socket stays open 10 s without one (shared rooms/refusals.ts).
 // Every other close reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and
 // merges them when the socket is back.
 //
@@ -74,61 +75,6 @@ const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted', 442
 
 /** The room URL's query: the editor schema version this bundle was built with (P6-R77). */
 export const ROOM_PARAMS: Record<string, string> = { [EDITOR_SCHEMA_PARAM]: String(EDITOR_SCHEMA_VERSION) };
-
-/** The wait before the next attempt after the `n`-th refused threads write (close 4400) in a row: 1 s, doubling, at most 30 s. */
-export const REFUSED_FIRST_MS = 1000;
-export const REFUSED_MAX_MS = 30_000;
-export const refusedDelay = (n: number): number => Math.min(REFUSED_FIRST_MS * 2 ** Math.min(Math.max(n - 1, 0), 20), REFUSED_MAX_MS);
-
-/** The provider fields `holdAfterRefusals` reads and wraps (y-partyserver's WebsocketProvider). */
-export type Holdable = ProviderEvents & { shouldConnect: boolean; ws: unknown; _reconnectWS(): unknown };
-
-/**
- * A room that refuses this document's threads items (close 4400: a device copy holds items a reset
- * room lacks, P6-R78) would refuse every attempt: the provider reconnects 100 ms after a socket that
- * opened, so its attempts are held back here, 1 s after the first refusal in a row, doubling to 30 s.
- * A sync (the room took the document) ends the backoff. The provider's own reconnect (`_reconnectWS`,
- * which its close handler calls) is wrapped; `stop` gives it back. `held`: an attempt is waiting.
- */
-export function holdAfterRefusals(provider: Holdable): { held(): boolean; stop(): void } {
-  const own = Object.hasOwn(provider, '_reconnectWS') ? provider._reconnectWS : null;
-  const reconnect = provider._reconnectWS.bind(provider);
-  let refusals = 0;
-  let until = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const onClose = (e: { code?: number } | null) => {
-    if (e?.code !== 4400) return;
-    refusals++;
-    until = Date.now() + refusedDelay(refusals);
-  };
-  const onSync = (synced: boolean) => {
-    if (!synced) return;
-    refusals = 0;
-    until = 0;
-  };
-  provider._reconnectWS = () => {
-    const wait = until - Date.now();
-    if (wait <= 0) return reconnect();
-    if (timer !== null) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      if (provider.shouldConnect && provider.ws === null) void reconnect();
-    }, wait);
-  };
-  provider.on('connection-close', onClose as never);
-  provider.on('sync', onSync as never);
-  return {
-    held: () => timer !== null,
-    stop() {
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-      provider.off('connection-close', onClose as never);
-      provider.off('sync', onSync as never);
-      if (own) provider._reconnectWS = own;
-      else delete (provider as { _reconnectWS?: unknown })._reconnectWS;
-    },
-  };
-}
 
 /**
  * The connection state from the provider's events: `connecting` until the first sync, then
@@ -453,7 +399,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
   window.addEventListener('pagehide', provider._unloadHandler);
   const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
-  const refusals = holdAfterRefusals(provider as unknown as Holdable);
+  const refusals = holdAfterRefusals(provider as unknown as RefusalProvider);
   // A newer editor is needed (4426): the tab reloads for the current bundle, at most once a minute.
   const offEnded = ended.subscribe(() => {
     if (ended.get() === 'update') reloadForUpdate();
@@ -464,6 +410,10 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     remoteOrigin: provider,
     status,
     ask: (id) => provider.sendMessage(JSON.stringify({ type: 'sv?', id })),
+  });
+  // The room's state vector covers this document's edits: it accepted them, so a 4400 backoff ends.
+  const offAccepted = tracker.unsynced.subscribe(() => {
+    if (!tracker.unsynced.get()) refusals.accepted();
   });
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
@@ -536,6 +486,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       tracker.stop();
       stop();
       refusals.stop();
+      offAccepted();
       offEnded();
       listeners.clear();
       if (local) void (local as IndexeddbPersistence).destroy().catch(() => undefined);
