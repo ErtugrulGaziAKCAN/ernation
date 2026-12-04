@@ -1,4 +1,4 @@
-import { hiddenPageIds, maskHiddenIds, normalizeForSearch, rowAccessSpec, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
+import { hiddenPageIds, maskHiddenIds, normalizeForSearch, rowAccessChanged, rowAccessSpec, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
 import { aclRankSql, myAclsSql, pageRankInSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
@@ -40,6 +40,21 @@ export const SNAPSHOT_MAX_GZIP_BYTES = 1_800_000;
 export const RESTORE_MAX_PURGED_ROWS = 20;
 
 const EDIT = rankOf('edit');
+const FULL = rankOf('full');
+
+/**
+ * `next` (the version's schema, fitted) with every people property's `row_access` as `current`
+ * holds it (P5b-R41: a restore by a caller without `full` keeps the row-access setting, since
+ * setting or changing it needs `full`, P5b-R3): a people property of `current` keeps its level, any
+ * other people property gets none. Everything else of the version applies.
+ */
+export function keepRowAccess(next: Schema, current: Schema): Schema {
+  const now = new Map(current.properties.map((p) => [p.id, p.type === 'people' ? (p.config.row_access ?? null) : null]));
+  return {
+    ...next,
+    properties: next.properties.map((p) => (p.type === 'people' ? ({ ...p, config: { ...p.config, row_access: now.get(p.id) ?? null } } as PropertyDef) : p)),
+  };
+}
 const EDIT_CONTENT = rankOf('edit_content');
 
 /** A row as a version holds it. `own`: it had its own permissions (`c:<id>`), whose grants a purge deletes. */
@@ -434,7 +449,11 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   await complete(ctx, { changed: new Map(), fresh: new Set() }, new Set(), [dbId]);
   const db = store.get(dbId);
   if (!db) return refuse(400, 'not_a_database');
-  const schema = fitSchema(snap.schema, db.schema, dbId, (id) => store.get(id)?.schema);
+  const fitted = fitSchema(snap.schema, db.schema, dbId, (id) => store.get(id)?.schema);
+  // P5b-R41: only a `full` caller's restore sets the version's row access; any other keeps the current one.
+  const schema = access.r >= FULL ? fitted : keepRowAccess(fitted, db.schema);
+  // A restore that changes row access is `full`'s alone, also in the write's guard (P5b-R3).
+  const writeRank = rowAccessChanged(db.schema, schema) ? FULL : EDIT;
   const editable = (r: RankedRow) => r.r >= EDIT_CONTENT && !r.locked;
   const counts: RestoreCounts = { restored: 0, trashed: 0, recreated: 0, skipped: 0, left: 0 };
   const inVersion = new Set(snap.rows.map((r) => r.id));
@@ -518,8 +537,8 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const known = await prefetchMirrors(ctx, txn, work.flatMap((w) => w.changes.flatMap((c) => [...c.before, ...c.after])));
   for (const w of work) if (w.changes.length) await stageMirrors(ctx, txn, w.id, w.changes, known);
 
-  // 4b. The grants the restore makes (P5b-R4: an `edit` restore applies the version's `row_access`, as a
-  //     copy does; P5b-R15/F10: a restore has no hourly row budget, so the schema op's cap holds). The
+  // 4b. The grants the restore makes (P5b-R41: a `full` restore applies the version's `row_access`, any
+  //     other keeps the current one; P5b-R15/F10: a restore has no hourly row budget, so the schema op's cap holds). The
   //     version's spec over the rows it writes: the people they add; when the spec itself changes, every
   //     pair of every other row too (the trigger derives them all).
   const specThen = rowAccessSpec(schema);
@@ -559,7 +578,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
       // leave that row off by one (P4-R75 N3).
       `UPDATE databases SET version = version + 1, schema = ?2, views_version = views_version + (views IS NOT ?3), views = ?3, synced = json_set(synced, '$.w', ?4)
        WHERE page_id = ?1 AND version = ?6 AND EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0
-         AND ${rankOnPageSql('g', '?5')} >= ${EDIT})`,
+         AND ${rankOnPageSql('g', '?5')} >= ${writeRank})`,
     ).bind(dbId, JSON.stringify(schema), JSON.stringify(snap.views), nonce, by.id, db.version),
   ];
   const otherDbs = new Set([...txn.staged.values()].map((s) => s.db).filter((d) => d !== dbId));

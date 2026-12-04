@@ -207,29 +207,48 @@ describe('copies keep row_access and restores apply the version (P5b-R4, R7/F2)'
   };
   const restore = (who: Who, db: string, vid: string) => send('POST', `/api/pages/${db}/history/${vid}/restore`, who, {});
 
-  it("an edit member's restore applies the version's row_access", async () => {
-    // A version without row_access: restoring it takes the grants away.
+  it("an edit member's restore keeps the current row_access; a full member's applies the version's (P5b-R41)", async () => {
+    // A version without row_access: an edit member's restore keeps the grants (R3: only full changes the level).
     const f = await fixture();
     expect((await send('PATCH', `/api/pages/${f.a}/properties`, owner, { values: { [f.sorumlu]: [n.id] } })).status).toBe(200);
     const withNone = await versionOf(f.db);
     await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
     expect(await grants(f.db)).toBe(3);
+    // B changes after the version: the restore brings its old value back.
+    expect((await send('PATCH', `/api/pages/${f.b}/properties`, owner, { values: { [f.sorumlu]: [n.id] } })).status).toBe(200);
+    expect(await grants(f.db)).toBe(2);
     const res = await restore(ed, f.db, withNone);
     expect(res.status, await res.clone().text()).toBe(200);
-    expect(await grants(f.db)).toBe(0);
-    expect(await specOf(f.db)).toBeNull();
+    expect(await grants(f.db)).toBe(3);
+    expect(JSON.parse((await specOf(f.db))!)).toEqual([[f.sorumlu, 'view']]);
+    // The rest of the version applies: A's value is back to what the version held.
+    const valueOf = async (row: string) => JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?1').bind(row).first<string>('props'))!)[f.sorumlu];
+    expect(await valueOf(f.b)).toEqual([p.id, n.id]);
 
-    // A version with 'view': restoring it brings the grants back at view.
-    await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
+    // A version with 'view' while row access is off: the edit member's restore leaves it off.
     expect((await send('PATCH', `/api/pages/${f.b}/properties`, owner, { values: { [f.sorumlu]: [p.id] } })).status).toBe(200);
     const withView = await versionOf(f.db);
     await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: null } }]);
     expect(await grants(f.db)).toBe(0);
     const back = await restore(ed, f.db, withView);
     expect(back.status, await back.clone().text()).toBe(200);
-    expect(await grants(f.db)).toBe(2);
-    const levels = (await e.DB.prepare('SELECT DISTINCT level FROM row_access WHERE database_id = ?1').bind(f.db).all<{ level: string }>()).results.map((r) => r.level);
-    expect(levels).toEqual(['view']);
+    expect(await grants(f.db)).toBe(0);
+    expect(await specOf(f.db)).toBeNull();
+
+    // A version with 'full' over a current 'view': the edit member's restore does not raise it.
+    await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'full' } }]);
+    const withFull = await versionOf(f.db);
+    await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
+    expect((await restore(ed, f.db, withFull)).status).toBe(200);
+    expect(JSON.parse((await specOf(f.db))!)).toEqual([[f.sorumlu, 'view']]);
+    const levels = async () => (await e.DB.prepare('SELECT DISTINCT level FROM row_access WHERE database_id = ?1').bind(f.db).all<{ level: string }>()).results.map((r) => r.level);
+    expect(await levels()).toEqual(['view']);
+
+    // The owner (full) restores the version's setting: 'full' again.
+    const mine = await restore(owner, f.db, withFull);
+    expect(mine.status, await mine.clone().text()).toBe(200);
+    expect(JSON.parse((await specOf(f.db))!)).toEqual([[f.sorumlu, 'full']]);
+    expect(await levels()).toEqual(['full']);
   });
 });
 
