@@ -211,7 +211,8 @@ describe('row-access census (R29/F24)', () => {
     const routes = [...new Set(v1App.routes.filter((r) => r.method !== 'ALL').map((r) => `${r.method} ${r.path}`))].sort();
     expect(routes).toEqual(Object.keys(V1).sort());
     expect([...TOOL_NAMES].sort()).toEqual(Object.keys(MCP).sort());
-    const gets = [...new Set(app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api') && r.path.includes(':')).map((r) => r.path))].sort();
+    // /api/backup/* takes the backup key only (Plan 9): no session, so no row grant to leak; template-census lists them.
+    const gets = [...new Set(app.routes.filter((r) => r.method === 'GET' && r.path.startsWith('/api') && !r.path.startsWith('/api/backup/') && r.path.includes(':')).map((r) => r.path))].sort();
     expect(gets).toEqual(Object.keys(API).sort());
   });
 

@@ -8,12 +8,19 @@ export type TableKind = 'full' | 'append' | 'segment' | 'skip';
  * Not backed up: auth and handoff state (sessions, login backoff, registration counters, desktop
  * handoffs, OAuth grants whose KV is not backed up either), room-local and restore bookkeeping,
  * D1's and SQLite's internal tables (`d1_migrations` travels as the manifest's migration list),
- * Plan 7 upload reservations and Plan 8 import keys.
+ * Plan 7 upload reservations and Plan 8 import keys, and the tables the triggers derive from `pages` and
+ * `databases` (P9-R90: `row_access`, Plan 5b's grants of the rows' people values, and `relation_refs`, the reverse
+ * index of relation values). A night does not carry them and a restore does not copy them row by row: its close
+ * rebuilds them from the restored pages (worker/src/backup/derived.ts), so a night read at two moments or a row
+ * left out by P9-R85 can never leave a grant or an index entry that its page does not support.
  */
 const SKIP = new Set([
   'sessions', 'login_attempts', 'register_quota', 'desktop_handoffs', 'desktop_cancels', 'oauth_grants',
   'room_d1_lag', 'epoch_guard', 'd1_migrations', 'file_uploads', 'import_keys',
+  'row_access', 'relation_refs',
 ]);
+/** The skip tables above that the restore's close rebuilds from `pages` and `databases` (P9-R90). */
+export const REBUILT_AT_CLOSE = ['row_access', 'relation_refs'];
 const SKIP_PREFIXES = ['_restore_', '_cf_', 'sqlite_'];
 /** The shadow tables FTS5 keeps beside a virtual table `<name>`. */
 const SHADOW_SUFFIXES = ['_data', '_idx', '_content', '_docsize', '_config'];
@@ -59,7 +66,7 @@ export type Reference = { table: string; columns: string[]; parent: string; pare
 
 /**
  * References without a foreign key in the schema; each one applies only when the catalog has both tables and
- * all their columns (Plan 5b's `row_access` is checked once it exists).
+ * all their columns (`row_access` is skip, rebuilt at the restore's close (P9-R90): the rule is inert while it is).
  */
 export const LOGICAL_REFERENCES: Reference[] = [
   { table: 'databases', columns: ['page_id'], parent: 'pages', parent_columns: ['id'] },

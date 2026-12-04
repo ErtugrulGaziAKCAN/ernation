@@ -80,6 +80,20 @@ describe.skipIf(!ENABLED)('backup and restore across two local Workers', () => {
   const checkAgainst = (w: Worker, manifestId: string, skippedFiles: string[] = []) =>
     check({ manifestId, store, target: new Target(w.url, key), identity: keys.identity, tmp: join(dir, 'check'), reportDir: join(dir, 'report'), repoDir: ROOT, skippedFiles });
 
+  /** One row of a read-only query on a local Worker's D1. */
+  const derivedOf = async (w: Worker) => {
+    const { spawn } = await import('node:child_process');
+    const out = await new Promise<string>((resolve, reject) => {
+      let text = '';
+      const c = spawn(join(ROOT, 'node_modules', '.bin', 'wrangler'), ['d1', 'execute', 'DB', '--local', '--persist-to', w.persist, '--config', w.config, '--json', '--command',
+        `SELECT (SELECT COUNT(*) FROM row_access) AS access, (SELECT COUNT(*) FROM relation_refs) AS refs, (SELECT COUNT(*) FROM pages WHERE row_granted = 1) AS granted, (SELECT COUNT(*) FROM databases WHERE row_access_spec IS NOT NULL) AS spec, (SELECT COUNT(*) FROM pages_fts WHERE pages_fts MATCH 'r' || (SELECT replace(page_id, '-', '') FROM row_access LIMIT 1)) AS hits`],
+      { cwd: ROOT, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, CI: '1' } });
+      c.stdout.on('data', (d: Buffer) => (text += d.toString()));
+      c.once('close', (code) => (code === 0 ? resolve(text) : reject(new Error(`d1 execute ${code}`))));
+    });
+    return (JSON.parse(out) as { results: Record<string, number>[] }[])[0]!.results[0]!;
+  };
+
   beforeAll(async () => {
     serve = (await import(pathToFileURL(join(ROOT, 'e2e', 'serve.mjs')).href)) as Serve;
     const tmpRoot = join(import.meta.dirname, '..', '.tmp');
@@ -149,6 +163,13 @@ describe.skipIf(!ENABLED)('backup and restore across two local Workers', () => {
     // `||` gives text: the pieces are joined and the whole is cast back to a blob.
     for (let i = 0; i < snap.length; i += 60_000) statements.push(`UPDATE history SET snapshot = snapshot || X'${snap.slice(i, i + 60_000)}' WHERE id = 'e2e-h-1'`);
     statements.push(`UPDATE history SET snapshot = CAST(snapshot AS BLOB) WHERE id = 'e2e-h-1'`);
+    // Plan 5b and 0042's derived state (P9-R90): the database's people property grants `view`, one row holds the owner in it
+    // (row_access, row_granted) and another row names that row in a relation (relation_refs). The triggers write them.
+    statements.push(
+      `UPDATE databases SET schema = json_set(schema, '$.properties[#]', json('{"id":"sorumlu","type":"people","name":"Sorumlu","config":{"row_access":"view"}}')) WHERE page_id = '${dbId}'`,
+      `UPDATE pages SET props = json_set(coalesce(props, '{}'), '$.sorumlu', json_array((SELECT id FROM users ORDER BY id LIMIT 1))) WHERE id = (SELECT id FROM pages WHERE parent_id = '${dbId}' AND kind = 'row' ORDER BY id LIMIT 1)`,
+      `UPDATE pages SET props = json_set(coalesce(props, '{}'), '$.baglanti', json_array((SELECT id FROM pages WHERE parent_id = '${dbId}' AND kind = 'row' ORDER BY id LIMIT 1))) WHERE id = (SELECT id FROM pages WHERE parent_id = '${dbId}' AND kind = 'row' ORDER BY id LIMIT 1 OFFSET 1)`,
+    );
     await writeFile(join(dir, 'seed.sql'), `${statements.join(';\n')};\n`);
     await sql(join(dir, 'seed.sql'));
   }, 600_000);
@@ -174,6 +195,12 @@ describe.skipIf(!ENABLED)('backup and restore across two local Workers', () => {
     console.log(`E2E_FACTS ${JSON.stringify({ rows_written: out.rowsWritten, pages: rows('pages'), history: rows('history'), changes: rows('changes'), per_page: Math.round((out.rowsWritten / rows('pages')) * 10) / 10 })}`);
     const report = await checkAgainst(w, m.id);
     expect(report.diffs).toEqual([]);
+    // The derived tables are not in the night: the close rebuilt them from the restored pages, like the source's triggers did.
+    expect(m.tables.map((t) => t.name)).not.toContain('row_access');
+    expect(m.tables.map((t) => t.name)).not.toContain('relation_refs');
+    const want = await derivedOf(src);
+    expect(want).toEqual({ access: 1, refs: 1, granted: 1, spec: 1, hits: 1 });
+    expect(await derivedOf(w)).toEqual(want);
   }, 600_000);
 
   it('a second nightly after edits uploads only deltas and restores with zero diffs', async () => {

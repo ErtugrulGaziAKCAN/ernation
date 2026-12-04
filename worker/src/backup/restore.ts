@@ -10,6 +10,7 @@ import { recountFilesBytes } from '../files/routes';
 import { restoreModeOn } from '../maintenance';
 import { roomStub } from '../rooms/page-room';
 import { ident, readTable, type TableInfo } from './catalog';
+import { REBUILD_DERIVED } from './derived';
 import { requireBackupKey } from './door';
 import { parseCursor } from './read';
 
@@ -251,7 +252,8 @@ async function ftsState(db: D1Database): Promise<FtsAnswer> {
 backupRestore.get('/fts', requireBackupKey, restoreOnly, async (c) => c.json(await ftsState(c.env.DB), 200, jsonNoStore));
 
 /**
- * POST /close { reset_rooms? } → `{ fts }`. One batch: the triggers back in `seq` order, the search index
+ * POST /close { reset_rooms? } → `{ fts }`. One batch: `row_access`, `relation_refs`, `databases.row_access_spec` and
+ * `pages.row_granted` rebuilt from the restored pages (derived.ts, P9-R90), the triggers back in `seq` order, the search index
  * rebuilt, a new change-log epoch (and rooms epoch with `reset_rooms`), staged uploads dropped, the shards'
  * full marks cleared, the working tables dropped and `closed` recorded in `_restore_state`. Then `files_bytes`
  * and the shard sums are recounted, the index is checked, the Workspace DO forgets its cache and `_restore_state`
@@ -266,6 +268,8 @@ backupRestore.post('/close', requireBackupKey, restoreOnly, needOpen, async (c) 
   if (!(await stateOf(db))!.has('closed')) {
     const triggers = (await db.prepare('SELECT sql FROM _restore_triggers ORDER BY seq').all<{ sql: string }>()).results;
     await db.batch([
+      // The derived tables first, while the triggers are still dropped; the index rebuild then reads the new `row_granted` (P9-R90).
+      ...REBUILD_DERIVED.map((sql) => db.prepare(sql)),
       ...triggers.map((t) => db.prepare(t.sql)),
       db.prepare(`INSERT INTO pages_fts (pages_fts) VALUES ('rebuild')`),
       bumpEpoch(db),

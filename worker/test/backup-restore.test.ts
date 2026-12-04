@@ -137,6 +137,19 @@ let tables: Table[] = [];
 let before = new Map<string, Cell[][]>();
 let bigs: Big[] = [];
 let metaBefore: Record<string, string> = {};
+/** The derived state of the live database: the grants, the relation index, the spec, the flags and the search hits of a granted row. */
+async function derivedState() {
+  const rows = (sql: string) => e.DB.prepare(sql).all().then((r) => r.results);
+  const granted = derived.rows[0]!;
+  return {
+    access: await rows('SELECT page_id, user_id, database_id, level FROM row_access ORDER BY page_id, user_id'),
+    refs: await rows('SELECT to_id, from_id FROM relation_refs ORDER BY to_id, from_id'),
+    spec: await rows('SELECT page_id, row_access_spec FROM databases ORDER BY page_id'),
+    flags: await rows('SELECT id, row_granted FROM pages ORDER BY id'),
+    hits: (await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages_fts WHERE pages_fts MATCH ?1`).bind(`r${granted.replaceAll('-', '')}`).first<{ n: number }>())!.n,
+  };
+}
+const derived: { rows: string[]; want: Awaited<ReturnType<typeof derivedState>> } = { rows: [], want: undefined as never };
 const randomBytes = (n: number) => {
   const out = new Uint8Array(n);
   for (let i = 0; i < n; i += 65_536) crypto.getRandomValues(out.subarray(i, Math.min(n, i + 65_536)));
@@ -165,6 +178,19 @@ beforeAll(async () => {
   }
   const db = await newDb(owner, 'Veri tabanı', []);
   expect(db.id).toBeTruthy();
+  // Plan 5b / PR #17 derived state (P9-R90): a database whose people property grants, a row it grants to `member`
+  // (row_access, row_granted, the `r<id>` search token), a row that holds it in a relation (relation_refs) and
+  // a plain page. The triggers write the derived tables; kind is set before props so the update triggers fire.
+  await e.DB.prepare(`UPDATE databases SET schema = json_set(schema, '$.properties[#]', json(?1)) WHERE page_id = ?2`)
+    .bind(JSON.stringify({ id: 'sorumlu', type: 'people', name: 'Sorumlu', config: { row_access: 'view' } }), db.id).run();
+  for (const title of ['Verilen satır', 'Bağlı satır']) {
+    const id = await insertPage({ title, createdBy: owner.id, parent: db.id });
+    await e.DB.prepare(`UPDATE pages SET kind = 'row' WHERE id = ?1`).bind(id).run();
+    derived.rows.push(id);
+  }
+  await e.DB.prepare(`UPDATE pages SET props = json(?1) WHERE id = ?2`).bind(JSON.stringify({ sorumlu: [member.id] }), derived.rows[0]!).run();
+  await e.DB.prepare(`UPDATE pages SET props = json(?1) WHERE id = ?2`).bind(JSON.stringify({ baglanti: [derived.rows[0]] }), derived.rows[1]!).run();
+  derived.want = await derivedState();
   await e.DB.prepare('INSERT INTO favorites (user_id, page_id, position) VALUES (?1, ?2, 1)').bind(member.id, pages[2]!).run().catch(() => undefined);
   await mintToken(member);
   await e.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard) VALUES ('f-real', ?1, 'a.txt', 'text/plain', 5, 1, ?2, 1, 0), ('f-staged', NULL, 'b.txt', 'text/plain', 7, 1, ?2, 1, 0)`).bind(pages[3]!, owner.id).run();
@@ -504,4 +530,44 @@ describe('review fixes: maintenance row, manifest id, resumable close (Plan 9 Ta
     expect(await triggers()).toEqual(triggersBefore);
     expect(await metaOf()).toMatchObject({ rooms_epoch: roomsEpoch, epoch });
   });
+});
+
+describe('derived tables are rebuilt at close, not restored row by row (P9-R90)', () => {
+  beforeAll(async () => {
+    await wipe();
+    expect((await post('/open', {})).status).toBe(200);
+  });
+
+  it('the fixture has a grant, a flagged row, a relation entry and a search hit to rebuild', () => {
+    expect(derived.want.access).toHaveLength(1);
+    expect(derived.want.refs).toHaveLength(1);
+    expect(derived.want.flags.filter((f) => (f as { row_granted: number }).row_granted === 1)).toHaveLength(1);
+    expect(derived.want.hits).toBe(1);
+  });
+
+  it('the catalog skips row_access and relation_refs: the night does not carry what pages and databases derive', () => {
+    expect(tables.map((t) => t.name)).not.toContain('row_access');
+    expect(tables.map((t) => t.name)).not.toContain('relation_refs');
+    expect(tables.map((t) => t.name)).toEqual(expect.arrayContaining(['pages', 'databases']));
+  });
+
+  it('close recomputes row_access, databases.row_access_spec, pages.row_granted and relation_refs from the restored pages, and the index finds the granted row', async () => {
+    for (const name of restoreOrder(tables)) {
+      const t = tableIn(tables, name);
+      let rows = before.get(name)!;
+      // A night whose derived columns are stale: the granted row lost its flag, a plain page has one, the spec is gone.
+      if (name === 'pages') rows = rows.map((r) => r.map((cell, i) => (t.columns[i] === 'row_granted' ? (r[t.columns.indexOf('id')] === derived.rows[0] ? 0 : r[t.columns.indexOf('id')] === derived.rows[1] ? 1 : cell) : cell)));
+      if (name === 'databases') rows = rows.map((r) => r.map((cell, i) => (t.columns[i] === 'row_access_spec' ? null : cell)));
+      await restoreRows(t, rows, bigs);
+    }
+    // Stale derived rows a restore of an older catalog would have copied in (the triggers are off while it is open).
+    await e.DB.batch([
+      e.DB.prepare(`INSERT INTO relation_refs (to_id, from_id) VALUES ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002')`),
+      e.DB.prepare(`INSERT INTO row_access (page_id, user_id, database_id, level) VALUES (?1, ?2, ?3, 'full')`).bind(derived.rows[1]!, member.id, derived.rows[0]!),
+    ]);
+    const res = await post('/close', {});
+    expect(res.status).toBe(200);
+    expect(await derivedState()).toEqual(derived.want);
+    expect((await json<{ fts: string }>(res)).fts).toBe('ok');
+  }, 120_000);
 });

@@ -257,6 +257,13 @@ describeAge('restore', () => {
     expect(report.diffs).toEqual([]);
   });
 
+  it('a night holding a table the target does not have (an unclassified table of a later plan) fails loudly with restore_schema_mismatch, never skipped silently (P9-R90)', async () => {
+    src.db.exec('CREATE TABLE plan_12_thing (id TEXT PRIMARY KEY, v TEXT); INSERT INTO plan_12_thing VALUES (\'a\', \'b\')');
+    const m = await night();
+    expect(m.tables.map((t) => t.name)).toContain('plan_12_thing');
+    await expect(run(m.id)).rejects.toMatchObject({ code: 'restore_schema_mismatch', message: expect.stringContaining('plan_12_thing') });
+  });
+
   it('a wrong identity fails with age_decrypt_failed before any request', async () => {
     const m = await night();
     const other = await testKeyPair(dir, 'other.txt');

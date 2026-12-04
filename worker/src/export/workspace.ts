@@ -1,4 +1,4 @@
-import { myAclsSql, teamspaceVisibleSql } from '../acl/acl';
+import { myAclsSql, pageSeenSql, teamspaceVisibleSql } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { hasBodySql } from './csv-rows';
@@ -31,8 +31,8 @@ export function requireOwnerExport(me: AuthUser): void {
 /** The ACLs user ?1 can export from (a guest: `full`), as `vis(acl_id)`. */
 const visSql = (role: string) => `vis AS MATERIALIZED (SELECT acl_id FROM (${myAclsSql('?1')}) WHERE r >= ${exportRankSql(role)})`;
 
-/** The pages in scope: live, on an ACL of `vis`, no template content. `+`: driven by the id (keyset), never by the ACL index. */
-const inScopeSql = (p: string) => `+${p}.trashed_at IS NULL AND ${notTemplateSql(p)} AND +${p}.acl_id IN (SELECT acl_id FROM vis)`;
+/** The pages in scope: live, seen in `vis` (their ACL, or for a row the owner's grant on it: Plan 5b, `pageSeenSql`), no template content. `+`: driven by the id (keyset), never by the ACL index. */
+const inScopeSql = (p: string) => `+${p}.trashed_at IS NULL AND ${notTemplateSql(p)} AND ${pageSeenSql(p, 'vis')}`;
 
 /**
  * The teamspaces user ?1 may know (the tree's rule, `teamspaceVisibleSql`), read once: a page's
@@ -80,7 +80,7 @@ function pagesSql(role: string): string {
     agg AS (SELECT json_group_array(json_object(
         'id', k.id,
         'parent_id', CASE WHEN k.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = k.parent_id AND pp.trashed_at IS NULL
-          AND (pp.acl_id = k.acl_id OR pp.acl_id IN (SELECT acl_id FROM vis))) THEN k.parent_id END,
+          AND (pp.acl_id = k.acl_id OR ${pageSeenSql('pp', 'vis')})) THEN k.parent_id END,
         'kind', k.kind, 'title', k.title, 'icon', k.icon,
         'space_id', CASE WHEN (k.space_kind = 'private' AND k.space_id = ?1) OR (k.space_kind = 'teamspace' AND k.space_id IN (SELECT id FROM known)) THEN k.space_id END,
         'bytes', k.md_bytes + (k.fs ->> '$[1]'), 'file_bytes', k.fs ->> '$[1]', 'files', k.fs ->> '$[0]',
