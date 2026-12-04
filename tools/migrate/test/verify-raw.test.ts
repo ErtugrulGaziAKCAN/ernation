@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoadRecord } from '../src/load/plan';
 import { runDir } from '../src/run-dir';
 import { verdict } from '../src/verify/report';
-import { rawBodyText, rawInline, syncedOriginals, treeFiles, type RawRefs } from '../src/verify/raw';
+import { rawBodyText, rawInline, rawStructure, syncedOriginals, treeFiles, type RawRefs } from '../src/verify/raw';
 import { IDS } from './fixtures/workspace';
 import { extended, extracted, mirror, run, RUNS, setDir } from './verify-fixture';
 
@@ -148,11 +148,22 @@ describe('the raw reader', () => {
       'https://example.test/a',
       'Not',
       'https://www.notion.so/f0000000000040008000000000000009',
-      "Notion'daki «drive» bloğu taşınamadı.",
+      "Google Drive bağlantısı — Notion'dan taşınamadı, buraya ekleyin",
       'Eşit',
       'Dördüncü',
     ]);
     expect([...treeFiles(tree)]).toHaveLength(1);
+  });
+
+  it('reads a drive block as a label paragraph and an empty bookmark (P8-R108)', () => {
+    const tree = [block('b1', 'unsupported', { block_type: 'drive' })];
+    const sc = { refs, overrides: {}, originals: new Map(), copies: new Map(), databases: new Set<string>() };
+    const sigs = rawStructure(tree, sc);
+    expect(sigs).toHaveLength(2);
+    expect(sigs[0]).toContain('paragraph');
+    expect(sigs[0]).toContain('buraya ekleyin');
+    expect(sigs[1]).toContain('bookmark');
+    expect(sigs.join('')).not.toContain('callout');
   });
 
   it('reads rich text as runs of text and marks without the shared reader', () => {
