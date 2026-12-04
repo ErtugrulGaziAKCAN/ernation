@@ -439,6 +439,34 @@ describe('the grant cap on copies (the hour budget) and restores', () => {
     }
   }, 60_000);
 
+  it('a schema change that grants charges the same hour budget, 2 rows a pair; a level change too (P5b-R42, final review M2)', async () => {
+    const f = await fixture();
+    // The owner's hour starts empty (earlier tests copied).
+    await runInDurableObject(ws(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.sql.exec('DELETE FROM duplicate_log'));
+    // N on A and B, P on B: switching row access on grants 3 pairs (6 rows).
+    const was = await setHour(6);
+    try {
+      const res = await send('PATCH', `/api/databases/${f.db}/schema`, owner, { ops: [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }] });
+      expect(res.status).toBe(429);
+      expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { rows: 6 } });
+      expect(await grants(f.db)).toBe(0);
+      expect(await specOf(f.db)).toBeNull();
+      // With room for it, it goes through and its rows stay in the hour's log.
+      await setHour(7);
+      await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
+      expect(await grants(f.db)).toBe(3);
+      // A level change rewrites every pair: 6 more rows do not fit the hour that holds 6 of 7.
+      const level = await send('PATCH', `/api/databases/${f.db}/schema`, owner, { ops: [{ op: 'update', id: f.sorumlu, config: { row_access: 'comment' } }] });
+      expect(level.status).toBe(429);
+      expect(await json(level)).toMatchObject({ code: 'duplicate_limited' });
+      // Switching it off only removes access: never charged.
+      await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: null } }]);
+      expect(await grants(f.db)).toBe(0);
+    } finally {
+      await setHour(was);
+    }
+  });
+
   it('a page duplicate of an inline database with grants is counted the same way', async () => {
     const parent = await pageFor([[owner, 'full']]);
     const made1 = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: parent }, title: 'Satır içi çok', inline: true, properties: props() });

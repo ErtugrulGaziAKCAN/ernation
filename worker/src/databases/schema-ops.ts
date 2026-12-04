@@ -41,7 +41,7 @@ import { formulaCycles } from './compute';
 import { hiddenViewIdsSql, idsOf, unseenStatement } from './views';
 import { hideTargets } from './schema-mask';
 import { mirror, type RowLookup } from './relations';
-import { pairsOf, ROW_ACCESS_MAX_GRANTS, rowAccessPairsStatement, tooManyGrants } from './row-access';
+import { grantRefusal, GRANT_ROWS_PER_PAIR, pairsOf, ROW_ACCESS_MAX_GRANTS, rowAccessPairsStatement, type GrantBudget } from './row-access';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
 
@@ -246,6 +246,11 @@ export async function updateSchema(
   ifVersion?: number,
   /** The workspace's zone (WORKSPACE_TZ): instants a conversion makes carry it (P5-R75). */
   tz = 'UTC',
+  /**
+   * The person's hour budget of rows written by copies (P5b-R42): grants the ops make are asked
+   * about first, at GRANT_ROWS_PER_PAIR rows a pair, and `rows` is set to what to log once written.
+   */
+  grant?: { budget: GrantBudget; rows?: number },
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -487,7 +492,8 @@ export async function updateSchema(
   // database, in the write's guard too. Deleting a property or retyping it away from people only
   // removes access, so `edit` may. The grants it makes are counted first (P5b-R15/F10): the pairs
   // the new spec lists over the stored rows, and, for a text property turned into people, the people
-  // its conversion put in the rows. Above ROW_ACCESS_MAX_GRANTS nothing is written.
+  // its conversion put in the rows. Above ROW_ACCESS_MAX_GRANTS nothing is written, nor past the
+  // person's hour budget of copy rows (P5b-R42, 429 duplicate_limited).
   const granting = rowAccessChanged(parse<Schema>(A.before.schema, { properties: [], sub_items: null }), A.schema);
   if (granting) {
     if (rankOf(access.level) < FULL) return refuse(403, 'forbidden');
@@ -500,7 +506,10 @@ export async function updateSchema(
         if (!converted.has(prop)) continue;
         for (const r of rows.values()) if (!r.template && Array.isArray(r.props[prop])) steps += r.props[prop].length;
       }
-      if (steps > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(steps);
+      // The cap (P5b-R15/F10), then the same hour budget as copies (P5b-R42): a level change rewrites every pair.
+      const refused = grantRefusal(grant?.budget, steps);
+      if (refused) return refused;
+      if (grant) grant.rows = GRANT_ROWS_PER_PAIR * steps;
     }
   }
 

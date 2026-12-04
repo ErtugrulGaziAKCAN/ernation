@@ -30,6 +30,7 @@ import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import type { GrantBudget } from './row-access';
 import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
@@ -493,7 +494,10 @@ export class Workspace extends DurableObject {
       // The formula result types of databases whose formulas may read another one (a formula and a
       // relation), before the ops: a dependant is told only when its types change (P5-R79, review N5).
       const typesBefore = this.dependantTypes();
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz);
+      // Grants the ops make charge the person's hour budget of copy rows (P5b-R42), logged once written.
+      const grant: { budget: GrantBudget; rows?: number } = { budget: (extra) => this.duplicateRefusal(by, extra) };
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz, grant);
+      if (r.ok && grant.rows) this.noteDuplicate(by, grant.rows);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
         return r;
