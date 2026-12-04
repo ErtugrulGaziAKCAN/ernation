@@ -7,7 +7,6 @@ import {
 } from '../acl/acl';
 import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
-import { descriptionColumn } from '../databases/description';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
@@ -466,11 +465,8 @@ export async function patchPage(
     if (typeof body.backlinks !== 'string' || !BACKLINK_MODES.has(body.backlinks)) fail(400, 'invalid_request');
     set('backlinks = $1', body.backlinks);
   }
-  // A database's description (P7-R78): its `databases` row, written in the same batch under the same guard.
-  const describes = body.description !== undefined;
-  const description = describes ? descriptionColumn(body.description) : null;
-  if (!sets.length && !describes) fail(400, 'nothing_to_change');
-  const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined || describes;
+  if (!sets.length) fail(400, 'nothing_to_change');
+  const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
   const unlocking = body.locked === false;
   // A database's lock needs full access (Plan 5 Task 9, P5-R71): it freezes the schema and views
@@ -478,14 +474,9 @@ export async function patchPage(
   const lockRule = body.locked !== undefined ? ` AND (pages.kind <> 'database' OR ${rankOnPageSql('pages', '?2')} >= ${FULL})` : '';
   // A database template's page needs the web session (P6-R65, F26): an agent's write never lands on one.
   const templateRule = isAgent(me) ? ' AND pages.template = 0 AND pages.under_template = 0' : '';
-  const kindRule = describes ? ` AND pages.kind = 'database'` : '';
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
-    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}${templateRule}${kindRule}`;
-  // The description first: its guard reads the page before the page's own update moves it.
-  const described = describes
-    ? [prep(db, `UPDATE databases SET description = ?${params.length + 1} WHERE page_id = ?1 AND EXISTS (SELECT 1 FROM pages WHERE ${guard})`, [...params, description])]
-    : [];
-  const update = prep(db, `UPDATE pages SET ${[...sets, 'edited_by = ?2', 'edited_at = ?3'].join(', ')} WHERE ${guard}`, params);
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}${templateRule}`;
+  const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
   const { access, extra } = await pageAccess(
     db,
     me,
@@ -494,7 +485,6 @@ export async function patchPage(
       ? [
         // A row's change is 'row': it is not in the sidebar tree (spec §4).
         prep(db, insertChangesSql(`SELECT id AS page_id, CASE WHEN kind = 'row' THEN 'row' ELSE 'update' END AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
-        ...described,
         update,
         bumpSeqUnlessRow(db, id),
         pageDetailSelect(db, id, me.id),
@@ -504,12 +494,10 @@ export async function patchPage(
   const checked = requireLive(access, 'edit');
   requireTemplateWrite(me, checked);
   const { page, level } = checked;
-  if (describes && page.kind !== 'database') fail(400, 'not_a_database');
   if (body.locked !== undefined && page.kind === 'database' && level !== 'full') fail(403, 'forbidden');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
-  const at = logged ? 1 + described.length : 0;
-  if (!wrote(extra[at])) fail(409, 'page_conflict');
-  const text = pageBody(extra[at + (logged ? 2 : 1)]);
+  if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
+  const text = pageBody(extra[logged ? 3 : 1]);
   // A row's title, icon or lock: its database's open tables read it again.
   if (onRow && page.kind === 'row' && page.parent_id && (touches || body.locked !== undefined)) onRow(page.parent_id);
   if (onMeta && META_KEYS.some((k) => body[k] !== undefined)) {

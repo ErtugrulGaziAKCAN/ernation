@@ -41,7 +41,7 @@ import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
 import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../databases/address';
-import { descriptionSeen, mergedDescription, parseDescription } from '../databases/description';
+import { descriptionVisibility, maskedDescription, parseDescription } from '../databases/description';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
@@ -469,8 +469,8 @@ function describedOf(id: string, res: D1Result | undefined): Described | null {
 async function describedFields(ctx: ToolCtx, d: Described | null) {
   const out = { properties: d ? agentProperties(d) : [], views: d?.views ?? [] };
   if (!d?.description) return out;
-  const visible = await descriptionSeen(ctx.db, ctx.me, ctx.origin, d.description);
-  return { ...out, description: inlineToMarkdown(maskAgentInline(d.description, visible, ctx.origin, 'tr')) };
+  const visible = await descriptionVisibility(ctx.db, callerOf(ctx.me), ctx.origin, d.description);
+  return { ...out, description: inlineToMarkdown(maskedDescription(d.description, visible, ctx.origin, 'tr') ?? []) };
 }
 
 /** Type names as Notion's API spells them (P4-R8): ours is `phone`. */
@@ -1143,7 +1143,9 @@ async function described(ctx: ToolCtx, id: string, page: Record<string, unknown>
 
 const LINKED_ORDER: Record<string, number> = { relation: 0, rollup: 1, formula: 2 };
 
-const DESCRIPTION = z.string().max(20000).describe('The database’s description under its title, ErNation markdown (inline: bold, links, mentions); "" removes it. / Veritabanının açıklaması.');
+// The markdown of a description may exceed its 20,000 characters (tags, escapes, astral characters
+// counted twice): the cap is a body's, the content limit the store's (P7-R92 F9).
+const DESCRIPTION = z.string().max(MAX_MARKDOWN_CHARS).describe('The database’s description under its title, ErNation markdown (inline: bold, links, mentions); "" removes it. / Veritabanının açıklaması.');
 
 const createDatabaseTool: ToolDef<z.ZodObject<{
   parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; description: z.ZodOptional<typeof DESCRIPTION>;
@@ -1187,8 +1189,8 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     const made = await createDatabase(ctx.db, ctx.me, {
       parent: ref, title: title ?? '', ...(icon !== undefined ? { icon } : {}), ...(titleProp ? { title_name: titleProp.name } : {}), properties: input,
       // No stored value: a placeholder or a reference to a page the agent cannot see is refused (P7-R72).
-      ...(description !== undefined ? { description: await mergedDescription(ctx.db, ctx.me, ctx.origin, null, markdownToInline(description), true) } : {}),
-    });
+      ...(description !== undefined ? { description: markdownToInline(description) } : {}),
+    }, { origin: ctx.origin, merge: 'agent' });
     if (!made.page) fail(500, 'unexpected');
     const out = JSON.parse(made.text) as { page: PageJson; database: { schema: Schema } };
     const page = pageOut(ctx.origin, out.page);
@@ -1242,9 +1244,9 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
     let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
     if (patching) {
       // The title and the description (P7-R78) in one page write.
-      const written = description !== undefined ? await mergedDescription(ctx.db, ctx.me, ctx.origin, d.description, markdownToInline(description), true) : undefined;
-      const fields = { ...(title !== undefined ? { title } : {}), ...(written !== undefined ? { description: written } : {}) };
-      page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, fields, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+      if (title !== undefined) page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, { title }, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+      // The description (P7-R78): merged against the stored value in the Workspace DO (P7-R92 F3).
+      if (description !== undefined) unwrap(await workspace(ctx.env).describe(callerOf(ctx.me), id, { description: markdownToInline(description), merge: 'agent', origin: ctx.origin }));
     }
     const applied = { n: 0 };
     try {

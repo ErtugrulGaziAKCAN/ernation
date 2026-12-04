@@ -10,7 +10,7 @@ import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
-import { databaseObject, databaseRowStmt, descriptionInput, descriptionOf, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
+import { databaseObject, databaseRowStmt, descriptionInput, descriptionOf, plainOf, resolveDatabase, v1Body, v1DescribedBody, writeDescription, type DatabaseRow } from './databases';
 import { v1Json, v1User } from './door';
 
 // /v1/data_sources and /v1/pages/:id/properties/:propId (Plan 7 Task 3; spec §8). A database's one
@@ -172,11 +172,10 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
  */
 v1DataSources.patch('/:id', async (c) => {
   const me = v1User(c, 'update_content');
-  const body = await v1Body(c);
+  const body = await v1DescribedBody(c);
   const props = body.properties ?? {};
   if (!isObj(props)) fail(400, 'invalid_schema');
   const title = plainOf(body.title);
-  if (body.description !== undefined && body.description !== null && !Array.isArray(body.description)) fail(400, 'invalid_rich_text');
   const refs = relationRefs(props);
   const db = c.env.DB;
   const { id, extra } = await resolveDatabase(c, me, c.req.param('id'), (dbId) => [
@@ -189,18 +188,16 @@ v1DataSources.patch('/:id', async (c) => {
   const schema = parseSchema(row.schema) ?? fail(409, 'schema_conflict');
   const related = relatedOf(extra[1]);
   const sources = new Map(((extra[2]?.results ?? []) as AddressRow[]).map((r) => [r.a, r.id] as const));
-  // The description (P7-R78) over the stored one, checked before any write.
-  const description = body.description !== undefined ? await descriptionInput(c, me, body.description, row.description) : undefined;
+  // The description (P7-R78): parsed before any write, merged in the Workspace DO when written (P7-R92 F3).
+  const description = body.description !== undefined ? descriptionInput(body.description) : undefined;
   const ops = schemaOps(schema, props, {
     dbOf: (ds) => sources.get(ds) ?? ds,
     schema,
     schemaOf: (t) => (t === id ? schema : related.get(t)?.schema ?? null),
   }, id);
   if (ops.length > 0) unwrap(await workspace(c.env).updateSchema(callerOf(me), id, ops));
-  if (title !== undefined || description !== undefined) {
-    const fields = { ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description } : {}) };
-    await patchPage(db, me, id, fields, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
-  }
+  if (title !== undefined) await patchPage(db, me, id, { title }, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
+  if (description !== undefined) await writeDescription(c, me, id, description);
   return dataSourceAnswer(c, me, id);
 });
 

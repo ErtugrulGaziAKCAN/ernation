@@ -158,11 +158,6 @@ function PreviewBlocks({ blocks }: { blocks: unknown[] }) {
   return <>{out}</>;
 }
 
-/** Inline content read-only (a card's body preview, a database's description): a mentioned page from the tree, never its stored label. */
-export function PreviewInline({ items }: { items: InlineItem[] }) {
-  return <Inline items={items} />;
-}
-
 function Inline({ items }: { items: InlineItem[] }) {
   return (
     <>

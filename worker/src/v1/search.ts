@@ -5,7 +5,8 @@ import { fail, jsonBody } from '../auth/http';
 import type { AppEnv } from '../env';
 import type { RelatedDb } from '../databases/schema-mask';
 import { listRecent, SEARCH_MAX_LIMIT, searchPages } from '../search/search';
-import { descriptionSeen, parseDescription } from '../databases/description';
+import { descriptionVisibility, parseDescription } from '../databases/description';
+import { callerOf } from '../databases/stub';
 import { dataSourceObject } from './data-sources';
 import type { DatabaseRow } from './databases';
 import { v1Caller, v1Json } from './door';
@@ -78,7 +79,7 @@ v1Search.post('/', async (c) => {
     visible: (id) => id === item.parent_id,
   });
   // The pages the results' descriptions name, as the reader sees them (P7-R78): one D1 call, none when none names one.
-  const seen = await descriptionSeen(c.env.DB, me, origin, ...answer.results.map((i) => parseDescription(i.db?.description)));
+  const seen = await descriptionVisibility(c.env.DB, callerOf(me), origin, ...answer.results.map((i) => parseDescription(i.db?.description)));
   const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item, seen) : pageObject(item, ctx(item))));
   const out = { ...EMPTY, results, next_cursor: answer.next_cursor, has_more: answer.next_cursor !== null };
   return v1Json(c, JSON.stringify(out));

@@ -139,6 +139,7 @@ const API: Record<string, Case[]> = {
   'PATCH /api/databases/:id/schema': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Ajan', type: 'number' } }] }) }],
   'PATCH /api/databases/:id/views': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/views`, { ops: [] }) }],
   'PATCH /api/databases/:id/layout': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/layout`, { layout: { pinned: [], sections: [], visibility: {}, relations: {} } }) }],
+  'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'x', styles: {} }] }) }],
   'POST /api/databases/:id/placement': [{ byId: (id) => rest('POST', `/api/databases/${id}/placement`, { inline: false }) }],
   'POST /api/databases/:id/rows': [{ byId: (id) => rest('POST', `/api/databases/${id}/rows`, { rows: [{ title: 'Ajan' }] }) }],
   'POST /api/databases/:id/rows/read': [
@@ -189,6 +190,7 @@ const DO_ROUTES: Record<string, string[] | string> = {
   updateSchema: ['PATCH /api/databases/:id/schema'],
   updateViews: ['PATCH /api/databases/:id/views'],
   setLayout: ['PATCH /api/databases/:id/layout'],
+  describe: ['PATCH /api/databases/:id/description'],
   createLinkedView: ['POST /api/linked-views'],
   deleteLinkedView: 'by a linked view id, never a page id',
   inline: ['POST /api/databases/:id/placement'],

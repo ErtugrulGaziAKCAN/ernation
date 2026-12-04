@@ -757,10 +757,10 @@ describe('database description and self relation pairs (P7-R78)', () => {
   /** A database the member edits whose description mentions a page they see and one only the owner sees. */
   async function described() {
     const secret = await insertPage({ title: 'Sahibin notu', createdBy: owner.id, privateOf: owner.id });
-    const open = await pageFor([[member, 'view']], 'Kurallar');
+    const open = await pageFor([[member, 'view'], [owner, 'full']], 'Kurallar');
     const db = await newDb(owner, 'Açıklamalı', [], [[member, 'edit']]);
     const desc = [text('Kurallar: '), mention(open, 'Kurallar'), text(' ve '), mention(secret, 'Sahibin notu')];
-    expect((await send('PATCH', `/api/pages/${db.id}`, owner, { description: desc })).status).toBe(200);
+    expect((await send('PATCH', `/api/databases/${db.id}/description`, owner, { description: desc })).status).toBe(200);
     return { db: db.id, secret, open, desc };
   }
 

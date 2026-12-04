@@ -38,7 +38,7 @@ import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
-import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { noTemplatesFor, type Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -157,6 +157,13 @@ export type NotionWrite = { origin: string };
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
   d1: D1Database;
+  /**
+   * Set by the /api routes only (P7-R92 F5): the workspace's origin as the request had it. Their
+   * answers in the API's shape mask rich text naming pages the caller cannot see, and their writes
+   * merge the placeholders back. Internal reads that merge values themselves (/v1's `readRow`)
+   * leave it unset and get the stored values.
+   */
+  origin?: string;
   store: DbCacheStore;
   computer: Computer;
   /**
@@ -1075,7 +1082,7 @@ function hiddenPlan(
   input: Record<string, unknown>,
   origin: string,
   self: string | null,
-  format: 'agent' | 'stored' = 'agent',
+  format: 'agent' | 'stored' | 'ids' = 'agent',
 ): { ids: Set<string>; apply: (seen: ReadonlySet<string>) => DbResult<Record<string, unknown>> } {
   const ids = new Set<string>();
   const add = (list: string[]) => {
@@ -1109,7 +1116,7 @@ function hiddenPlan(
       continue;
     }
     if (p.type === 'rich_text') {
-      const incoming = typeof v === 'string' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
+      const incoming = typeof v === 'string' && format !== 'ids' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
       if (incoming === null) continue;
       add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
       steps.push({
@@ -1119,7 +1126,7 @@ function hiddenPlan(
           return merged.ok ? ok(merged.inline) : refused;
         },
       });
-    } else if (p.type === 'url' || p.type === 'files') {
+    } else if ((p.type === 'url' || p.type === 'files') && format !== 'ids') {
       for (const h of [...hrefsOf(old, p), ...hrefsOf(v, p)]) add(refsOfHref(h, origin));
       steps.push({
         id: p.id,
@@ -1155,11 +1162,14 @@ function hiddenPlan(
   };
 }
 
-/** The pages of `ids` the agent `by` sees, template content left out (P7-R68): one D1 call, none for no ids. */
-async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>): Promise<Set<string>> {
+/**
+ * The pages of `ids` `by` sees: one D1 call, none for no ids. An agent never sees template content
+ * (P7-R68); a web session's write (`session`) sees what its reads showed (P7-R92 F5).
+ */
+async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>, session = false): Promise<Set<string>> {
   const seen = new Set<string>();
   if (ids.size === 0) return seen;
-  const r = await ctx.d1.prepare(VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
+  const r = await ctx.d1.prepare(session && !by.noTemplates ? VISIBLE_SQL : VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
   for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
   return seen;
 }
@@ -1219,6 +1229,13 @@ export function writeValues(
     if (agent || opts.notion) {
       const plan = agent ? hiddenPlan(db.schema, row.values, input, agent.origin, rowId) : hiddenPlan(db.schema, row.values, input, opts.notion!.origin, rowId, 'stored');
       const kept = plan.apply(await seenPages(ctx, by, plan.ids));
+      if (!kept.ok) return kept;
+      input = kept.value;
+    } else if (ctx.origin !== undefined && isObj(input)) {
+      // The API's rich text: its id-less placeholders take back the stored references the writer
+      // cannot see, as an agent's do (P7-R92 F5); a new one to such a page is refused.
+      const plan = hiddenPlan(db.schema, row.values, input, ctx.origin, rowId, 'ids');
+      const kept = plan.apply(await seenPages(ctx, by, plan.ids, true));
       if (!kept.ok) return kept;
       input = kept.value;
     }
