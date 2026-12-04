@@ -22,12 +22,13 @@ export {
 } from './spec';
 export type { Block, InlineContent, InlineEquation, Link, Mention, PmNode, StyledText, Styles, TableCell, TableContent } from './types';
 export { blocksToPmDoc, pmDocToBlocks } from './pm';
-export { applyBlockEdits, copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks } from './yjs';
+export { applyBlockEdits, applyBlockOps, copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks, type YBlockOp } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { escapeText, markdownToInline, parseTag } from './markdown-inline';
 export {
   applyEditOps,
   editRefIds,
+  hasHiddenRefs,
   hasPlaceholder,
   HIDDEN_REF,
   MAX_EDIT_SPLICES,

@@ -24,7 +24,9 @@ import {
   filesFitSql,
   placeCopies,
   removeCopies,
+  linkBlockStatement,
   rewriteAfter,
+  rewriteBefore,
   rewriteBody,
   scanMediaFiles,
   templatePagesStatement,
@@ -177,7 +179,7 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
   const hasSub = (hasRes?.results[0] as { n: number } | undefined)?.n === 1;
   const pages = hasSub ? ((await templatePagesStatement(d1, by, tpl.id, TEMPLATE_MAX_SUBPAGES).all()).results as SubRow[]) : [];
   if (pages.length > TEMPLATE_MAX_SUBPAGES) return stop(refuse(413, 'template_too_large', { max: TEMPLATE_MAX_SUBPAGES }));
-  const flags = (flagsRes?.results[0] as { rewrite: number; json_bytes: number; body_bytes: number } | undefined) ?? { rewrite: 0, json_bytes: 0, body_bytes: 0 };
+  const flags = (flagsRes?.results[0] as { rewrite: number; refs: number; json_bytes: number; body_bytes: number } | undefined) ?? { rewrite: 0, refs: 0, json_bytes: 0, body_bytes: 0 };
   const map = new Map<string, string>([[tpl.id, to], ...pages.map((p) => [p.id, crypto.randomUUID()] as const)]);
   const files = new FileCopies();
   files.noteRef(to, tpl.icon);
@@ -188,13 +190,14 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
     files.noteRef(map.get(p.id)!, p.cover);
   }
   // Sub-pages, inline databases and linked views (P6-R65 I5): read only when the template has
-  // sub-pages or a body that names a page, a database or a file (`rewrite`).
-  const below = pages.length > 0 || flags.rewrite ? await planSubtreeCopy(d1, by, pages, map, files, [tpl.id], opts.under) : null;
+  // sub-pages or a body that names a page, a database or a file (`refs`).
+  const below = pages.length > 0 || flags.refs ? await planSubtreeCopy(d1, by, pages, map, files, [tpl.id], opts.under) : null;
   const rewrite = [
     ...(flags.rewrite ? [{ id: tpl.id, bytes: flags.json_bytes }] : []),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
   ];
-  await scanMediaFiles(d1, rewrite, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
+  const named = [...(flags.refs ? [{ id: tpl.id, bytes: flags.json_bytes }] : []), ...pages.filter((p) => p.refs).map((p) => ({ id: p.id, bytes: p.json_bytes }))];
+  await scanMediaFiles(d1, named, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
   if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<{ id: string; page_id: string; size: number; shard: number }>()).results);
   const fileUrl = (url: string) => files.url(to, url);
   const values: Record<string, unknown> = {};
@@ -210,7 +213,17 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
   };
   const list = files.list();
   const heavy = pages.length > 0 || list.length > 0 || linkMap.size > 0;
-  if (!heavy) return { ...base, heavy, counted: false, finish: async () => true, abort: async () => {} };
+  // The copied bodies with new block ids (P7-R93): in the write batch when they fit one read, else
+  // rewritten after it (P4-R73 I3).
+  const early = await rewriteBefore(
+    d1,
+    rewrite.filter((x) => opts.rewriteRoot || x.id !== tpl.id).map((x) => ({ ...x, to: map.get(x.id)! })),
+    (dest, json) => rewriteBody(json, map, (url) => files.url(dest, url), linkMap),
+    limits.readBytes,
+    opts.stats,
+  );
+  const bodies = () => rewriteAfter(d1, early.rest, (dest, json) => rewriteBody(json, map, (url) => files.url(dest, url), linkMap), limits.readBytes, opts.stats);
+  if (!heavy) return { ...base, heavy, counted: false, ...(early.rest.length < rewrite.length ? { extra: early.statements } : {}), finish: bodies, abort: async () => {} };
   const own = new Set([tpl.icon, tpl.cover ?? null].flatMap((r) => (r ? (FILE_REF.exec(r)?.[1] ?? []) : [])));
   const counted = pages.length > 0 || list.some((c) => c.page !== to || !own.has(c.from));
 
@@ -239,19 +252,14 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
         ? [d1.prepare(`INSERT INTO acl_grants (acl_id, principal, level) SELECT 'c:' || j.value, g.principal, g.level FROM json_each(?1) j JOIN acl_grants g ON g.acl_id = 'c:' || j.key WHERE ${mark}`).bind(JSON.stringify(custom))]
         : []),
       ...fileRowStatements(d1, by, now, placed, mark),
+      ...early.statements(mark),
       ...(newPages.length
         ? [d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`, by)).bind(JSON.stringify(newPages), by.id, now)]
         : []),
     ],
     finish: async () => {
       for (const d of below?.databases ?? []) ctx.store.setTargets(d.id, d.schema);
-      return rewriteAfter(
-        d1,
-        rewrite.filter((x) => opts.rewriteRoot || x.id !== tpl.id).map((x) => ({ ...x, to: map.get(x.id)! })),
-        (dest, json) => rewriteBody(json, map, (url) => files.url(dest, url), linkMap),
-        limits.readBytes,
-        opts.stats,
-      );
+      return bodies();
     },
     abort: () => removeCopies(env, placed.map((c) => c.shard), copied),
   };
@@ -610,8 +618,11 @@ export function applyTemplate(
     // row's room only while nobody typed in it since it was read empty (`ifUnchangedSince`).
     const tplBody = await ctx.d1.prepare('SELECT content_json FROM pages WHERE id = ?1').bind(tpl.id).first<{ content_json: string | null }>();
     const json = tplBody?.content_json ?? null;
-    const rewritten = plan.heavy ? rewriteBody(json, plan.map, (url) => plan.files.url(rowId, url), plan.linkMap) : null;
+    // The row's blocks are its own: new ids (P7-R93), copied linked view rows named after them.
+    const rewritten = rewriteBody(json, plan.map, (url) => plan.files.url(rowId, url), plan.linkMap);
     const blocks = parseBlocksJson(rewritten?.json ?? json);
+    const relink = linkBlockStatement(ctx.d1, rewritten?.links ?? []);
+    if (relink) await relink.run();
     if (blocks.length > 0) {
       // Quiet: the template body's mentions notify nobody, as a "Yeni" row's copied body (Task 6 review m2).
       const w = await roomStub(env, rowId).writeContent({ pageId: rowId, mode: 'replace', blocks, actor: by.id, quiet: true, ...(body0 ? { ifUnchangedSince: body0.body_at } : {}) });

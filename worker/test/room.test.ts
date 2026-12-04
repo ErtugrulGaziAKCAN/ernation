@@ -664,3 +664,67 @@ describe('PageRoom.writeContent (Task 4)', () => {
     });
   });
 });
+
+describe('the container block index (Plan 7 Task 5, migration 0030)', () => {
+  const indexRows = async (id: string) =>
+    (await env.DB.prepare('SELECT block_id FROM block_index WHERE page_id = ? ORDER BY block_id').bind(id).all<{ block_id: string }>()).results.map((r) => r.block_id);
+  const text = (s: string) => [{ type: 'text' as const, text: s, styles: {} }];
+
+  it('a flush that adds a toggle writes 1 block_index row; an edit inside it writes none; deleting it removes the row', async () => {
+    const id = await newPage(md('Bir paragraf.'));
+    const stub = await room(e, id);
+    const toggle = canonical([{ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: text('Aç'), children: md('İçerideki.') }])[0]!;
+    const measured = await runInDurableObject(stub, async (inst: PageRoom) => {
+      const flush = async (change: (d: Y.Doc) => void) => {
+        clientEdit(inst, ALI, change);
+        const w = countWrites(inst);
+        expect((await inst.runDue(Date.now(), { force: true })).flushed).toBe(true);
+        w.restore();
+        return { written: w.written(), statements: w.batches[0]! };
+      };
+      // The room's first copy since deploy is the baseline (what D1 should hold): no container here.
+      const baseline = await flush((d) => writeBlocks(d, md('Değişti.'), 'replace'));
+      const add = await flush((d) => writeBlocks(d, [toggle], 'append'));
+      // An edit inside the toggle changes no container: the copy is its one UPDATE again.
+      const inside = await flush((d) => {
+        const group = d.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
+        const container = group.get(group.length - 1) as Y.XmlElement;
+        const kids = container.get(1) as Y.XmlElement;
+        ((kids.get(0) as Y.XmlElement).get(0) as Y.XmlElement).insert(0, [new Y.XmlText('yeni ')]);
+      });
+      expect(await indexRows(id)).toEqual([toggle.id]);
+      const removed = await flush((d) => {
+        const group = d.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
+        group.delete(group.length - 1, 1);
+      });
+      return { baseline, add, inside, removed };
+    });
+    console.log(`BLOCK_INDEX_FLUSH ${JSON.stringify(measured)}`);
+    expect(measured.inside.statements).toBe(1);
+    // The copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
+    expect(measured.add.statements).toBe(3);
+    expect(measured.removed.statements).toBe(2);
+    // One row over the copy's own writes: an insert counts the row and its two indexes, a delete the row (measured).
+    expect(measured.add.written - measured.inside.written).toBe(BLOCK_INDEX_INSERT_WRITES);
+    expect(measured.removed.written - measured.inside.written).toBe(1);
+    expect(await indexRows(id)).toEqual([]);
+  });
+
+  it('a copy that fails writes no row and keeps the diff due; the next one that lands writes it', async () => {
+    const id = await newPage(md('Bir.'));
+    const stub = await room(e, id);
+    const toggle = canonical([{ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: text('T'), children: md('İç.') }])[0]!;
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      clientEdit(inst, ALI, (d) => writeBlocks(d, [toggle], 'append'));
+      const db = failingDb(inst, 'D1_ERROR: network');
+      await inst.runDue(inst.clock.lastEditAt + 30_000);
+      db.restore();
+      expect(await indexRows(id)).toEqual([]);
+      await inst.runDue(Date.now() + 3_600_000);
+    });
+    expect(await indexRows(id)).toEqual([toggle.id]);
+  });
+});
+
+/** Rows D1 counts for one block_index row inserted: the row, its primary key's index and block_index_page (measured). */
+const BLOCK_INDEX_INSERT_WRITES = 3;

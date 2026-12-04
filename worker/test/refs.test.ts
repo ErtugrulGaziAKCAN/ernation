@@ -1,4 +1,4 @@
-import { env, runInDurableObject } from 'cloudflare:test';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { ALL_CAPABILITIES, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
@@ -10,7 +10,7 @@ import { pageDetail, purgeTrash } from '../src/pages/write';
 import { NOTICES_PER_HOUR, UUID_V4_SQL } from '../src/comments/notify';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { ok as mcpOk } from './mcp-helpers';
 import { connectRoom, until, updateMessage } from './room-client';
 
@@ -277,6 +277,27 @@ describe('mentions in the body notify through the D1 copy', () => {
     } finally {
       await cleanUp();
     }
+  });
+
+  it('a /v1 block write by a token carries the refs diff, the block index and its connection in one D1 copy (Task 5 + Plan 6 + P7-C1)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const target = await pageFor([[ali, 'view'], [bea, 'view']], 'Blok hedefi');
+    const token = await mintToken(ali);
+    const via = `t:${(await e.DB.prepare('SELECT id FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(ali.id).first<string>('id'))!}`;
+    const res = await SELF.fetch(`${ORIGIN}/v1/blocks/${page}/children`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' },
+      body: JSON.stringify({ children: [{
+        type: 'toggle',
+        toggle: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: target } } }, { type: 'mention', mention: { type: 'user', user: { id: bea.id } } }],
+          children: [{ type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'içeride' } }] } }] },
+      }] }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const toggle = ((await res.json()) as { results: { id: string }[] }).results[0]!.id;
+    expect(await linksFrom(page)).toEqual([target]);
+    expect(await e.DB.prepare('SELECT page_id FROM block_index WHERE block_id = ?').bind(toggle).first<string>('page_id')).toBe(page);
+    expect((await e.DB.prepare('SELECT user_id, actor_id, via FROM notifications WHERE page_id = ?').bind(page).all()).results).toEqual([{ user_id: bea.id, actor_id: ali.id, via }]);
   });
 
   it('a version restore notifies nobody of the mentions it brings back', async () => {

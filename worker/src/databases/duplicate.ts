@@ -14,6 +14,7 @@ import {
   planSubtreeCopy,
   removeCopies,
   rewriteAfter,
+  rewriteBefore,
   rewriteBody,
   scanMediaFiles,
   subPagesStatement,
@@ -140,7 +141,7 @@ export async function duplicateRow(
   const [subRes, flagsRes] = await d1.batch([subPagesStatement(d1, by, rows, limits.maxPages - rows.length), bodyFlagsStatement(d1, rows)]);
   const pages = (subRes?.results ?? []) as SubRow[];
   if (rows.length + pages.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
-  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; json_bytes: number; body_bytes: number }[]).map((f) => [f.id, f]));
+  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; refs: number; json_bytes: number; body_bytes: number }[]).map((f) => [f.id, f]));
   const bodyBytes = [...flags.values()].reduce((n, f) => n + f.body_bytes, 0) + pages.reduce((n, p) => n + p.body_bytes, 0);
   if (bodyBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const map = new Map<string, string>([...rows, ...pages.map((p) => p.id)].map((id) => [id, crypto.randomUUID()]));
@@ -158,7 +159,7 @@ export async function duplicateRow(
   // Sub-pages, inline databases with their rows and `databases` rows, the copied bodies' linked views (P6-R65 I5).
   // Read only when there are sub-pages or a body naming a page, a database or a file (review m1).
   const below =
-    pages.length > 0 || rows.some((id) => flags.get(id)?.rewrite)
+    pages.length > 0 || rows.some((id) => flags.get(id)?.refs)
       ? await planSubtreeCopy(d1, by, pages, map, files, rows, !!db.page.under_template)
       : NO_SUBTREE;
   if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -167,7 +168,11 @@ export async function duplicateRow(
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
   ];
   // Media blocks' files found in the DO from chunked body reads (P4-R75), then the rows the caller may read, in one call.
-  await scanMediaFiles(d1, rewrite, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
+  const named = [
+    ...rows.filter((id) => flags.get(id)?.refs).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
+    ...pages.filter((p) => p.refs).map((p) => ({ id: p.id, bytes: p.json_bytes })),
+  ];
+  await scanMediaFiles(d1, named, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
   if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<{ id: string; page_id: string; size: number; shard: number }>()).results);
 
   // The new rows, right after the original, in tree order.
@@ -211,6 +216,14 @@ export async function duplicateRow(
   const newPages = [...map.values()];
   if ((await copyFiles(env, d1, placed, newPages)) === 'storage_full') return refuse(413, 'storage_full');
 
+  // The copies' bodies with new block ids, in the write batch when they fit one read (P7-R93).
+  const early = await rewriteBefore(
+    d1,
+    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
+    limits.readBytes,
+    opts.stats,
+  );
   // One write batch through the rows' write path (rows.ts commit): its guard is the caller's
   // edit_content on the database, the original still visible, and the files fitting.
   txn.guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})
@@ -228,6 +241,7 @@ export async function duplicateRow(
       ? [d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`, by))
           .bind(JSON.stringify(pages.map((p) => map.get(p.id)!)), by.id, now)]
       : []),
+    ...early.statements(mark),
   ];
   const { changed, stale } = reconcileSets(store, ctx.computer, ensured, full);
   let out;
@@ -245,7 +259,7 @@ export async function duplicateRow(
   for (const d of below.databases) store.setTargets(d.id, d.schema);
   const rewritten = await rewriteAfter(
     d1,
-    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    early.rest,
     (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
     limits.readBytes,
     opts.stats,

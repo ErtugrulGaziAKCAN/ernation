@@ -26,7 +26,10 @@ import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import {
+  BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS,
+  blockIndexStep,
+} from './backfill';
 import {
   dueAt,
   gzipText,
@@ -109,6 +112,8 @@ export class Workspace extends DurableObject {
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
+  /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
+  blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -581,13 +586,14 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * The daily cron's call (P6-R63): while `meta.backfill` is not 'done', the next backfill step is
-   * due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
+   * The daily cron's call (P6-R63): while a pass of the backfill (the search pass's `meta.backfill`,
+   * the block_index pass's `meta.block_index_backfill`, Plan 7 Task 5) is not 'done', the next step
+   * is due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
    */
   startBackfill(): Promise<{ started: boolean }> {
     return this.lock(async () => {
-      const state = await this.d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`).first<string>('value');
-      if (state === null || state === 'done') return { started: false };
+      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill')`).all<{ value: string }>();
+      if (states.results.every((r) => r.value === 'done')) return { started: false };
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
       await this.schedule();
@@ -618,15 +624,27 @@ export class Workspace extends DurableObject {
 
   /**
    * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
-   * A failure is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a
-   * row; the next daily cron starts it again.
+   * The search pass while it is not done, then the block_index pass (Plan 7 Task 5, its own
+   * watermark; at most BLOCK_INDEX_DAY_CONTAINERS containers a UTC day, with the rooms' baselines; then it waits for the next daily
+   * cron): a step is one pass's batch, both only in the step where the search pass ends. A failure
+   * is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a row; the
+   * next daily cron starts it again.
    */
   private async backfillStep(): Promise<{ done: boolean }> {
     let done = false;
     try {
-      done = (await runBackfillStep(this.d1, this.backfillBatchBytes)).done;
+      const search = await runBackfillStep(this.d1, this.backfillBatchBytes);
+      // Once the search pass is done, the block_index pass's step (one read when it is done too),
+      // within its daily budget of rows written; past it, the next daily cron resumes it.
+      let paused = false;
+      if (search.done) {
+        // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
+        const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+        done = step.done;
+        paused = step.paused === true;
+      }
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
-      if (done) await this.ctx.storage.delete(BACKFILL_AT_KEY);
+      if (done || paused) await this.ctx.storage.delete(BACKFILL_AT_KEY);
       else await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now() + this.backfillStepMs);
     } catch (e) {
       const tries = ((await this.ctx.storage.get<number>(BACKFILL_TRIES_KEY)) ?? 0) + 1;
