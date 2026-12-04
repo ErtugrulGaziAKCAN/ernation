@@ -582,7 +582,7 @@ Zinciri ölçüm her koşuda doğrular: roll-up ve formül değişikliği 3.000 
 - Birim: formül motoru (Notion sonuçlarıyla birebir), roll-up, filtre/sıralama, ilişki eşleme, yetkiler, MCP araçları, blok ↔ markdown.
 - Uçtan uca: Playwright ile yerel `wrangler dev` (yerel D1/DO) üzerinde gerçek tıklamalar; iki tarayıcıyla birlikte düzenleme; Atlas UI kontrolünün benzeri (çakışma, konsol hatası, tıklanmayan öğe).
 - Uygulama çapı arayüz taraması (Plan 1 Task 18): her ekran × açık/koyu × tr/en × üç pencere boyu; konsol hatası, kesilen/taşan metin, tıklanamayan düğme, kontrast (axe). Her plan kendi ekranlarını ekler.
-- Chairman/Atlas birebir uyumluluk paketi: özel `chairman-atlas` reposunda; Atlas'ın ve `/chairman-memory`'nin kullandığı 7 veritabanı (Atlas'ın 6'sı + 📣 Koordinasyon), alan/seçenek adları, ilişkiler, formül/roll-up sonuçları, görünümler ve değişiklik akışı ErNation'da aynen karşılanır. Plan 2'den itibaren her plan bunu geçer; Chairman şeması herkese açık ErNation reposuna girmez.
+- Chairman/Atlas birebir uyumluluk paketi: özel Atlas reposunda; Atlas'ın ve `/chairman-memory`'nin kullandığı 7 veritabanı (Atlas'ın 6'sı + koordinasyon veritabanı), alan/seçenek adları, ilişkiler, formül/roll-up sonuçları, görünümler ve değişiklik akışı ErNation'da aynen karşılanır. Plan 2'den itibaren her plan bunu geçer; Chairman şeması herkese açık ErNation reposuna girmez.
 - Taşıma provası ve karşılaştırma raporu.
 - Canlıda kota ve işlemci ölçümü (`wrangler tail`).
 

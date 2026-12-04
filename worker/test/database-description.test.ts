@@ -138,7 +138,7 @@ describe('database description', () => {
     const secret = await pageFor([[ali, 'full']], 'Gizli plan');
     const open = await pageFor([[ali, 'full'], [bea, 'view']], 'Kurallar');
     const gone = await pageFor([[ali, 'full'], [bea, 'view']], 'Silinen');
-    const { id: db } = await newDb(ali, 'Koordinasyon', [], [[bea, 'edit']]);
+    const { id: db } = await newDb(ali, 'Duyurular', [], [[bea, 'edit']]);
     const desc = [text('Kurallar: '), pageMention(open, 'Kurallar'), text(' ve '), pageMention(secret, 'Gizli plan'), text(', '), pageMention(gone, 'Silinen')];
     await describeOk(ali, db, desc);
     expect((await send('DELETE', `/api/pages/${gone}`, ali)).status).toBe(200);
