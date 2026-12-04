@@ -313,6 +313,44 @@ describe('bodies and threads through the page room', () => {
     expect(await row(p1)).toMatchObject({ title: 'Yeni 0' });
   });
 
+  it('a row moved to another database with a changed body: the body goes to its room first and the row moves; while the run is closing the room refuses it and nothing of it lands (Task 4 F8 + Task 10 M7)', async () => {
+    const [a, b, r] = [uuid(), uuid(), uuid()];
+    const first = await batch([dbRec(a, 'Taşınan kaynak', [], { position: 'b40' }), dbRec(b, 'Taşınan hedef', [], { position: 'b41' }), rowRec(r, a, 'Satır', {}, { content: [paragraph('Eski satır gövdesi')] })]);
+    expect(first.applied, JSON.stringify(first.results)).toBe(3);
+    const row = () => one('SELECT parent_id, title, content_md FROM pages WHERE id = ?', r);
+    const moved = await batch([rowRec(r, b, 'Taşındı', {}, { content: [paragraph('Yeni satır gövdesi')], hash: h() })]);
+    expect(statusOf(moved, r)?.status, JSON.stringify(moved.results)).toBe('applied');
+    expect(await row()).toMatchObject({ parent_id: b, title: 'Taşındı' });
+    expect((await row())!.content_md).toContain('Yeni satır gövdesi');
+    // Back to a, with another body, while the close's first step lands just before the room call.
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as { importRooms: (run: string) => { content: (...args: unknown[]) => Promise<unknown>; threads: unknown } };
+      const real = self.importRooms.bind(w);
+      self.importRooms = (id: string) => {
+        const rooms = real(id);
+        return { ...rooms, content: async (...args: unknown[]) => {
+          await e.DB.prepare(`UPDATE import_runs SET state = 'closing' WHERE id = ?1`).bind(run).run();
+          return rooms.content(...args);
+        } };
+      };
+    });
+    try {
+      const back = await batch([rowRec(r, a, 'Geri', {}, { content: [paragraph('Kapanırken gövde')], hash: h() })]);
+      expect(statusOf(back, r)?.status, JSON.stringify(back.results)).not.toBe('applied');
+      expect(back.applied).toBe(0);
+      expect(await row()).toMatchObject({ parent_id: b, title: 'Taşındı' });
+      expect((await row())!.content_md).not.toContain('Kapanırken gövde');
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => void delete (w as unknown as Record<string, unknown>).importRooms);
+      await e.DB.prepare(`UPDATE import_runs SET state = 'open' WHERE id = ?1`).bind(run).run();
+    }
+    // Open again, the same record applies: the row moves back with its body.
+    const again = await batch([rowRec(r, a, 'Geri', {}, { content: [paragraph('Kapanırken gövde')], hash: h() })]);
+    expect(statusOf(again, r)?.status, JSON.stringify(again.results)).toBe('applied');
+    expect(await row()).toMatchObject({ parent_id: a, title: 'Geri' });
+    expect((await row())!.content_md).toContain('Kapanırken gövde');
+  });
+
   it('threads: a page outside the run is refused, a thread id another page holds is refused, a resolved thread stays resolved', async () => {
     const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan' }))).page.id as string;
     const out = threadRec(ordinary, [comment(ayse.id, 'Dışarıda')]);

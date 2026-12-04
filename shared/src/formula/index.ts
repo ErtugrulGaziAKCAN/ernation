@@ -11,6 +11,7 @@ export * from './types';
 export { createTypeEnv } from './check';
 export { newEvalCtx } from './eval';
 export { renameInFormula } from './rename';
+export { strictFormulaCheck, type FormulaConstruct, type StrictCheck } from './strict';
 export { registerFormulaFunctions };
 
 registerFormulaFunctions(defaultRegistry);

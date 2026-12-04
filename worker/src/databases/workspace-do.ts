@@ -1447,7 +1447,13 @@ export class Workspace extends DurableObject {
     for (const [id, rows] of news.rows) {
       const db = this.cache.get(id);
       const v = news.versions.get(id);
-      if (!db || !v || v.before === null || db.version !== v.before) continue;
+      if (!db) continue;
+      // A cached database the batch did not read (a row moved out of it, Task 10 review M7) or one
+      // that moved on meanwhile: read again from D1 rather than kept stale.
+      if (!v || v.before === null || db.version !== v.before) {
+        this.cache.evict(id);
+        continue;
+      }
       for (const c of rows.written) {
         // A row inserted under a trashed database is in the trash: no live row of the cache.
         if (c.tr !== null) {

@@ -3,7 +3,7 @@
 // `phone_number` (P4-R8). The schema has passed the Worker's `hideTargets` (P4-R62/R64 M1): a
 // relation to a database the reader cannot see arrives with `target: null` and is written without
 // any id of it, a rollup over it without its target property (P7-R12/F5).
-import { isObj } from '../database/schema';
+import { isNumberFormat, isObj } from '../database/schema';
 import { uuidOf } from './ids';
 import { bad, Invalid } from './util';
 import {
@@ -15,6 +15,7 @@ import {
   type Option,
   type PropertyDef,
   type PropertyType,
+  type RollupFunction,
   type Schema,
   type StatusGroupId,
 } from '../database/types';
@@ -229,6 +230,98 @@ export function fromNotionPropertyInput(name: string, input: unknown, ctx: Notio
     const rest = configInput(type, input[key], ctx);
     const description = str(input.description);
     return { ok: true, input: { name: str(input.name) ?? name, type, ...rest, ...(description ? { description } : {}) } };
+  } catch (e) {
+    if (e instanceof Invalid) return { ok: false, code: 'invalid_schema' };
+    throw e;
+  }
+}
+
+export type PropertySchemaResult =
+  | { ok: true; def: PropertyDef }
+  | { ok: false; code: 'unsupported_property'; params: { type: string } }
+  | { ok: false; code: 'unknown_rollup_function'; params: { function: string } }
+  | { ok: false; code: 'invalid_schema' };
+
+/** A Notion status group → ours: by Notion's group name, else by its place (Notion lists to-do, in progress, complete). */
+function statusGroupOf(g: Record<string, unknown>, index: number): StatusGroupId | null {
+  const name = typeof g.name === 'string' ? g.name.toLowerCase().replace(/[\s-]+/g, '') : '';
+  const byName = (Object.entries(STATUS_GROUP_NAMES) as [StatusGroupId, string][]).find(([, n]) => n.toLowerCase().replace(/[\s-]+/g, '') === name)?.[0];
+  return byName ?? STATUS_GROUPS[index] ?? null;
+}
+
+const optionList = (v: unknown): Option[] =>
+  (Array.isArray(v) ? v : bad()).map((o) => {
+    if (!isObj(o) || typeof o.id !== 'string' || typeof o.name !== 'string') return bad();
+    return { id: o.id, name: o.name, color: (OPTION_COLORS as readonly unknown[]).includes(o.color) ? (o.color as Option['color']) : 'default' };
+  });
+
+function schemaConfig(type: PropertyType, c: Record<string, unknown>): PropertyDef['config'] | { unknownFunction: string } {
+  switch (type) {
+    case 'number':
+      return { format: typeof c.format === 'string' && isNumberFormat(c.format) ? c.format : 'number', decimals: null, show_as: 'number', color: 'green', divide_by: 100 };
+    case 'select':
+    case 'multi_select':
+      return { options: optionList(c.options ?? []) };
+    case 'status': {
+      const options = optionList(c.options);
+      const groups = STATUS_GROUPS.map((id) => ({ id, option_ids: [] as string[] }));
+      (Array.isArray(c.groups) ? c.groups : []).forEach((g, i) => {
+        if (!isObj(g) || !Array.isArray(g.option_ids)) return bad();
+        const id = statusGroupOf(g, i) ?? bad();
+        groups.find((x) => x.id === id)!.option_ids.push(...g.option_ids.filter((x): x is string => typeof x === 'string'));
+      });
+      const dflt = groups[0]!.option_ids[0] ?? options[0]?.id ?? bad();
+      return { options, groups, default: dflt };
+    }
+    case 'date':
+    case 'created_time':
+    case 'last_edited_time':
+      return { date_format: 'full', time_format: '24' };
+    case 'people':
+      return { limit: null };
+    case 'relation': {
+      const target = typeof c.data_source_id === 'string' ? c.data_source_id : bad();
+      const dual = c.type === 'dual_property' && isObj(c.dual_property) && typeof c.dual_property.synced_property_id === 'string' ? c.dual_property.synced_property_id : null;
+      return { target, partner: dual, limit: null };
+    }
+    case 'rollup': {
+      if (typeof c.relation_property_id !== 'string' || typeof c.rollup_property_id !== 'string') return bad();
+      const fn = typeof c.function === 'string' ? c.function : bad();
+      if (!(ROLLUP_FUNCTIONS as readonly unknown[]).includes(fn)) return { unknownFunction: fn };
+      return { relation: c.relation_property_id, target: c.rollup_property_id, function: fn as RollupFunction };
+    }
+    case 'formula':
+      return { expression: typeof c.expression === 'string' ? c.expression : bad() };
+    case 'unique_id':
+      return { prefix: typeof c.prefix === 'string' && c.prefix !== '' ? c.prefix : null };
+    default:
+      return {};
+  }
+}
+
+/**
+ * A property of a data source as Notion reads it (`{ id, name, type, description, [type]: config }`)
+ * → a PropertyDef with Notion's id and name as given (the import cleans names and maps option ids),
+ * `phone_number` as `phone` (P4-R8), status groups by Notion's group names, a relation's target as
+ * its **data source** id unless `ctx.dbOf` maps it, and Plan 4's defaults for what the
+ * API does not give: number decimals and display, date format, relation and people limits, the
+ * status default (the first to-do option). With `ctx.dbOf` a relation's target is that data
+ * source's database (as fromNotionPropertyInput reads it). Notion's `button`, `verification` and
+ * any other type ErNation has no property for → `unsupported_property`; a rollup function ErNation
+ * lacks → `unknown_rollup_function`.
+ */
+export function fromNotionPropertySchema(prop: unknown, ctx: Pick<NotionPropertyInputCtx, 'dbOf'> = {}): PropertySchemaResult {
+  try {
+    if (!isObj(prop) || typeof prop.id !== 'string' || typeof prop.name !== 'string' || typeof prop.type !== 'string') return bad();
+    const type = typeFromNotion(prop.type);
+    if (type === null || prop.type === 'phone') return { ok: false, code: 'unsupported_property', params: { type: prop.type } };
+    const raw = prop[prop.type];
+    const config = schemaConfig(type, raw === undefined || raw === null ? {} : isObj(raw) ? raw : bad());
+    if ('unknownFunction' in config) return { ok: false, code: 'unknown_rollup_function', params: { function: config.unknownFunction } };
+    const def = { id: prop.id, name: prop.name, type, config } as PropertyDef;
+    if (def.type === 'relation' && ctx.dbOf) def.config = { ...def.config, target: ctx.dbOf(def.config.target) };
+    if (typeof prop.description === 'string' && prop.description !== '') def.description = prop.description;
+    return { ok: true, def };
   } catch (e) {
     if (e instanceof Invalid) return { ok: false, code: 'invalid_schema' };
     throw e;
