@@ -24,7 +24,7 @@ const EXPECTED = {
   dropped: [
     'relation:target_missing', 'mention:unmigrated', 'file:too_large', 'file:failed', 'icon:insecure_url', 'formula:unsupported', 'content:cut',
     'comment:cut', 'linked_view:cut', 'text:too_long', 'block:synced_missing', 'link:unsafe', 'comment:anchor_page', 'item:restored', 'thread:gone',
-    'formula:reads_dropped', 'row:bad_id', 'database:linked_without_override', 'path_refused',
+    'formula:reads_dropped', 'row:bad_id', 'database:linked_without_override', 'path_refused', 'block:media_unknown', 'database:partial_copy',
   ],
 };
 

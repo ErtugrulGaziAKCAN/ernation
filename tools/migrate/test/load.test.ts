@@ -913,6 +913,31 @@ describe('review round 1', () => {
     expect(body.filter((b) => b.type === 'database' && links.some((l) => l.block === b.id))).toHaveLength(2);
   });
 
+  // P8-R103: a linked database over several data sources where only some are held by an extracted
+  // original loads as a database over the others; the held ones are its rows' original's, reported.
+  it('a partial multi-source copy loads as a database over its unheld sources and is reported database:partial_copy', async () => {
+    const ws = workspace();
+    const [PART, DSX, OUTSIDE, XROW] = [id(0x377), id(0x378), id(0x37e), id(0x479)];
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.dataSources.set(DSX, {
+      object: 'data_source', id: DSX, title: text('Dış'), parent: { type: 'database_id', database_id: OUTSIDE },
+      properties: { Ad: { id: 'title', name: 'Ad', type: 'title', title: {} } },
+    } as never);
+    ws.pages.set(XROW, { ...structuredClone(ws.pages.get(IDS.row3)!), id: XROW, parent: { type: 'data_source_id', data_source_id: DSX, database_id: OUTSIDE }, properties: { Ad: { id: 'title', type: 'title', title: text('Dış satır') } } });
+    ws.databases.set(PART, { ...structuredClone(ws.databases.get(IDS.database)!), id: PART, parent: { type: 'page_id', page_id: IDS.root }, title: text('Karışık kopya'), data_sources: [{ id: IDS.dataSource, name: 'Görevler' }, { id: DSX, name: 'Dış' }] });
+    blockOnRoot(ws, PART, 'Karışık kopya');
+    await extracted({ ws });
+    const sink = new ReportSink();
+    const records = buildRecords(dir, withFavorite(inventory()), { people: new Map([[IDS.ayse, ERN.ayse], [IDS.bora, ERN.bora]]), origin: FAKE_ORIGIN, report: sink });
+    expect(sink.items().filter((i) => i.what === 'database:partial_copy')).toEqual([{ kind: 'dropped', object: PART, what: 'database:partial_copy', detail: IDS.dataSource }]);
+    const dbs = records.filter((r) => r.kind === 'database') as { id: string; data_source_id: string }[];
+    expect(dbs.find((d) => d.id === PART)?.data_source_id).toBe(DSX);
+    expect(dbs.filter((d) => d.data_source_id === IDS.dataSource).map((d) => d.id)).toEqual([IDS.database]);
+    expect((records.find((r) => r.kind === 'row' && r.id === XROW) as { db: string }).db).toBe(PART);
+    const ern = fake();
+    expect((await runLoad(ern)).failures).toEqual([]);
+  });
+
   it('a mention of a linked copy and a link block to it point at the page that holds it', async () => {
     const ws = workspace();
     const COPY = id(0x374);

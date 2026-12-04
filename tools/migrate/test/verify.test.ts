@@ -243,6 +243,23 @@ describe('verify', () => {
     expect(r.diffs).toMatchObject([{ kind: 'count', database: IDS.database, property: 'views', notion: 1, ernation: 2 }]);
   });
 
+  // Re-review 1: a formula Notion gave no value for at all is uncompared (and --strict fails on it).
+  it('a formula with no value in the page object and no property item counts as uncompared', async () => {
+    const { ws } = extended();
+    delete (ws.pages.get(IDS.row1)!.properties as Record<string, unknown>)['Yuvarlak'];
+    await extracted(ws);
+    const before = (await run(mirror())).uncompared;
+    expect(before).toBe(1);
+  });
+
+  // P8-R103: a load-items line with a key this build has no class for fails verify.
+  it('a load-items line with an unknown key is an unclassed note', async () => {
+    await extracted(extended().ws);
+    writeFileSync(join(dir, 'report', 'load-items.jsonl'), `${JSON.stringify({ kind: 'dropped', object: IDS.row1, what: 'something:else' })}\n`);
+    const r = await run(mirror());
+    expect(r.unknownNotes).toEqual([{ key: 'something:else', id: IDS.row1 }]);
+  });
+
   it('multi-select order differences are not diffs', async () => {
     await extracted(extended().ws);
     const m = mirror();

@@ -372,12 +372,15 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
   // Linked databases (the same rule the load applies, read here from the raw objects).
   const copies = new Map<string, string[]>();
   const orphans = new Map<string, string[]>();
+  /** A partial copy (P8-R103) → the data sources an extracted original holds: it is a database over the others. */
+  const partial = new Map<string, Set<string>>();
   for (const db of databases.values()) {
     const refs = (db.data_sources ?? []).map((r) => sources.get(uuidOf(r.id) ?? r.id));
     if (refs.length === 0 || refs.some((x) => !x)) continue;
     if (refs.some((x) => ownerDb(x!) === db.id)) continue;
     const held = refs.map((x) => (databases.get(ownerDb(x!))?.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === (uuidOf(x!.id) ?? x!.id)));
     if (held.every(Boolean)) copies.set(db.id, refs.map((x) => uuidOf(x!.id) ?? x!.id));
+    else if (held.some(Boolean)) partial.set(db.id, new Set(refs.filter((_, i) => held[i]).map((x) => uuidOf(x!.id) ?? x!.id)));
     else if (refs.length === 1) orphans.set(uuidOf(refs[0]!.id) ?? refs[0]!.id, [...(orphans.get(uuidOf(refs[0]!.id) ?? refs[0]!.id) ?? []), db.id]);
   }
   for (const [ds, group] of orphans) {
@@ -397,7 +400,7 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
       const ds = rowSource(o);
       // A row lives with the database object that holds its data source (not a linked copy).
       for (const db of databases.values()) {
-        if (copies.has(db.id)) continue;
+        if (copies.has(db.id) || partial.get(db.id)?.has(ds)) continue;
         if ((db.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === ds)) return db.id;
       }
       return null;
@@ -446,7 +449,8 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
       }
       continue;
     }
-    (db.data_sources ?? []).forEach((r, i) => kinds.set(i === 0 ? db.id : (uuidOf(r.id) ?? r.id), 'database'));
+    const leftOut = partial.get(db.id);
+    (db.data_sources ?? []).filter((r) => !leftOut?.has(uuidOf(r.id) ?? r.id)).forEach((r, i) => kinds.set(i === 0 ? db.id : (uuidOf(r.id) ?? r.id), 'database'));
   }
   return { kinds, rowsOf, aliases, bodies };
 }

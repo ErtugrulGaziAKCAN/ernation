@@ -90,6 +90,10 @@ export const REPORT_KEYS = {
   'database:linked_without_override': 'dropped',
   /** A property item the client refused to ask for (an id that decodes to a separator). */
   path_refused: 'dropped',
+  /** A media block in a payload type the import does not know: its file is lost, never acceptable (P8-R103). */
+  'block:media_unknown': 'dropped',
+  /** A linked database over several data sources, only some of them held by an extracted original (P8-R103). */
+  'database:partial_copy': 'dropped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

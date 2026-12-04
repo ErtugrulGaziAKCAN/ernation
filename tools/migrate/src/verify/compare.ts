@@ -183,7 +183,11 @@ function allItems(dir: string, rebuilt: ReportSink, unknownNotes: { key: string;
     }
   };
   for (const i of rebuilt.items()) add(i);
-  for (const i of readLines<ReportItem>(join(dir, 'report', 'load-items.jsonl'))) add(i);
+  // A load item with a key (or kind) this build has no class for fails verify, never skipped (P8-R103).
+  for (const i of readLines<ReportItem>(join(dir, 'report', 'load-items.jsonl'))) {
+    if (!Object.hasOwn(REPORT_KEYS, i.what)) unknownNotes.push({ key: String(i.what), id: String(i.object) });
+    else add(i);
+  }
   for (const n of readJson<{ key: string; id: string; detail?: string }[]>(join(dir, 'report', 'extract-notes.json'), [])) {
     if (!Object.hasOwn(REPORT_KEYS, n.key)) {
       unknownNotes.push({ key: n.key, id: n.id });
@@ -704,7 +708,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
 /** The difference kind a lost item is counted as. */
 function dropKind(what: ReportKey): DiffKind {
   if (what === 'relation:target_missing' || what === 'mention:unmigrated' || what === 'link:unsafe' || what === 'formula:unsupported' || what === 'formula:reads_dropped' || what === 'path_refused') return 'value';
-  if (what === 'file:failed' || what === 'file:too_large' || what === 'icon:insecure_url') return 'file';
+  if (what === 'file:failed' || what === 'file:too_large' || what === 'icon:insecure_url' || what === 'block:media_unknown') return 'file';
   if (what === 'comment:cut' || what === 'comment:anchor_page' || what === 'thread:gone') return 'comment';
   if (what === 'content:cut' || what === 'text:too_long' || what === 'linked_view:cut' || what === 'block:synced_missing') return 'text_length';
   return 'missing';

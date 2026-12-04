@@ -42,6 +42,7 @@ export const REPORT_KINDS = {
   'cover:notion_gallery': 'unsupported',
   'icon:emoji_fallback': 'mapped',
   'block:empty_media': 'mapped',
+  'block:media_unknown': 'dropped',
   'mention:unmigrated': 'dropped',
   'icon:insecure_url': 'dropped',
   'comment:cut': 'dropped',

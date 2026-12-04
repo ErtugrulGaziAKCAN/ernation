@@ -201,7 +201,7 @@ class Walk {
     const kind = str(p.type);
     if (kind !== 'file' && kind !== 'external') {
       // A payload type the import does not know (review 6): its file is not carried, never "empty".
-      report(this.ctx, 'block:unsupported', b.id, `${b.type}:${kind || '?'}`);
+      report(this.ctx, 'block:media_unknown', b.id, `${b.type}:${kind || '?'}`);
       return [this.warning(id, b.type, [])];
     }
     const source = kind === 'file' ? str(obj(p.file).url) : str(obj(p.external).url).trim();

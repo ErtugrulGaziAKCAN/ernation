@@ -488,7 +488,7 @@ describe('transformBlocks', () => {
       { kind: 'dropped', object: tree[1]!.id, what: 'link:unsafe' },
       { kind: 'mapped', object: tree[2]!.id, what: 'block:empty_media', detail: 'embed' },
       { kind: 'mapped', object: tree[3]!.id, what: 'block:empty_media', detail: 'embed' },
-      { kind: 'unsupported', object: tree[4]!.id, what: 'block:unsupported', detail: 'video:file_upload' },
+      { kind: 'dropped', object: tree[4]!.id, what: 'block:media_unknown', detail: 'video:file_upload' },
       { kind: 'mapped', object: tree[5]!.id, what: 'block:empty_media', detail: 'file' },
     ]);
   });

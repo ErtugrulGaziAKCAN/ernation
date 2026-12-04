@@ -275,6 +275,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
     return typeof raw === 'string' ? (uuidOf(raw) ?? raw) : null;
   };
   const orphanGroups = new Map<string, string[]>();
+  /** Partial copies → the data sources an extracted original holds (left to it). */
+  const partialCopies = new Map<string, Set<string>>();
   for (const db of databases.values()) {
     const refs = db.data_sources ?? [];
     const sources = refs.map(sourceOf);
@@ -285,7 +287,12 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       return owner !== undefined && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === x!.id);
     });
     if (held.every(Boolean)) linkedCopies.set(db.id, sources.map((x) => x!.id));
-    else if (sources.length === 1) orphanGroups.set(sources[0]!.id, [...(orphanGroups.get(sources[0]!.id) ?? []), db.id]);
+    else if (held.some(Boolean)) {
+      // A partial copy (P8-R103): it loads as a database over its unheld data sources; the held ones
+      // belong to their original (their rows load there), so its view of them is reported, not kept.
+      partialCopies.set(db.id, new Set(sources.filter((_, i) => held[i]).map((x) => x!.id)));
+      ctx.report.add({ kind: 'dropped', object: db.id, what: 'database:partial_copy', detail: sources.filter((_, i) => held[i]).map((x) => x!.id).join(',') });
+    } else if (sources.length === 1) orphanGroups.set(sources[0]!.id, [...(orphanGroups.get(sources[0]!.id) ?? []), db.id]);
   }
   for (const [ds, group] of orphanGroups) {
     if (group.length < 2) continue;
@@ -325,7 +332,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const ernOf = new Map<string, string[]>();
   for (const db of databases.values()) {
     if (linkedCopies.has(db.id)) continue;
-    const refs = db.data_sources ?? [];
+    const leftOut = partialCopies.get(db.id);
+    const refs = (db.data_sources ?? []).filter((r) => !leftOut?.has(uuidOf(r.id) ?? r.id));
     const ids = refs.map((ref, i) => (i === 0 ? db.id : uuidOf(ref.id) ?? ref.id));
     ernOf.set(db.id, ids);
     if (db.in_trash || gone.has(db.id) || !reachedDb(db.id)) {
