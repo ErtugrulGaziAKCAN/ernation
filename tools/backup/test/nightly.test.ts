@@ -39,6 +39,9 @@ class RecordingStore implements BackupStore {
   deleteSet(set: string) {
     return this.inner.deleteSet(set);
   }
+  deleteAsset(set: string, name: string) {
+    return this.inner.deleteAsset(set, name);
+  }
 }
 
 describeAge('nightly', () => {
@@ -416,6 +419,42 @@ describeAge('nightly', () => {
     expect(markers.length).toBeGreaterThan(20);
     for (const m of markers) expect(text).not.toContain(m);
     expect(text).not.toContain(FAKE_KEY);
+  });
+
+  it('a staged upload is not downloaded: it is counted in stats.staged and absent from files and file_parts', async () => {
+    const staged = addFile();
+    fake.db.prepare('UPDATE files SET page_id = NULL WHERE id = ?').run(staged.id);
+    const m = await nightly(ctx(null, NIGHT_1));
+    expect(fake.asked.filter((p) => p.startsWith('/files/'))).toHaveLength(2);
+    expect(fake.asked).not.toContain(`/files/${staged.id}`);
+    expect(m.stats.staged).toBe(1);
+    expect(m.files.map((f) => f.id)).not.toContain(staged.id);
+    expect(m.files).toHaveLength(2);
+    expect(m.dangling.files).toEqual([]);
+    const untarred = await mkdtemp(join(dir, 'files-'));
+    await untar(await open(m.file_parts[0]!), untarred);
+    expect(await readdir(untarred)).not.toContain(staged.id);
+    expect(m.file_parts[0]!.total_bytes).toBe(m.files.reduce((n, f) => n + f.size, 0));
+    // The row itself still travels in d1/files.ndjson (the restore's close drops it).
+    const rows = (await readFile(join(await d1Files(m.d1), 'files.ndjson'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown[]);
+    expect(rows.find((r) => r[0] === staged.id)).toEqual([staged.id, null, expect.any(String), 'image/png', staged.bytes.length]);
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: true, files: 2 })]);
+
+    // Attached the next night: downloaded then, like any new file.
+    fake.db.prepare("UPDATE files SET page_id = 'page-0002' WHERE id = ?").run(staged.id);
+    const next = await nightly(ctx(m, NIGHT_1 + DAY));
+    expect(next.stats.staged).toBe(0);
+    expect(next.files.find((f) => f.id === staged.id)).toMatchObject({ page_id: 'page-0002', size: staged.bytes.length });
+  });
+
+  it('the nightly logs rows read per full table and no cell value', async () => {
+    addPages(2);
+    await nightly(ctx(null, NIGHT_1));
+    // `<table>: <rows>` for each full table, then the total.
+    for (const line of ['meta: 2', 'pages: 7', 'files: 2', 'notes: 0', 'page_links: 0']) expect(log).toContain(line);
+    expect(log).toContain('d1: 6 tablo, 11 satır');
+    const text = log.join('\n');
+    for (const m of markers) expect(text).not.toContain(m);
   });
 
   it('the manifest validates with manifestSchema and holds no title or file name', async () => {

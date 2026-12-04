@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { ConfigError, readConfig, sweepStaleRuns } from '../src/cli';
+import { ConfigError, readConfig, readStoreConfig, sweepStaleRuns } from '../src/cli';
+import { DirStore } from '../src/store/dir';
+import { GitHubReleaseStore } from '../src/store/github';
 
 const CLI = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 const TSX = fileURLToPath(new URL('../../../node_modules/.bin/tsx', import.meta.url));
@@ -43,6 +45,39 @@ describe('cli', () => {
     expect(String((err as Error).message)).not.toContain(SECRETISH);
     const ok = await readConfig(args, { AGE_RECIPIENTS: `# owner\n${RECIPIENT}\n\n` }, async () => SECRETISH);
     expect(ok).toMatchObject({ origin: 'https://ernation.test', key: SECRETISH, recipients: [RECIPIENT] });
+  });
+});
+
+describe('store commands', () => {
+  it('prune, watch and mirror take a store; github: needs a token and never prints it', async () => {
+    expect(readStoreConfig(['watch', '--store', 'dir:/tmp/x', '--deep'], {})).toMatchObject({ command: 'watch', deep: true, store: expect.any(DirStore) });
+    expect(readStoreConfig(['prune', '--store', 'github:sahip/depo', '--dry-run'], { GITHUB_TOKEN: SECRETISH })).toMatchObject({
+      command: 'prune',
+      dryRun: true,
+      store: expect.any(GitHubReleaseStore),
+    });
+    expect(readStoreConfig(['mirror', '--store', 'github:', '--to', '/tmp/ayna'], { ERNATION_BACKUP_REPO: 'sahip/depo', GH_TOKEN: SECRETISH })).toMatchObject({ command: 'mirror', to: expect.any(DirStore) });
+    expect(() => readStoreConfig(['watch', '--store', 'github:sahip/depo'], {})).toThrow(expect.objectContaining({ setting: 'GITHUB_TOKEN' }));
+    expect(() => readStoreConfig(['mirror', '--store', 'dir:/tmp/x'], {})).toThrow(expect.objectContaining({ setting: '--to' }));
+    expect(() => readStoreConfig(['watch', '--bilinmeyen'], {})).toThrow(ConfigError);
+    const { code, out } = await runCli(['watch', '--store', 'github:sahip/depo'], {});
+    expect(code).toBe(1);
+    expect(out).toContain(': GITHUB_TOKEN\n');
+  });
+
+  it('watch on an empty store fails with a Turkish line; prune on it deletes nothing', async () => {
+    const { mkdir, mkdtemp, rm } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    const root = fileURLToPath(new URL('../.tmp/', import.meta.url));
+    await mkdir(root, { recursive: true });
+    const dir = await mkdtemp(join(root, 'cli-'));
+    try {
+      const watched = await runCli(['watch', '--store', `dir:${dir}`], {});
+      expect(watched).toEqual({ code: 1, out: 'Hiç yedek bulunamadı.\n' });
+      expect(await runCli(['prune', '--store', `dir:${dir}`], {})).toEqual({ code: 0, out: 'Silinecek bir şey yok.\n' });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,6 +1,8 @@
-// One nightly backup run: D1 through the backup door, the change-log chain, new history items, new files
-// and lagging rooms, each sealed with age and uploaded as a part to `parca-<date>`; then `d1.tar.gz.age` and
-// the plain `manifest.json.gz` to `gece-<date>` last, so a `gece` set exists only when its night is whole.
+// One nightly backup run: first the store's retention (list the sets, plan, delete; a refused plan
+// deletes nothing and fails the run once the night is stored), then D1 through the backup door, the
+// change-log chain, new history items, new files and lagging rooms, each sealed with age and uploaded as a
+// part to `parca-<date>`; then `d1.tar.gz.age` and the plain `manifest.json.gz` to `gece-<date>` last, so
+// a `gece` set exists only when its night is whole.
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
@@ -8,9 +10,11 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
 import { manifestSchema, type AppendPart, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
+import { itemKey, type LiveItems } from './compact';
 import { encryptFile, tar, tarGz } from './crypt';
 import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
 import { migrationHashes } from './migrations';
+import { loadManifests, MANIFEST, nightOrder, prunePlan, type PruneRefusal } from './retention';
 import type { BackupStore, SetInfo } from './store/types';
 import { REPORT_CODE, type CatalogTable, type Target } from './target';
 
@@ -26,8 +30,11 @@ export type NightlyContext = {
   tmp: string;
   repoDir: string;
   log(line: string): void;
-  /** Names of previous parts to re-pack: their live items and files are fetched again into new parts. */
-  compact?: (m: Manifest) => string[];
+  /**
+   * Names of previous parts to re-pack (compact.ts `compactPlan`): their live items and files are fetched
+   * again into new parts. Called once tonight's live ids are known.
+   */
+  compact?: (m: Manifest, live: LiveItems) => string[];
 };
 
 export class BackupError extends Error {
@@ -39,12 +46,23 @@ export class BackupError extends Error {
   }
 }
 
+/** The night is stored, but retention refused to delete anything: the run fails so the owner hears of it. */
+export class PruneRefusedError extends BackupError {
+  readonly manifest: string;
+  constructor(code: PruneRefusal, manifest: string) {
+    super(code);
+    this.name = 'PruneRefusedError';
+    this.manifest = manifest;
+  }
+}
+
 /** Table names, file ids and page ids become file names inside the parts. */
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 
 type FileEntry = Manifest['files'][number];
 type SegmentPart = Manifest['segments'][number]['parts'][number];
 type FileRow = { id: string; page_id: string; size: number };
+type FileRows = { live: FileRow[]; staged: number };
 
 export async function nightly(ctx: NightlyContext): Promise<Manifest> {
   const started = performance.now();
@@ -55,11 +73,35 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
   let stored = false;
   try {
     await mkdir(ctx.tmp, { recursive: true });
-    const sets = await store.listSets();
-    const id = nightSetId(ctx.now, sets);
+
+    // 0. Retention, before anything is uploaded: `store_sets` is what is left.
+    const listed = await store.listSets();
+    const { manifests, unreadable } = await loadManifests(store, listed, join(ctx.tmp, 'manifests'), previous ? [previous] : []);
+    for (const name of unreadable) ctx.log(`yedek listesi okunamadı: ${name}`);
+    const plan = prunePlan(listed, manifests, ctx.now, previous);
+    if (plan.refused) ctx.log(`budama reddedildi: ${plan.refused}`);
+    for (const set of plan.deleteSets) {
+      try {
+        await store.deleteSet(set);
+        ctx.log(`budandı: ${set}`);
+      } catch (e) {
+        ctx.log(`budanamadı: ${set} (${errorCode(e)})`);
+      }
+    }
+    for (const a of plan.deleteAssets) {
+      try {
+        await store.deleteAsset(a.set, a.name);
+        ctx.log(`budandı: ${a.set}/${a.name}`);
+      } catch (e) {
+        ctx.log(`budanamadı: ${a.set}/${a.name} (${errorCode(e)})`);
+      }
+    }
+    // A failed delete is counted as done: the next night's listing may then be larger than recorded, never
+    // smaller, so a half-done delete (release gone, tag left) cannot trip prune_store_shrank.
+    const storeSets = listed.length - plan.deleteSets.length;
+    const id = nightSetId(ctx.now, listed);
     const tag = id.slice('gece-'.length);
     const partSet = `parca-${tag}`;
-    const compact = new Set(previous && ctx.compact ? ctx.compact(previous) : []);
 
     /** Encrypts a local file, uploads it as a part and removes the local copies. */
     const seal = async (file: string, name: string): Promise<Asset> => {
@@ -82,7 +124,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     await mkdir(join(d1Root, 'd1'), { recursive: true });
     const tables: Manifest['tables'] = [];
     const live = new Map<string, IdItem[]>();
-    const fileRows: FileRow[] = [];
+    const fileRows: FileRows = { live: [], staged: 0 };
     for (const table of catalog.tables) {
       if (table.kind !== 'full' && table.kind !== 'segment') continue;
       if (!SAFE_NAME.test(table.name)) throw new BackupError('table_name_invalid');
@@ -91,6 +133,8 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
         const dumped = await dumpTable(target, table, join(d1Root, 'd1', `${table.name}.ndjson`), onRow);
         tables.push({ name: table.name, kind: 'full', rows: dumped.rows, plain_sha256: dumped.plain_sha256 });
         rowsRead += dumped.rows;
+        // Rows read per full table (P9-R68): the name and a count only.
+        ctx.log(`${table.name}: ${dumped.rows}`);
       } else {
         const { items, sha256 } = await dumpIds(target, table, join(d1Root, 'd1', `${table.name}.ids`));
         live.set(table.name, items);
@@ -104,6 +148,14 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     await encryptFile(d1Plain, d1Sealed, ctx.recipients);
     await rm(d1Plain, { force: true });
     ctx.log(`d1: ${tables.length} tablo, ${rowsRead} satır`);
+
+    // Parts to re-pack, decided on tonight's live ids and files.
+    const liveItems: LiveItems = {
+      files: new Set(fileRows.live.map((f) => f.id)),
+      items: new Map([...live].map(([t, items]) => [t, new Set(items.map(([itemId, bytes, at]) => itemKey(itemId, at, bytes)))])),
+    };
+    const compact = new Set(previous && ctx.compact ? ctx.compact(previous, liveItems) : []);
+    if (compact.size > 0) ctx.log(`sıkıştırılacak: ${[...compact].sort().join(', ')}`);
 
     // 2. Append tables: the chain of the current epoch continues after `through`; a new epoch starts a new chain.
     const appends: Manifest['appends'] = [];
@@ -177,7 +229,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     // 4. Files: rows of the files table no kept previous part holds, downloaded into tar parts.
     const keptFileParts = (previous?.file_parts ?? []).filter((p) => !compact.has(p.name));
     const keptPartNames = new Set(keptFileParts.map((p) => p.name));
-    const liveFileIds = new Set(fileRows.map((f) => f.id));
+    const liveFileIds = liveItems.files;
     const files: FileEntry[] = (previous?.files ?? []).filter((f) => keptPartNames.has(f.part) && liveFileIds.has(f.id));
     const haveFiles = new Set(files.map((f) => f.id));
     const fileParts: Manifest['file_parts'] = [...keptFileParts];
@@ -198,7 +250,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
       pendingFiles = [];
       partBytes = 0;
     };
-    const newFiles = fileRows.filter((f) => !haveFiles.has(f.id)).sort((a, b) => compare(a.id, b.id));
+    const newFiles = fileRows.live.filter((f) => !haveFiles.has(f.id)).sort((a, b) => compare(a.id, b.id));
     for (const row of newFiles) {
       if (!SAFE_NAME.test(row.id)) throw new BackupError('file_id_invalid');
       if (filesDir && partBytes + row.size > PART_LIMIT_BYTES) await finishFiles();
@@ -218,7 +270,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     }
     await finishFiles();
     files.sort((a, b) => compare(a.id, b.id));
-    ctx.log(`dosyalar: ${liveFileIds.size} canlı, ${newFiles.length - dangling.length} yeni, ${dangling.length} kayıp`);
+    ctx.log(`dosyalar: ${liveFileIds.size} canlı, ${newFiles.length - dangling.length} yeni, ${dangling.length} kayıp, ${fileRows.staged} bekleyen`);
 
     // 5. Rooms whose D1 copy lags: their whole state, every night.
     const rooms: NonNullable<Manifest['rooms']> = [];
@@ -254,7 +306,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
       epoch: catalog.epoch,
       schema_version: catalog.schema_version,
       migrations,
-      store_sets: sets.length,
+      store_sets: storeSets,
       d1,
       tables,
       appends,
@@ -269,13 +321,21 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
         rows: rowsRead,
         seconds: Math.round((performance.now() - started) / 100) / 10,
         first_night: previous === null,
+        staged: fileRows.staged,
       },
     } satisfies Manifest);
     const manifestFile = join(ctx.tmp, 'manifest.json.gz');
     await writeFile(manifestFile, gzipSync(JSON.stringify(manifest)));
-    const manifestAsset = await store.put(id, 'manifest.json.gz', manifestFile);
+    const manifestAsset = await store.put(id, MANIFEST, manifestFile);
     stored = true;
-    ctx.log(`yüklendi: ${id}/manifest.json.gz`);
+    ctx.log(`yüklendi: ${id}/${MANIFEST}`);
+    if (plan.refused) {
+      // The night is whole; the refusal is what fails it (Task 3 tells the owner at once).
+      await target
+        .report({ kind: 'nightly', ok: false, started_at: ctx.now, finished_at: finishedAt(), code: plan.refused })
+        .catch((e: unknown) => ctx.log(`rapor gönderilemedi: ${errorCode(e)}`));
+      throw new PruneRefusedError(plan.refused, id);
+    }
     try {
       await target.report({
         kind: 'nightly',
@@ -310,7 +370,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
 /** The newest complete night's manifest in the store (a `gece` set with its manifest), or null. */
 export async function loadPrevious(store: BackupStore, tmp: string): Promise<Manifest | null> {
   const nights = (await store.listSets())
-    .filter((s) => s.assets.some((a) => a.name === 'manifest.json.gz'))
+    .filter((s) => s.assets.some((a) => a.name === MANIFEST))
     .map((s) => ({ s, order: nightOrder(s.name) }))
     .filter((n): n is { s: SetInfo; order: [string, number] } => n.order !== null)
     .sort((a, b) => compare(b.order[0], a.order[0]) || b.order[1] - a.order[1]);
@@ -319,7 +379,7 @@ export async function loadPrevious(store: BackupStore, tmp: string): Promise<Man
   await mkdir(tmp, { recursive: true });
   const file = join(tmp, `previous-${newest.s.name}.json.gz`);
   try {
-    await store.get(newest.s.name, 'manifest.json.gz', file);
+    await store.get(newest.s.name, MANIFEST, file);
     return manifestSchema.parse(JSON.parse(gunzipSync(await readFile(file)).toString('utf8')));
   } finally {
     await rm(file, { force: true });
@@ -336,22 +396,22 @@ export function nightSetId(now: number, sets: SetInfo[]): string {
   }
 }
 
-function nightOrder(name: string): [string, number] | null {
-  const m = /^gece-(\d{4}-\d{2}-\d{2})(?:-(\d+))?$/.exec(name);
-  return m ? [m[1]!, m[2] ? Number(m[2]) : 1] : null;
-}
-
-function fileRowReader(table: CatalogTable, out: FileRow[]): (row: Cell[]) => void {
+/**
+ * Reads the files table's rows as they are dumped: a row with a page is a file to back up; a page-less row
+ * is an upload staged through `/v1/file_uploads` and not yet attached (P9-R67), counted and never
+ * downloaded (its row still travels in d1/files.ndjson; the restore's close drops it).
+ */
+function fileRowReader(table: CatalogTable, out: FileRows): (row: Cell[]) => void {
   const at = { id: cellIndex(table, 'id'), page: cellIndex(table, 'page_id'), size: cellIndex(table, 'size') };
   return (row) => {
+    if (row[at.page] === null) {
+      out.staged++;
+      return;
+    }
     const size = row[at.size];
     if (typeof size !== 'number') throw new BackupError('file_size_mismatch');
-    out.push({ id: String(row[at.id]), page_id: row[at.page] === null ? '' : String(row[at.page]), size });
+    out.live.push({ id: String(row[at.id]), page_id: String(row[at.page]), size });
   };
-}
-
-function itemKey(id: string, at: number, bytes: number): string {
-  return `${id}\u0000${at}\u0000${bytes}`;
 }
 
 function compare(a: string, b: string): number {

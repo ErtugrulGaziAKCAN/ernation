@@ -56,6 +56,10 @@ export class DirStore implements BackupStore {
   async deleteSet(set: string): Promise<void> {
     await rm(join(this.root, checkName(set)), { recursive: true, force: true });
   }
+
+  async deleteAsset(set: string, name: string): Promise<void> {
+    await rm(join(this.root, checkName(set), checkName(name)), { force: true });
+  }
 }
 
 function checkName(name: string): string {

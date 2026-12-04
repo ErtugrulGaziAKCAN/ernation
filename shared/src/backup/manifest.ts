@@ -47,7 +47,11 @@ export type Manifest = {
   rooms: { page_id: string; sha256: string }[] | null;
   rooms_part: Asset | null;
   dangling: { files: string[] };
-  stats: { requests: number; rows: number; seconds: number; first_night: boolean };
+  /**
+   * `staged`: page-less `files` rows (uploads staged through `/v1/file_uploads`, not yet attached; P9-R67).
+   * They are counted only: never downloaded, never in `files`; their rows travel in d1/files.ndjson.
+   */
+  stats: { requests: number; rows: number; seconds: number; first_night: boolean; staged: number };
 };
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -87,5 +91,5 @@ export const manifestSchema: z.ZodType<Manifest> = z.strictObject({
   rooms: z.array(z.strictObject({ page_id: name, sha256 })).nullable(),
   rooms_part: asset.nullable(),
   dangling: z.strictObject({ files: z.array(name) }),
-  stats: z.strictObject({ requests: count, rows: count, seconds: z.number().nonnegative(), first_night: z.boolean() }),
+  stats: z.strictObject({ requests: count, rows: count, seconds: z.number().nonnegative(), first_night: z.boolean(), staged: count }),
 });
