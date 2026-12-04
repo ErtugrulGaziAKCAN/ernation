@@ -39,7 +39,7 @@ import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
 import { guardWritable, isImportLocked } from '../import/lock';
-import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { noTemplatesFor, type Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -158,6 +158,18 @@ export type NotionWrite = { origin: string };
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
   d1: D1Database;
+  /**
+   * The workspace's origin as the request had it (the /api routes pass it): which absolute links
+   * name pages here. Answers in the API's shape always mask rich text, url and files values naming
+   * pages the caller cannot see (P7-R92 F5, fail-closed P7-R99: without an origin every absolute
+   * link counts as this workspace's), and writes merge the placeholders back.
+   */
+  origin?: string;
+  /**
+   * Stored values, unmasked: the one opt-in, for a read the Worker merges a write with and never
+   * returns (/v1 `readRow`, P7-R99).
+   */
+  raw?: boolean;
   store: DbCacheStore;
   computer: Computer;
   /**
@@ -1088,13 +1100,13 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * must then be exactly the stored ones, in order (none for a new row), and an id-less page mention
  * (a placeholder that reached the store) is forged. url and files follow the same rules as above.
  */
-function hiddenPlan(
+export function hiddenPlan(
   schema: Schema,
   stored: Record<string, unknown> | null,
   input: Record<string, unknown>,
   origin: string,
   self: string | null,
-  format: 'agent' | 'stored' = 'agent',
+  format: 'agent' | 'stored' | 'ids' = 'agent',
 ): { ids: Set<string>; apply: (seen: ReadonlySet<string>) => DbResult<Record<string, unknown>> } {
   const ids = new Set<string>();
   const add = (list: string[]) => {
@@ -1128,9 +1140,13 @@ function hiddenPlan(
       continue;
     }
     if (p.type === 'rich_text') {
-      const incoming = typeof v === 'string' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
+      const incoming = typeof v === 'string' && format !== 'ids' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
       if (incoming === null) continue;
       add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
+      // An API write naming no page, over a value naming none: nothing to merge (a call without
+      // an origin, whose merge would fail closed, P7-R99).
+      const placeholder = incoming.some((i) => isObj(i) && i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && !i.props.id);
+      if (format === 'ids' && !placeholder && pageRefsOf(old, origin).length === 0 && pageRefsOf(incoming, origin).length === 0 && origin === '') continue;
       steps.push({
         id: p.id,
         run: (visible) => {
@@ -1174,11 +1190,14 @@ function hiddenPlan(
   };
 }
 
-/** The pages of `ids` the agent `by` sees, template content left out (P7-R68): one D1 call, none for no ids. */
-async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>): Promise<Set<string>> {
+/**
+ * The pages of `ids` `by` sees: one D1 call, none for no ids. An agent never sees template content
+ * (P7-R68); a web session's write (`session`) sees what its reads showed (P7-R92 F5).
+ */
+export async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>, session = false): Promise<Set<string>> {
   const seen = new Set<string>();
   if (ids.size === 0) return seen;
-  const r = await ctx.d1.prepare(VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
+  const r = await ctx.d1.prepare(session && !by.noTemplates ? VISIBLE_SQL : VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
   for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
   return seen;
 }
@@ -1238,6 +1257,14 @@ export function writeValues(
     if (agent || opts.notion) {
       const plan = agent ? hiddenPlan(db.schema, row.values, input, agent.origin, rowId) : hiddenPlan(db.schema, row.values, input, opts.notion!.origin, rowId, 'stored');
       const kept = plan.apply(await seenPages(ctx, by, plan.ids));
+      if (!kept.ok) return kept;
+      input = kept.value;
+    } else if (isObj(input)) {
+      // The API's values: rich text placeholders, a url read as none and the files left out take
+      // back the stored references the writer cannot see, as an agent's do (P7-R92 F5, P7-R99);
+      // a new one to such a page is refused.
+      const plan = hiddenPlan(db.schema, row.values, input, ctx.origin ?? '', rowId, 'ids');
+      const kept = plan.apply(await seenPages(ctx, by, plan.ids, true));
       if (!kept.ok) return kept;
       input = kept.value;
     }

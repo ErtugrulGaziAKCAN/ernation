@@ -8,11 +8,12 @@
 // its schema without relation and rollup properties (it validates alone, here), and one `schemas`
 // record per connected component carries the full schemas, which the DO validates together.
 import { MAX_CONTENT_JSON_BYTES } from '../blocks/spec';
-import type { Block } from '../blocks/types';
+import type { Block, InlineContent } from '../blocks/types';
 import { parseBlocks, structureProblem } from '../blocks/validate';
 import { validateCommentBody } from '../comments/body';
 import { MAX_COMMENTS_PER_THREAD } from '../comments/types';
 import { UNIQUE_ID_PREFIX, validateSchema } from '../database/schema';
+import { databaseDescription } from '../database/values';
 import type { Schema } from '../database/types';
 import { cleanLabel, MAX_TITLE } from '../labels';
 import { isLevel, type Level } from '../permissions';
@@ -103,6 +104,8 @@ export type ImportDatabase = {
   views: FullView[];
   uid_prefix: string | null;
   next_unique_id: number;
+  /** Plan 7 Task 9b: the database description (inline content, or null when absent or empty). */
+  description: InlineContent[] | null;
   content: null;
 } & ImportMeta;
 export type ImportSchemas = {
@@ -304,9 +307,12 @@ function database(r: Record<string, unknown>): ImportDatabase {
   const next = r.next_unique_id;
   if (typeof next !== 'number' || !Number.isSafeInteger(next) || next < 1) no('next_unique_id');
   if (r.content !== null && r.content !== undefined) no('content');
+  const desc = r.description === undefined ? { ok: true as const, value: null } : databaseDescription(r.description);
+  if (!desc.ok) no('description');
   return {
     ...m, kind: 'database', parent: parent(r.parent), acl: acl(r.acl), data_source_id: id(r.data_source_id, 'data_source_id'),
-    inline: bool(r.inline, 'inline'), schema, views: views(r.views), uid_prefix: prefix, next_unique_id: next as number, content: null,
+    inline: bool(r.inline, 'inline'), schema, views: views(r.views), uid_prefix: prefix, next_unique_id: next as number,
+    description: desc.ok ? desc.value : null, content: null,
   };
 }
 

@@ -92,6 +92,17 @@ describe('validateImportRecord', () => {
     expect(reasonOf('x')).toBe('kind');
   });
 
+  it('a database description (Plan 7 Task 9b) is optional inline content; an empty one is null, a string is refused', () => {
+    const desc = [{ type: 'text', text: 'Açıklama', styles: {} }];
+    const r = validateImportRecord(database({ description: desc }));
+    expect(r.ok && r.record.kind === 'database' ? r.record.description : 'x').toEqual(desc);
+    const none = validateImportRecord(database());
+    expect(none.ok && none.record.kind === 'database' ? none.record.description : 'x').toBeNull();
+    const empty = validateImportRecord(database({ description: [{ type: 'text', text: '', styles: {} }] }));
+    expect(empty.ok && empty.record.kind === 'database' ? empty.record.description : 'x').toBeNull();
+    expect(reasonOf(database({ description: 'düz metin' }))).toBe('description');
+  });
+
   it('a Notion id that is not UUID v4 passes', () => {
     const r = validateImportRecord(page({ id: V1, parent: { kind: 'page', id: V1.replace('8f2c', '9f2c') } }));
     expect(r.ok).toBe(true);

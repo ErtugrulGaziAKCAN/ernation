@@ -359,7 +359,7 @@ function mentionToMd(m: Mention): string {
   const { kind, id, date, label } = m.props;
   if (kind === 'page' && id === HIDDEN_REF) return `<hidden-page>${escapeLabel(label)}</hidden-page>`;
   if (kind === 'date') return `<mention-date${attrs([['start', date], ['id', id || undefined], ['label', label || undefined]])}/>`;
-  // No id: a placeholder for a page the reader cannot see (an agent's masked value, P7-R72).
+  // No id: a placeholder for a page the reader cannot see (a masked value, P7-R72/P7-R78).
   return `<mention-${kind}${attrs([['id', id || undefined], ['date', date || undefined]])}>${escapeLabel(label)}</mention-${kind}>`;
 }
 

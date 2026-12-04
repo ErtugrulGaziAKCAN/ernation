@@ -413,6 +413,61 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
   });
 });
 
+describe('D1 rows of /v1 blocks (Plan 7 Task 5, spec §12)', () => {
+  it('GET children of a container reads ≤ 12 rows and makes 1 room call; of the page, the same', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas blok', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Bloklu', createdBy: owner.id, teamspace: genel });
+    const toggle = { id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: Array.from({ length: 30 }, (_, i) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: `Satır ${i}`, styles: {} }], children: [] })) };
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [toggle] })).status).toBe(200);
+    const get = (path: string, e: Record<string, unknown>) =>
+      worker.fetch(new Request(ORIGIN + path, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), e as never, createExecutionContext());
+    // Warm (the room's document loaded, as in a walk).
+    expect((await get(`/v1/blocks/${page}/children`, { ...env })).status).toBe(200);
+    for (const [what, id, results] of [['container', toggle.id, 30], ['page', page, 1]] as const) {
+      const counting = countingDb(env.DB);
+      const { counted, n } = countingEnv(env as never);
+      const res = await get(`/v1/blocks/${id}/children`, { ...counted, DB: counting.db });
+      const out = (await res.json()) as { results: unknown[] };
+      expect(res.status).toBe(200);
+      expect(out.results).toHaveLength(results);
+      console.log(`GET /v1/blocks/<${what}>/children: ${counting.rowsRead()} rows read, ${counting.calls()} D1 calls, ${n.rooms} room calls`);
+      // The token, then the block's page (block_index) with the caller's rank and the page's times in one statement.
+      expect(counting.calls()).toBe(2);
+      expect(counting.rowsRead()).toBeLessThanOrEqual(12);
+      expect(n.rooms).toBe(1);
+    }
+  });
+  it('the first walk of a page no room copied since deploy writes its container rows once: 3 a container and the day counter (P7-R98 F11)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas soğuk', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Soğuk', createdBy: owner.id, teamspace: genel });
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    await env.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify(Array.from({ length: 12 }, toggle)), page).run();
+    // The room's own D1 (its seed, its visibility read, its baseline) is counted here, not the Worker's.
+    const written = await runInDurableObject(env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page)), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const c = countingDb(real.DB);
+      holder.env = { ...real, DB: c.db };
+      try {
+        await inst.onLoad();
+        const r = await inst.blockChildren(null, null, 100, { pageId: page, uid: member.id, agent: true, origin: ORIGIN, lang: 'tr', tz: 'UTC', times: { created_at: 1, edited_at: 1, created_by: owner.id, edited_by: owner.id } });
+        expect(r.ok).toBe(true);
+        return { written: c.rowsWritten(), read: c.rowsRead() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    console.log(`first walk of a 12-container page: ${written.written} rows written, ${written.read} read`);
+    expect(written.written).toBe(12 * 3 + 1);
+    // A second read writes nothing.
+    const again = await worker.fetch(new Request(`${ORIGIN}/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), { ...env } as never, createExecutionContext());
+    expect(again.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(page).first('n')).toBe(12);
+  });
+});
+
 describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
   it('a row under a page without a databases row still inserts (the trigger’s COALESCE)', async () => {
     const bare = await insertPage({ title: 'Çıplak', createdBy: owner.id, teamspace: genel });

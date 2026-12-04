@@ -21,6 +21,7 @@ import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
+import { describeDatabase, type DescribeAnswer, type DescribeInput } from './description';
 import { setLayout } from './layout';
 import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
 import { noTemplatesFor, type Caller } from './stub';
@@ -30,7 +31,10 @@ import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import {
+  BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS,
+  blockIndexStep,
+} from './backfill';
 import {
   dueAt,
   gzipText,
@@ -166,6 +170,8 @@ export class Workspace extends DurableObject {
   /** Formula steps and rows one settle step may take (SETTLE_STEPS, SETTLE_ROWS: F16; tests lower them). */
   settleSteps = SETTLE_STEPS;
   settleRows = SETTLE_ROWS;
+  /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
+  blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -289,8 +295,8 @@ export class Workspace extends DurableObject {
   }
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
-  private rowsCtx(): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
+  private rowsCtx(origin?: string, raw = false): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set(), ...(origin ? { origin } : {}), ...(raw ? { raw } : {}) };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     const env = this.env as unknown as Env;
@@ -516,6 +522,19 @@ export class Workspace extends DurableObject {
   }
 
   /**
+   * A database's description (P7-R78, P7-R92 F3/F6; description.ts): merged against the value
+   * stored now, under the lock, so a hidden reference written meanwhile is never dropped. A change
+   * moves schema_version and the database's sockets get `{"t":"schema",…}`, as a schema op's do.
+   */
+  describe(by: Caller, dbId: string, input: DescribeInput): Promise<DbResult<DescribeAnswer>> {
+    return this.lockFor(by, [dbId], async () => {
+      const r = await describeDatabase(this.d1, by, dbId, input);
+      if (r.ok && r.value.changed) notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? 0, r.value.schema_version);
+      return r;
+    });
+  }
+
+  /**
    * PATCH /api/databases/:id/layout (layout.ts): the row page layout (`edit`, unlocked). As a view
    * write: only views_version moves, one 'schema' change, no meta.seq (F7); the cache holds the new
    * layout, so the next row page reads it without a fresh load (F18); the database's sockets get
@@ -638,13 +657,14 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * The daily cron's call (P6-R63): while `meta.backfill` is not 'done', the next backfill step is
-   * due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
+   * The daily cron's call (P6-R63): while a pass of the backfill (the search pass's `meta.backfill`,
+   * the block_index pass's `meta.block_index_backfill`, Plan 7 Task 5) is not 'done', the next step
+   * is due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
    */
   startBackfill(): Promise<{ started: boolean }> {
     return this.lock(async () => {
-      const state = await this.d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`).first<string>('value');
-      if (state === null || state === 'done') return { started: false };
+      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill')`).all<{ value: string }>();
+      if (states.results.every((r) => r.value === 'done')) return { started: false };
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
       await this.schedule();
@@ -675,15 +695,27 @@ export class Workspace extends DurableObject {
 
   /**
    * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
-   * A failure is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a
-   * row; the next daily cron starts it again.
+   * The search pass while it is not done, then the block_index pass (Plan 7 Task 5, its own
+   * watermark; at most BLOCK_INDEX_DAY_CONTAINERS containers a UTC day, with the rooms' baselines; then it waits for the next daily
+   * cron): a step is one pass's batch, both only in the step where the search pass ends. A failure
+   * is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a row; the
+   * next daily cron starts it again.
    */
   private async backfillStep(): Promise<{ done: boolean }> {
     let done = false;
     try {
-      done = (await runBackfillStep(this.d1, this.backfillBatchBytes)).done;
+      const search = await runBackfillStep(this.d1, this.backfillBatchBytes);
+      // Once the search pass is done, the block_index pass's step (one read when it is done too),
+      // within its daily budget of rows written; past it, the next daily cron resumes it.
+      let paused = false;
+      if (search.done) {
+        // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
+        const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+        done = step.done;
+        paused = step.paused === true;
+      }
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
-      if (done) await this.ctx.storage.delete(BACKFILL_AT_KEY);
+      if (done || paused) await this.ctx.storage.delete(BACKFILL_AT_KEY);
       else await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now() + this.backfillStepMs);
     } catch (e) {
       const tries = ((await this.ctx.storage.get<number>(BACKFILL_TRIES_KEY)) ?? 0) + 1;
@@ -977,9 +1009,9 @@ export class Workspace extends DurableObject {
    * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
    * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
-  query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+  query(by: Caller, dbId: string, input: unknown, access: { level: Level }, origin?: string): Promise<DbResult<string>> {
     return this.lockFor(by, [dbId], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(origin);
       const r = await queryRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
@@ -1007,9 +1039,9 @@ export class Workspace extends DurableObject {
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
    * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; raw?: boolean } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [opts.db], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(opts.origin, opts.raw === true);
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
@@ -1055,9 +1087,9 @@ export class Workspace extends DurableObject {
    * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
    * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
    */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite } = {}): Promise<DbResult<string>> {
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; origin?: string } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [dbId], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(opts.origin);
       const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
@@ -1089,10 +1121,10 @@ export class Workspace extends DurableObject {
    * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean } = {}): Promise<DbResult<string>> {
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean; origin?: string } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [rowId], async () => {
-      const ctx = this.rowsCtx();
-      const { session, ...rest } = opts;
+      const ctx = this.rowsCtx(opts.origin);
+      const { session, origin: _origin, ...rest } = opts;
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })

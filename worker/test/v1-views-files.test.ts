@@ -658,6 +658,50 @@ describe('page writes with staged uploads (Task 4 + Task 7)', () => {
   });
 });
 
+// The Task 5 merge with Task 7: media blocks naming a staged upload (`file_upload`) attach it to the
+// page before the room writes them (resolveBlockUploads), and are put back as staged when the write
+// is refused; every file object a block answer gives is a signed address (P7-R76).
+describe('blocks with staged uploads and signed files (Task 5 + Task 7)', () => {
+  const imageUpload = (id: string) => ({ type: 'image', image: { type: 'file_upload', file_upload: { id } } });
+  const SIGNED = /\?exp=\d+&sig=[A-Za-z0-9_-]+$/;
+
+  it('PATCH /v1/blocks/:page/children attaches an image upload; the answer and later reads sign it; it downloads with no credential', async () => {
+    const page = await pageFor([[owner, 'full']]);
+    const bytes = bytesOf(120, 5);
+    const up = await staged(ownerToken, bytes, 'resim.png', 'image/png');
+    const made = await ok(await v1('PATCH', `/v1/blocks/${page}/children`, ownerToken, { children: [imageUpload(up.id)] }));
+    const block = made.results[0];
+    expect(block.type).toBe('image');
+    expect(block.image.type).toBe('file');
+    expect(block.image.file.url).toMatch(SIGNED);
+    expect(new Uint8Array(await (await SELF.fetch(block.image.file.url)).arrayBuffer())).toEqual(bytes);
+    expect(await fileRow(up.id)).toMatchObject({ page_id: page, status: 'attached' });
+    const listed = await ok(await v1('GET', `/v1/blocks/${page}/children`, ownerToken));
+    expect(listed.results.find((b: { type: string }) => b.type === 'image').image.file.url).toMatch(SIGNED);
+    // A production host without FILE_URL_SECRET gives no file address (P7-R89).
+    const prod = await SELF.fetch(`https://ernation.example.com/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${ownerToken}`, 'notion-version': '2025-09-03' } });
+    await notionError(prod, 503, 'file_urls_unavailable');
+  });
+
+  it('a block write the room refuses after the attach puts the upload back as staged', async () => {
+    const page = await pageFor([[owner, 'full']]);
+    const up = await staged(ownerToken, bytesOf(30), 'r.png', 'image/png');
+    // `after` names no child of the page: the room refuses the write after the Worker attached the upload.
+    const res = await v1('PATCH', `/v1/blocks/${page}/children`, ownerToken, { children: [imageUpload(up.id)], after: crypto.randomUUID() });
+    expect(res.status, await res.clone().text()).toBeGreaterThanOrEqual(400);
+    expect(await fileRow(up.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+  });
+
+  it('POST /v1/pages with children attaches their uploads to the new page', async () => {
+    const parent = await pageFor([[owner, 'full']]);
+    const up = await staged(ownerToken, bytesOf(40), 'p.png', 'image/png');
+    const made = await ok(await v1('POST', '/v1/pages', ownerToken, { parent: { page_id: parent }, properties: {}, children: [imageUpload(up.id)] }));
+    expect(await fileRow(up.id)).toMatchObject({ page_id: made.id, status: 'attached' });
+    const listed = await ok(await v1('GET', `/v1/blocks/${made.id}/children`, ownerToken));
+    expect(listed.results[0].image.file.url).toMatch(new RegExp(`/api/files/${made.id}/[0-9a-f-]{36}\\?exp=`));
+  });
+});
+
 // The Task 3/4 merge with Task 7: every Notion file object a /v1 answer gives is a signed address
 // (NotionCtx.signedFile from signFileUrls, P7-R76) that downloads without any credential; a
 // production host without FILE_URL_SECRET gives no file address at all (503 file_urls_unavailable, P7-R89).

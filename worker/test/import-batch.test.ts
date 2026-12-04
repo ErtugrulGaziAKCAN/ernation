@@ -1214,3 +1214,39 @@ describe('Task 3b: Plan 6 and Plan 7 columns (P8-R79)', () => {
     expect(await e.DB.prepare('SELECT search_acl FROM pages WHERE id = ?').bind(priv).first('search_acl')).toBe(`p${ayse.id.replace(/-/g, '')}`);
   });
 });
+
+// Plan 7 Task 9b at the plan-07-api merge: Task 10's CLI sends a database's description and self
+// two-way relations with distinct partner properties; the import key's own batch writes both.
+describe('descriptions and self pairs from the import (Plan 7 Task 9b)', () => {
+  const descOf = async (id: string) => e.DB.prepare('SELECT description FROM databases WHERE page_id = ?').bind(id).first<string | null>('description');
+  it('a database record writes its description; a changed record replaces it; a malformed one is refused', async () => {
+    const id = uuid();
+    const desc = [{ type: 'text', text: 'Açıklamalı tablo', styles: {} }];
+    const a = await batch([dbRec(id, { kind: 'teamspace', id: TS }, 'Açıklamalı', [], { position: 'b30', description: desc })]);
+    expect(statusOf(a, id)?.status, JSON.stringify(a.results)).toBe('applied');
+    expect(JSON.parse((await descOf(id))!)).toEqual(desc);
+    const next = [{ type: 'text', text: 'Yeni açıklama', styles: {} }];
+    const b = await batch([dbRec(id, { kind: 'teamspace', id: TS }, 'Açıklamalı', [], { position: 'b30', description: next })]);
+    expect(statusOf(b, id)?.status, JSON.stringify(b.results)).toBe('applied');
+    expect(JSON.parse((await descOf(id))!)).toEqual(next);
+    const bad = uuid();
+    const c = await batch([dbRec(bad, { kind: 'teamspace', id: TS }, 'Bozuk', [], { position: 'b31', description: 'düz metin' })]);
+    expect(statusOf(c, bad)).toMatchObject({ status: 'refused', code: 'invalid_import_record' });
+  });
+
+  it('a schemas record with a self two-way relation and a distinct partner property applies', async () => {
+    const id = uuid();
+    expect((await batch([dbRec(id, { kind: 'teamspace', id: TS }, 'Bağımlılıklar', [], { position: 'b32' })])).applied).toBe(1);
+    const out = await batch([{
+      kind: 'schemas', id: `schemas:${id}`, hash: h(),
+      schemas: [{ db: id, schema: { properties: [
+        { id: 'title', type: 'title', name: 'Ad' },
+        { id: 'once', type: 'relation', name: 'Bağımlı Olduğu', config: { target: id, partner: 'sonra' } },
+        { id: 'sonra', type: 'relation', name: 'Bunu Bekleyen', config: { target: id, partner: 'once' } },
+      ], sub_items: null }, views: [table()] }],
+    }]);
+    expect(out.results[0]?.status, JSON.stringify(out.results)).toBe('applied');
+    const schema = JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(id).first<string>('schema'))!);
+    expect(schema.properties.filter((p: any) => p.type === 'relation').map((p: any) => [p.id, p.config.partner])).toEqual([['once', 'sonra'], ['sonra', 'once']]);
+  });
+});

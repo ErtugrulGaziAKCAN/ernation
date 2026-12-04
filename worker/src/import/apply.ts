@@ -41,6 +41,7 @@ import {
   type ImportShare,
   type ImportTeamspace,
   type ImportTrash,
+  type InlineContent,
   type Level,
   type PropertyDef,
   type Schema,
@@ -485,9 +486,9 @@ type Plan = {
   replaced: { p: string; g: [string, Level][] }[];
   customize: { page: string; acl: string }[];
   moves: Move[];
-  /** `ds`: Notion's data source id (Plan 7's `databases.data_source_id`), null when it is the database's own id. */
-  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number; ds: string | null }[];
-  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number; ds?: string | null }[];
+  /** `ds`: Notion's data source id (Plan 7's `databases.data_source_id`), null when it is the database's own id; `desc`: its description (Plan 7 Task 9b). */
+  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number; ds: string | null; desc: InlineContent[] | null }[];
+  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number; ds?: string | null; desc?: InlineContent[] | null }[];
   /** Databases whose version moves once in this batch (their rows' `dbv` is that version). */
   bump: Set<string>;
   pagesNew: PageColumns[];
@@ -1009,7 +1010,7 @@ class Batch {
     if (r.kind === 'database') {
       this.plan.dbsNew.push({
         id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id,
-        ds: r.data_source_id === r.id ? null : r.data_source_id,
+        ds: r.data_source_id === r.id ? null : r.data_source_id, desc: r.description,
       });
       this.dbs.set(r.id, { schema: db!.schema, views: db!.views, version: null, next: r.next_unique_id, prefix: r.uid_prefix });
       if (r.uid_prefix !== null) this.prefixes.set(r.uid_prefix, r.id);
@@ -1067,7 +1068,7 @@ class Batch {
     const stored = this.dbs.get(r.id);
     const linked = stored?.schema.properties.some((p) => p.type === 'relation' || p.type === 'rollup') ?? false;
     this.plan.dbsChanged.push({
-      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id, ds: r.data_source_id === r.id ? null : r.data_source_id,
+      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id, ds: r.data_source_id === r.id ? null : r.data_source_id, desc: r.description,
       ...(linked ? {} : { schema: JSON.stringify(db.schema), views: JSON.stringify(db.views), prefix: r.uid_prefix }),
     });
     if (!linked) {
@@ -1520,8 +1521,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // Databases: new ones (version 0, moved to 1 below), then changed ones (only the run's own).
   if (plan.dbsNew.length) {
     add(
-      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version, data_source_id)
-       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0, ${v('ds')} ${from}
+      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version, data_source_id, description)
+       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0, ${v('ds')}, ${v('desc')} ${from}
        WHERE ${open} AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.page_id = ${v('id')})`,
       plan.dbsNew,
     );
@@ -1532,7 +1533,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
          views_version = views_version + CASE WHEN ${v('views')} IS NULL THEN 0 ELSE 1 END,
          uid_prefix = CASE WHEN json_type(u.v, '$.prefix') IS NULL THEN uid_prefix ELSE ${v('prefix')} END,
          inline = COALESCE(${v('inline')}, inline), next_unique_id = MAX(next_unique_id, COALESCE(${v('next')}, 0)),
-         data_source_id = CASE WHEN json_type(u.v, '$.ds') IS NULL THEN data_source_id ELSE ${v('ds')} END
+         data_source_id = CASE WHEN json_type(u.v, '$.ds') IS NULL THEN data_source_id ELSE ${v('ds')} END,
+         description = CASE WHEN json_type(u.v, '$.desc') IS NULL THEN description ELSE ${v('desc')} END
        ${from} WHERE databases.page_id = ${v('id')} AND ${open}
          AND EXISTS (SELECT 1 FROM pages g WHERE g.id = databases.page_id AND g.import_run = ?2)`,
       part,

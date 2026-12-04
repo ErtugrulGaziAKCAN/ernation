@@ -222,6 +222,33 @@ describe('what goes', () => {
 const PURGE_LINKS_WRITTEN = 2_000;
 const PURGE_LINKS_READ = 8_000;
 
+describe('the container block index (Plan 7 Task 5)', () => {
+  it("purgeStatements deletes the purged pages' block_index rows (the button and the cron alike); other pages keep theirs", async () => {
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    const root = await pageFor([[owner, 'full']], 'Bloklu kök');
+    const child = await insertPage({ title: 'Bloklu alt', createdBy: owner.id, parent: root });
+    const kept = await pageFor([[owner, 'full']], 'Kalan');
+    const byCron = await pageFor([[owner, 'full']], 'Cronla');
+    const bodies: Record<string, ReturnType<typeof toggle>> = {};
+    for (const id of [root, child, kept, byCron]) {
+      bodies[id] = toggle();
+      expect((await send('PUT', `/api/pages/${id}/content`, owner, { mode: 'replace', blocks: [bodies[id]] })).status).toBe(200);
+    }
+    const rows = (id: string) => count('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?', id);
+    expect([await rows(root), await rows(child), await rows(kept), await rows(byCron)]).toEqual([1, 1, 1, 1]);
+    await trash(owner, root);
+    expect((await purge(owner, root)).status).toBe(200);
+    expect([await rows(root), await rows(child), await rows(kept)]).toEqual([0, 0, 1]);
+    // The daily cron's purge runs the same statements.
+    await trash(owner, byCron);
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now() - 31 * 86_400_000, byCron).run();
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), e as never);
+    expect(await exists(byCron)).toBe(false);
+    expect(await rows(byCron)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM block_index WHERE block_id = ?', bodies[kept]!.id)).toBe(1);
+  });
+});
+
 describe('limits (free plan)', () => {
   it(`a subtree over PURGE_MAX_PAGES (${PURGE_MAX_PAGES}) is refused (413) and left to the cron; nothing is deleted`, async () => {
     const page = await pageFor([[owner, 'full']], 'Çok büyük');
@@ -254,6 +281,7 @@ describe('limits (free plan)', () => {
     // Measured 2026-12-01 (fix round 1): 5,049 rows written, ~52,300 read, 4 D1 calls (session, purge batch, the drain's two).
     // Re-measured 2026-12-02 with comment_threads in purgeStatements (Plan 6 Task 3, F37): 5,049 written
     // (no thread rows here), ~60,300 read (each statement walks the 1,000-page set again), 4 D1 calls.
+    // Re-measured with block_index in purgeStatements (Plan 7 Task 5): the delete probes its page index per page, no measurable read.
     expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500 + PURGE_LINKS_WRITTEN);
     expect(counting.rowsRead()).toBeLessThanOrEqual(66_000 + PURGE_LINKS_READ);
     expect(counting.calls()).toBeLessThanOrEqual(4);

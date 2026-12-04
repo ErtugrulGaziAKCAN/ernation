@@ -29,7 +29,7 @@ let linkOnP: string;
 let caller: Caller;
 /** Plan 7: the owner's access token, and a discussion on P with its first comment (made before P is imported). */
 let token = '';
-const onP = { thread: '', comment: '' };
+const onP = { thread: '', comment: '', block: '' };
 const random = () => crypto.randomUUID();
 
 beforeAll(async () => {
@@ -47,6 +47,10 @@ beforeAll(async () => {
   onP.thread = thread.id;
   onP.comment = thread.comments[0]!.id;
   token = await mintToken(owner);
+  // Plan 7 Task 5: a container block on P (indexed: it has children), so block writes are fired at a block id as well as at P.
+  const added = await v1('PATCH', `/v1/blocks/${fx.P}/children`, { children: [{ type: 'toggle', toggle: { rich_text: richText('Önceden'), children: [{ type: 'paragraph', paragraph: { rich_text: richText('İçinde') } }] } }] });
+  expect(added.status, await added.clone().text()).toBe(200);
+  onP.block = ((await added.json()) as { results: { id: string }[] }).results[0]!.id;
   await stampImported(fx);
 });
 
@@ -125,6 +129,12 @@ const WRITES: Record<string, Fire> = {
   'POST /v1/views': () => v1('POST', '/v1/views', { database_id: fx.D, type: 'table', name: 'Ajan' }),
   'PATCH /v1/views/:id': () => v1('PATCH', `/v1/views/${fx.view}`, { name: 'Ajan' }),
   'DELETE /v1/views/:id': () => v1('DELETE', `/v1/views/${fx.view}`),
+  // Plan 7 Task 5: block writes (the page's own id; a container block id resolves to the same page).
+  'PATCH /v1/blocks/:id/children': () => v1('PATCH', `/v1/blocks/${fx.P}/children`, { children: [{ type: 'paragraph', paragraph: { rich_text: richText('Ajan') } }] }),
+  'PATCH /v1/blocks/:id': () => v1('PATCH', `/v1/blocks/${fx.P}`, { paragraph: { rich_text: richText('Ajan') } }),
+  'DELETE /v1/blocks/:id': () => v1('DELETE', `/v1/blocks/${fx.P}`),
+  // Plan 7 Task 9b: a database's description.
+  'PATCH /api/databases/:id/description': () => send('PATCH', `/api/databases/${fx.D}/description`, owner, { description: [{ type: 'text', text: 'Ajan', styles: {} }] }),
   // A guest invited to a page is a share of it.
   'POST /auth/invite': () => send('POST', '/auth/invite', owner, { email: 'misafir@sayim.test', role: 'guest', page_id: fx.P, level: 'view' }),
 };
@@ -249,6 +259,8 @@ describe('the route census', () => {
       moveRows: (w) => w.moveRows(caller, fx.D, [{ id: fx.R, after: null }]),
       // Plan 7 Task 4b: a row out of its database, a page into one.
       movePage: (w) => w.movePage({ ...caller, via: 'session' }, fx.R, { parent: { kind: 'teamspace', id: fx.teamspace } }, { into: null, out: fx.D }),
+      // Plan 7 Task 9b: a database's description.
+      describe: (w) => w.describe(caller, fx.D, { description: [{ type: 'text', text: 'Ajan', styles: {} }], merge: 'agent', origin: ORIGIN }),
     };
     /** Methods that write nothing a person asked for, with the reason. */
     const others: Record<string, string> = {
@@ -352,6 +364,8 @@ describe('the route census', () => {
       pageMeta: ['PATCH /api/pages/:id'],
       // Plan 7 Task 4: anchor / match / whole-body edits of tokens and AI connections.
       editContent: ['PATCH /v1/pages/:id/markdown'],
+      // Plan 7 Task 5: block appends, updates and deletes (located() refuses imported pages first).
+      blockOps: ['PATCH /v1/blocks/:id/children', 'PATCH /v1/blocks/:id', 'DELETE /v1/blocks/:id'],
     };
     /** Room writes only the import key reaches (Workspace.importBatch, which skips the lock: Plan 8 Tasks 3–4), with the reason. */
     const importOnly: Record<string, string> = {
@@ -372,6 +386,12 @@ describe('the route census', () => {
       refState: 'its own stored link state (Plan 6 page_links)', saveRefs: 'its own stored link state', versionMarkdown: 'a read (MCP get-version)',
       writeContentNow: 'inside writeContent', editNow: 'inside editContent', editPlanned: 'inside editContent',
       agentBusy: 'the agent edit budget (P7-R70)', chargeAgent: 'the agent edit budget (P7-R70)',
+      // Plan 7 Task 5: the container block index and block reads.
+      indexState: 'its own stored block index state', saveIndex: 'its own stored block index state',
+      ensureIndexed: 'the system: its own block_index rows (first owner wins), not content',
+      renameOwned: 'the system: new ids for copied blocks it does not own (block_index), inside ensureIndexed and the D1 copy',
+      currentBlocks: 'a read', blockRoom: 'a read (the room a block call runs in)', blockContext: 'a read', blockChildren: 'a read (GET /v1/blocks/:id/children)',
+      blockRead: 'a read (GET /v1/blocks/:id)', blockFiles: 'a read (signed file urls)', blockOpsNow: 'inside blockOps', blockOpsPlanned: 'inside blockOps',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);
@@ -411,5 +431,47 @@ describe('moves into and out of imported content (Plan 7 Task 4b)', () => {
     }
     expect(notRefused).toEqual([]);
     expect((await where()).results).toEqual(before);
+  });
+});
+
+// Plan 7 Task 9b: a database's description and self two-way relations are written on every surface;
+// while the run is open each refuses imported content and nothing changes (Plan 8 F6). Task 5's
+// block writes are refused at a container block's id as well as at the page's.
+describe('descriptions, self pairs and block ids on imported content (Plan 7 Tasks 5 and 9b)', () => {
+  it('every surface refuses; the description, the schema and the body stay as they were', async () => {
+    const state = () => e.DB.prepare('SELECT d.description, d.schema, p.content_json FROM databases d JOIN pages p ON p.id = ?2 WHERE d.page_id = ?1').bind(fx.D, fx.P).first();
+    const before = await state();
+    const desc = [{ type: 'text', text: 'Ajan', styles: {} }];
+    const self = { type: 'relation', relation: { data_source_id: fx.D, type: 'dual_property', dual_property: { synced_property_name: 'Bunu Bekleyen' } } };
+    const v1Locked = { status: 403, code: 'import_locked' };
+    const cases: [string, () => Promise<Response>, { status: number; code: string }][] = [
+      ['/api description', () => send('PATCH', `/api/databases/${fx.D}/description`, owner, { description: desc }), LOCKED],
+      ['/api self pair', () => send('PATCH', `/api/databases/${fx.D}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: fx.D }, two_way: true, partner_name: 'Bunu Bekleyen' } }] }), LOCKED],
+      ['/v1 database description', () => v1('PATCH', `/v1/databases/${fx.D}`, { description: richText('Ajan') }), v1Locked],
+      ['/v1 data source description', () => v1('PATCH', `/v1/data_sources/${fx.D}`, { description: richText('Ajan') }), v1Locked],
+      ['/v1 data source self pair', () => v1('PATCH', `/v1/data_sources/${fx.D}`, { properties: { 'Bağımlı Olduğu': self } }), v1Locked],
+      ['/v1 append after a block', () => v1('PATCH', `/v1/blocks/${fx.P}/children`, { after: onP.block, children: [{ type: 'paragraph', paragraph: { rich_text: richText('Ajan') } }] }), v1Locked],
+      ['/v1 append into a block', () => v1('PATCH', `/v1/blocks/${onP.block}/children`, { children: [{ type: 'paragraph', paragraph: { rich_text: richText('Ajan') } }] }), v1Locked],
+      ['/v1 update a block', () => v1('PATCH', `/v1/blocks/${onP.block}`, { toggle: { rich_text: richText('Ajan') } }), v1Locked],
+      ['/v1 trash a block', () => v1('PATCH', `/v1/blocks/${onP.block}`, { in_trash: true }), v1Locked],
+      ['/v1 delete a block', () => v1('DELETE', `/v1/blocks/${onP.block}`), v1Locked],
+    ];
+    const notRefused: string[] = [];
+    for (const [name, fire, want] of cases) {
+      const got = await codeOf(await fire());
+      if (got.status !== want.status || got.code !== want.code) notRefused.push(`${name} → ${got.status} ${got.code}`);
+    }
+    for (const [name, args] of [
+      ['MCP description', { id: fx.D, description: 'Ajan', changes: [] }],
+      ['MCP self pair', { id: fx.D, changes: [{ add: { name: 'Bağımlı Olduğu', type: 'relation', relation: { database: fx.D, two_way: true, partner: 'Bunu Bekleyen' } } }] }],
+    ] as const) {
+      const r = await mcpCall(token, 'update-database', args);
+      const code = (r.data as { error?: { code?: string } })?.error?.code;
+      if (!r.isError || code !== 'import_locked') notRefused.push(`${name} → ${r.isError ? code : 'ok'}`);
+    }
+    const r = await runInDurableObject(workspaceStub(), (w: Workspace) => w.describe(caller, fx.D, { description: desc, merge: 'agent', origin: ORIGIN }));
+    if (r.ok || r.code !== 'import_locked') notRefused.push(`Workspace.describe → ${r.ok ? 'ok' : r.code}`);
+    expect(notRefused).toEqual([]);
+    expect(await state()).toEqual(before);
   });
 });

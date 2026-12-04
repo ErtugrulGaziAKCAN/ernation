@@ -108,6 +108,7 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/databases/:id/export', WRITE],
   ['POST', '/api/databases/:id/forms/:viewId/responses', WRITE],
   ['PATCH', '/api/databases/:id/layout', WRITE],
+  ['PATCH', '/api/databases/:id/description', WRITE],
   ['POST', '/api/databases/:id/placement', WRITE],
   ['POST', '/api/databases/:id/rows', WRITE],
   ['POST', '/api/databases/:id/rows/:rowId/duplicate', WRITE],

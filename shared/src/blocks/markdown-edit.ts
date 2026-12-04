@@ -274,6 +274,15 @@ function resolveHidden(incoming: Block[], slots: Slot[], view: RefView): Block[]
   }
 }
 
+/**
+ * Whether blocks hold a reference their reader cannot see (a mention, link, sub-page, page link,
+ * database or file block; templates and table cells included): a write that removes them would
+ * delete what the writer never saw (Plan 7 Task 5's block deletes refuse it).
+ */
+export function hasHiddenRefs(blocks: Block[], view: RefView): boolean {
+  return hiddenSlots(blocks, view).length > 0;
+}
+
 /** Whether blocks hold a placeholder (a hidden reference's tag read from markdown), templates and table cells included. */
 export function hasPlaceholder(blocks: Block[]): boolean {
   let found = false;

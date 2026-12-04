@@ -11,7 +11,7 @@ import type { AppEnv } from '../env';
 import { patchPage } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
 import type { FileSigner } from '../files/signed';
-import { databaseObject, databaseRowStmt, databaseSigner, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
+import { databaseObject, databaseRowStmt, databaseSigner, descriptionInput, descriptionOf, plainOf, resolveDatabase, v1Body, v1DescribedBody, writeDescription, type DatabaseRow } from './databases';
 import { v1Json, v1User } from './door';
 
 // /v1/data_sources and /v1/pages/:id/properties/:propId (Plan 7 Task 3; spec §8). A database's one
@@ -50,16 +50,17 @@ function relatedOf(r: D1Result | undefined): Map<string, RelatedDb> {
   return out;
 }
 
-/** Notion's data source object of a database's row and its related databases (also /v1/search's, Plan 7 Task 6). */
-export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, signedFile?: FileSigner): Record<string, unknown> {
-  const db = databaseObject(c, row, signedFile);
+/** Notion's data source object of a database's row and its related databases (also /v1/search's, Plan 7 Task 6); `seen`: its description's visible pages (P7-R78); `signedFile`: its file icon and cover signed (P7-R76). */
+export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, seen: (id: string) => boolean = () => false, signedFile?: FileSigner): Record<string, unknown> {
+  const db = databaseObject(c, row, seen, signedFile);
   const ds = row.data_source_id ?? row.id;
   const schema = parseSchema(row.schema) ?? { properties: [], sub_items: null };
   return {
     object: 'data_source',
     id: ds,
     title: db.title,
-    description: [],
+    // The database's description (P7-R78): a database has one data source.
+    description: db.description,
     properties: notionProperties(schema, { id: row.id, ds }, related),
     parent: { type: 'database_id', database_id: row.id },
     database_parent: db.parent,
@@ -81,7 +82,7 @@ async function dataSourceAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): 
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id), relatedStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(dataSourceObject(c, row, relatedOf(extra[1]), await databaseSigner(c, row)));
+  return c.json(dataSourceObject(c, row, relatedOf(extra[1]), await descriptionOf(c, me, row), await databaseSigner(c, row)));
 }
 
 export const v1DataSources = new Hono<AppEnv>();
@@ -114,10 +115,21 @@ const typeless = (v: Record<string, unknown>) => !Object.keys(v).some((k) => k =
  * adds a property the schema does not have, updates one of the same type (its config, a new name,
  * two-way) or changes its type (then renames). Keys name a property by id or name.
  */
-function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Parameters<typeof fromNotionPropertyInput>[2]): Record<string, unknown>[] {
+function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Parameters<typeof fromNotionPropertyInput>[2], selfId: string): Record<string, unknown>[] {
   const ops: Record<string, unknown>[] = [];
+  // The other sides of self pairs this PATCH makes (P7-R92 F2): a key naming one is that partner, sent from its end.
+  const partnersMade = new Map<string, string>();
   for (const [key, v] of Object.entries(props)) {
     const cur = schema.properties.find((p) => p.id === key) ?? schema.properties.find((p) => p.name === key);
+    if (!cur && partnersMade.has(key) && isObj(v) && !typeless(v)) {
+      const r = fromNotionPropertyInput(key, v, ctx);
+      if (!r.ok) fail(400, r.code);
+      // The partner as made: a two-way relation to this database naming the property that made it.
+      if (r.input.type !== 'relation' || (r.input.config as { target?: unknown })?.target !== selfId || r.input.two_way !== true || (r.input.partner_name ?? key) !== partnersMade.get(key)) {
+        fail(409, 'property_name_taken', { params: { property: key.slice(0, 200) } });
+      }
+      continue;
+    }
     if (v === null) {
       if (!cur) fail(404, 'property_not_found', { params: { property: key.slice(0, 200) } });
       ops.push({ op: 'delete', id: cur.id });
@@ -137,10 +149,13 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
     const twoWay = { ...(two_way !== undefined ? { two_way } : {}), ...(partner_name !== undefined ? { partner_name } : {}) };
     if (!cur) {
       ops.push({ op: 'add', property: r.input });
+      if (type === 'relation' && two_way === true && partner_name !== undefined && (config as { target?: unknown })?.target === selfId && partner_name !== name) partnersMade.set(partner_name, name);
       continue;
     }
     if (type === cur.type) {
-      ops.push({ op: 'update', id: cur.id, ...(name !== cur.name ? { name } : {}), ...(config ? { config } : {}), ...(description !== undefined ? { description } : {}), ...twoWay });
+      // A title has no config: a read written back sends `{}`, which changes nothing.
+      const cfg = config && type !== 'title' ? { config } : {};
+      ops.push({ op: 'update', id: cur.id, ...(name !== cur.name ? { name } : {}), ...cfg, ...(description !== undefined ? { description } : {}), ...twoWay });
     } else {
       ops.push({ op: 'change_type', id: cur.id, type, ...(config ? { config } : {}), ...twoWay });
       if (name !== cur.name) ops.push({ op: 'update', id: cur.id, name });
@@ -150,15 +165,15 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
 }
 
 /**
- * PATCH /v1/data_sources/:id { title?, properties? } (`update_content`): the title is the database
- * page's (patchPage), the properties become schema ops in one `updateSchema` call (the DO checks
+ * PATCH /v1/data_sources/:id { title?, description?, properties? } (`update_content`): the title and
+ * the description (P7-R78) are the database page's (patchPage), the properties become schema ops in one `updateSchema` call (the DO checks
  * `edit` and refuses what Plan 4 refuses). A relation input's data source id is resolved in the read
  * batch, as everywhere (P7-R14/F7). Every input is checked first and the schema ops run before the
  * title, so a refused op writes no title (review m5). Answers the data source object.
  */
 v1DataSources.patch('/:id', async (c) => {
   const me = v1User(c, 'update_content');
-  const body = await v1Body(c);
+  const body = await v1DescribedBody(c);
   const props = body.properties ?? {};
   if (!isObj(props)) fail(400, 'invalid_schema');
   const title = plainOf(body.title);
@@ -174,13 +189,16 @@ v1DataSources.patch('/:id', async (c) => {
   const schema = parseSchema(row.schema) ?? fail(409, 'schema_conflict');
   const related = relatedOf(extra[1]);
   const sources = new Map(((extra[2]?.results ?? []) as AddressRow[]).map((r) => [r.a, r.id] as const));
+  // The description (P7-R78): parsed before any write, merged in the Workspace DO when written (P7-R92 F3).
+  const description = body.description !== undefined ? descriptionInput(body.description) : undefined;
   const ops = schemaOps(schema, props, {
     dbOf: (ds) => sources.get(ds) ?? ds,
     schema,
     schemaOf: (t) => (t === id ? schema : related.get(t)?.schema ?? null),
-  });
+  }, id);
   if (ops.length > 0) unwrap(await workspace(c.env).updateSchema(callerOf(me), id, ops));
   if (title !== undefined) await patchPage(db, me, id, { title }, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
+  if (description !== undefined) await writeDescription(c, me, id, description);
   return dataSourceAnswer(c, me, id);
 });
 
