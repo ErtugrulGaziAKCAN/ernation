@@ -630,7 +630,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
 /** The difference kind a lost item is counted as. */
 function dropKind(what: ReportKey): DiffKind {
   if (what === 'relation:target_missing' || what === 'mention:unmigrated' || what === 'link:unsafe' || what === 'formula:unsupported') return 'value';
-  if (what === 'file:failed' || what === 'file:too_large' || what === 'block:empty_media' || what === 'icon:insecure_url') return 'file';
+  if (what === 'file:failed' || what === 'file:too_large' || what === 'icon:insecure_url') return 'file';
   if (what === 'comment:cut' || what === 'comment:anchor_page' || what === 'thread:gone') return 'comment';
   if (what === 'content:cut' || what === 'text:too_long' || what === 'linked_view:cut' || what === 'block:synced_missing') return 'text_length';
   return 'missing';

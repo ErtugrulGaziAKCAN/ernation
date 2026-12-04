@@ -313,7 +313,7 @@ describe('transformBlocks', () => {
     ]);
     expect(blocks[1]!.content).toEqual([{ type: 'text', text: 'Okunacak', styles: { bold: true } }]);
     expect(ctx.report.items).toEqual([
-      { kind: 'unsupported', object: tree[1]!.id, what: 'block:embed' },
+      { kind: 'mapped', object: tree[1]!.id, what: 'block:embed' },
       { kind: 'dropped', object: tree[1]!.id, what: 'link:unsafe' },
       { kind: 'dropped', object: tree[2]!.id, what: 'link:unsafe' },
     ]);
@@ -332,7 +332,8 @@ describe('transformBlocks', () => {
     expect(blocks).toEqual([{ id: tree[0]!.id, type: 'mermaid', props: { source: 'graph TD;\nA-->B' }, children: [] }]);
   });
 
-  it('an embed and a link preview become bookmarks and are reported', () => {
+  // Task 11b: ErNation has no embed block; a bookmark keeps the address and shows it (Notion-closest).
+  it('an embed and a link preview become bookmarks and are reported as mapped', () => {
     const tree = [nb('embed', { url: 'https://example.test/gomulu' }), nb('link_preview', { url: 'https://example.test/onizleme' })];
     const ctx = makeCtx();
     const { blocks } = transformBlocks(tree, ctx);
@@ -341,8 +342,8 @@ describe('transformBlocks', () => {
       [tree[1]!.id, 'bookmark', 'https://example.test/onizleme'],
     ]);
     expect(ctx.report.items).toEqual([
-      { kind: 'unsupported', object: tree[0]!.id, what: 'block:embed' },
-      { kind: 'unsupported', object: tree[1]!.id, what: 'block:link_preview' },
+      { kind: 'mapped', object: tree[0]!.id, what: 'block:embed' },
+      { kind: 'mapped', object: tree[1]!.id, what: 'block:link_preview' },
     ]);
   });
 
@@ -461,14 +462,42 @@ describe('transformBlocks', () => {
     expect(ctx.report.items).toEqual([{ kind: 'dropped', object: block.id, what: 'linked_view:cut', detail: 'views' }]);
   });
 
-  it('an empty PDF block is dropped and reported', () => {
-    const tree = [nb('pdf', { type: 'external', external: { url: '' }, caption: [] }), nb('image', { type: 'external', external: { url: 'javascript:alert(1)' }, caption: [] }), para('Sonra')];
+  // Task 11b (P8-R95 e): an empty media placeholder holds nothing to lose, so it is `mapped`; an
+  // embed with no address is the same placeholder.
+  it('an empty PDF, image or embed block is left out and reported as mapped', () => {
+    const tree = [
+      nb('pdf', { type: 'external', external: { url: '' }, caption: [] }),
+      nb('image', { type: 'external', external: { url: 'javascript:alert(1)' }, caption: [] }),
+      nb('embed', { url: '', caption: [] }),
+      nb('embed', { url: '  ', caption: [text('Alt yazı')] }),
+      para('Sonra'),
+    ];
     const ctx = makeCtx();
     const { blocks } = transformBlocks(tree, ctx);
-    expect(blocks.map((b) => b.id)).toEqual([tree[2]!.id]);
+    expect(blocks.map((b) => [b.id, b.type, textOf(b)])).toEqual([
+      [uuidv5(`${tree[3]!.id}:caption`), 'paragraph', 'Alt yazı'],
+      [tree[4]!.id, 'paragraph', 'Sonra'],
+    ]);
     expect(ctx.report.items).toEqual([
-      { kind: 'dropped', object: tree[0]!.id, what: 'block:empty_media', detail: 'pdf' },
-      { kind: 'dropped', object: tree[1]!.id, what: 'block:empty_media', detail: 'image' },
+      { kind: 'mapped', object: tree[0]!.id, what: 'block:empty_media', detail: 'pdf' },
+      { kind: 'mapped', object: tree[1]!.id, what: 'block:empty_media', detail: 'image' },
+      { kind: 'mapped', object: tree[2]!.id, what: 'block:empty_media', detail: 'embed' },
+      { kind: 'mapped', object: tree[3]!.id, what: 'block:empty_media', detail: 'embed' },
+    ]);
+  });
+
+  // Task 11b (P8-R95 c): the API answers a block it cannot give as `unsupported` with the real type
+  // in `unsupported.block_type`; the report and the warning name that type.
+  it('an unsupported block is reported and named by its block_type', () => {
+    const tree = [nb('unsupported', { block_type: 'drive' }), nb('unsupported', { block_type: 'ai_block' }), nb('unsupported', {})];
+    const ctx = makeCtx();
+    const { blocks } = transformBlocks(tree, ctx);
+    expect(blocks.map((b) => [b.id, b.type])).toEqual(tree.map((t) => [t.id, 'callout']));
+    expect(textOf(blocks[0]!)).toBe("Notion'daki «drive» bloğu taşınamadı.");
+    expect(ctx.report.items.map((i) => [i.kind, i.what, i.detail])).toEqual([
+      ['unsupported', 'block:unsupported', 'drive'],
+      ['unsupported', 'block:ai', 'ai_block'],
+      ['unsupported', 'block:unsupported', 'unsupported'],
     ]);
   });
 

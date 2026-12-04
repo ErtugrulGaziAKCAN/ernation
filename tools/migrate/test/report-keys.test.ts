@@ -14,15 +14,15 @@ const EXPECTED = {
     'cover:notion_gallery',
   ],
   phase2: [
-    'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'block:embed', 'block:link_preview', 'block:synced_link', 'block:template', 'icon:custom_emoji',
+    'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'block:synced_link', 'block:template', 'icon:custom_emoji',
     'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'property:unknown', 'code:language',
   ],
   mapped: [
-    'name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed', 'comment:anchor_table', 'comment:anchor_parent',
-    'comment:anchor_column', 'comment:time_invalid',
+    'name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed', 'block:embed', 'block:link_preview', 'block:empty_media',
+    'comment:anchor_table', 'comment:anchor_parent', 'comment:anchor_column', 'comment:time_invalid',
   ],
   dropped: [
-    'relation:target_missing', 'mention:unmigrated', 'file:too_large', 'file:failed', 'block:empty_media', 'icon:insecure_url', 'formula:unsupported', 'content:cut',
+    'relation:target_missing', 'mention:unmigrated', 'file:too_large', 'file:failed', 'icon:insecure_url', 'formula:unsupported', 'content:cut',
     'comment:cut', 'linked_view:cut', 'text:too_long', 'block:synced_missing', 'link:unsafe', 'comment:anchor_page', 'item:restored', 'thread:gone',
   ],
 };

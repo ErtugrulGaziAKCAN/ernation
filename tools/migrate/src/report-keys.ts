@@ -32,8 +32,6 @@ export const REPORT_KEYS = {
   'view:map': 'phase2',
   'view:feed': 'phase2',
   'view:dashboard': 'phase2',
-  'block:embed': 'phase2',
-  'block:link_preview': 'phase2',
   'block:synced_link': 'phase2',
   'block:template': 'phase2',
   'icon:custom_emoji': 'phase2',
@@ -51,12 +49,16 @@ export const REPORT_KEYS = {
   'schema:default': 'mapped',
   'icon:emoji_fallback': 'mapped',
   'uid:prefix_changed': 'mapped',
+  /** ErNation has no embed block: a bookmark keeps the address and shows it (Task 11b, P8-R95 b). */
+  'block:embed': 'mapped',
+  'block:link_preview': 'mapped',
+  /** An empty media placeholder (no file, no address): nothing to lose (Task 11b, P8-R95 e). */
+  'block:empty_media': 'mapped',
   // Lost: a difference unless the target is trashed or gone in Notion.
   'relation:target_missing': 'dropped',
   'mention:unmigrated': 'dropped',
   'file:too_large': 'dropped',
   'file:failed': 'dropped',
-  'block:empty_media': 'dropped',
   'icon:insecure_url': 'dropped',
   'formula:unsupported': 'dropped',
   'content:cut': 'dropped',

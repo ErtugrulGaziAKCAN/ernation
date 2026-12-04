@@ -134,8 +134,11 @@ class Walk {
       report(this.ctx, 'block:button', b.id, 'button');
       return [this.warning(id, 'button', children, label ? ` Düğmenin adı: «${label}».` : '')];
     }
-    report(this.ctx, Object.hasOwn(UNSUPPORTED, b.type) ? UNSUPPORTED[b.type]! : 'block:unsupported', b.id, b.type);
-    return [this.warning(id, b.type, children)];
+    // The API names what it cannot give in `unsupported.block_type` (a Google Drive block is `drive`).
+    const inner = b.type === 'unsupported' ? str(payloadOf(b).block_type) : '';
+    const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+    report(this.ctx, Object.hasOwn(UNSUPPORTED, type) && type !== 'button' ? UNSUPPORTED[type]! : 'block:unsupported', b.id, type);
+    return [this.warning(id, type, children)];
   }
 
   private override(b: NotionBlockTree, id: string): Block[] | null {
@@ -318,6 +321,11 @@ class Walk {
         return this.bookmark(b, id, str(p.url));
       case 'embed':
       case 'link_preview':
+        if (str(p.url).trim() === '') {
+          // An empty placeholder: nothing to keep but its caption.
+          report(this.ctx, 'block:empty_media', b.id, b.type);
+          return this.bookmark(b, id, '').slice(1);
+        }
         report(this.ctx, b.type === 'embed' ? 'block:embed' : 'block:link_preview', b.id);
         return this.bookmark(b, id, str(p.url));
       case 'child_page':
