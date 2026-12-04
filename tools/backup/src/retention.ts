@@ -1,20 +1,29 @@
 // What the store keeps (F14): the newest 7 nights, the newest night of each of the 4 newest ISO weeks and
 // of each of the 6 newest calendar months (UTC). A `gece-*` set outside that is deleted; a `parca-*` set
-// that no kept night names is deleted after a 48 h grace (a running night's parts have no manifest yet);
-// an asset of a parca set that no kept night names (a part compaction replaced) is deleted the same way.
+// that no remaining night names is deleted after a 48 h grace (a running night's parts have no manifest
+// yet); an asset of a parca set that no remaining night names (a part compaction replaced) likewise.
+//
+// The grace counts from the upload time the tool wrote into the set's name: a `parca-<date>` set was
+// uploaded by the end of that UTC day at the latest. The store's own creation time is never used (a GitHub
+// release's `created_at` is the target commit's date; P9-R82).
 //
 // Pacing (P9-R81): one run deletes at most 10 sets and 50 assets, oldest gece sets first; the rest wait for
-// later runs, so a burst (a changes-chain restart freeing 40 parca sets) drains over a few nights and is
-// never refused for its size. A set or asset goes only once no night left in the store after tonight names
-// it, so a paced plan never leaves a remaining night without its parts.
+// later runs. A set or asset goes only once no night left in the store after tonight names it.
 //
-// Refusals are kept for safety only, and delete nothing: a night whose manifest could not be read (its
-// parts are unknown), a planned set or asset that a remaining night still names, and a listing with fewer
-// sets than the previous night recorded (a bad listing). None of the 7 newest `gece-*` sets is ever deleted.
+// Safety (P9-R82): no kept night may ever become unrestorable, and a listing can be wrong (a release shifted
+// between pages, a partial answer). So before any delete:
+// - every night the previous run recorded (`store_nights`) that retention still keeps must be listed, and
+//   every night a direct lookup finds must be listed too;
+// - every part every kept night names must be in the listing;
+// otherwise nothing is deleted (`prune_listing_incomplete`). A missing night retention would drop anyway
+// (an owner prune, a run that crashed after pruning) is not a problem and trips nothing. A night whose
+// manifest cannot be read hides its parts (`prune_manifest_unreadable`), and a planned delete that a
+// remaining night still names is refused (`prune_still_referenced`). None of the 7 newest `gece-*` sets is
+// ever deleted. Each plan names the nights to record for the next run (`nights`).
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { manifestSchema, type Asset, type Manifest } from '@ernation/shared/backup';
+import { manifestAssets, manifestSchema, type Asset, type Manifest } from '@ernation/shared/backup';
 import type { BackupStore, SetInfo } from './store/types';
 
 export const KEEP_NEWEST = 7;
@@ -25,9 +34,16 @@ export const PARCA_GRACE_MS = 48 * 3_600_000;
 export const MAX_SET_DELETES = 10;
 export const MAX_ASSET_DELETES = 50;
 export const MANIFEST = 'manifest.json.gz';
+const DAY_MS = 86_400_000;
 
-export type PruneRefusal = 'prune_store_shrank' | 'prune_manifest_unreadable' | 'prune_still_referenced';
-export type PrunePlan = { deleteSets: string[]; deleteAssets: { set: string; name: string }[]; refused: PruneRefusal | null };
+export type PruneRefusal = 'prune_listing_incomplete' | 'prune_manifest_unreadable' | 'prune_still_referenced';
+export type PrunePlan = {
+  deleteSets: string[];
+  deleteAssets: { set: string; name: string }[];
+  refused: PruneRefusal | null;
+  /** The nights to record as `store_nights`: those left after the deletes, plus kept nights the listing missed. */
+  nights: string[];
+};
 
 /** The ids of the manifests retention keeps. A manifest dated after `now` (a skewed clock) is kept too. */
 export function keptManifests(ids: { id: string; created_at: number }[], now: number): Set<string> {
@@ -49,22 +65,37 @@ export function keptManifests(ids: { id: string; created_at: number }[], now: nu
 
 /**
  * Tonight's share of the sets (gece first, oldest first, then parca) and assets to delete, or a refusal
- * with nothing to delete. `manifests`: the readable manifests of the listed `gece-*` sets. `previous`: the newest night
- * (its `store_sets`), null when there is none to compare with (a local copy).
+ * with nothing to delete. `manifests`: the readable manifests of the listed nights. `previous`: the newest
+ * readable night (whose `store_nights` say what to expect), null for none (a first night, a local copy).
+ * `unlisted`: nights a direct lookup found that the listing does not show.
  */
-export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, previous: Manifest | null): PrunePlan {
-  const refuse = (refused: PruneRefusal): PrunePlan => ({ deleteSets: [], deleteAssets: [], refused });
-  if (previous && sets.length < previous.store_sets) return refuse('prune_store_shrank');
+export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, previous: Manifest | null, opts: { unlisted?: string[] } = {}): PrunePlan {
+  const listing = new Map(sets.map((s) => [s.name, new Set(s.assets.map((a) => a.name))]));
   const byId = new Map(manifests.map((m) => [m.id, m]));
-  const nights = sets
+  const geceSets = sets
     .map((s) => ({ s, order: nightOrder(s.name) }))
     .filter((n): n is { s: SetInfo; order: [string, number] } => n.order !== null)
-    .sort((a, b) => compare(b.order[0], a.order[0]) || b.order[1] - a.order[1] || b.s.created_at - a.s.created_at);
-  if (nights.some((n) => n.s.assets.some((a) => a.name === MANIFEST) && !byId.has(n.s.name))) return refuse('prune_manifest_unreadable');
-  const listed = nights.map((n) => byId.get(n.s.name)).filter((m): m is Manifest => m !== undefined);
-  const kept = keptManifests(listed, now);
-  const protectedNights = new Set(nights.slice(0, KEEP_NEWEST).map((n) => n.s.name));
-  const deleteGece = nights
+    .sort((a, b) => compare(b.order[0], a.order[0]) || b.order[1] - a.order[1]);
+  const nightNames = geceSets.filter((n) => n.s.assets.some((a) => a.name === MANIFEST)).map((n) => n.s.name);
+  const listed = nightNames.map((n) => byId.get(n)).filter((m): m is Manifest => m !== undefined);
+  const unlisted = (opts.unlisted ?? []).filter((n) => !nightNames.includes(n));
+  const expected = previous ? [...previous.store_nights, previous.id] : [];
+  const missing = [...new Set([...expected.filter((n) => !nightNames.includes(n)), ...unlisted])];
+  // A missing night's creation time is unknown: the end of its day (later is safer: kept more often).
+  const kept = keptManifests([...listed, ...missing.map((id) => ({ id, created_at: nightTimeUpper(id) }))], now);
+  const missingKept = missing.filter((n) => kept.has(n) || unlisted.includes(n));
+  const carried = [...new Set([...nightNames, ...missingKept])].sort(compare);
+  const refuse = (refused: PruneRefusal): PrunePlan => ({ deleteSets: [], deleteAssets: [], refused, nights: carried });
+
+  if (listed.length < nightNames.length) return refuse('prune_manifest_unreadable');
+  if (missingKept.length > 0) return refuse('prune_listing_incomplete');
+  for (const m of listed) {
+    if (!kept.has(m.id)) continue;
+    for (const a of [...manifestAssets(m), { set: m.id, name: MANIFEST }]) if (!listing.get(a.set)?.has(a.name)) return refuse('prune_listing_incomplete');
+  }
+
+  const protectedNights = new Set(geceSets.slice(0, KEEP_NEWEST).map((n) => n.s.name));
+  const deleteGece = geceSets
     .filter((n) => !kept.has(n.s.name) && !protectedNights.has(n.s.name))
     .map((n) => n.s.name)
     .reverse()
@@ -83,7 +114,8 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   const deleteParca: string[] = [];
   const deleteAssets: PrunePlan['deleteAssets'] = [];
   for (const s of [...sets].sort((a, b) => compare(a.name, b.name))) {
-    if (!s.name.startsWith('parca-') || now - s.created_at <= PARCA_GRACE_MS) continue;
+    const uploaded = parcaUploadedBy(s.name);
+    if (uploaded === null || now - uploaded <= PARCA_GRACE_MS) continue;
     const names = named.get(s.name);
     if (!names) {
       if (deleteGece.length + deleteParca.length < MAX_SET_DELETES) deleteParca.push(s.name);
@@ -95,19 +127,24 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   // The last check before anything is deleted: no night left after tonight names a set or asset going.
   const going = new Set(deleteSets);
   if (deleteSets.some((set) => named.has(set)) || deleteAssets.some((a) => going.has(a.set) || named.get(a.set)?.has(a.name))) return refuse('prune_still_referenced');
-  return { deleteSets, deleteAssets, refused: null };
+  return { deleteSets, deleteAssets, refused: null, nights: carried.filter((n) => !dropped.has(n)) };
 }
 
-/** Every asset a manifest names (a restore needs them all), its own manifest file included. */
+/** Every stored object a manifest names: its parts (`manifestAssets`) and its own manifest file. */
 export function namedAssets(m: Manifest): Pick<Asset, 'set' | 'name'>[] {
-  return [
-    { set: m.id, name: MANIFEST },
-    m.d1,
-    ...m.appends.flatMap((a) => a.parts),
-    ...m.segments.flatMap((s) => s.parts),
-    ...m.file_parts,
-    ...(m.rooms_part ? [m.rooms_part] : []),
-  ];
+  return [{ set: m.id, name: MANIFEST }, ...manifestAssets(m)];
+}
+
+/** The latest a `parca-<date>[-n]` set can have been uploaded: the end of that UTC day. Null: no date. */
+export function parcaUploadedBy(name: string): number | null {
+  const date = /^parca-(\d{4}-\d{2}-\d{2})(?:-\d+)?$/.exec(name)?.[1];
+  return date === undefined ? null : Date.parse(`${date}T00:00:00Z`) + DAY_MS;
+}
+
+/** A night's creation time when only its name is known: the end of its UTC day (plus its number). */
+function nightTimeUpper(name: string): number {
+  const o = nightOrder(name);
+  return o ? Date.parse(`${o[0]}T00:00:00Z`) + DAY_MS - 1_000 + o[1] : 0;
 }
 
 /**

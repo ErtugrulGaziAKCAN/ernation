@@ -12,8 +12,13 @@ export type Part = Asset & { total_bytes: number };
 
 const HOUR = 3_600_000;
 
+/** Bytes that pass the age header check (the stores refuse anything else but the manifest). */
+export function fakeCiphertext(n: number): Buffer {
+  return Buffer.concat([Buffer.from('age-encryption.org/v1\n'), randomBytes(n)]);
+}
+
 /** A manifest naming `d1` in its gece set and `parts` as file parts. */
-export function manifestOf(tag: string, createdAt: number, parts: Part[], storeSets = 0): Manifest {
+export function manifestOf(tag: string, createdAt: number, parts: Part[], storeSets = 0, storeNights: string[] = []): Manifest {
   const id = `gece-${tag}`;
   return manifestSchema.parse({
     v: 1,
@@ -24,6 +29,7 @@ export function manifestOf(tag: string, createdAt: number, parts: Part[], storeS
     schema_version: '0002_pages.sql',
     migrations: [],
     store_sets: storeSets,
+    store_nights: storeNights,
     d1: { set: id, name: 'd1.tar.gz.age', bytes: 10, sha256: '0'.repeat(64) },
     tables: [],
     appends: [],
@@ -73,7 +79,13 @@ export function nightly(first: string, days: number, carried: Part[] = []): { se
  * Writes a night into a real store: random parts into `parca-<tag>`, then `d1.tar.gz.age` and the
  * manifest into `gece-<tag>`, last. Returns the manifest (sizes and hashes of what was stored).
  */
-export async function writeNight(store: BackupStore, tmp: string, tag: string, createdAt: number, opts: { own?: string[]; carried?: Part[] } = {}): Promise<Manifest> {
+export async function writeNight(
+  store: BackupStore,
+  tmp: string,
+  tag: string,
+  createdAt: number,
+  opts: { own?: string[]; carried?: Part[]; storeNights?: string[] } = {},
+): Promise<Manifest> {
   const put = async (set: string, name: string, bytes: Buffer): Promise<Asset> => {
     const file = join(tmp, `${set}-${name}`);
     await writeFile(file, bytes);
@@ -85,11 +97,11 @@ export async function writeNight(store: BackupStore, tmp: string, tag: string, c
   };
   const own: Part[] = [];
   for (const name of opts.own ?? ['files-1.tar.age']) {
-    const bytes = randomBytes(200 + own.length);
+    const bytes = fakeCiphertext(200 + own.length);
     own.push({ ...(await put(`parca-${tag}`, name, bytes)), total_bytes: bytes.length });
   }
-  const d1 = await put(`gece-${tag}`, 'd1.tar.gz.age', randomBytes(64));
-  const m = manifestSchema.parse({ ...manifestOf(tag, createdAt, [...(opts.carried ?? []), ...own]), d1 });
+  const d1 = await put(`gece-${tag}`, 'd1.tar.gz.age', fakeCiphertext(64));
+  const m = manifestSchema.parse({ ...manifestOf(tag, createdAt, [...(opts.carried ?? []), ...own], 0, opts.storeNights ?? []), d1 });
   await put(`gece-${tag}`, 'manifest.json.gz', gzipSync(JSON.stringify(m)));
   return m;
 }

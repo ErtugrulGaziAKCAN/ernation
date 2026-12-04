@@ -62,6 +62,8 @@ export interface Env {
    * door (`/api/backup`) does not exist and answers as an unknown route.
    */
   BACKUP_KEY_SHA256?: string;
+  /** The next backup key's hash during a rotation (P9-R82); the door takes either. */
+  BACKUP_KEY_SHA256_NEXT?: string;
 }
 
 /** `lang` is set by the /v1 door from Accept-Language (Notion-shaped labels such as an inaccessible page's). */

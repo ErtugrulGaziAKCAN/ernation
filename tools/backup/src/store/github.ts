@@ -13,6 +13,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { Asset } from '@ernation/shared/backup';
+import { assertUploadable } from '../crypt';
 import { hashFile } from './dir';
 import { STORE_NAME, type BackupStore, type SetInfo } from './types';
 
@@ -30,7 +31,11 @@ export class StoreError extends Error {
 export type GitHubStoreOptions = { sleep?: (ms: number) => Promise<void>; now?: () => number };
 
 type ReleaseAsset = { id: number; name: string; size: number; state: string };
-type Release = { id: number; tag_name: string; draft: boolean; created_at: string; assets: ReleaseAsset[] };
+/**
+ * `created_at` is the target commit's date (GitHub's documented meaning): `SetInfo.created_at` takes
+ * `published_at`, and retention reads neither (its grace counts from the date in the set's name).
+ */
+type Release = { id: number; tag_name: string; draft: boolean; created_at: string; published_at?: string | null; assets: ReleaseAsset[] };
 
 const API = 'https://api.github.com';
 const UPLOADS = 'https://uploads.github.com';
@@ -68,20 +73,32 @@ export class GitHubReleaseStore implements BackupStore {
       for (const r of releases) {
         if (r.draft || !STORE_NAME.test(r.tag_name)) continue;
         this.#releases.set(r.tag_name, r);
-        sets.push({
-          name: r.tag_name,
-          created_at: Date.parse(r.created_at),
-          assets: r.assets.filter((a) => a.state === 'uploaded').map((a) => ({ name: a.name, bytes: a.size })),
-        });
+        sets.push(setInfo(r));
       }
       if (releases.length < PER_PAGE) break;
     }
     return sets.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   }
 
+  async findSet(set: string): Promise<SetInfo | null> {
+    if (!STORE_NAME.test(set)) return null;
+    const res = await this.#send('GET', `${API}/repos/${this.repo}/releases/tags/${encodeURIComponent(set)}`, { passStatus: [404] });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return null;
+    }
+    const r = this.#remember((await res.json()) as Release);
+    return r.draft ? null : setInfo(r);
+  }
+
   async put(set: string, name: string, file: string): Promise<Asset> {
     checkName(set);
     checkName(name);
+    try {
+      await assertUploadable(name, file);
+    } catch {
+      throw new StoreError('store_not_ciphertext');
+    }
     const { bytes, sha256 } = await hashFile(file);
     const release = (await this.#release(set, true))!;
     const url = `${UPLOADS}/repos/${this.repo}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`;
@@ -99,7 +116,11 @@ export class GitHubReleaseStore implements BackupStore {
       }
       if (!res.ok) throw new StoreError(res.status === 422 ? 'store_asset_exists' : 'store_refused', res.status);
       const uploaded = (await res.json()) as ReleaseAsset;
-      if (uploaded.size !== bytes) throw new StoreError('store_size_mismatch');
+      if (uploaded.size !== bytes) {
+        // Never leave a truncated part (or manifest) behind: a later run would take it as stored.
+        await this.#removeAsset(release.id, name, release);
+        throw new StoreError('store_size_mismatch');
+      }
       release.assets = [...release.assets.filter((a) => a.name !== name), uploaded];
       return { set, name, bytes, sha256 };
     }
@@ -243,6 +264,14 @@ export class GitHubReleaseStore implements BackupStore {
     // A secondary rate limit without a hint: GitHub asks for at least a minute.
     return res.status === 429 ? 60_000 : null;
   }
+}
+
+function setInfo(r: Release): SetInfo {
+  return {
+    name: r.tag_name,
+    created_at: Date.parse(r.published_at ?? r.created_at),
+    assets: r.assets.filter((a) => a.state === 'uploaded').map((a) => ({ name: a.name, bytes: a.size })),
+  };
 }
 
 function checkName(name: string): string {

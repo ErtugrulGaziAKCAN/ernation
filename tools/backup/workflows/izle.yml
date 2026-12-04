@@ -1,7 +1,8 @@
 # The morning watchdog. A template for the private backup repository (<yedek-deposu>), like yedek.yml:
-# the newest night must be at most 30 hours old and every part it names must be stored with its size;
-# on Sundays every part is downloaded and its SHA-256 checked. A failure fails the run, and GitHub emails
-# the owner. It needs no backup key and no age (nothing is decrypted).
+# the last good night must have started at most 24 hours ago (so one missed 03:47 night fails this 09:15
+# run), every night's manifest must be readable, and every part every kept night names must be stored with
+# its size; on Sundays each of those parts is downloaded and its SHA-256 checked. A failure fails the run,
+# and GitHub emails the owner. It needs no backup key and no age (nothing is decrypted).
 name: izle
 on:
   schedule:

@@ -9,7 +9,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Asset } from '@ernation/shared/backup';
+import { manifestAssets, type Asset } from '@ernation/shared/backup';
 import { keptManifests, loadManifests, MANIFEST, prunePlan, type PruneRefusal } from './retention';
 import type { DirStore } from './store/dir';
 import type { BackupStore } from './store/types';
@@ -48,7 +48,8 @@ export async function mirror(ctx: { from: BackupStore; to: DirStore; now: number
     const nights = manifests.filter((m) => kept.has(m.id)).sort((a, b) => a.created_at - b.created_at);
     for (const m of nights) {
       if (have.get(m.id)?.has(MANIFEST)) continue;
-      const parts: Asset[] = [...m.appends.flatMap((a) => a.parts), ...m.segments.flatMap((s) => s.parts), ...m.file_parts, ...(m.rooms_part ? [m.rooms_part] : [])];
+      // Parts first, d1 after them, the manifest last.
+      const parts: Asset[] = manifestAssets(m).filter((a) => a !== m.d1);
       for (const a of [...parts, m.d1]) {
         if (have.get(a.set)?.get(a.name) === a.bytes) continue;
         await copy(ctx.from, ctx.to, a.set, a.name, tmp, a.sha256);

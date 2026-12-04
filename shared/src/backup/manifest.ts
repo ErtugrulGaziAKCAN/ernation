@@ -35,8 +35,14 @@ export type Manifest = {
   schema_version: string;
   /** F13 */
   migrations: { name: string; sha256: string }[];
-  /** sets in the store after this run's prune, before its uploads (F14) */
+  /** sets in the store after this run's prune, before its uploads (F14); informational */
   store_sets: number;
+  /**
+   * The nights (`gece-*` sets with a manifest) the store holds after this run's prune, before its uploads,
+   * plus any night retention keeps that the listing missed (P9-R82). The next run expects them: a kept one
+   * missing from its listing refuses the prune (`prune_listing_incomplete`).
+   */
+  store_nights: string[];
   /** tar.gz.age: d1/<table>.ndjson for every full table and d1/<table>.ids for every segment table (F10) */
   d1: Asset;
   tables: { name: string; kind: ManifestTableKind; rows: number; plain_sha256: string }[];
@@ -70,6 +76,7 @@ export const manifestSchema: z.ZodType<Manifest> = z.strictObject({
   schema_version: z.string(),
   migrations: z.array(z.strictObject({ name, sha256 })),
   store_sets: count,
+  store_nights: z.array(z.string().regex(/^gece-\d{4}-\d{2}-\d{2}(-\d+)?$/)),
   d1: asset,
   tables: z.array(z.strictObject({ name, kind: z.enum(['full', 'append', 'segment']), rows: count, plain_sha256: sha256 })),
   appends: z.array(
@@ -93,3 +100,13 @@ export const manifestSchema: z.ZodType<Manifest> = z.strictObject({
   dangling: z.strictObject({ files: z.array(name) }),
   stats: z.strictObject({ requests: count, rows: count, seconds: z.number().nonnegative(), first_night: z.boolean(), staged: count }),
 });
+
+/**
+ * Every stored part a manifest names, in one place (P9-R82): retention, the watchdog, the mirror, the
+ * report's byte count and the restore all list a night's parts through this. A new asset field in
+ * `Manifest` must be added here (tools/backup/test/manifest-assets.test.ts fails otherwise). The manifest
+ * file itself (`<id>/manifest.json.gz`) is not an Asset and is not included.
+ */
+export function manifestAssets(m: Manifest): Asset[] {
+  return [m.d1, ...m.appends.flatMap((a) => a.parts), ...m.segments.flatMap((s) => s.parts), ...m.file_parts, ...(m.rooms_part ? [m.rooms_part] : [])];
+}

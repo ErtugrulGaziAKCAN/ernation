@@ -3,6 +3,8 @@
 // uploads.github.com, list, delete, download through a redirect to an object host) and tag refs. A release
 // is created with its tag, and deleting a release leaves the tag, as on GitHub. Nothing leaves the process.
 export const FAKE_TOKEN = 'fake-github-token-for-tests';
+/** GitHub's release `created_at` is the date of the commit the tag points to: here the backup repo's README commit. */
+export const FAKE_COMMIT_DATE = Date.UTC(2026, 5, 1, 12, 0);
 export const FAKE_REPO = 'sahip/yedek-deposu';
 
 const API = 'https://api.github.com';
@@ -18,7 +20,10 @@ type FakeRelease = {
   prerelease: boolean;
   make_latest: string | undefined;
   target_commitish: string;
+  /** The target commit's date, as GitHub documents it (not when the release was made). */
   created_at: number;
+  /** When the release was made (the fake's clock). */
+  published_at: number;
   assets: FakeAsset[];
 };
 
@@ -32,8 +37,10 @@ export class FakeGitHub {
   readonly requests: { method: string; url: string; headers: Headers }[] = [];
   /** Answers sent before the real one, in order (a 429, a 502, …). */
   readonly queue: (() => Response)[] = [];
-  /** Release creation time (ms). */
+  /** When a release is made (its published_at, ms). */
   clock = Date.UTC(2026, 11, 2, 3, 47);
+  /** The next upload is stored one byte short (and reported with that size), as a broken upload would be. */
+  truncateNextUpload = false;
   #ids = 1;
 
   constructor(repo = FAKE_REPO) {
@@ -45,8 +52,8 @@ export class FakeGitHub {
   }
 
   /** Adds a release with assets directly (no request). */
-  seed(tag: string, assets: Record<string, Uint8Array>, createdAt = this.clock): FakeRelease {
-    const r = this.#create(tag, 'main', createdAt);
+  seed(tag: string, assets: Record<string, Uint8Array>, publishedAt = this.clock): FakeRelease {
+    const r = this.#create(tag, 'main', publishedAt);
     for (const [name, bytes] of Object.entries(assets)) r.assets.push({ id: this.#ids++, name, bytes, state: 'uploaded' });
     return r;
   }
@@ -76,7 +83,12 @@ export class FakeGitHub {
       const length = headers.get('content-length');
       if (length === null || Number(length) !== (body?.length ?? 0)) return json({ message: 'Content-Length does not match the body' }, 400);
       if (release.assets.some((a) => a.name === name)) return json({ message: 'Validation Failed', errors: [{ resource: 'ReleaseAsset', code: 'already_exists', field: 'name' }] }, 422);
-      const asset: FakeAsset = { id: this.#ids++, name, bytes: body ?? new Uint8Array(), state: 'uploaded' };
+      let stored = body ?? new Uint8Array();
+      if (this.truncateNextUpload) {
+        this.truncateNextUpload = false;
+        stored = stored.slice(0, -1);
+      }
+      const asset: FakeAsset = { id: this.#ids++, name, bytes: stored, state: 'uploaded' };
       release.assets.push(asset);
       this.events.push(`upload ${release.tag_name}/${name}`);
       return json(assetJson(asset), 201);
@@ -141,8 +153,19 @@ export class FakeGitHub {
     return json({ message: 'Not Found' }, 404);
   };
 
-  #create(tag: string, target: string, createdAt: number): FakeRelease {
-    const r: FakeRelease = { id: this.#ids++, tag_name: tag, name: tag, draft: false, prerelease: true, make_latest: 'false', target_commitish: target, created_at: createdAt, assets: [] };
+  #create(tag: string, target: string, publishedAt: number): FakeRelease {
+    const r: FakeRelease = {
+      id: this.#ids++,
+      tag_name: tag,
+      name: tag,
+      draft: false,
+      prerelease: true,
+      make_latest: 'false',
+      target_commitish: target,
+      created_at: FAKE_COMMIT_DATE,
+      published_at: publishedAt,
+      assets: [],
+    };
     this.releases.push(r);
     this.tags.add(tag);
     return r;
@@ -158,6 +181,7 @@ function releaseJson(r: FakeRelease) {
     prerelease: r.prerelease,
     target_commitish: r.target_commitish,
     created_at: new Date(r.created_at).toISOString(),
+    published_at: r.draft ? null : new Date(r.published_at).toISOString(),
     upload_url: `${UPLOADS}/repos/x/y/releases/${r.id}/assets{?name,label}`,
     assets: r.assets.map(assetJson),
   };

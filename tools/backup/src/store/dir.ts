@@ -25,18 +25,23 @@ export class DirStore implements BackupStore {
     }
     const sets: SetInfo[] = [];
     for (const name of names.sort()) {
-      if (!STORE_NAME.test(name)) continue;
-      const dir = join(this.root, name);
-      const st = await stat(dir);
-      if (!st.isDirectory()) continue;
-      const assets: SetInfo['assets'] = [];
-      for (const file of (await readdir(dir)).sort()) {
-        if (!STORE_NAME.test(file)) continue;
-        assets.push({ name: file, bytes: (await stat(join(dir, file))).size });
-      }
-      sets.push({ name, created_at: Math.round(st.birthtimeMs || st.mtimeMs), assets });
+      const s = await this.findSet(name);
+      if (s) sets.push(s);
     }
     return sets;
+  }
+
+  async findSet(name: string): Promise<SetInfo | null> {
+    if (!STORE_NAME.test(name)) return null;
+    const dir = join(this.root, name);
+    const st = await stat(dir).catch(() => null);
+    if (!st?.isDirectory()) return null;
+    const assets: SetInfo['assets'] = [];
+    for (const file of (await readdir(dir)).sort()) {
+      if (!STORE_NAME.test(file)) continue;
+      assets.push({ name: file, bytes: (await stat(join(dir, file))).size });
+    }
+    return { name, created_at: Math.round(st.birthtimeMs || st.mtimeMs), assets };
   }
 
   async put(set: string, name: string, file: string): Promise<Asset> {

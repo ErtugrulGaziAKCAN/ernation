@@ -1,7 +1,7 @@
 // age encryption and tar packing through the `age` and `tar` commands. Recipients are public keys
 // (age1…); an identity is the path of an age identity file and is never read or logged here.
 import { spawn } from 'node:child_process';
-import { readdir, rm, writeFile } from 'node:fs/promises';
+import { open, readdir, rm, writeFile } from 'node:fs/promises';
 
 export class CryptError extends Error {
   readonly code: string;
@@ -13,6 +13,31 @@ export class CryptError extends Error {
 }
 
 export const AGE_RECIPIENT = /^age1[0-9a-z]{58}$/;
+/** The first line of every age file (binary format, v1). */
+export const AGE_HEADER = 'age-encryption.org/v1\n';
+/** The one asset stored in plain: the night's manifest (ids, sizes and hashes only; T4-4m). */
+export const PLAIN_ASSET = 'manifest.json.gz';
+
+/** True when `file` starts with the age header. */
+export async function isAgeFile(file: string): Promise<boolean> {
+  const fh = await open(file, 'r');
+  try {
+    const head = Buffer.alloc(AGE_HEADER.length);
+    const { bytesRead } = await fh.read(head, 0, head.length, 0);
+    return bytesRead === head.length && head.toString('latin1') === AGE_HEADER;
+  } finally {
+    await fh.close();
+  }
+}
+
+/**
+ * The last check before an upload (P9-R82): every asset but the manifest is named `….age` and is age
+ * ciphertext; anything else throws `not_ciphertext` and is not sent.
+ */
+export async function assertUploadable(name: string, file: string): Promise<void> {
+  if (name === PLAIN_ASSET) return;
+  if (!name.endsWith('.age') || !(await isAgeFile(file))) throw new CryptError('not_ciphertext');
+}
 
 /** Encrypts `src` to `dst` for every recipient (`age -r … -o dst src`). */
 export async function encryptFile(src: string, dst: string, recipients: string[]): Promise<void> {

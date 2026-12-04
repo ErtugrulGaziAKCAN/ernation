@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { decryptFile, encryptFile } from '../src/crypt';
+import { assertUploadable, decryptFile, encryptFile } from '../src/crypt';
 import { describeAge, testKeyPair } from './helpers/age';
 
 const TMP_ROOT = fileURLToPath(new URL('../.tmp/', import.meta.url));
@@ -30,6 +30,18 @@ describeAge('crypt', () => {
     expect(sealed.includes(plain.subarray(0, 64))).toBe(false);
     await decryptFile(join(dir, 'sealed.age'), join(dir, 'back.bin'), keys.identity);
     expect((await readFile(join(dir, 'back.bin'))).equals(plain)).toBe(true);
+  });
+
+  it('only age ciphertext named .age is uploadable; the manifest is the one plain asset', async () => {
+    await writeFile(join(dir, 'u.txt'), 'düz metin: bir başlık');
+    await encryptFile(join(dir, 'u.txt'), join(dir, 'u.age'), [keys.recipient]);
+    await expect(assertUploadable('pages-1.ndjson.gz.age', join(dir, 'u.age'))).resolves.toBeUndefined();
+    await expect(assertUploadable('pages-1.ndjson.gz.age', join(dir, 'u.txt'))).rejects.toMatchObject({ code: 'not_ciphertext' });
+    await expect(assertUploadable('pages-1.ndjson.gz', join(dir, 'u.age'))).rejects.toMatchObject({ code: 'not_ciphertext' });
+    // A file shorter than the header, and a gzip that merely sits under an .age name, are refused too.
+    await writeFile(join(dir, 'kisa.age'), 'age');
+    await expect(assertUploadable('kisa.age', join(dir, 'kisa.age'))).rejects.toMatchObject({ code: 'not_ciphertext' });
+    await expect(assertUploadable('manifest.json.gz', join(dir, 'u.txt'))).resolves.toBeUndefined();
   });
 
   it('a wrong identity fails with age_decrypt_failed', async () => {

@@ -11,14 +11,15 @@
 // setting, never a value. Exit 0: done; 1: the run failed (a nightly reports `ok: false` when the door
 // could be reached; a refused prune fails the night after it is stored).
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { compactPlan } from './compact';
 import { AGE_RECIPIENT } from './crypt';
 import { mirror } from './mirror';
-import { errorCode, loadPrevious, nightly, PruneRefusedError } from './nightly';
-import { loadManifests, newestManifest, prunePlan } from './retention';
+import { errorCode, NightAlertError, nightly } from './nightly';
+import { applyPrune, chooseNights, planStorePrune } from './prune';
+import { loadManifests } from './retention';
 import { DirStore } from './store/dir';
 import { GitHubReleaseStore } from './store/github';
 import type { BackupStore } from './store/types';
@@ -112,7 +113,17 @@ export function readStoreConfig(argv: string[], env: NodeJS.ProcessEnv, fetchFn?
   if (command === 'watch') return { command, store, deep: values.deep === true };
   const to = values.to?.trim();
   if (!to) throw new ConfigError('--to');
-  return { command, store, to: new DirStore(resolve(to)) };
+  const toDir = resolve(to);
+  // The local copy never shares a folder with a dir: store (its retention would prune the store), nor
+  // sits inside one or holds one.
+  if (store instanceof DirStore && (inside(toDir, store.root) || inside(store.root, toDir))) throw new ConfigError('--to', 'deponun kendi klasörü olamaz');
+  return { command, store, to: new DirStore(toDir) };
+}
+
+/** True when `dir` is `root` or inside it. */
+function inside(dir: string, root: string): boolean {
+  const rel = relative(resolve(root), resolve(dir));
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
 }
 
 async function main(): Promise<number> {
@@ -136,20 +147,11 @@ async function main(): Promise<number> {
   const now = Date.now();
   try {
     const target = new Target(config.origin, config.key);
-    let previous;
-    try {
-      previous = await loadPrevious(config.store, join(tmp, 'previous'));
-    } catch (e) {
-      // nightly() reports its own failures; this one happens before it starts.
-      const code = e instanceof Error && 'code' in e ? errorCode(e) : 'previous_manifest_invalid';
-      await target.report({ kind: 'nightly', ok: false, started_at: now, finished_at: Date.now(), code }).catch(() => undefined);
-      throw e;
-    }
+    // The night to build on comes from the store (nightly picks the newest readable one).
     const manifest = await nightly({
       target,
       store: config.store,
       recipients: config.recipients,
-      previous,
       now,
       tmp: join(tmp, 'night'),
       repoDir: config.repoDir,
@@ -159,7 +161,7 @@ async function main(): Promise<number> {
     log(`tamam: ${manifest.id}, ${manifest.stats.rows} satır, ${manifest.stats.requests} istek, ${manifest.stats.seconds} sn, ${manifest.stats.staged} bekleyen yükleme`);
     return 0;
   } catch (e) {
-    if (e instanceof PruneRefusedError) console.error(`Budama reddedildi: ${e.code} (gece yedeği alındı: ${e.manifest}; hiçbir şey silinmedi)`);
+    if (e instanceof NightAlertError) console.error(`Uyarı: ${e.code} (gece yedeği alındı: ${e.manifest})`);
     else console.error(`Yedek başarısız: ${errorCode(e)}`);
     return 1;
   } finally {
@@ -195,10 +197,12 @@ async function storeCommand(argv: string[]): Promise<number> {
       if (r.refused) console.error(`Yerel budama reddedildi: ${r.refused}`);
       return r.refused || r.unreadable.length > 0 ? 1 : 0;
     }
+    // The owner's prune: the nightly's own planner and guards (an owner prune only ever deletes nights
+    // retention drops, so it never trips the next nightly's listing check).
     const sets = await config.store.listSets();
     const { manifests, unreadable } = await loadManifests(config.store, sets, tmp);
     for (const name of unreadable) console.error(`Yedek listesi okunamadı: ${name}`);
-    const plan = prunePlan(sets, manifests, now, newestManifest(manifests));
+    const plan = await planStorePrune(config.store, sets, manifests, chooseNights(sets, manifests).expectFrom, now);
     if (plan.refused) {
       console.error(`Budama reddedildi: ${plan.refused}`);
       return 1;
@@ -208,14 +212,7 @@ async function storeCommand(argv: string[]): Promise<number> {
       for (const t of targets) console.log(`silinecek: ${t}`);
       return 0;
     }
-    for (const set of plan.deleteSets) {
-      await config.store.deleteSet(set);
-      console.log(`budandı: ${set}`);
-    }
-    for (const a of plan.deleteAssets) {
-      await config.store.deleteAsset(a.set, a.name);
-      console.log(`budandı: ${a.set}/${a.name}`);
-    }
+    await applyPrune(config.store, plan, (l) => console.log(l), errorCode);
     if (targets.length === 0) console.log('Silinecek bir şey yok.');
     return 0;
   } catch (e) {

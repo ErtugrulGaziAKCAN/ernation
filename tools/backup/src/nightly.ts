@@ -1,21 +1,25 @@
-// One nightly backup run: first the store's retention (list the sets, plan, delete; a refused plan
-// deletes nothing and fails the run once the night is stored), then D1 through the backup door, the
-// change-log chain, new history items, new files and lagging rooms, each sealed with age and uploaded as a
-// part to `parca-<date>`; then `d1.tar.gz.age` and the plain `manifest.json.gz` to `gece-<date>` last, so
-// a `gece` set exists only when its night is whole.
+// One nightly backup run: first the store's retention (prune.ts: list the sets, check the listing, plan,
+// delete; a refused plan deletes nothing and fails the run once the night is stored), then D1 through the
+// backup door, the change-log chain, new history items, new files and lagging rooms, each sealed with age
+// and uploaded as a part to `parca-<date>`; then `d1.tar.gz.age` and the plain `manifest.json.gz` to
+// `gece-<date>` last. A night counts only once its manifest is stored: a run killed between d1 and the
+// manifest leaves a gece set with d1 alone, which every reader (retention, watch, the next night) ignores
+// as a night and retention deletes once it is not among the 7 newest. Every upload but the manifest is
+// checked to be age ciphertext first (P9-R82).
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
-import { manifestSchema, type AppendPart, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
+import { createGzip, gzipSync } from 'node:zlib';
+import { manifestAssets, manifestSchema, type AppendPart, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
 import { itemKey, type LiveItems } from './compact';
-import { encryptFile, tar, tarGz } from './crypt';
+import { assertUploadable, encryptFile, tar, tarGz } from './crypt';
 import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
 import { migrationHashes } from './migrations';
-import { loadManifests, MANIFEST, nightOrder, prunePlan, type PruneRefusal } from './retention';
-import type { BackupStore, SetInfo } from './store/types';
+import { applyPrune, chooseNights, freshNightId, planStorePrune } from './prune';
+import { loadManifests, MANIFEST } from './retention';
+import type { BackupStore } from './store/types';
 import { REPORT_CODE, type CatalogTable, type Target } from './target';
 
 /** A part stays under 1.9 GiB (a GitHub release asset holds at most 2 GiB). */
@@ -31,7 +35,11 @@ export type NightlyContext = {
   target: Target;
   store: BackupStore;
   recipients: string[];
-  previous: Manifest | null;
+  /**
+   * The night to build on. Undefined (the CLI): the newest night in the store; when its manifest cannot be
+   * read, none (a fresh full night), and the run alerts once the night is stored.
+   */
+  previous?: Manifest | null;
   now: number;
   tmp: string;
   repoDir: string;
@@ -52,12 +60,15 @@ export class BackupError extends Error {
   }
 }
 
-/** The night is stored, but retention refused to delete anything: the run fails so the owner hears of it. */
-export class PruneRefusedError extends BackupError {
+/**
+ * The night is stored, but something needs the owner: retention refused to delete anything, or the newest
+ * night was unreadable (tonight is a fresh full night). The run fails so the owner hears of it.
+ */
+export class NightAlertError extends BackupError {
   readonly manifest: string;
-  constructor(code: PruneRefusal, manifest: string) {
+  constructor(code: string, manifest: string) {
     super(code);
-    this.name = 'PruneRefusedError';
+    this.name = 'NightAlertError';
     this.manifest = manifest;
   }
 }
@@ -73,39 +84,27 @@ type FileRows = { live: FileRow[]; staged: number };
 export async function nightly(ctx: NightlyContext): Promise<Manifest> {
   const started = performance.now();
   const finishedAt = () => ctx.now + Math.round(performance.now() - started);
-  const { target, store, previous } = ctx;
+  const { target, store } = ctx;
   let rowsRead = 0;
   /** The night's set is whole (manifest stored): a failure after this is the report's, not the night's. */
   let stored = false;
   try {
     await mkdir(ctx.tmp, { recursive: true });
 
-    // 0. Retention, before anything is uploaded: `store_sets` is what is left.
+    // 0. Retention, before anything is uploaded.
     const listed = await store.listSets();
-    const { manifests, unreadable } = await loadManifests(store, listed, join(ctx.tmp, 'manifests'), previous ? [previous] : []);
+    const { manifests, unreadable } = await loadManifests(store, listed, join(ctx.tmp, 'manifests'), ctx.previous ? [ctx.previous] : []);
     for (const name of unreadable) ctx.log(`yedek listesi okunamadı: ${name}`);
-    const plan = prunePlan(listed, manifests, ctx.now, previous);
+    const nights = chooseNights(listed, manifests);
+    const previous = ctx.previous === undefined ? nights.build : ctx.previous;
+    if (ctx.previous === undefined && nights.newestUnreadable) ctx.log(`en yeni yedek okunamadı (${nights.newestUnreadable}); bu gece tam yedek alınıyor`);
+    const plan = await planStorePrune(store, listed, manifests, ctx.previous ?? nights.expectFrom, ctx.now);
     if (plan.refused) ctx.log(`budama reddedildi: ${plan.refused}`);
-    for (const set of plan.deleteSets) {
-      try {
-        await store.deleteSet(set);
-        ctx.log(`budandı: ${set}`);
-      } catch (e) {
-        ctx.log(`budanamadı: ${set} (${errorCode(e)})`);
-      }
-    }
-    for (const a of plan.deleteAssets) {
-      try {
-        await store.deleteAsset(a.set, a.name);
-        ctx.log(`budandı: ${a.set}/${a.name}`);
-      } catch (e) {
-        ctx.log(`budanamadı: ${a.set}/${a.name} (${errorCode(e)})`);
-      }
-    }
-    // A failed delete is counted as done: the next night's listing may then be larger than recorded, never
-    // smaller, so a half-done delete (release gone, tag left) cannot trip prune_store_shrank.
+    await applyPrune(store, plan, ctx.log, errorCode);
+    const alert = ctx.previous === undefined && nights.newestUnreadable ? 'previous_manifest_unreadable' : plan.refused;
+    // Informational: a failed delete is counted as done.
     const storeSets = listed.length - plan.deleteSets.length;
-    const id = nightSetId(ctx.now, listed);
+    const id = await freshNightId(ctx.now, listed, store);
     const tag = id.slice('gece-'.length);
     const partSet = `parca-${tag}`;
 
@@ -113,6 +112,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     const seal = async (file: string, name: string): Promise<Asset> => {
       const sealed = `${file}.age`;
       await encryptFile(file, sealed, ctx.recipients);
+      await assertUploadable(name, sealed);
       const asset = await store.put(partSet, name, sealed);
       await rm(file, { force: true });
       await rm(sealed, { force: true });
@@ -308,6 +308,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     ctx.log(`odalar: ${lagging.length} geride, ${rooms.length} durum alındı`);
 
     // 6. The night's set, last: d1, then the manifest.
+    await assertUploadable('d1.tar.gz.age', d1Sealed);
     const d1 = await store.put(id, 'd1.tar.gz.age', d1Sealed);
     ctx.log(`yüklendi: ${id}/d1.tar.gz.age (${d1.bytes} bayt)`);
     const manifest = manifestSchema.parse({
@@ -319,6 +320,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
       schema_version: catalog.schema_version,
       migrations,
       store_sets: storeSets,
+      store_nights: plan.nights,
       d1,
       tables,
       appends,
@@ -341,12 +343,12 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     const manifestAsset = await store.put(id, MANIFEST, manifestFile);
     stored = true;
     ctx.log(`yüklendi: ${id}/${MANIFEST}`);
-    if (plan.refused) {
-      // The night is whole; the refusal is what fails it (Task 3 tells the owner at once).
+    if (alert) {
+      // The night is whole; the alert is what fails it (Task 3 tells the owner at once).
       await target
-        .report({ kind: 'nightly', ok: false, started_at: ctx.now, finished_at: finishedAt(), code: plan.refused })
+        .report({ kind: 'nightly', ok: false, started_at: ctx.now, finished_at: finishedAt(), code: alert })
         .catch((e: unknown) => ctx.log(`rapor gönderilemedi: ${errorCode(e)}`));
-      throw new PruneRefusedError(plan.refused, id);
+      throw new NightAlertError(alert, id);
     }
     try {
       await target.report({
@@ -376,35 +378,6 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     throw e;
   } finally {
     await rm(ctx.tmp, { recursive: true, force: true });
-  }
-}
-
-/** The newest complete night's manifest in the store (a `gece` set with its manifest), or null. */
-export async function loadPrevious(store: BackupStore, tmp: string): Promise<Manifest | null> {
-  const nights = (await store.listSets())
-    .filter((s) => s.assets.some((a) => a.name === MANIFEST))
-    .map((s) => ({ s, order: nightOrder(s.name) }))
-    .filter((n): n is { s: SetInfo; order: [string, number] } => n.order !== null)
-    .sort((a, b) => compare(b.order[0], a.order[0]) || b.order[1] - a.order[1]);
-  const newest = nights[0];
-  if (!newest) return null;
-  await mkdir(tmp, { recursive: true });
-  const file = join(tmp, `previous-${newest.s.name}.json.gz`);
-  try {
-    await store.get(newest.s.name, MANIFEST, file);
-    return manifestSchema.parse(JSON.parse(gunzipSync(await readFile(file)).toString('utf8')));
-  } finally {
-    await rm(file, { force: true });
-  }
-}
-
-/** `gece-<date>`, or `gece-<date>-<n>` when that night (or its parts) already has a set. */
-export function nightSetId(now: number, sets: SetInfo[]): string {
-  const date = new Date(now).toISOString().slice(0, 10);
-  const taken = new Set(sets.map((s) => s.name));
-  for (let n = 1; ; n++) {
-    const tag = n === 1 ? date : `${date}-${n}`;
-    if (!taken.has(`gece-${tag}`) && !taken.has(`parca-${tag}`)) return `gece-${tag}`;
   }
 }
 
@@ -466,6 +439,5 @@ export function errorCode(e: unknown): string {
 
 /** Bytes of every asset the manifest names (a restore needs them all), carried parts of older sets included. */
 function namedBytes(m: Manifest): number {
-  const assets: Asset[] = [m.d1, ...m.appends.flatMap((a) => a.parts), ...m.segments.flatMap((s) => s.parts), ...m.file_parts, ...(m.rooms_part ? [m.rooms_part] : [])];
-  return assets.reduce((n, a) => n + a.bytes, 0);
+  return manifestAssets(m).reduce((n, a) => n + a.bytes, 0);
 }

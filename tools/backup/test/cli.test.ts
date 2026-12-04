@@ -60,6 +60,11 @@ describe('store commands', () => {
     expect(() => readStoreConfig(['watch', '--store', 'github:sahip/depo'], {})).toThrow(expect.objectContaining({ setting: 'GITHUB_TOKEN' }));
     expect(() => readStoreConfig(['mirror', '--store', 'dir:/tmp/x'], {})).toThrow(expect.objectContaining({ setting: '--to' }));
     expect(() => readStoreConfig(['watch', '--bilinmeyen'], {})).toThrow(ConfigError);
+    // The mirror never writes into the store's own folder (its local prune would prune the store).
+    for (const to of ['/tmp/depo', '/tmp/depo/', '/tmp/depo/ayna', '/tmp']) {
+      expect(() => readStoreConfig(['mirror', '--store', 'dir:/tmp/depo', '--to', to], {})).toThrow(expect.objectContaining({ setting: '--to' }));
+    }
+    expect(readStoreConfig(['mirror', '--store', 'dir:/tmp/depo', '--to', '/tmp/depo-ayna'], {})).toMatchObject({ command: 'mirror' });
     const { code, out } = await runCli(['watch', '--store', 'github:sahip/depo'], {});
     expect(code).toBe(1);
     expect(out).toContain(': GITHUB_TOKEN\n');

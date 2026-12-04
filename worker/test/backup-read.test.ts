@@ -19,7 +19,7 @@ type Catalog = { at: number; epoch: string; schema_version: string; migrations: 
 type Window = { rows: Cell[][]; next: Cursor | null };
 
 /** A request to the Worker with the backup key (or `key`), the door configured with HASH (or `hash`; null = unset). */
-async function door(path: string, opts: { key?: string | null; hash?: string | null; method?: string; body?: string; headers?: Record<string, string>; db?: D1Database } = {}) {
+async function door(path: string, opts: { key?: string | null; hash?: string | null; next?: string; method?: string; body?: string; headers?: Record<string, string>; db?: D1Database } = {}) {
   const key = opts.key === undefined ? KEY : opts.key;
   const hash = opts.hash === undefined ? HASH : opts.hash;
   const headers: Record<string, string> = { ...(key ? { authorization: `Bearer ${key}` } : {}), ...opts.headers };
@@ -27,7 +27,7 @@ async function door(path: string, opts: { key?: string | null; hash?: string | n
   const ctx = createExecutionContext();
   const res = await worker.fetch(
     new Request(ORIGIN + path, { method: opts.method ?? 'GET', headers, body: opts.body }),
-    { ...env, ...(opts.db ? { DB: opts.db } : {}), ...(hash ? { BACKUP_KEY_SHA256: hash } : {}) } as never,
+    { ...env, ...(opts.db ? { DB: opts.db } : {}), ...(hash ? { BACKUP_KEY_SHA256: hash } : {}), ...(opts.next ? { BACKUP_KEY_SHA256_NEXT: opts.next } : {}) } as never,
     ctx,
   );
   await waitOnExecutionContext(ctx);
@@ -114,6 +114,20 @@ beforeAll(async () => {
 });
 
 describe('the backup door', () => {
+  it('during a key rotation (P9-R82) the door takes a key matching BACKUP_KEY_SHA256 or BACKUP_KEY_SHA256_NEXT, and nothing else', async () => {
+    const newKey = `erb_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+    const newHash = await sha256Hex(newKey);
+    // Phase 1: the new hash beside the old one: both keys open the door.
+    expect((await door('/api/backup/catalog', { next: newHash })).status).toBe(200);
+    expect((await door('/api/backup/catalog', { key: newKey, next: newHash })).status).toBe(200);
+    // Phase 3: the new hash alone: the old key is refused.
+    expect((await door('/api/backup/catalog', { key: newKey, hash: newHash })).status).toBe(200);
+    expect((await door('/api/backup/catalog', { hash: newHash })).status).toBe(401);
+    // A first setup interrupted after phase 1: the second hash alone opens the door for its key only.
+    expect((await door('/api/backup/catalog', { key: newKey, hash: null, next: newHash })).status).toBe(200);
+    expect((await door('/api/backup/catalog', { hash: null, next: newHash })).status).toBe(401);
+  });
+
   it('no BACKUP_KEY_SHA256 → 404 not_found; a wrong key → 401 backup_key_invalid; an ern_ token or a session → 401', async () => {
     // Unset: the door does not exist, and answers exactly as a route that does not exist.
     const missing = await send('GET', '/api/olmayan-yol', null);

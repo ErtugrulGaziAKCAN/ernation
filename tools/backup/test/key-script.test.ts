@@ -11,6 +11,7 @@ const TMP_ROOT = fileURLToPath(new URL('../.tmp/', import.meta.url));
 const REPO = 'sahip/yedek-deposu';
 const SAVED = 'Yedek anahtarı kaydedildi (GitHub + Worker).';
 const SKIPPED = 'Hazırlık ortamı yok; atlandı.';
+const CONFIG = '--config worker/wrangler.jsonc';
 
 /** A fake command: records its argv, stdin, environment and working folder, prints some noise. */
 const FAKE = (name: string, tail: string) => `#!/bin/sh
@@ -42,8 +43,16 @@ describe('new-backup-key.sh', () => {
       gh: FAKE('gh', 'echo "✓ Set Actions secret (gh gürültüsü)"; echo "gh uyarısı" >&2'),
       npx: FAKE(
         'npx',
-        `case "$*" in *"deployments list"*) if [ "$FAKE_NO_STAGING" = 1 ]; then echo "staging yok" >&2; exit 1; fi; echo "deployments";; esac
-echo "✨ Success! Uploaded secret (wrangler gürültüsü)"`,
+        `case "$*" in
+  *"deployments list"*)
+    case "$FAKE_STAGING" in
+      missing) echo "✘ [ERROR] This Worker does not exist on your account. [code: 10007]" >&2; exit 1;;
+      down) echo "✘ [ERROR] fetch failed" >&2; exit 1;;
+    esac
+    echo "deployments";;
+  *"secret put BACKUP_KEY_SHA256 "*) if [ "$FAKE_FAIL_PROMOTE" = 1 ]; then echo "✘ [ERROR] Authentication error [code: 10000]" >&2; exit 1; fi;;
+esac
+echo "✨ Success! (wrangler gürültüsü)"`,
       ),
       openssl: FAKE('openssl', `exec "${realOpenssl}" "$@" < "$d/stdin"`),
     };
@@ -82,7 +91,8 @@ echo "✨ Success! Uploaded secret (wrangler gürültüsü)"`,
 
   const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
-  it('the key never appears on stdout, stderr or argv; gh receives the key and wrangler its sha256 on stdin, for production, and for staging only with --staging', async () => {
+  it('the key never appears on stdout, stderr or argv; rotation is two-phase: the Worker accepts the new hash before GitHub gets the key, then the old one goes', async () => {
+    const keys: string[] = [];
     for (const staging of [false, true]) {
       await rm(logDir, { recursive: true, force: true });
       await mkdir(logDir);
@@ -92,51 +102,80 @@ echo "✨ Success! Uploaded secret (wrangler gürültüsü)"`,
       const gh = all.filter((c) => c.cmd === 'gh');
       expect(gh).toHaveLength(1);
       const key = gh[0]!.stdin;
+      keys.push(key);
       expect(key).toMatch(/^erb_[A-Za-z0-9_-]{43}$/);
       expect(gh[0]!.argv).toEqual(['secret', 'set', 'ERNATION_BACKUP_KEY', '--repo', REPO]);
-      const wrangler = all.filter((c) => c.cmd === 'npx').map((c) => [c.argv.join(' '), c.stdin]);
-      const put = ['wrangler secret put BACKUP_KEY_SHA256 --config worker/wrangler.jsonc', sha(key)];
-      expect(wrangler).toEqual(
-        staging
-          ? [put, ['wrangler deployments list --config worker/wrangler.jsonc --env staging', ''], [`${put[0]} --env staging`, sha(key)]]
-          : [put],
-      );
+      const h = sha(key);
+      const envs = staging ? ['', ' --env staging'] : [''];
+      const expected = [
+        ...(staging ? [['npx', `wrangler deployments list ${CONFIG} --env staging`, '']] : []),
+        // 1. the new hash beside the old one; 2. GitHub; 3. the new hash as the only one.
+        ...envs.map((e) => ['npx', `wrangler secret put BACKUP_KEY_SHA256_NEXT ${CONFIG}${e}`, h]),
+        ['gh', 'secret set ERNATION_BACKUP_KEY --repo sahip/yedek-deposu', key],
+        ...envs.flatMap((e) => [
+          ['npx', `wrangler secret put BACKUP_KEY_SHA256 ${CONFIG}${e}`, h],
+          ['npx', `wrangler secret delete BACKUP_KEY_SHA256_NEXT ${CONFIG}${e}`, ''],
+        ]),
+      ];
+      expect(all.map((c) => [c.cmd, c.argv.join(' '), c.stdin]).filter((c) => c[0] !== 'openssl')).toEqual(expected);
       // Wrangler runs from the repository root, so --config resolves wherever the script was started.
       for (const c of all.filter((x) => x.cmd === 'npx')) expect(c.cwd).toBe(REPO_ROOT);
       // The key is never on a command line, in an environment or printed (nor its hash).
       for (const c of all) {
         expect(c.argv.join(' ')).not.toContain(key);
-        expect(c.argv.join(' ')).not.toContain(sha(key));
+        expect(c.argv.join(' ')).not.toContain(h);
         expect(c.env).not.toContain(key);
-        expect(c.env).not.toContain(sha(key));
+        expect(c.env).not.toContain(h);
       }
       for (const out of [r.stdout, r.stderr]) {
         expect(out).not.toContain(key);
         expect(out).not.toContain(key.slice(4, 20));
-        expect(out).not.toContain(sha(key));
+        expect(out).not.toContain(h);
       }
     }
     // Two runs, two different keys.
+    expect(new Set(keys).size).toBe(2);
   });
 
-  it('--staging with no staging deployment prints the skip line and exits 0', async () => {
-    const r = await run([REPO, '--staging'], { FAKE_NO_STAGING: '1' });
+  it('--staging with no staging Worker prints the skip line after the success line and exits 0', async () => {
+    const r = await run([REPO, '--staging'], { FAKE_STAGING: 'missing' });
     expect(r).toEqual({ code: 0, stdout: `${SAVED}\n${SKIPPED}\n`, stderr: '' });
     const all = await calls();
-    expect(all.filter((c) => c.cmd === 'npx' && c.argv.includes('put') && c.argv.includes('staging'))).toEqual([]);
+    expect(all.filter((c) => c.cmd === 'npx' && c.argv.includes('staging') && !c.argv.includes('deployments'))).toEqual([]);
     expect(all.filter((c) => c.cmd === 'gh')).toHaveLength(1);
   });
 
-  it('a failing gh stops the script with its own message and no key; no Worker secret is set', async () => {
+  it('a staging probe that fails for another reason stops before anything changes, with its own message', async () => {
+    const r = await run([REPO, '--staging'], { FAKE_STAGING: 'down' });
+    expect(r.code).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('Hazırlık ortamı yoklanamadı');
+    expect(r.stderr).toContain('fetch failed');
+    expect(r.stderr).not.toContain(SKIPPED);
+    expect((await calls()).filter((c) => c.cmd !== 'openssl').map((c) => c.argv.join(' '))).toEqual([`wrangler deployments list ${CONFIG} --env staging`]);
+  });
+
+  it('a failing gh stops the script before the old hash is replaced: the Worker still takes the old key', async () => {
     await writeFile(join(bin, 'gh'), `${FAKE('gh', 'echo "HTTP 404: Not Found" >&2; exit 1')}`);
     const r = await run([REPO]);
     expect(r.code).not.toBe(0);
     expect(r.stdout).toBe('');
     expect(r.stderr).toContain('HTTP 404: Not Found');
+    expect(r.stderr).toContain('yeniden çalıştırın');
     const all = await calls();
     const key = all.find((c) => c.cmd === 'gh')!.stdin;
     expect(r.stderr).not.toContain(key);
-    expect(all.filter((c) => c.cmd === 'npx')).toEqual([]);
+    expect(all.filter((c) => c.cmd === 'npx').map((c) => c.argv.join(' '))).toEqual([`wrangler secret put BACKUP_KEY_SHA256_NEXT ${CONFIG}`]);
+  });
+
+  it('a failing promotion after GitHub has the key leaves the Worker accepting it through the second hash', async () => {
+    const r = await run([REPO], { FAKE_FAIL_PROMOTE: '1' });
+    expect(r.code).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('BACKUP_KEY_SHA256_NEXT');
+    expect(r.stderr).toContain('yeniden çalıştırın');
+    const npx = (await calls()).filter((c) => c.cmd === 'npx').map((c) => c.argv.join(' '));
+    expect(npx).toEqual([`wrangler secret put BACKUP_KEY_SHA256_NEXT ${CONFIG}`, `wrangler secret put BACKUP_KEY_SHA256 ${CONFIG}`]);
   });
 
   it('no repository argument prints the usage and exits 2 without making a key', async () => {

@@ -80,13 +80,24 @@ describe('prunePlan', () => {
 
   it('a parca set without a manifest is kept for 48 h then deleted', () => {
     const n = tags(20, 25).map((t) => night(t, at(t)));
-    const orphanAt = at('2026-11-25', '04:10');
-    // A night killed after its parts were uploaded: a parca set, no gece set.
-    const orphan = { name: 'parca-2026-11-25-2', created_at: orphanAt, assets: [{ name: 'files-2026-11-25-2-1.tar.age', bytes: 5 }] };
+    // A night killed after its parts were uploaded: a parca set, no gece set. Its upload time is the one
+    // the tool wrote into its name (the end of 25 November at the latest), so the grace ends 28 November.
+    const orphan = { name: 'parca-2026-11-25-2', created_at: at('2026-11-25', '04:10'), assets: [{ name: 'files-2026-11-25-2-1.tar.age', bytes: 5 }] };
     const sets = [...n.flatMap((x) => x.sets), orphan];
     const manifests = n.map((x) => x.manifest!);
-    expect(prunePlan(sets, manifests, orphanAt + 47 * HOUR, null).deleteSets).toEqual([]);
-    expect(prunePlan(sets, manifests, orphanAt + 49 * HOUR, null).deleteSets).toEqual(['parca-2026-11-25-2']);
+    expect(prunePlan(sets, manifests, at('2026-11-27', '23:59'), null).deleteSets).toEqual([]);
+    expect(prunePlan(sets, manifests, at('2026-11-28', '00:01'), null).deleteSets).toEqual(['parca-2026-11-25-2']);
+  });
+
+  it("the grace counts from the date in the set's name, never from the store's created_at", () => {
+    const n = tags(20, 25).map((t) => night(t, at(t)));
+    // GitHub's release created_at is the target commit's date: weeks old for a set made an hour ago.
+    const orphan = { name: 'parca-2026-11-25-2', created_at: at('2026-10-01'), assets: [{ name: 'x.age', bytes: 5 }] };
+    const sets = [...n.flatMap((x) => x.sets.map((s) => ({ ...s, created_at: at('2026-10-01') }))), orphan];
+    expect(prunePlan(sets, n.map((x) => x.manifest!), at('2026-11-25', '05:00'), null)).toMatchObject({ deleteSets: [], deleteAssets: [], refused: null });
+    // A parca set whose name carries no date is never deleted.
+    const odd = { name: 'parca-yerel', created_at: 0, assets: [{ name: 'x.age', bytes: 5 }] };
+    expect(prunePlan([...sets, odd], n.map((x) => x.manifest!), at('2027-01-01'), null).deleteSets).not.toContain('parca-yerel');
   });
 
   it('an unreferenced part inside a parca set that is still referenced is deleted after 48 h; the set stays', () => {
@@ -97,7 +108,7 @@ describe('prunePlan', () => {
     const sets = [first, ...rest].flatMap((n) => n.sets);
     const manifests = [first, ...rest].map((n) => n.manifest!);
     const plan = prunePlan(sets, manifests, at('2026-11-27', '05:00'), null);
-    expect(plan).toEqual({ deleteSets: ['gece-2026-11-20'], deleteAssets: [{ set: 'parca-2026-11-20', name: 'files-1.tar.age' }], refused: null });
+    expect(plan).toMatchObject({ deleteSets: ['gece-2026-11-20'], deleteAssets: [{ set: 'parca-2026-11-20', name: 'files-1.tar.age' }], refused: null });
     // Within 48 h of the set's creation nothing inside it is deleted.
     expect(prunePlan(sets, manifests, at('2026-11-20') + 47 * HOUR, null).deleteAssets).toEqual([]);
   });
@@ -116,7 +127,7 @@ describe('prunePlan', () => {
       at('2026-11-30'),
       null,
     );
-    expect(plan2).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_manifest_unreadable' });
+    expect(plan2).toMatchObject({ deleteSets: [], deleteAssets: [], refused: 'prune_manifest_unreadable' });
   });
 
   it('more than 10 sets to delete are paced: at most 10 a night, oldest gece first, never refused', () => {
@@ -127,7 +138,7 @@ describe('prunePlan', () => {
     const nightsDeleted: string[][] = [];
     for (let night = 0; night < 6; night++) {
       const live = manifests.filter((m) => sets.some((s) => s.name === m.id));
-      const plan = prunePlan(sets, live, at('2026-11-25', '05:00') + night * DAY, { ...manifests.at(-1)!, store_sets: sets.length });
+      const plan = prunePlan(sets, live, at('2026-11-25', '05:00') + night * DAY, { ...manifests.at(-1)!, store_nights: live.map((m) => m.id) });
       expect(plan.refused).toBeNull();
       expect(plan.deleteSets.length).toBeLessThanOrEqual(10);
       // A set is deleted only once no remaining night names it: never a part a gece set left tonight still needs.
@@ -147,14 +158,59 @@ describe('prunePlan', () => {
     const rest = tags(17, 25).map((t, i) => night(t, at(t), { carried: i === 8 ? [part('gece-2026-11-16', 'd1.tar.gz.age')] : [] }));
     const all = [first, ...rest];
     const plan = prunePlan(all.flatMap((n) => n.sets), all.map((n) => n.manifest!), at('2026-11-25', '05:00'), null);
-    expect(plan).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_still_referenced' });
+    expect(plan).toMatchObject({ deleteSets: [], deleteAssets: [], refused: 'prune_still_referenced' });
   });
 
-  it('a store listing fewer sets than the previous run recorded → refused prune_store_shrank', () => {
-    const { sets, manifests } = nights('2026-11-16', 10);
-    const previous: Manifest = { ...manifests.at(-1)!, store_sets: sets.length + 1 };
-    expect(prunePlan(sets, manifests, at('2026-11-26'), previous)).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_store_shrank' });
-    expect(prunePlan(sets, manifests, at('2026-11-26'), { ...previous, store_sets: sets.length }).refused).toBeNull();
+  describe('a listing that misses something (P9-R82)', () => {
+    // 16–25 November; the 16th's part is carried by every later night. On the 25th, 19–25 are kept.
+    const build = () => {
+      const first = night('2026-11-16', at('2026-11-16'));
+      const rest = tags(17, 25).map((t) => night(t, at(t), { carried: first.parts }));
+      const all = [first, ...rest];
+      const manifests = all.map((n) => n.manifest!);
+      // The previous run (the 25th) recorded every night it saw.
+      const previous: Manifest = { ...manifests.at(-1)!, store_nights: manifests.slice(0, -1).map((m) => m.id) };
+      return { sets: all.flatMap((n) => n.sets), manifests: [...manifests.slice(0, -1), previous], previous };
+    };
+    const NOW = at('2026-11-26', '03:50');
+
+    it('a kept night missing from the listing refuses every delete and is carried in the nights recorded', () => {
+      const { sets, manifests, previous } = build();
+      const listing = sets.filter((s) => s.name !== 'gece-2026-11-22');
+      const plan = prunePlan(listing, manifests.filter((m) => m.id !== 'gece-2026-11-22'), NOW, previous);
+      expect(plan).toMatchObject({ deleteSets: [], deleteAssets: [], refused: 'prune_listing_incomplete' });
+      expect(plan.nights).toContain('gece-2026-11-22');
+      // Without the refusal its parca set would have looked unnamed: it is now named by nobody listed.
+      expect(prunePlan(listing, manifests.filter((m) => m.id !== 'gece-2026-11-22'), NOW, null).deleteSets).toContain('parca-2026-11-22');
+    });
+
+    it("a part a kept night names that is missing from the listing refuses every delete", () => {
+      const { sets, manifests, previous } = build();
+      expect(prunePlan(sets.filter((s) => s.name !== 'parca-2026-11-16'), manifests, NOW, previous)).toMatchObject({ refused: 'prune_listing_incomplete', deleteSets: [] });
+      // One asset left out of a listed set is enough.
+      const partial = sets.map((s) => (s.name === 'gece-2026-11-24' ? { ...s, assets: s.assets.filter((a) => a.name !== 'd1.tar.gz.age') } : s));
+      expect(prunePlan(partial, manifests, NOW, previous).refused).toBe('prune_listing_incomplete');
+    });
+
+    it('a missing night retention drops anyway (an owner prune, a night that crashed after pruning) does not refuse', () => {
+      const { sets, manifests, previous } = build();
+      // The 16th–18th are not kept; an owner prune deleted the 17th and its parca set before tonight.
+      const listing = sets.filter((s) => s.name !== 'gece-2026-11-17' && s.name !== 'parca-2026-11-17');
+      const plan = prunePlan(listing, manifests.filter((m) => m.id !== 'gece-2026-11-17'), NOW, previous);
+      expect(plan.refused).toBeNull();
+      // 19–25 are the 7 newest; the 16th's parca set is still carried by them.
+      expect(plan.deleteSets).toEqual(['gece-2026-11-16', 'gece-2026-11-18', 'parca-2026-11-18']);
+      expect(plan.nights).not.toContain('gece-2026-11-17');
+      expect(plan.nights).not.toContain('gece-2026-11-16');
+      expect(plan.nights).toContain('gece-2026-11-20');
+    });
+
+    it('a night a direct lookup found that the listing missed refuses every delete', () => {
+      const { sets, manifests, previous } = build();
+      const plan = prunePlan(sets, manifests, NOW, previous, { unlisted: ['gece-2026-11-26'] });
+      expect(plan).toMatchObject({ refused: 'prune_listing_incomplete', deleteSets: [], deleteAssets: [] });
+      expect(plan.nights).toContain('gece-2026-11-26');
+    });
   });
 });
 
@@ -280,6 +336,8 @@ describeAge('retention in the nightly', () => {
     const lastDelete = gh.events.map((e, i) => (e.startsWith('delete-') ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
     expect(gh.events.findIndex((e) => e.startsWith('create '))).toBeGreaterThan(lastDelete);
     expect(m.store_sets).toBe(24 - 8);
+    // The nights left are recorded: the next run expects them.
+    expect(m.store_nights).toEqual(['01', '06', '07', '08', '09', '10', '11', '12'].map((d) => `gece-2026-11-${d}`));
     expect(log).toContain('budandı: gece-2026-11-02');
     expect(fake.reports).toEqual([expect.objectContaining({ ok: true })]);
   });
@@ -343,10 +401,10 @@ describeAge('retention in the nightly', () => {
     // and it is deleted from the set, which stays for the parts later nights still carry.
     const sets = await store.listSets();
     const now = B + 3 * DAY;
-    expect(prunePlan(sets, [a, b], now, b)).toEqual({ deleteSets: [], deleteAssets: [], refused: null });
+    expect(prunePlan(sets, [a, b], now, b)).toMatchObject({ deleteSets: [], deleteAssets: [], refused: null });
     const later = sets.filter((s) => s.name !== a.id);
     const plan = prunePlan(later, [b], now, null);
-    expect(plan).toEqual({ deleteSets: [], deleteAssets: [{ set: oldPart.set, name: oldPart.name }], refused: null });
+    expect(plan).toMatchObject({ deleteSets: [], deleteAssets: [{ set: oldPart.set, name: oldPart.name }], refused: null });
     await store.deleteAsset(oldPart.set, oldPart.name);
     expect((await store.listSets()).find((s) => s.name === oldPart.set)!.assets.map((x) => x.name).sort()).toEqual(
       [a.appends[0]!.parts[0]!.name, a.segments[0]!.parts[0]!.name].sort(),

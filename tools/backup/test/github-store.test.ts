@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GitHubReleaseStore } from '../src/store/github';
-import { badGateway, FAKE_REPO, FAKE_TOKEN, FakeGitHub, rateLimited } from './fake-github';
+import { badGateway, FAKE_COMMIT_DATE, FAKE_REPO, FAKE_TOKEN, FakeGitHub, rateLimited } from './fake-github';
+import { fakeCiphertext } from './helpers/nights';
 
 const TMP_ROOT = fileURLToPath(new URL('../.tmp/', import.meta.url));
 
@@ -33,8 +34,8 @@ describe('GitHubReleaseStore', () => {
   });
 
   it('put creates the release once and uploads with Content-Length', async () => {
-    const a = randomBytes(3_000);
-    const b = randomBytes(10);
+    const a = fakeCiphertext(2_978);
+    const b = fakeCiphertext(10);
     const first = await store.put('parca-2026-12-04', 'history-2026-12-04-1.ndjson.gz.age', await file('a', a));
     await store.put('parca-2026-12-04', 'files-2026-12-04-1.tar.age', await file('b', b));
     expect(first).toEqual({ set: 'parca-2026-12-04', name: 'history-2026-12-04-1.ndjson.gz.age', bytes: 3_000, sha256: createHash('sha256').update(a).digest('hex') });
@@ -46,7 +47,7 @@ describe('GitHubReleaseStore', () => {
     const uploads = gh.requests.filter((r) => r.url.startsWith('https://uploads.github.com/'));
     expect(uploads.map((r) => [r.method, r.url, r.headers.get('content-length'), r.headers.get('content-type')])).toEqual([
       ['POST', `https://uploads.github.com/repos/${FAKE_REPO}/releases/${release.id}/assets?name=history-2026-12-04-1.ndjson.gz.age`, '3000', 'application/octet-stream'],
-      ['POST', `https://uploads.github.com/repos/${FAKE_REPO}/releases/${release.id}/assets?name=files-2026-12-04-1.tar.age`, '10', 'application/octet-stream'],
+      ['POST', `https://uploads.github.com/repos/${FAKE_REPO}/releases/${release.id}/assets?name=files-2026-12-04-1.tar.age`, '32', 'application/octet-stream'],
     ]);
     // Every request carries the token as a bearer and the API version.
     for (const r of gh.requests) {
@@ -56,7 +57,7 @@ describe('GitHubReleaseStore', () => {
 
     // A second store (the next run) finds the release instead of creating it.
     const again = new GitHubReleaseStore(FAKE_REPO, FAKE_TOKEN, gh.fetch);
-    await again.put('parca-2026-12-04', 'rooms.tar.age', await file('c', randomBytes(5)));
+    await again.put('parca-2026-12-04', 'rooms.tar.age', await file('c', fakeCiphertext(5)));
     expect(gh.events.filter((e) => e.startsWith('create'))).toEqual(['create parca-2026-12-04']);
 
     // get follows the redirect to the object host without the token and writes the bytes.
@@ -69,7 +70,7 @@ describe('GitHubReleaseStore', () => {
   });
 
   it('an upload left half done by a failed attempt is deleted and sent again', async () => {
-    const bytes = randomBytes(100);
+    const bytes = fakeCiphertext(78);
     const release = gh.seed('gece-2026-12-04', {});
     await store.listSets();
     // A 502 that leaves a "starter" asset with the same name behind, as GitHub does.
@@ -114,6 +115,8 @@ describe('GitHubReleaseStore', () => {
       ['100', '3'],
     ]);
     const s = sets.find((x) => x.name === 'parca-2026-01-01-10')!;
+    // created_at is the publication time, never the release's created_at (the target commit's date).
+    expect(gh.release('parca-2026-01-01-10')!.created_at).toBe(FAKE_COMMIT_DATE);
     expect(s).toEqual({ name: 'parca-2026-01-01-10', created_at: Date.UTC(2026, 0, 1) + 9_000, assets: [{ name: 'p9.age', bytes: 2 }] });
     // A half-uploaded asset is not listed.
     gh.release('parca-2026-01-01-1')!.assets.push({ id: 5_000, name: 'yarim.age', bytes: new Uint8Array(3), state: 'starter' });
@@ -145,6 +148,33 @@ describe('GitHubReleaseStore', () => {
     gh.queue.push(rateLimited(429, { 'retry-after': '3600' }));
     await expect(store.listSets()).rejects.toMatchObject({ code: 'store_rate_limited' });
     expect(sleeps).toEqual([]);
+  });
+
+  it('only age ciphertext goes up (the manifest is the one plain asset); an upload stored with the wrong size is deleted', async () => {
+    const plain = await file('plain', Buffer.from('{"title":"düz metin"}'));
+    await expect(store.put('parca-2026-12-04', 'pages.ndjson.gz.age', plain)).rejects.toMatchObject({ code: 'store_not_ciphertext' });
+    await expect(store.put('parca-2026-12-04', 'pages.ndjson', await file('p2', fakeCiphertext(10)))).rejects.toMatchObject({ code: 'store_not_ciphertext' });
+    expect(gh.events).toEqual([]);
+    await store.put('gece-2026-12-04', 'manifest.json.gz', plain);
+    expect(gh.events).toEqual(['create gece-2026-12-04', 'upload gece-2026-12-04/manifest.json.gz']);
+
+    // GitHub stored fewer bytes than were sent: the asset is removed, so no truncated part (or manifest) stays.
+    gh.truncateNextUpload = true;
+    await expect(store.put('gece-2026-12-04', 'd1.tar.gz.age', await file('d1', fakeCiphertext(50)))).rejects.toMatchObject({ code: 'store_size_mismatch' });
+    expect(gh.release('gece-2026-12-04')!.assets.map((a) => a.name)).toEqual(['manifest.json.gz']);
+  });
+
+  it('findSet looks one set up by its tag, outside any listing', async () => {
+    gh.seed('gece-2026-12-01', { 'manifest.json.gz': randomBytes(10), 'd1.tar.gz.age': randomBytes(4) }, Date.UTC(2026, 11, 1, 3, 47));
+    expect(await store.findSet('gece-2026-12-01')).toEqual({
+      name: 'gece-2026-12-01',
+      created_at: Date.UTC(2026, 11, 1, 3, 47),
+      assets: [
+        { name: 'manifest.json.gz', bytes: 10 },
+        { name: 'd1.tar.gz.age', bytes: 4 },
+      ],
+    });
+    expect(await store.findSet('gece-2026-12-02')).toBeNull();
   });
 
   it('errors never carry the token', async () => {
