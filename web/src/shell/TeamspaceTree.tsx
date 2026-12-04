@@ -7,7 +7,7 @@ import { MenuItem, Popover } from '../ui/Popover';
 import { createPage, movePage, useCreatingPage } from './actions';
 import { dropOnSpace } from './dnd';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
-import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
+import { endDrag, getDragged, getDraggedRowDb, setHint, useDropHint } from './drag-state';
 import { expandedRows, toggleRow } from './sidebar-prefs';
 import { TeamspaceIcon } from './TeamspaceIcon';
 import { onTreeKey } from './tree-keys';
@@ -37,9 +37,10 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
     if (!acceptsDrag(e)) return;
     e.preventDefault();
     const dragged = getDragged()!;
+    const rowDb = getDraggedRowDb();
     endDrag();
-    const target = dropOnSpace(ctx.model, dragged, { kind: 'teamspace', id: ts.id });
-    if (target) void movePage(dragged, target.parent, target.after);
+    const target = dropOnSpace(ctx.model, dragged, { kind: 'teamspace', id: ts.id }, rowDb);
+    if (target) void movePage(dragged, target.parent, target.after, { wasRow: rowDb !== null });
   };
   const toggle = () => toggleRow(`${key}:closed`);
 

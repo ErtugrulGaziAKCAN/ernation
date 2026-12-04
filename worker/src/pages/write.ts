@@ -180,7 +180,7 @@ const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: 
  * web session. For an access token or an AI connection template content does not exist (P7-R68:
  * 404 page_not_found, as `pageAccess` already answers). Any other page passes.
  */
-export function requireTemplateWrite(me: AuthUser, access: PageAccess): void {
+export function requireTemplateWrite(me: Pick<AuthUser, 'via'>, access: PageAccess): void {
   if (!access.page.template && !access.page.under_template) return;
   if (isAgent(me)) fail(404, 'page_not_found');
   if (!atLeast(access.level, 'edit')) fail(403, 'forbidden');
@@ -200,7 +200,7 @@ export const teamspaceWriteSql = (ts: string, uid: string) =>
 type TeamspaceTarget = { access: string; archived_at: number | null; member: number; r: number };
 
 /** 404 / 409 / 403 for a teamspace the caller wants to add a page to. */
-function checkTeamspaceTarget(me: AuthUser, t: TeamspaceTarget | undefined) {
+function checkTeamspaceTarget(me: Pick<AuthUser, 'role'>, t: TeamspaceTarget | undefined) {
   if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, 'teamspace_not_found');
   if (t.archived_at !== null) fail(409, 'teamspace_archived');
   if (!t.member || t.r < EDIT) fail(403, 'forbidden');
@@ -630,7 +630,8 @@ export async function restorePage(
     db.prepare(`${trashedWith} ${bumpDatabasesSql('SELECT id FROM sub', guard)}`).bind(id, me.id),
     db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
       .bind(id, me.id),
-    db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
+    // A restore moves the page's edit time, as an edit does (Notion parity, P7-R107).
+    db.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?3, edited_by = ?2 WHERE id = ?1 AND ${guard}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
@@ -655,6 +656,34 @@ type PageTarget = {
   kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null;
 };
 
+/** Who moves a page: the AuthUser, or the plain copy of it the Workspace DO gets over RPC (`moverOf`). */
+export type Mover = Pick<AuthUser, 'id' | 'role' | 'via'> & { connection?: { id: string } };
+
+/** The caller as plain data for the Workspace DO's `movePage` (an AuthUser holds more than RPC should carry). */
+export const moverOf = (me: Mover): Mover => ({ id: me.id, role: me.role, via: me.via, ...(me.connection ? { connection: { id: me.connection.id } } : {}) });
+
+/** A moved page as relinkSubpage reads it: its kind after the move decides whether a subpage block follows. */
+export type Moved = { id: string; title: string; kind: string; from: { kind: string; id: string | null }; to: { kind: string; id: string } };
+
+/**
+ * A move into or out of a database (Plan 7 Task 4b), as the Workspace DO hands it to movePage
+ * inside its lock (databases/page-rows.ts). `into`: the database the page becomes a row of, with
+ * what the DO worked out from its schema: the stored values a new row starts with (status
+ * defaults), their search text, the row's key among the rows the mover sees, and whether it takes
+ * a unique id. `out`: the database the page leaves (it is that database's row now).
+ */
+export type RowMove = {
+  into?: { db: string; props: string; search: string | null; position: string; unique: boolean };
+  out?: { db: string };
+};
+
+/** The page's database, when it is a row, with the caller's (?2) rank on it: moving a row out needs `edit` there. */
+const sourceDbStmt = (db: D1Database, id: string, uid: string) =>
+  db.prepare(
+    `SELECT sd.id, ${rankOnPageSql('sd', '?2')} AS r FROM pages sd
+     WHERE sd.id = (SELECT parent_id FROM pages WHERE id = ?1 AND kind = 'row' AND parent_kind = 'database') AND sd.kind = 'database'`,
+  ).bind(id, uid);
+
 /**
  * POST /api/pages/:id/move {parent, after?}: `full` on the page, `edit` on the
  * target (or membership with `edit` for a teamspace, or the caller's own
@@ -666,13 +695,29 @@ type PageTarget = {
  * become the owner's) and leaves only people's grants on descendants with
  * their own permissions; entering a closed or private teamspace takes
  * "everyone" away. The whole subtree takes the target's space. Two D1 calls.
+ *
+ * Into or out of a database (Plan 7 Task 4b, as Notion): a page moved under a database (a page
+ * parent naming a database) becomes one of its rows, and a row moved under a page, a teamspace or
+ * a private section becomes a page; a row moved under another database becomes that one's row. The
+ * page keeps its id, body, comments, history and sub-pages; an inheriting page takes the database's
+ * access (rows inherit it), one with its own permissions keeps them. A new row's title is its page
+ * title, its other values start empty or at their defaults (status), it gets the next unique id
+ * and lands at the end of the rows the mover sees (or after `after`, one of them). A row that
+ * leaves loses its values (its title stays); the relations naming it leave the other rows'
+ * values, as a deleted row's do (the Workspace DO's purge cleanup). A database moved under a
+ * database cannot be a row: it goes under a new row of that database named after it (its rows and
+ * views come along). Moving a row out also needs `edit` on its database; a template stays in its
+ * database (400 template_not_movable). These moves run inside the Workspace DO's lock (its cache,
+ * its relation cleanup, its open views): the Worker reads, then hands the move to the DO
+ * (`env`), which runs this function again with `rows`. One D1 read and one write batch in the DO.
  */
 export async function movePage(
   db: D1Database,
-  me: AuthUser,
+  me: Mover,
   id: string,
   body: Record<string, unknown>,
-  onMoved?: (moved: { id: string; title: string; kind: string; from: { kind: string; id: string | null }; to: { kind: string; id: string } }) => void,
+  onMoved?: (moved: Moved) => void,
+  opts: { env?: Env; rows?: RowMove; expect?: 'page' | 'database' } = {},
 ): Promise<string> {
   const parent = parseParent(body.parent);
   const after = parseAfter(body.after);
@@ -691,7 +736,7 @@ export async function movePage(
      SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
   ).bind(parent.id, id);
   const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
-  // Into a template's sub-page tree (F12): the room there, the moved pages, and the template the page is under now.
+  // Into or under a template's sub-page tree (F12): the room there, the moved pages, and the template the page is under now.
   const room =
     parent.kind === 'page'
       ? [
@@ -700,46 +745,78 @@ export async function movePage(
           templateRoomStmt(db, id),
         ]
       : [];
-  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt, ...room]);
+  // Under a database the DO places the row (rows.ts' rule: only rows the mover sees): no read of its rows here.
+  const { access, extra } = await pageAccess(db, me, id, [
+    targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id, true), blockedStmt, sourceDbStmt(db, id, me.id), ...room,
+  ]);
   const moving = requireLive(access, 'full');
   // Out of a template's tree or into one: template content, never an agent's (P6-R68).
   requireTemplateWrite(me, moving);
   const { page } = moving;
   // Nothing moves out of a page of the open import run (Plan 8 F6) …
   requireNotImported({ import_run: page.parent_import_run });
-  if (page.kind === 'row') fail(400, 'rows_not_supported');
-  // Into a template's tree: no such target for a token caller (P7-R68).
-  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(404, 'page_not_found');
+  // A template belongs to its database (Plan 6 Task 8): it never leaves it.
+  if (page.kind === 'row' && page.template) fail(400, 'template_not_movable');
+  const t = parent.kind === 'page' ? (extra[0]?.results[0] as PageTarget | undefined) : undefined;
+  if (parent.kind === 'page') {
+    if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
+    // Into a template's tree: no such target for a token caller (P7-R68).
+    if (t.under_tpl && isAgent(me)) fail(404, 'page_not_found');
+    // … nor into one (its rank is capped at view: the lock answers first).
+    requireNotImported(t);
+    if (t.r < EDIT) fail(403, 'forbidden');
+  }
+  const into = parent.kind === 'page' && t!.kind === 'database';
+  // A caller that named the parent's kind (MCP move-pages' `type`): a page parent that is a
+  // database, or a database parent that is not one, is refused rather than taken as the other.
+  if (parent.kind === 'page' && opts.expect !== undefined && into !== (opts.expect === 'database')) fail(400, 'invalid_parent');
+  const out = page.kind === 'row';
+  // A row moved into its own database stays where it is.
+  if (into && out && page.parent_id === parent.id) return pageBody((await db.batch([pageSelect(db, id, me.id)]))[0]);
+  if (out) {
+    // Moving a row out takes it from its database: `edit` there (P7 Task 4b), as for the target.
+    const src = extra[4]?.results[0] as { id: string; r: number } | undefined;
+    if (!src || src.id !== page.parent_id || src.r < EDIT) fail(403, 'forbidden');
+  }
+  if ((into || out) && !opts.rows) {
+    // The Workspace DO runs the move in its lock (databases/page-rows.ts): it checks everything again.
+    if (!opts.env) throw new Error('movePage: a move into or out of a database needs env');
+    const r = unwrap(await workspace(opts.env).movePage(moverOf(me), id, body, { into: into ? parent.id : null, out: out ? page.parent_id : null }));
+    if (r.moved) onMoved?.(r.moved);
+    return r.text;
+  }
+  // The DO's plan must still be what D1 holds (another write may have moved either page since).
+  if (opts.rows) {
+    const ok = (into ? opts.rows.into?.db === parent.id : !opts.rows.into) && (out ? opts.rows.out?.db === page.parent_id : !opts.rows.out);
+    if (!ok) fail(409, 'page_conflict');
+  }
+  const intoRows = into ? opts.rows!.into! : null;
+  // A database cannot be a row: it goes under a new row of the target named after it.
+  const wrap = into && page.kind === 'database' ? crypto.randomUUID() : null;
   if (room.length) {
-    const moving = (extra[5]?.results[0] as { n: number } | undefined)?.n ?? 1;
-    checkTemplateRoom(extra[4], moving, (extra[6]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);
+    const moving = (extra[6]?.results[0] as { n: number } | undefined)?.n ?? 1;
+    checkTemplateRoom(extra[5], moving + (wrap ? 1 : 0), (extra[7]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);
   }
 
   let to: { kind: 'teamspace' | 'private'; id: string };
   let targetAcl: string;
   let targetGuard: string; // over ?2 caller, ?9 / ?10 target space, ?13 target page, ?14 its ACL
   let closedTarget = false;
-  let parentKind: 'teamspace' | 'private' | 'page';
+  let parentKind: 'teamspace' | 'private' | 'page' | 'database';
   if (parent.kind === 'page') {
-    const t = extra[0]?.results[0] as PageTarget | undefined;
-    if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
-    // … nor into one (its rank is capped at view: the lock answers first).
-    requireNotImported(t);
-    if (t.r < EDIT) fail(403, 'forbidden');
-    if (t.kind === 'database') fail(400, 'rows_not_supported');
     if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, 'move_cycle');
-    to = { kind: t.space_kind, id: t.space_id };
-    targetAcl = t.acl_id;
-    closedTarget = t.space_kind === 'teamspace' && t.ts_access !== 'open';
-    parentKind = 'page';
-    targetGuard = `EXISTS (SELECT 1 FROM pages tp WHERE tp.id = ?13 AND tp.trashed_at IS NULL AND tp.kind <> 'database' AND tp.acl_id = ?14
+    to = { kind: t!.space_kind, id: t!.space_id };
+    targetAcl = t!.acl_id;
+    closedTarget = t!.space_kind === 'teamspace' && t!.ts_access !== 'open';
+    parentKind = into && !wrap ? 'database' : 'page';
+    targetGuard = `EXISTS (SELECT 1 FROM pages tp WHERE tp.id = ?13 AND tp.trashed_at IS NULL AND tp.kind ${into ? `= 'database'` : `<> 'database'`} AND tp.acl_id = ?14
       AND tp.space_kind = ?9 AND tp.space_id = ?10 AND ${rankOnPageSql('tp', '?2')} >= ${EDIT})`;
   } else if (parent.kind === 'teamspace') {
-    const t = extra[0]?.results[0] as TeamspaceTarget | undefined;
-    checkTeamspaceTarget(me, t);
+    const ts = extra[0]?.results[0] as TeamspaceTarget | undefined;
+    checkTeamspaceTarget(me, ts);
     to = { kind: 'teamspace', id: parent.id };
     targetAcl = `t:${parent.id}`;
-    closedTarget = t!.access !== 'open';
+    closedTarget = ts!.access !== 'open';
     parentKind = 'teamspace';
     targetGuard = teamspaceWriteSql('?10', '?2');
   } else {
@@ -758,13 +835,18 @@ export async function movePage(
   // The owner of a private section has full on everything in it: a page below
   // that gives the mover less than full cannot come along (it would open it to them).
   if (enteringPrivate && (extra[3]?.results[0] as { blocked: number } | undefined)?.blocked) fail(403, 'forbidden');
-  const position = positionFrom(extra[2]);
+  // A new row's key comes from the DO; a wrapped database is the only page under its new row.
+  const position = intoRows ? (wrap ? betweenRandom(null, null) : intoRows.position) : positionFrom(extra[2]);
 
   const oldAcl = page.acl_id;
   const newAcl = page.perm_custom ? oldAcl : targetAcl;
+  // ?15 the database a row leaves, ?16–?18 the new row's values, search text and unique-id flag,
+  // ?19 the database it lands in, ?20–?23 the wrapping row (id, key, title, search title), ?24 its icon.
   const p = [
-    id, me.id, Date.now(), parent.id, parentKind, position, oldAcl, newAcl, to.kind, to.id, page.space_kind, page.space_id,
+    id, me.id, Date.now(), wrap ?? parent.id, parentKind, position, oldAcl, newAcl, to.kind, to.id, page.space_kind, page.space_id,
     parent.kind === 'page' ? parent.id : null, parent.kind === 'page' ? targetAcl : null,
+    out ? page.parent_id : null, intoRows?.props ?? null, intoRows?.search ?? null, intoRows?.unique ? 1 : 0, into ? parent.id : null,
+    wrap, wrap ? intoRows!.position : null, wrap ? page.title : null, wrap ? normalizeForSearch(page.title) : null, wrap ? page.icon : null,
   ];
   const MARK = `EXISTS (SELECT 1 FROM pages mk WHERE mk.id = ?1 AND mk.position = ?6 AND mk.edited_at = ?3 AND mk.parent_id = ?4)`;
   const INH = `WITH RECURSIVE inh(id) AS (
@@ -775,25 +857,63 @@ export async function movePage(
   const STRIP = (g: string) => `${g}.acl_id IN (${CUSTOM})
     AND ((${g}.acl_id = 'c:' || ?1 AND ${g}.principal <> 'u:' || ?2) OR (${g}.acl_id <> 'c:' || ?1 AND substr(${g}.principal, 1, 2) <> 'u:'))`;
   const changed = (select: string) => insertChangesSql(select, me);
+  // Pages that are not rows, and the moved page itself when it became one (it leaves the sidebar).
+  const listed = (a: string) => (into && !wrap ? `(${a}.kind <> 'row' OR ${a}.id = ?1)` : `${a}.kind <> 'row'`);
+  // The moved page's own columns: a row's values and unique id come and go with its kind.
+  const kindSet = into && !wrap
+    ? `, kind = 'row', props = ?16, computed = NULL, search_props = ?17, props_edited_at = ?3,
+       unique_num = CASE WHEN ?18 = 1 THEN (SELECT next_unique_id FROM databases WHERE page_id = ?19) END`
+    : out
+      ? `, kind = 'page', props = NULL, computed = NULL, search_props = NULL, props_edited_at = NULL, unique_num = NULL`
+      : '';
+  const kindGuard = out
+    ? `AND kind = 'row' AND template = 0 AND parent_id = ?15
+       AND EXISTS (SELECT 1 FROM pages sd WHERE sd.id = ?15 AND sd.kind = 'database' AND ${rankOnPageSql('sd', '?2')} >= ${EDIT})`
+    : `AND kind ${into && !wrap ? `= 'page'` : `<> 'row'`}`;
 
   const stmts: D1PreparedStatement[] = [
-    prep(db, `UPDATE pages SET parent_id = ?4, parent_kind = ?5, position = ?6, edited_by = ?2, edited_at = ?3
-      WHERE id = ?1 AND trashed_at IS NULL AND acl_id = ?7 AND space_kind = ?11 AND space_id = ?12
+    prep(db, `UPDATE pages SET parent_id = ?4, parent_kind = ?5, position = ?6, edited_by = ?2, edited_at = ?3${kindSet}
+      WHERE id = ?1 AND trashed_at IS NULL AND acl_id = ?7 AND space_kind = ?11 AND space_id = ?12 ${kindGuard}
         AND ${hasFullSql('?1', '?2')} AND ${targetGuard}
         AND NOT EXISTS (
           WITH RECURSIVE up(id, parent_id, parent_kind) AS (
-            SELECT id, parent_id, parent_kind FROM pages WHERE id = ?4
+            SELECT id, parent_id, parent_kind FROM pages WHERE id = ${wrap ? '?13' : '?4'}
             UNION SELECT q.id, q.parent_id, q.parent_kind FROM pages q JOIN up ON q.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
           SELECT 1 FROM up WHERE id = ?1)
         ${enteringPrivate ? `AND NOT ${BELOW_NOT_FULL}` : ''}`, p),
   ];
+  if (wrap) {
+    // The wrapping row, made only once the database moved under it: a refused move leaves no row.
+    // Like every row it inherits its database's ACL and place; 0018's insert trigger stamps it.
+    stmts.push(
+      prep(db, `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
+          created_by, created_at, edited_by, edited_at, under_row, under_template, props, search_props, props_edited_at, unique_num)
+        SELECT ?20, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, ?22, ?23, '', ?24, ?21, ?2, ?3, ?2, ?3, d.under_row, d.under_template, ?16, ?17, ?3,
+               CASE WHEN ?18 = 1 THEN (SELECT next_unique_id FROM databases WHERE page_id = d.id) END
+        FROM pages d WHERE d.id = ?19 AND ${MARK}`, p),
+      prep(db, changed(`SELECT id AS page_id, 'row' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?20 AND ${MARK}`), p),
+    );
+  }
+  // A new row (or the wrapping one) took the database's next unique id.
+  if (into) stmts.push(prep(db, `UPDATE databases SET next_unique_id = next_unique_id + 1 WHERE page_id = ?19 AND ?18 = 1 AND ${MARK}`, p));
+  // The database a row left: its version moves (0018's trigger stays off for a page), so the DO and
+  // open views read it again; and a `left` entry under the row's old ACL tells a rows=1 reader that
+  // the row is no row of that data source any more (P7-R97: page_id "" when they cannot see it now).
+  if (out) {
+    stmts.push(
+      prep(db, bumpDatabasesSql('?15', MARK), p),
+      // The kind names the database it left (`left:<id>`): the rows=1 poll answers it as `left` with
+      // that data source as `ds` and, for a row now in another database, that one as `to_ds` (changes.ts).
+      prep(db, changed(`SELECT ?1 AS page_id, 'left:' || ?15 AS kind, ?7 AS acl_id, ?2 AS actor_id, ?3 AS at WHERE ${MARK}`), p),
+    );
+  }
   if (newAcl !== oldAcl) {
     // Rows move with their database's version once (databases/bypass.ts, P4-R83 I2); the sidebar
     // has no rows, so they get no `gone` or `move` rows of their own (one `row` row per database below).
     // `+acl_id` keeps SQLite on the walk, not the acl_id index (that plan read ~3,700 rows per row).
     stmts.push(
       prep(db, `${INH} ${changed(`SELECT id AS page_id, 'gone' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages
-        WHERE id IN (SELECT id FROM inh) AND +acl_id = ?7 AND kind <> 'row' AND ${MARK}`)}`, p),
+        WHERE id IN (SELECT id FROM inh) AND +acl_id = ?7 AND ${listed('pages')} AND ${MARK}`)}`, p),
       prep(db, `${INH} ${bumpDatabasesSql('SELECT id FROM inh', MARK)}`, p),
       prep(db, `${INH} UPDATE pages SET acl_id = ?8, ${STAMP_ROWS} WHERE id IN (SELECT id FROM inh) AND +acl_id = ?7 AND ${MARK}`, p),
     );
@@ -803,7 +923,10 @@ export async function movePage(
   // page lands below a row or a row lies between it and the moved page. The new value is read from
   // the new parent here, inside the write (a concurrent move above it cannot leave a stale value).
   // Within the same kind of place nothing below changes: the walk starts only when the moved page's
-  // own value changes, else it reads that one row.
+  // own value changes, else it reads that one row; a page that became a row or stopped being one
+  // (Task 4b) changes what its children get, so its walk always starts. A row's own value is its
+  // database's (`d.under_row`, as rows.ts inserts it).
+  const kindChanged = (into && !wrap) || out ? 1 : 0;
   stmts.push(
     // Into or out of a template's tree (P6-R68): `under_template` follows in the same walk, each page
     // 1 when the moved page lands under a template page or a page under one, or a template lies
@@ -811,9 +934,9 @@ export async function movePage(
     prep(db, `WITH RECURSIVE ur(id, kind, tpl, v, t) AS (
         SELECT id, kind, template, v, t FROM (
           SELECT m.id, m.kind, m.template, m.under_row, m.under_template,
-                 COALESCE((SELECT CASE WHEN np.kind = 'row' OR np.under_row = 1 THEN 1 ELSE 0 END FROM pages np WHERE np.id = ?4 AND ?5 = 'page'), 0) AS v,
-                 COALESCE((SELECT ${UNDER_TEMPLATE_SQL('np')} FROM pages np WHERE np.id = ?4 AND ?5 = 'page'), 0) AS t
-          FROM pages m WHERE m.id = ?1) WHERE v <> under_row OR t <> under_template
+                 COALESCE((SELECT CASE WHEN np.kind = 'row' OR np.under_row = 1 THEN 1 ELSE 0 END FROM pages np WHERE np.id = ?4 AND ?5 IN ('page', 'database')), 0) AS v,
+                 COALESCE((SELECT ${UNDER_TEMPLATE_SQL('np')} FROM pages np WHERE np.id = ?4 AND ?5 IN ('page', 'database')), 0) AS t
+          FROM pages m WHERE m.id = ?1) WHERE v <> under_row OR t <> under_template OR ${kindChanged} = 1
         UNION ALL SELECT c.id, c.kind, c.template, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END, CASE WHEN ur.tpl = 1 OR ur.t = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v, under_template = ur.t FROM ur
@@ -841,18 +964,24 @@ export async function movePage(
       prep(db, `${SUBTREE} UPDATE acl_grants SET level = 'none' WHERE principal = 'w' AND level <> 'none' AND acl_id IN (${CUSTOM}) AND ${MARK}`, p),
     );
   }
-  // A move row for every page whose place, ACL or space changed; one `row` row per database whose rows did.
+  // A move row for every page whose place, ACL or space changed; one `row` row per database whose
+  // rows did, the database a row left or landed in among them (Atlas's rows=1 sync reads them).
   const moved = crossSpace ? `${SUBTREE} SELECT id FROM sub` : newAcl !== oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
-  const rowsMoved = crossSpace || newAcl !== oldAcl ? ` UNION ALL ${databasesChangedSql(moved, '?2', '?3', MARK)}` : '';
+  const rowDbs = [...(into ? ['?19'] : []), ...(out ? ['?15'] : [])];
+  const dbIds = crossSpace || newAcl !== oldAcl ? (rowDbs.length ? `${moved} UNION SELECT ${rowDbs.join(' UNION SELECT ')}` : moved) : rowDbs.length ? `SELECT ${rowDbs.join(' UNION SELECT ')}` : null;
+  const rowsMoved = dbIds ? ` UNION ALL ${databasesChangedSql(dbIds, '?2', '?3', MARK)}` : '';
+  // `moved` is a WITH query when it walks: the union of database ids reads it as one subquery.
   stmts.push(
     prep(db, changed(`SELECT p.id AS page_id, 'move' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
-      WHERE p.id IN (${moved}) AND p.kind <> 'row' AND ${MARK}${rowsMoved}`), p),
+      WHERE p.id IN (${moved}) AND ${listed('p')} AND ${MARK}${rowsMoved}`), p),
     bumpSeq(db),
     pageSelect(db, id, me.id),
   );
   const results = await db.batch(stmts);
   if (!wrote(results[0])) fail(409, 'page_conflict');
-  onMoved?.({ id, title: page.title, kind: page.kind, from: { kind: page.parent_kind, id: page.parent_id }, to: { kind: parentKind, id: parent.id } });
+  // A page that became a row leaves its parent page's body (its kind is still a page's for relinkSubpage);
+  // a row that became a page gets a subpage block in its new parent page's.
+  onMoved?.({ id, title: page.title, kind: out && !into ? 'page' : page.kind, from: { kind: page.parent_kind, id: page.parent_id }, to: { kind: parentKind, id: wrap ?? parent.id } });
   return pageBody(results.at(-1));
 }
 

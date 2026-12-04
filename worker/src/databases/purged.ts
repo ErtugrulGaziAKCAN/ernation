@@ -53,6 +53,17 @@ function objectChunks(updates: Map<string, string>): string[] {
  */
 export async function dropFromRelations(ctx: RowsCtx, rows: { id: string; db: string }[], by: Writer): Promise<string[]> {
   if (rows.length === 0) return [];
+  const gone = new Set(rows.map((r) => r.id));
+  const found = await scan(ctx, rows);
+  return writeDrops(ctx, gone, found, by);
+}
+
+/** A row whose relation values (under `keys`, relations targeting `db`'s rows' database) name a row that left. */
+export type Holder = { id: string; db: string; keys: string[] };
+type Found = Holder & { props: string | null };
+
+/** The rows naming any of `rows` in a relation that targets its database, with their values now. */
+async function scan(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<Found[]> {
   const { d1 } = ctx;
   const gone = new Set(rows.map((r) => r.id));
   const idChunks = chunksOf([...gone], IDS_PER_CHUNK).map((c) => JSON.stringify(c));
@@ -68,12 +79,11 @@ export async function dropFromRelations(ctx: RowsCtx, rows: { id: string; db: st
   ).results;
   const byDb = new Map<string, string[]>();
   for (const p of props) byDb.set(p.db, [...(byDb.get(p.db) ?? []), p.prop]);
-  if (byDb.size === 0) return [];
-  const updates = new Map<string, string>();
-  const touched = new Set<string>();
+  const found: Found[] = [];
   for (const part of chunksOf([...byDb.entries()], MAX_DATABASES)) {
     const work = part.flatMap(([db, keys]) => idChunks.map((ids) => ({ db, keys, ids })));
-    const found = await d1.batch(
+    if (work.length === 0) continue;
+    const res = await d1.batch(
       work.map(({ db, keys, ids }) =>
         d1
           .prepare(
@@ -85,18 +95,64 @@ export async function dropFromRelations(ctx: RowsCtx, rows: { id: string; db: st
       ),
     );
     work.forEach(({ db, keys }, j) => {
-      for (const r of (found[j]?.results ?? []) as { id: string; props: string }[]) {
-        touched.add(db);
-        const values = JSON.parse(updates.get(r.id) ?? r.props ?? '{}') as Record<string, unknown>;
-        for (const k of keys) {
-          if (!Array.isArray(values[k])) continue;
-          const kept = strings(values[k]).filter((x) => !gone.has(x));
-          if (kept.length) values[k] = kept;
-          else delete values[k];
-        }
-        updates.set(r.id, JSON.stringify(values));
-      }
+      for (const r of (res[j]?.results ?? []) as { id: string; props: string | null }[]) found.push({ id: r.id, db, keys, props: r.props });
     });
+  }
+  return found;
+}
+
+/**
+ * The rows whose relation values name row `row` of database `row.db` now (a move out of it, Plan 7
+ * Task 4b, phase 1): read inside the DO's lock before the move, so the cleanup after it, and any
+ * retry of it, touches only them (P7-R97: relations made to the row later are never removed).
+ */
+export async function relationHolders(ctx: RowsCtx, row: { id: string; db: string }): Promise<Holder[]> {
+  return (await scan(ctx, [row])).map(({ id, db, keys }) => ({ id, db, keys }));
+}
+
+/**
+ * Phase 2 of a move's cleanup: `gone` leaves the relation values (`keys`) of `holders`, as their
+ * values are now (one read of those rows, then the same write as dropFromRelations). Answers the
+ * databases it changed.
+ */
+export async function dropFromHolders(ctx: RowsCtx, gone: string, holders: Holder[], by: Writer): Promise<string[]> {
+  if (holders.length === 0) return [];
+  const { d1 } = ctx;
+  const byId = new Map(holders.map((h) => [h.id, h]));
+  const reads = chunksOf([...byId.keys()], IDS_PER_CHUNK).map((c) =>
+    d1.prepare(`SELECT id, parent_id, props FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row'`).bind(JSON.stringify(c)),
+  );
+  const found: Found[] = [];
+  for (const r of await d1.batch(reads)) {
+    for (const row of (r.results ?? []) as { id: string; parent_id: string; props: string | null }[]) {
+      const h = byId.get(row.id);
+      // A holder that moved to another database since holds other relations now.
+      if (h && h.db === row.parent_id) found.push({ ...h, props: row.props });
+    }
+  }
+  return writeDrops(ctx, new Set([gone]), found, by);
+}
+
+/** `gone` out of `found`'s relation values: one write batch (versions, rows, one `row` change per database). */
+async function writeDrops(ctx: RowsCtx, gone: ReadonlySet<string>, found: Found[], by: Writer): Promise<string[]> {
+  const { d1 } = ctx;
+  const updates = new Map<string, string>();
+  const touched = new Set<string>();
+  for (const r of found) {
+    const values = JSON.parse(updates.get(r.id) ?? r.props ?? '{}') as Record<string, unknown>;
+    let changed = false;
+    for (const k of r.keys) {
+      if (!Array.isArray(values[k])) continue;
+      const list = strings(values[k]);
+      const kept = list.filter((x) => !gone.has(x));
+      if (kept.length === list.length) continue;
+      changed = true;
+      if (kept.length) values[k] = kept;
+      else delete values[k];
+    }
+    if (!changed && !updates.has(r.id)) continue;
+    touched.add(r.db);
+    updates.set(r.id, JSON.stringify(values));
   }
   if (updates.size === 0) return [];
   const changed = JSON.stringify([...touched]);
@@ -109,4 +165,25 @@ export async function dropFromRelations(ctx: RowsCtx, rows: { id: string; db: st
     d1.prepare(insertChangesSql(databasesChangedSql('SELECT value FROM json_each(?1)', '?2', '?3', '1'), by)).bind(changed, by.id, now),
   ]);
   return [...touched];
+}
+
+/**
+ * Which of `rows` are live rows of their database again (a row that came back after a move out, or
+ * a purged row a version restore re-created): their pending cleanup is dropped, so relations made to
+ * them since are kept (P7-R97). One D1 call (a statement per ~6,000 rows).
+ */
+export async function backAgain(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<Set<string>> {
+  if (rows.length === 0) return new Set();
+  // An entry is ~90 characters as JSON: each bound list stays under PARAM_MAX_CHARS.
+  const res = await ctx.d1.batch(
+    chunksOf(rows, Math.floor(PARAM_MAX_CHARS / 100)).map((part) =>
+      ctx.d1
+        .prepare(
+          `SELECT p.id FROM json_each(?1) j JOIN pages p ON p.id = j.value ->> '$.id'
+           WHERE p.kind = 'row' AND p.parent_id = j.value ->> '$.db' AND p.trashed_at IS NULL`,
+        )
+        .bind(JSON.stringify(part)),
+    ),
+  );
+  return new Set(res.flatMap((r) => (r.results ?? []) as { id: string }[]).map((r) => r.id));
 }
