@@ -261,20 +261,36 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const reachedRow = (id: string) => reached === null || reached.since !== null || reached.rows.has(id);
   const trashed = extras.gone;
 
-  // A Notion linked database (Task 11 rehearsal): another database object over a data source whose own
-  // database (the data source's parent) is in the extract. It is no database of its own: its block on
-  // the host page becomes a linked view of that database, with the views Notion lists for it.
-  const linkedCopies = new Map<string, string>();
+  // A Notion linked database (Task 11 rehearsal): another database object over data sources whose own
+  // database (each data source's parent) is in the extract. It is no database of its own: its block on
+  // the host page becomes a linked view of that database (one per data source when it shows several,
+  // P8-R99), with the views Notion lists for it. Copies of a data source whose own database is outside
+  // the extract are one group (P8-R99): the first (a root first, else the lowest id) is the database,
+  // the others are linked views of it.
+  const linkedCopies = new Map<string, string[]>();
   const rootIds = new Set(inventory.roots.map((r) => r.id));
+  const sourceOf = (ref: { id: string }) => dataSources.get(ref.id) ?? dataSources.get(uuidOf(ref.id) ?? '');
+  const ownerOf = (ds: { parent?: unknown }) => {
+    const raw = (ds.parent as { database_id?: unknown } | undefined)?.database_id;
+    return typeof raw === 'string' ? (uuidOf(raw) ?? raw) : null;
+  };
+  const orphanGroups = new Map<string, string[]>();
   for (const db of databases.values()) {
     const refs = db.data_sources ?? [];
-    if (refs.length !== 1) continue;
-    const ds = dataSources.get(refs[0]!.id) ?? dataSources.get(uuidOf(refs[0]!.id) ?? '');
-    const ownRaw = (ds?.parent as { database_id?: unknown } | undefined)?.database_id;
-    const own = typeof ownRaw === 'string' ? (uuidOf(ownRaw) ?? ownRaw) : null;
-    if (!ds || own === null || own === db.id) continue;
-    const owner = databases.get(own);
-    if (owner && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === ds.id)) linkedCopies.set(db.id, ds.id);
+    const sources = refs.map(sourceOf);
+    if (refs.length === 0 || sources.some((x) => !x)) continue;
+    if (sources.some((x) => ownerOf(x!) === db.id)) continue; // an original: it owns a data source
+    const held = sources.map((x) => {
+      const owner = databases.get(ownerOf(x!) ?? '');
+      return owner !== undefined && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === x!.id);
+    });
+    if (held.every(Boolean)) linkedCopies.set(db.id, sources.map((x) => x!.id));
+    else if (sources.length === 1) orphanGroups.set(sources[0]!.id, [...(orphanGroups.get(sources[0]!.id) ?? []), db.id]);
+  }
+  for (const [ds, group] of orphanGroups) {
+    if (group.length < 2) continue;
+    const host = group.find((d) => rootIds.has(d)) ?? [...group].sort()[0]!;
+    for (const d of group) if (d !== host) linkedCopies.set(d, [ds]);
   }
   // A linked database that is itself a root (Task 11b, P8-R95 f) has no host page: it becomes a page
   // of its own (its title, icon, cover and place) whose body is one linked view block.
@@ -399,14 +415,31 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       if (b.type === 'synced_block' && (b.synced_block as { synced_from?: unknown } | undefined)?.synced_from == null) synced.set(b.id, b as unknown as NotionBlockTree);
     });
   }
+  // A link or mention of a linked copy goes to the page that holds its linked view (P8-R99): the copy's
+  // block sits in that page's body (a root copy is a page of its own, linked by its own id).
+  const aliases = new Map<string, string>();
+  for (const dbId of linkedCopies.keys()) {
+    if (linkBlockOf.has(dbId)) continue;
+    const host = blockOwner.get(dbId) ?? (() => {
+      const p = databases.get(dbId)!.parent as { type?: string; page_id?: string; block_id?: string };
+      if (p.type === 'page_id' && p.page_id) return uuidOf(p.page_id) ?? p.page_id;
+      if (p.type === 'block_id' && p.block_id) return blockOwner.get(uuidOf(p.block_id) ?? p.block_id);
+      return undefined;
+    })();
+    if (host !== undefined && migrated.has(host)) {
+      aliases.set(dbId, host);
+      migrated.add(dbId);
+    }
+  }
+  tctx.aliases = aliases;
   const inlineDatabases = new Set([...liveDbs.values()].filter((x) => x.first && x.db.is_inline).map((x) => x.ern));
   // A linked database's views as the REST extract read them (the inventory's are MCP's).
   const restViews = new WeakSet<object[]>();
-  const linkedOverrides: Record<string, { type: 'linked_view'; data_source_id: string }> = {};
+  const linkedOverrides: Record<string, { type: 'linked_view'; data_source_id: string; data_source_ids?: string[] }> = {};
   const linkedViewDefs: Record<string, object[]> = {};
-  for (const [dbId, ds] of linkedCopies) {
+  for (const [dbId, sources] of linkedCopies) {
     const block = linkBlockOf.get(dbId) ?? dbId;
-    linkedOverrides[block] = { type: 'linked_view', data_source_id: ds };
+    linkedOverrides[block] = { type: 'linked_view', data_source_id: sources[0]!, ...(sources.length > 1 ? { data_source_ids: sources } : {}) };
     const v = viewFiles.get(dbId);
     if (v?.views) {
       linkedViewDefs[block] = v.views;

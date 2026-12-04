@@ -18,6 +18,8 @@ export type RichTextRefs = {
   user(notionId: string): string | null;
   /** Whether ErNation has this page or database (a mention of it is kept, a link to it rewritten). */
   page(id: string): boolean;
+  /** The ErNation page a kept page id stands for (a Notion linked database → the page holding it); default the id itself. */
+  resolve?(id: string): string;
   /** The app's origin for links to pages ErNation has; null keeps every link as written. */
   origin: string | null;
   /** The workspace zone a date mention's wall time is read in. */
@@ -100,7 +102,8 @@ export function mapNotionHref(url: string, refs: RichTextRefs): string | null {
   if (refs.origin === null) return href;
   const anchor = /#([0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(href)?.[1];
   const block = anchor ? dashed(anchor.replace(/-/g, '')) : null;
-  return `${refs.origin.replace(/\/+$/, '')}/p/${ref.id}${block && block !== ref.id ? `#b-${block}` : ''}`;
+  const page = refs.resolve?.(ref.id) ?? ref.id;
+  return `${refs.origin.replace(/\/+$/, '')}/p/${page}${block && block !== ref.id ? `#b-${block}` : ''}`;
 }
 
 /**
@@ -140,7 +143,7 @@ function mentionItem(item: NotionRichTextItem, styles: Styles, refs: RichTextRef
     case 'page':
     case 'database': {
       const id = parseRef(str(obj(m[type]).id));
-      if (id?.kind === 'id' && refs.page(id.id)) return [mentionOf('page', id.id, '', plain)];
+      if (id?.kind === 'id' && refs.page(id.id)) return [mentionOf('page', refs.resolve?.(id.id) ?? id.id, '', plain)];
       refs.lost?.('page', id?.kind === 'id' ? id.id : type);
       return asText();
     }

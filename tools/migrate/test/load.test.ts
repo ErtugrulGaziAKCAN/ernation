@@ -862,6 +862,79 @@ describe('review round 1', () => {
     expect(link.views.map((v) => v.name)).toEqual(['Kök tablo']);
   });
 
+  // P8-R99 (review 9): the linked-copy gaps.
+  /** A child_database block for `db` on the fixture's root page. */
+  const blockOnRoot = (ws: FakeWorkspace, db: string, title: string) => {
+    ws.blocks.set(db, { object: 'block', id: db, type: 'child_database', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, child_database: { title }, parent: { type: 'block_id', block_id: IDS.root } });
+    ws.children.set(IDS.root, [...ws.children.get(IDS.root)!, db]);
+  };
+
+  it('two linked copies of a data source whose own database is outside the extract: the first is the database, the other a linked view of it', async () => {
+    const ws = workspace();
+    const [L1, L2, OUTSIDE] = [id(0x371), id(0x372), id(0x37f)];
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: OUTSIDE };
+    ws.databases.delete(IDS.database);
+    ws.children.set(IDS.root, ws.children.get(IDS.root)!.filter((b) => b !== IDS.database));
+    for (const r of [IDS.row1, IDS.row2, IDS.row3, IDS.trashedRow]) (ws.pages.get(r)!.parent as { database_id: string }).database_id = OUTSIDE;
+    const base = { object: 'database' as const, parent: { type: 'page_id' as const, page_id: IDS.root }, icon: null, cover: null, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', is_inline: true, in_trash: false, data_sources: [{ id: IDS.dataSource, name: 'Görevler' }] };
+    ws.databases.set(L1, { ...base, id: L1, title: text('Birinci kopya') });
+    ws.databases.set(L2, { ...base, id: L2, title: text('İkinci kopya') });
+    blockOnRoot(ws, L1, 'Birinci kopya');
+    blockOnRoot(ws, L2, 'İkinci kopya');
+    const inv = withFavorite(inventory());
+    inv.overrides = {};
+    await extracted({ ws, inv });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.get(L1)!.kind).toBe('database');
+    expect(ern.nodes.has(L2)).toBe(false);
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(L1);
+    expect([...ern.links.values()].filter((l) => l.host === IDS.root).map((l) => [l.block, l.database])).toEqual([[L2, L1]]);
+  });
+
+  it('a linked copy of a database with two data sources becomes one linked view per data source', async () => {
+    const ws = workspace();
+    multiSource(ws);
+    const COPY = id(0x373);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.dataSources.get(DS2)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(COPY, { ...structuredClone(ws.databases.get(IDS.database)!), id: COPY, parent: { type: 'page_id', page_id: IDS.root }, title: text('İki kaynaklı kopya'), is_inline: true });
+    blockOnRoot(ws, COPY, 'İki kaynaklı kopya');
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.has(COPY)).toBe(false);
+    const links = [...ern.links.values()].filter((l) => l.host === IDS.root && l.block !== IDS.linkedView);
+    expect(links.map((l) => l.database).sort()).toEqual([IDS.database, DS2].sort());
+    expect(links.map((l) => l.block)).toContain(COPY);
+    const body = (ern.nodes.get(IDS.root)!.record as { content: Block[] }).content;
+    expect(body.filter((b) => b.type === 'database' && links.some((l) => l.block === b.id))).toHaveLength(2);
+  });
+
+  it('a mention of a linked copy and a link block to it point at the page that holds it', async () => {
+    const ws = workspace();
+    const COPY = id(0x374);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(COPY, { ...structuredClone(ws.databases.get(IDS.database)!), id: COPY, parent: { type: 'page_id', page_id: IDS.root }, title: text('Kopya'), is_inline: true });
+    blockOnRoot(ws, COPY, 'Kopya');
+    const MENTION = id(0x375);
+    const LINK = id(0x376);
+    const mention = { type: 'mention', mention: { type: 'database', database: { id: COPY } }, plain_text: 'Kopya', href: `https://www.notion.so/${COPY.replace(/-/g, '')}`, annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' } };
+    ws.blocks.set(MENTION, { object: 'block', id: MENTION, type: 'paragraph', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, paragraph: { rich_text: [mention], color: 'default' }, parent: { type: 'page_id', page_id: IDS.child } });
+    ws.blocks.set(LINK, { object: 'block', id: LINK, type: 'link_to_page', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, link_to_page: { type: 'database_id', database_id: COPY }, parent: { type: 'page_id', page_id: IDS.child } });
+    ws.children.set(IDS.child, [...(ws.children.get(IDS.child) ?? []), MENTION, LINK]);
+    await extracted({ ws });
+    const sink = new ReportSink();
+    const records = buildRecords(dir, withFavorite(inventory()), { people: new Map([[IDS.ayse, ERN.ayse], [IDS.bora, ERN.bora]]), origin: FAKE_ORIGIN, report: sink });
+    const child = records.find((x) => x.kind === 'page' && x.id === IDS.child) as { content: Block[] };
+    const para = child.content.find((b) => b.id === MENTION)!;
+    expect(para.content).toMatchObject([{ type: 'mention', props: { kind: 'page', id: IDS.root } }]);
+    expect(child.content.find((b) => b.id === LINK)).toMatchObject({ type: 'pageLink', props: { pageId: IDS.root } });
+    expect(sink.items().filter((i) => i.what === 'mention:unmigrated')).toEqual([]);
+  });
+
   it('I5: rows keep Notion\'s query order, and a row added in the middle is the only row sent again', async () => {
     const ws = workspace();
     // Notion lists row 2, row 3, then row 1 (all created at the same time).

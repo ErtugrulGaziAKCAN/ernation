@@ -68,6 +68,8 @@ export type ReportItem = { kind: 'unsupported' | 'dropped' | 'mapped' | 'manual'
 export type TransformBase = {
   people: ReadonlyMap<string, string>;
   migrated: ReadonlySet<string>;
+  /** A linked database's id → the page holding its linked view. */
+  aliases?: ReadonlyMap<string, string>;
   origin: string;
   tz: string;
   report: { add(item: ReportItem): void };
@@ -90,6 +92,7 @@ export function richTextRefs(ctx: RichTextCtx, object = ctx.pageId): RichTextRef
   return {
     user: (id) => ctx.people.get(id) ?? null,
     page: (id) => ctx.migrated.has(id),
+    resolve: (id) => ctx.aliases?.get(id) ?? id,
     origin: ctx.origin,
     tz: ctx.tz,
     lost: (kind, id) => (kind === 'link' ? report(ctx, 'link:unsafe', object) : report(ctx, 'mention:unmigrated', ctx.pageId, id)),

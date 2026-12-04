@@ -160,6 +160,15 @@ describe('fromNotionPageValue', () => {
     expect(readRichText([textObj('x', { text: { content: 'x', link: { url: 'javascript:alert(1)' } } })], { user: () => null, page: () => false, origin: null, tz: 'UTC' })).toEqual([{ type: 'text', text: 'x', styles: {} }]);
   });
 
+  // P8-R99: a page id that stands for another ErNation page (a Notion linked database → its host page).
+  it('resolve maps a kept page mention and a Notion link to the page it stands for', () => {
+    const refs: RichTextRefs = { user: () => null, page: () => true, resolve: (id) => (id === page(2) ? page(9) : id), origin: 'https://ernation.test', tz: 'UTC' };
+    const mention = { type: 'mention', mention: { type: 'page', page: { id: page(2) } }, plain_text: 'Eski', href: null };
+    expect(readRichText([mention], refs)).toEqual([{ type: 'mention', props: { kind: 'page', id: page(9), date: '', label: 'Eski' }, content: undefined }]);
+    const link = textObj('git', { text: { content: 'git', link: { url: `https://www.notion.so/${page(2).replace(/-/g, '')}` } } });
+    expect(readRichText([link], refs)).toEqual([{ type: 'link', href: `https://ernation.test/p/${page(9)}`, content: [{ type: 'text', text: 'git', styles: {} }] }]);
+  });
+
   it('an unsafe link keeps its text and is passed to lost as a link, without its address', () => {
     const lost: [string, string][] = [];
     const refs: RichTextRefs = { user: () => null, page: () => false, origin: null, tz: 'UTC', lost: (k, id) => lost.push([k, id]) };
