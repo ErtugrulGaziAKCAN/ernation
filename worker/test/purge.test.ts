@@ -118,6 +118,39 @@ describe('who may delete for good', () => {
   });
 });
 
+describe('row grants (Plan 5b): a grant never trashes, restores or purges', () => {
+  it('a full grant never purges', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Görev üstü');
+    const made = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: parent }, title: 'Görevler', properties: [{ name: 'Sorumlu', type: 'people' }] });
+    expect(made.status).toBe(201);
+    const created = (await made.json()) as { page: { id: string }; database: { schema: Schema } };
+    const dbId = created.page.id;
+    const sorumlu = created.database.schema.properties.find((p) => p.name === 'Sorumlu')!.id;
+    expect((await send('PATCH', `/api/databases/${dbId}/schema`, owner, { ops: [{ op: 'update', id: sorumlu, config: { row_access: 'full' } }] })).status).toBe(200);
+    const listed = (await (await send('POST', `/api/databases/${dbId}/rows`, owner, { rows: [{ title: 'A' }] })).json()) as { rows: { id: string }[] };
+    const a = listed.rows[0]!.id;
+    // The guest is listed on A (written straight into D1: the triggers derive the grant): full on A, nothing else.
+    await e.DB.prepare(`UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$."' || ?2 || '"', json(?3)) WHERE id = ?1`).bind(a, sorumlu, JSON.stringify([guest.id])).run();
+    const page = async () => e.DB.prepare('SELECT id, trashed_at, props FROM pages WHERE id = ?').bind(a).first();
+    const answer = async (res: Response) => [res.status, ((await res.json()) as { code: string }).code];
+    const get = await send('GET', `/api/pages/${a}`, guest);
+    expect([get.status, ((await get.json()) as { page: { level: string } }).page.level]).toEqual([200, 'full']);
+
+    // Live: the guest can neither trash nor purge it.
+    const live = await page();
+    expect(await answer(await send('DELETE', `/api/pages/${a}`, guest))).toEqual([403, 'forbidden']);
+    expect(await answer(await purge(guest, a))).toEqual([404, 'page_not_found']);
+    expect(await page()).toEqual(live);
+    // In the trash: neither restore nor purge.
+    await trash(owner, a);
+    const trashed = await page();
+    expect(await answer(await send('POST', `/api/pages/${a}/restore`, guest, {}))).toEqual([403, 'forbidden']);
+    expect(await answer(await purge(guest, a))).toEqual([404, 'page_not_found']);
+    expect(await page()).toEqual(trashed);
+    expect(await trashIds(guest)).not.toContain(a);
+  });
+});
+
 describe('what goes', () => {
   it('the owner deletes a private page for good: its subtree, a database with its rows, files and shard bytes, history, favorites, rooms, search rows, grants', async () => {
     // A private page with its own permissions (shared with the member), a child, a database under
@@ -550,6 +583,45 @@ describe('fix round 1: relation values lose the deleted rows (PR8-R1 e)', () => 
     // The cron also started the search backfill (migrations leave meta.backfill not done): it would
     // step every second over this file's thousands of pages, its alarms landing in later tests.
     await stopBackfill();
+  });
+});
+
+describe('go-live fix: the relation cleanup of a purged row reads what names it, not every row of the related database (F23)', () => {
+  it('a one-way relation from a 600-row database: the holder loses the id, and the cleanup reads far fewer rows than the database holds', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Dizin');
+    const { id: dbB, rows: [b1, b2] } = await dbWith(owner, parent, 'Hedef', ['b1', 'b2']);
+    const { id: dbC, rows: [c1] } = await dbWith(owner, parent, 'Büyük bağlı', ['c1']);
+    const sc = await schemaOps(owner, dbC, [{ op: 'add', property: { name: 'Tek yön', type: 'relation', config: { target: dbB } } }]);
+    const tek = pid(sc, 'Tek yön');
+    const space = (await e.DB.prepare('SELECT space_kind, space_id, acl_id FROM pages WHERE id = ?').bind(dbC).first()) as { space_kind: string; space_id: string; acl_id: string };
+    // 600 more rows of the related database, written by plain SQL as an import does: each names b2.
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+       INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?1, 'database', 'row', ?2, ?3, ?4, 'Satır ' || i, 'satir ' || i, '', ?5, 1, ?5, 1, json_object(?6, json_array(?7)) FROM n`,
+    ).bind(dbC, space.space_kind, space.space_id, space.acl_id, owner.id, tek, b2).run();
+    expect((await send('PATCH', `/api/pages/${c1}/properties`, owner, { values: { [tek]: [b1, b2] } })).status).toBe(200);
+    // The index follows the writes (insert by SQL, update through the API).
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b2)).toBe(601);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b1)).toBe(1);
+
+    await trash(owner, b1!);
+    const counting = countingDb(e.DB);
+    const res = await withDoDb(counting.db, () => purge(owner, b1!));
+    expect(res.status).toBe(200);
+    expect((await props(c1!))[tek]).toEqual([b2]);
+    // The index lost the purged row's entries once the holder was rewritten; the 600 others keep b2.
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b1)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b2)).toBe(601);
+    const scans = counting.statements().filter((st) => /json_each\(pages\.props\)|relation_refs/.test(st.sql));
+    expect(scans.length).toBeGreaterThan(0);
+    // Before the index this statement read every row of the 601-row database (~1,800 reads).
+    expect(Math.max(...scans.map((st) => st.rowsRead))).toBeLessThan(60);
+    // A row deleted for good leaves no entry as a holder either.
+    await trash(owner, c1!);
+    expect((await purge(owner, c1!)).status).toBe(200);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE from_id = ?', c1)).toBe(0);
   });
 });
 

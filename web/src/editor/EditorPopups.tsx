@@ -240,10 +240,8 @@ function PasteMenu({ editor, popup, m, onClose }: { editor: AnyEditor; popup: Ex
     if (r) fn(r.from, r.to);
   };
   const mention = replace((from, to) => {
-    const page = pageId ? model?.byId.get(pageId) : undefined;
-    editor.prosemirrorView?.dispatch(
-      editor.prosemirrorState.tr.replaceWith(from, to, editor.pmSchema.nodes.mention!.create({ kind: 'page', id: pageId, date: '', label: page?.title ?? '' })),
-    );
+    // By id only (P5b-R45): the page's title is drawn per reader.
+    editor.prosemirrorView?.dispatch(editor.prosemirrorState.tr.replaceWith(from, to, editor.pmSchema.nodes.mention!.create({ kind: 'page', id: pageId, date: '', label: '' })));
   });
   const bookmark = replace((from, to) => {
     const view = editor.prosemirrorView;
@@ -301,7 +299,7 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
           placeholder={m.editor.blockMenu.moveSearch}
           onClose={back}
           onPick={(p) => {
-            const block = { type: 'pageLink', props: { pageId: p.id, label: p.title } };
+            const block = { type: 'pageLink', props: { pageId: p.id } };
             const now = editor.getBlock(popup.blockId) as { id: string; content?: unknown } | undefined;
             if (now && Array.isArray(now.content) && now.content.length === 0) editor.replaceBlocks([now.id], [block as never]);
             else if (now) editor.insertBlocks([block as never], now.id, 'after');

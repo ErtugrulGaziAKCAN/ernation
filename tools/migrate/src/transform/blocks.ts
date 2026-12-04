@@ -36,6 +36,9 @@ export type BlocksCtx = RichTextCtx & {
 };
 
 /** Notion's block types with no ErNation form and the report key of each; any other unknown type is `block:unsupported`. */
+/** The label before a Google Drive placeholder (P8-R108); the web app keeps no i18n for imported content, so Turkish like the other import notices. */
+export const DRIVE_PLACEHOLDER = "Google Drive bağlantısı — Notion'dan taşınamadı, buraya ekleyin";
+
 const UNSUPPORTED: Readonly<Record<string, ReportKey>> = {
   button: 'block:button',
   unsupported: 'block:unsupported',
@@ -138,6 +141,11 @@ class Walk {
     // The API names what it cannot give in `unsupported.block_type` (a Google Drive block is `drive`).
     const inner = b.type === 'unsupported' ? str(payloadOf(b).block_type) : '';
     const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+    if (type === 'drive') {
+      // P8-R108: the API gives no address, so the block becomes a labelled, empty bookmark the game designer fills in.
+      report(this.ctx, 'block:drive', b.id, 'drive');
+      return [mk('paragraph', uuidv5(`${id}:drive`), {}, run(DRIVE_PLACEHOLDER)), mk('bookmark', id, { url: '' }), ...children];
+    }
     report(this.ctx, Object.hasOwn(UNSUPPORTED, type) && type !== 'button' ? UNSUPPORTED[type]! : 'block:unsupported', b.id, type);
     return [this.warning(id, type, children)];
   }
@@ -357,12 +365,13 @@ class Walk {
         return this.bookmark(b, id, str(p.url));
       case 'child_page':
         // The page's own blocks are its own body (Task 7 walks it); a copy links to it instead of owning it.
-        return [mk(inCopy ? 'pageLink' : 'subpage', id, { pageId: b.id.toLowerCase(), label: str(p.title) })];
+        // By id only (P5b-R45): ErNation draws each reader's title.
+        return [mk(inCopy ? 'pageLink' : 'subpage', id, { pageId: b.id.toLowerCase(), label: '' })];
       case 'child_database': {
         const db = b.id.toLowerCase();
-        if (inCopy) return [mk('pageLink', id, { pageId: db, label: str(p.title) })];
+        if (inCopy) return [mk('pageLink', id, { pageId: db, label: '' })];
         if (this.ctx.inlineDatabases.has(db)) return [mk('database', id, { databaseId: db, linkId: '' })];
-        return [mk('subpage', id, { pageId: db, label: str(p.title) })];
+        return [mk('subpage', id, { pageId: db, label: '' })];
       }
       case 'link_to_page':
         return this.pageLink(b, id, ids, inCopy);

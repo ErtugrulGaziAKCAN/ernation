@@ -356,6 +356,7 @@ const API_OUTSIDE: Record<string, 'session' | string> = {
   'PUT /api/backup/restore/rooms/:id/state': 'the backup key only (a token gets 401 backup_key_invalid); a backup or restore of the whole workspace, no caller',
   'GET /api/backup/restore/fts': 'the backup key only (a token gets 401 backup_key_invalid); a backup or restore of the whole workspace, no caller',
   'POST /api/backup/restore/close': 'the backup key only (a token gets 401 backup_key_invalid); a backup or restore of the whole workspace, no caller',
+  'POST /api/pages/titles': 'session',
   'GET /api/inbox/count': 'session',
   'POST /api/inbox/read': 'session',
   'POST /api/inbox/archive': 'session',

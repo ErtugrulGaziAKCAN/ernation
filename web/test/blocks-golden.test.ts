@@ -4,10 +4,13 @@
 // custom blocks included), so nothing is left out of the comparison: the blocks the editor
 // draws produce exactly the ProseMirror JSON and Yjs XML the room, REST and MCP write.
 import { ServerBlockNoteEditor } from '@blocknote/server-util';
-import { blocksToPmDoc, FRAGMENT, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { stripRefTitles, blocksToPmDoc, FRAGMENT, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+import { ALL_BLOCKS as ALL_BLOCKS_WITH_TITLES, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+
+// A page body names pages by id only (P5b-R45): what a room's document holds is the fixture without page titles.
+const ALL_BLOCKS = stripRefTitles(ALL_BLOCKS_WITH_TITLES);
 import { HOSTILE_MARKDOWN } from '../../shared/test/fixtures/hostile';
 import { editorSchema } from '../src/editor/schema';
 

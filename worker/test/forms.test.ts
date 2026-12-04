@@ -351,7 +351,8 @@ describe('form submissions', () => {
     expect(measured.ok).toBe(true);
     expect(measured.calls).toBe(2);
     expect(measured.written).toBeLessThanOrEqual(18);
-    expect(measured.read).toBeLessThanOrEqual(95);
+    // 0042's relation_refs and Plan 5b's 0036 row_access triggers together (96 measured in CI).
+    expect(measured.read).toBeLessThanOrEqual(105);
     // The log holds what D1 reported for it.
     const logged = await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.sql.exec<{ rows: number }>('SELECT rows FROM form_log WHERE actor = ? ORDER BY at DESC LIMIT 1', bea.id).one().rows);
     expect(logged).toBe(measured.written);

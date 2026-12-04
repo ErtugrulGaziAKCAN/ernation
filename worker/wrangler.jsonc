@@ -66,9 +66,8 @@
   // (`ernation-sql-staging`, wrangler.sql.jsonc `env.staging`), so nothing it does reaches production
   // data. Deployed by hand only (`--env staging`), never by Workers Builds; no cron. vars, D1, KV,
   // Durable Object bindings and rate limits are not inherited by an environment, so they are restated
-  // here; the DO migrations, build and rules are inherited. The two TASK13_* ids are placeholders the
-  // controller fills in Task 13 once the owner approves creating the D1 and the KV namespace (the
-  // commands are in docs/TASIMA.md §3); until then `--env staging` cannot deploy.
+  // here; the DO migrations, build and rules are inherited. The D1 and KV ids below are the
+  // staging resources the owner approved in Task 13 (docs/TASIMA.md §3); they are not secret.
   "env": {
     "staging": {
       "name": "ernation-staging",
@@ -79,11 +78,11 @@
         {
           "binding": "DB",
           "database_name": "ernation-staging",
-          "database_id": "TASK13_STAGING_D1_ID",
+          "database_id": "330c5b1a-367f-48b0-9fa6-9272bb395b55",
           "migrations_dir": "migrations"
         }
       ],
-      "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "TASK13_STAGING_KV_ID" }],
+      "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "8ba805bea1de48038105b54da3f83d66" }],
       "durable_objects": {
         "bindings": [
           { "name": "PAGE_ROOM", "class_name": "PageRoom" },

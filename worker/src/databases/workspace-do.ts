@@ -31,6 +31,7 @@ import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import type { GrantBudget } from './row-access';
 import { backAgain, dropFromHolders, dropFromRelations, relationHolders, stillReferenced, type Holder } from './purged';
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
@@ -256,12 +257,13 @@ export class Workspace extends DurableObject {
    * duplicates of the hour wrote duplicateRowsPerHour D1 rows. Retry-After: when enough of the
    * hour's duplicates have left it.
    */
-  private duplicateRefusal(by: Caller): DbResult<never> | null {
+  private duplicateRefusal(by: Caller, extraRows = 0): DbResult<never> | null {
     const now = Date.now();
     const log = this.ctx.storage.sql
       .exec<{ at: number; rows: number }>('SELECT at, rows FROM duplicate_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
       .toArray();
-    let rows = log.reduce((n, d) => n + d.rows, 0);
+    // `extraRows`: D1 rows the copy is known to write beyond the hour's log (its row grants, Plan 5b Task 5).
+    let rows = log.reduce((n, d) => n + d.rows, 0) + extraRows;
     if (log.length < DUPLICATES_PER_HOUR && rows < this.duplicateRowsPerHour) return null;
     // The first entry whose leaving brings both under their limits.
     let free = now + HOUR_MS;
@@ -493,7 +495,10 @@ export class Workspace extends DurableObject {
       // The formula result types of databases whose formulas may read another one (a formula and a
       // relation), before the ops: a dependant is told only when its types change (P5-R79, review N5).
       const typesBefore = this.dependantTypes();
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz);
+      // Grants the ops make charge the person's hour budget of copy rows (P5b-R42), logged once written.
+      const grant: { budget: GrantBudget; rows?: number } = { budget: (extra) => this.duplicateRefusal(by, extra) };
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz, grant);
+      if (r.ok && grant.rows) this.noteDuplicate(by, grant.rows);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
         return r;
@@ -862,9 +867,9 @@ export class Workspace extends DurableObject {
       const { ctx, written } = this.countingCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
-      const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
+      const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats, budget: (extra) => this.duplicateRefusal(by, extra) });
       if ('row' in r) {
-        const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats, budget: (extra) => this.duplicateRefusal(by, extra) });
         // Inline databases copied with the rows: their formulas and rollups follow (P6-R65 I5).
         if (out.ok) await this.recomputeAfter(ctx, out.value.databases, by, true);
         if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
@@ -887,7 +892,7 @@ export class Workspace extends DurableObject {
       const { ctx, written } = this.countingCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
-      const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats, budget: (extra) => this.duplicateRefusal(by, extra) });
       if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
@@ -901,7 +906,7 @@ export class Workspace extends DurableObject {
   private copyOpts(by: Caller) {
     const stats: DuplicateStats = { bodiesRead: [] };
     this.lastDuplicate = stats;
-    return { limits: this.duplicateLimits, stats, budget: () => this.duplicateRefusal(by) };
+    return { limits: this.duplicateLimits, stats, budget: (extra = 0) => this.duplicateRefusal(by, extra) };
   }
 
   /** GET /api/databases/:id/templates: the database's templates and its default (`view`). */

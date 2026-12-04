@@ -1,6 +1,6 @@
 import {
   atLeast, COMMENT_MARK_ATTRS, commentMarkKey, commentToY, FRAGMENT, isReactionEmoji, MAX_COMMENTS_PER_THREAD, MAX_QUOTE_CHARS,
-  MAX_THREADS_MAP_BYTES, MAX_THREADS_PER_PAGE, reactionKey, reactionToY, THREADS_MAP, threadToY, validateCommentBody, yToThread,
+  MAX_THREADS_MAP_BYTES, MAX_THREADS_PER_PAGE, reactionKey, reactionToY, stripRefTitles, THREADS_MAP, threadToY, validateCommentBody, yToThread,
   type Block, type CommentData, type ErrorCode, type ErrorParams, type Level, type ThreadData, type ThreadMeta,
 } from '@ernation/shared';
 import * as Y from 'yjs';
@@ -273,7 +273,8 @@ export function threadFromJson(j: string | null | undefined): Stored | null {
       reactions: (c.reactions as { emoji: string; createdAt: string; userIds: string[] }[]).map((r) => ({ ...r, createdAt: date(r.createdAt) })),
       metadata: c.metadata as CommentData['metadata'],
     };
-    return c.deletedAt !== undefined ? { ...base, deletedAt: date(c.deletedAt), body: undefined } : { ...base, body: c.body };
+    // A body stored before P5b-R45 may hold page titles: the map (the shared document) gets ids only.
+    return c.deletedAt !== undefined ? { ...base, deletedAt: date(c.deletedAt), body: undefined } : { ...base, body: stripRefTitles(c.body) };
   });
   const t: Stored = {
     type: 'thread',

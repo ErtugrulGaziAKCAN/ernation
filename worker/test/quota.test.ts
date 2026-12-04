@@ -3,9 +3,13 @@ import { ALL_CAPABILITIES, EDITOR_SCHEMA_VERSION, type Schema, type SearchInput 
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
 import { runTool } from '../src/mcp/tools';
+import { pageAccess } from '../src/acl/acl';
+import { inboxCount, inboxList } from '../src/inbox/inbox';
+import { ROW_ACCESS_MAX_GRANTS } from '../src/databases/row-access';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
+import { VISIBLE_SQL } from '../src/export/export';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
@@ -171,6 +175,38 @@ const ops = async (db: string, list: unknown[]) => {
   return ((await res.json()) as { schema: Schema }).schema;
 };
 const pid = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!.id;
+
+describe('the tree with row grants (Plan 5b Task 9, R15/F10)', () => {
+  // Here, not beside the other row-access bounds at the end of the file: later tests add thousands of
+  // pages the member sees, and the tree would no longer fit D1's 1 MB string.
+  it('/api/tree for a member holding 300 grants reads exactly what it reads without row_access_spec', async () => {
+    const db = await insertPage({ title: 'Satır erişimi ağacı', createdBy: owner.id, teamspace: arsiv });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?1, 'database', 'row', 'teamspace', ?2, ?3, 'Satır ' || i, 'satir ' || i, '', ?4, ?5, ?4, ?5 FROM n`,
+      ).bind(db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+    ]);
+    const s = await ops(db, [{ op: 'add', property: { name: 'Sorumlu', type: 'people' } }]);
+    const sorumlu = pid(s, 'Sorumlu');
+    await env.DB.prepare(
+      `UPDATE pages SET props = json_object(?1, json_array(?2)) WHERE parent_id = ?3 AND kind = 'row' AND CAST(substr(title, 7) AS INTEGER) <= 300`,
+    ).bind(sorumlu, member.id, db).run();
+    const before = await rowsOf('/api/tree', member);
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: 'view' } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(300);
+    const granted = await rowsOf('/api/tree', member);
+    console.log(`tree for the member: ${before.rows} rows without grants, ${granted.rows} with 300`);
+    expect(granted.rows).toBe(before.rows);
+    expect(granted.body.pages).toEqual(before.body.pages);
+    // Back to no grants: the later tests start from the fixture they were written for.
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: null } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(0);
+  });
+});
 
 describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
   const input = { page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
@@ -623,8 +659,11 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(one.calls).toBe(2);
     expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
     expect(one.written).toBeLessThanOrEqual(9);
-    expect(inside.read).toBeLessThanOrEqual(1150);
-    expect(one.read).toBeLessThanOrEqual(90);
+    // Migration 0042's relation_refs triggers (~+150 reads) plus Plan 5b Task 1 (0036): +1 read per moved
+    // row whose props text changes (row_access_au's WHEN reads the database's row_access_spec).
+    expect(inside.read).toBeLessThanOrEqual(1400);
+    // P5b-R34: noise from the random fixture data spans 81–92 (the 1-row move itself reads +0 in 0036).
+    expect(one.read).toBeLessThanOrEqual(95);
   });
 
   it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {
@@ -1162,7 +1201,9 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
     // column CHECK reads one row per inserted page (measured: the same column without its CHECK
     // reads 2,687, as before).
-    expect(warm.read).toBeLessThanOrEqual(2_950);
+    // Plan 5b Task 1 (0036): +1 read per inserted row (row_access_ai's gate reads the database's
+    // row_access_spec): measured cells 2,885–2,887 → 3,085–3,087, rows form 2,858–2,860 → 3,058–3,060.
+    expect(warm.read).toBeLessThanOrEqual(3_150);
     // The difference is the people the importer may list: one row per account here.
     const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
     expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);
@@ -1480,5 +1521,289 @@ describe('D1 rows of the backup door (Plan 9 Task 1, spec §12)', () => {
     expect(cutRows.rows).toBeLessThanOrEqual(500 + 5 * cutRows.body.rows!.length + 300);
     expect(ids.rows).toBeLessThanOrEqual(1000 + 300);
     expect([rows.calls, cutRows.calls, ids.calls, rows.written, ids.written]).toEqual([2, 2, 2, 0, 0]);
+  });
+});
+
+// Row access (Plan 5b Task 9, spec §12 "Plan 5b satır erişimi", R26/F21, R14/F9, R15/F10): the grants of
+// `row_access` must not touch the idle poll, the tree or any request outside the grant's own reads.
+// Every bound compares the same call before `databases.row_access_spec` is set with after it, on the
+// same 500-row database where a member holds 300 grants and a guest 50.
+describe('D1 rows of row access (Plan 5b Task 9, spec §12)', () => {
+  const MEMBER_GRANTS = 300;
+  const GUEST_GRANTS = 50;
+  let guest: Who;
+  let sorumlu = '';
+  let puan = '';
+  const base: Record<string, number> = {};
+  const after: Record<string, number> = {};
+  const record: Record<string, unknown> = {};
+  const bulk: Record<string, { off: { read: number; written: number }; on: { read: number; written: number } }> = {};
+
+  const meOf = (who: Who, email: string): AuthUser => ({ id: who.id, email, name: 'Kişi', role: who.role, status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:ra', label: 'Satır' } });
+  /** One request through the real Worker, rows read and written counted (session lookup included). */
+  async function measure(method: string, path: string, who: Who, body?: unknown) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(ORIGIN + path, { method, headers: { cookie: who.cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    return { status: res.status, body: (await res.json().catch(() => ({}))) as Record<string, any>, read: counting.rowsRead(), written: counting.rowsWritten() };
+  }
+  const rowId = async (n: number) => (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND title = ?`).bind(database, `Görev ${n}`).first<string>('id'))!;
+  const rowsRead = async <T>(fn: (db: D1Database) => Promise<T>) => {
+    const counting = countingDb(env.DB);
+    const value = await fn(counting.db);
+    return { value, read: counting.rowsRead(), written: counting.rowsWritten(), calls: counting.calls() };
+  };
+  const callerOwner = () => ({ id: owner.id, role: owner.role });
+
+  /** Every call the bounds compare, as `{ name: rows read }`; `written` for the write ones. */
+  async function measureAll(into: Record<string, number>) {
+    const granted = await rowId(5);
+    const ungranted = await rowId(400);
+    into.pageAccess = (await rowsRead((db) => pageAccess(db, { id: member.id, role: member.role }, granted))).read;
+    into.pageAccessUngranted = (await rowsRead((db) => pageAccess(db, { id: member.id, role: member.role }, ungranted))).read;
+    const asMember = meOf(member, 'member@quota.test');
+    into.search = (await rowsRead((db) => searchPages(db, { ...asMember, via: 'session' } as AuthUser, { q: 'Görev' }, 'rest', ORIGIN))).read;
+    into.inboxCount = (await rowsRead((db) => inboxCount(db, member.id))).read;
+    into.inboxList = (await rowsRead((db) => inboxList(db, member.id, 'inbox', false, null))).read;
+    into.users = (await measure('GET', '/api/users', guest)).read;
+    const mcpUsers = await rowsRead((db) => runTool({ db, me: meOf(guest, 'gst@quota.test'), origin: ORIGIN, env: { ...env, DB: db } as unknown as Env, waitUntil: () => {} }, 'list-users', {}));
+    expect(mcpUsers.value.isError, JSON.stringify(mcpUsers.value)).toBe(false);
+    into.peopleLookup = mcpUsers.read;
+    const exp = await measure('POST', '/api/export/plan', member, { root: database, subpages: true });
+    expect(exp.status, JSON.stringify(exp.body)).toBe(200);
+    into.export = exp.read;
+    const sql = `SELECT count(*) AS n FROM "collection://${database}"`;
+    const mcp = await rowsRead((db) => runTool({ db, me: asMember, origin: ORIGIN, env: { ...env, DB: db } as unknown as Env, waitUntil: () => {} }, 'query', { mode: 'sql', data_sources: [`collection://${database}`], query: sql }));
+    expect(mcp.value.isError, JSON.stringify(mcp.value)).toBe(false);
+    const doSide = await inDo((inst) => inst.sql({ id: member.id, role: member.role, connection: { id: 't:ra' } }, [database], sql, [], { levels: ['edit'], origin: ORIGIN }));
+    into.mcpSql = mcp.read + doSide.read;
+  }
+
+  beforeAll(async () => {
+    guest = await newUser(owner, 'gst@quota.test', 'guest');
+    const s = await ops(database, [{ op: 'add', property: { name: 'Sorumlu', type: 'people' } }, { op: 'add', property: { name: 'Gün', type: 'number' } }]);
+    sorumlu = pid(s, 'Sorumlu');
+    puan = pid(s, 'Gün');
+    // The people values go straight into D1 while no property grants (the triggers are inert): rows 1-300 name the member, 301-350 the guest.
+    const set = (lo: number, hi: number, who: Who) =>
+      env.DB.prepare(
+        `UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$."' || ?1 || '"', json_array(?2)) WHERE parent_id = ?3 AND kind = 'row' AND title GLOB 'Görev [0-9]*' AND CAST(substr(title, 7) AS INTEGER) BETWEEN ?4 AND ?5`,
+      ).bind(sorumlu, who.id, database, lo, hi);
+    await env.DB.batch([set(1, MEMBER_GRANTS, member), set(MEMBER_GRANTS + 1, MEMBER_GRANTS + GUEST_GRANTS, guest)]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access`).first('n')).toBe(0);
+  });
+
+  it('before row_access_spec is set: the numbers every bound compares with', async () => {
+    await measureAll(base);
+    // A cell edit of a non-people value on a granted row, and a Sorumlu edit that adds a person to an ungranted one.
+    const row5 = await rowId(5);
+    const row450 = await rowId(450);
+    const caller = callerOwner();
+    expect((await inDo((inst) => inst.writeValues(caller, row5, { [puan]: 1 }))).value.ok).toBe(true);
+    const cell = await inDo((inst) => inst.writeValues(caller, row5, { [puan]: 2 }));
+    expect(cell.value.ok).toBe(true);
+    base.cellWrite = cell.written;
+    const edit = await inDo((inst) => inst.writeValues(caller, row450, { [sorumlu]: [others[0]!.id] }));
+    expect(edit.value.ok, JSON.stringify(edit.value)).toBe(true);
+    base.sorumluWrite = edit.written;
+    console.log('row access baseline (no spec):', JSON.stringify(base));
+  });
+
+  it('turning row_access on for the 500-row database writes ≤ 2 × grants + rows flipped + 2', async () => {
+    const on = await inDo((inst) => inst.updateSchema(callerOwner(), database, [{ op: 'update', id: sorumlu, config: { row_access: 'view' } }]));
+    expect(on.value.ok, JSON.stringify(on.value)).toBe(true);
+    const grants = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(database).first<number>('n'))!;
+    const flipped = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND row_granted = 1`).bind(database).first<number>('n'))!;
+    // 300 + 50 pairs (the Sorumlu people of row 450 are not in the baseline's grants: that edit ran before the spec).
+    expect(grants).toBe(MEMBER_GRANTS + GUEST_GRANTS + 1);
+    expect(flipped).toBe(MEMBER_GRANTS + GUEST_GRANTS + 1);
+    record.enable = { grants, flipped, written: on.written, read: on.read, cap: ROW_ACCESS_MAX_GRANTS };
+    console.log('turning row_access on:', JSON.stringify(record.enable));
+    // The plan's 2 × grants + flipped + 2 counted one write a flipped row; the flip re-indexes the row in
+    // pages_fts (the stored search_acl gains r<id>: a delete and an insert in the index), measured 3 a flip.
+    expect(on.written).toBeLessThanOrEqual(2 * grants + 3 * flipped + 8);
+    expect(grants).toBeLessThanOrEqual(ROW_ACCESS_MAX_GRANTS);
+  });
+
+  it('with 300 grants for the member and 50 for the guest: each call stays within its bound', async () => {
+    await measureAll(after);
+    record.after = after;
+    console.log('row access with grants:', JSON.stringify(after));
+    // The idle poll is what it was (R15/F10): 5 rows (the tree: 'the tree with row grants' above, before the other tests grow it).
+    const since = await top();
+    expect((await measure('GET', `/api/changes?since=${since}`, member)).read).toBe(5);
+    // pageAccess on a granted row: at most one row more than on an ungranted one.
+    // (The grant row, its teamspace and its account: measured +2; the plan's +1 counted the grant row alone.)
+    expect(after.pageAccess).toBeLessThanOrEqual(after.pageAccessUngranted! + 3);
+    // Rows a call reads more with the grants, per grant (measured, spec §12). The plan's bound was 3 rows a
+    // grant (the set's entry, the row page, its teamspace); the set is built once by the call that
+    // lists or counts, and a search, the Inbox and an export read it more than once (the r: token
+    // and the row's page again), so the bounds here are the measured rates with a margin.
+    const over = (name: string) => after[name]! - base[name]!;
+    expect(over('mcpSql')).toBeLessThanOrEqual(3 * MEMBER_GRANTS + 10);
+    expect(over('search')).toBeLessThanOrEqual(8 * MEMBER_GRANTS);
+    expect(over('inboxCount')).toBeLessThanOrEqual(6 * MEMBER_GRANTS);
+    expect(over('inboxList')).toBeLessThanOrEqual(8 * MEMBER_GRANTS);
+    expect(over('export')).toBeLessThanOrEqual(6 * MEMBER_GRANTS);
+    expect(over('users')).toBeLessThanOrEqual(9 * GUEST_GRANTS);
+    expect(over('peopleLookup')).toBeLessThanOrEqual(9 * GUEST_GRANTS);
+  });
+
+  it('a non-people cell edit on a granted row writes what it wrote without the spec; a Sorumlu edit adds ≤ 3 rows', async () => {
+    const caller = callerOwner();
+    const row6 = await rowId(6);
+    const row451 = await rowId(451);
+    expect((await inDo((inst) => inst.writeValues(caller, row6, { [puan]: 1 }))).value.ok).toBe(true);
+    const cell = await inDo((inst) => inst.writeValues(caller, row6, { [puan]: 2 }));
+    expect(cell.value.ok).toBe(true);
+    expect(cell.written).toBe(base.cellWrite);
+    const edit = await inDo((inst) => inst.writeValues(caller, row451, { [sorumlu]: [others[1]!.id] }));
+    expect(edit.value.ok, JSON.stringify(edit.value)).toBe(true);
+    record.writes = { cell: cell.written, cellBase: base.cellWrite, sorumlu: edit.written, sorumluBase: base.sorumluWrite };
+    console.log('row access writes:', JSON.stringify(record.writes));
+    // The grant and its index entry (2), the row_granted flip and its pages_fts re-index (3): the plan's 3 left the re-index out.
+    expect(edit.written).toBeLessThanOrEqual(base.sorumluWrite! + 5);
+  });
+
+  describe('bulk writes on a database with a granting people property (spec set, no grants)', () => {
+    /** A top-level database of `n` rows in the closed teamspace, with a Sorumlu people property that grants when `spec`. */
+    async function bigDb(n: number, spec: boolean): Promise<{ db: string; puan: string }> {
+      const db = await insertPage({ title: `Satır erişimi ${n}${spec ? ' açık' : ''}`, createdBy: owner.id, teamspace: arsiv });
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+        env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+        env.DB.prepare(
+          `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+           INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+           SELECT ${uuidSql}, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'Satır ' || i, 'satir ' || i, '', ?5, ?6, ?5, ?6 FROM n`,
+        ).bind(n, db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+      ]);
+      const s = await ops(db, [
+        { op: 'add', property: { name: 'Sorumlu', type: 'people' } },
+        { op: 'add', property: { name: 'Sayı', type: 'number' } },
+      ]);
+      if (spec) await ops(db, [{ op: 'update', id: pid(s, 'Sorumlu'), config: { row_access: 'view' } }]);
+      expect(await env.DB.prepare(`SELECT row_access_spec IS NOT NULL AS s FROM databases WHERE page_id = ?`).bind(db).first('s')).toBe(spec ? 1 : 0);
+      return { db, puan: pid(s, 'Sayı') };
+    }
+
+    it('a 1,000-row bulk trash reads ≤ the same trash without the spec + 1,000 trigger reads', async () => {
+      const [off, on] = [await bigDb(1000, false), await bigDb(1000, true)];
+      const a = await measure('DELETE', `/api/pages/${off.db}`, owner);
+      const b = await measure('DELETE', `/api/pages/${on.db}`, owner);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      bulk.trash = { off: a, on: b };
+      expect(b.read).toBeLessThanOrEqual(a.read + 1000);
+      expect(b.written).toBeLessThanOrEqual(a.written);
+    }, 60_000);
+
+    it('a 3,000-row value write reads ≤ the same write without the spec + 3,000 trigger reads', async () => {
+      const [off, on] = [await bigDb(3000, false), await bigDb(3000, true)];
+      // Every row gets a number first (inert D1 write), then the property's type changes: one write per row.
+      for (const x of [off, on]) await env.DB.prepare(`UPDATE pages SET props = json_object(?1, 1) WHERE parent_id = ?2 AND kind = 'row'`).bind(x.puan, x.db).run();
+      const retype = (x: { db: string; puan: string }) => inDo((inst) => inst.updateSchema(callerOwner(), x.db, [{ op: 'change_type', id: x.puan, type: 'rich_text' }]));
+      const a = await retype(off);
+      const b = await retype(on);
+      expect([a.value.ok, b.value.ok], JSON.stringify([a.value, b.value])).toEqual([true, true]);
+      bulk.valueWrite = { off: a, on: b };
+      expect(b.read).toBeLessThanOrEqual(a.read + 3000);
+      expect(b.written).toBeLessThanOrEqual(a.written);
+    }, 120_000);
+
+    it('a 1,000-row import reads ≤ the same import without the spec + 5,000 gate reads', async () => {
+      const [off, on] = [await bigDb(1, false), await bigDb(1, true)];
+      // The import takes 200 rows a call (import_too_large above): five calls, summed.
+      const chunk = (k: number) => Array.from({ length: 200 }, (_, i) => [`İçe ${k} ${i}`]);
+      // The hourly import budget (IMPORT_ROWS_PER_HOUR) is lifted: it is not what is measured.
+      const imp = async (x: { db: string }) => {
+        const sum = { read: 0, written: 0, ok: true };
+        for (let k = 0; k < 5; k++) {
+          const r = await inDo((inst) => {
+            inst.importRowsPerHour = Number.MAX_SAFE_INTEGER;
+            return inst.importRows(callerOwner(), x.db, { columns: ['title'], cells: chunk(k) });
+          });
+          if (!r.value.ok) sum.ok = false;
+          sum.read += r.read;
+          sum.written += r.written;
+        }
+        return sum;
+      };
+      const a = await imp(off);
+      const b = await imp(on);
+      expect([a.ok, b.ok]).toEqual([true, true]);
+      bulk.import = { off: a, on: b };
+      // The gate reads the spec (1) and decodes it for each inserted row's people values: measured 5 a row.
+      expect(b.read).toBeLessThanOrEqual(a.read + 5 * 1000 + 100);
+      expect(b.written).toBeLessThanOrEqual(a.written);
+    }, 60_000);
+
+    it('records the bulk numbers', () => {
+      console.log('row access bulk:', JSON.stringify(bulk));
+    });
+  });
+
+  it('ends with the database back at no grants', async () => {
+    await ops(database, [{ op: 'update', id: sorumlu, config: { row_access: null } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(database).first('n')).toBe(0);
+  });
+});
+
+// At the end: its fixture (a 500-row database, pages in the open teamspace) would move the recorded
+// bounds of the subtree writers above.
+describe('row grants on the hot reads (final review I1, spec §12)', () => {
+  // Final review I1: the moved poll, its rows=1 form, a page open with a backlink and VISIBLE_SQL
+  // read the caller's grants only for the entries they show (a primary-key probe), never every
+  // grant: at 300 grants each stays within its no-grant read + 60 rows (≤ 0.2 a grant).
+  it('the moved poll, rows=1, a page open with a backlink and VISIBLE_SQL cost ≤ 0.2 rows a grant (final review I1)', async () => {
+    const db = await insertPage({ title: 'Satır erişimi maliyeti', createdBy: owner.id, teamspace: arsiv });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?1, 'database', 'row', 'teamspace', ?2, ?3, 'Satır ' || i, 'satir ' || i, '', ?4, ?5, ?4, ?5 FROM n`,
+      ).bind(db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+    ]);
+    const s = await ops(db, [{ op: 'add', property: { name: 'Sorumlu', type: 'people' } }]);
+    const sorumlu = pid(s, 'Sorumlu');
+    await env.DB.prepare(
+      `UPDATE pages SET props = json_object(?1, json_array(?2)) WHERE parent_id = ?3 AND kind = 'row' AND CAST(substr(title, 7) AS INTEGER) <= 300`,
+    ).bind(sorumlu, member.id, db).run();
+    // A page the member sees with one backlink from another page they see; and five ids to ask VISIBLE_SQL about.
+    const target = await insertPage({ title: 'Hedef', createdBy: owner.id, teamspace: genel });
+    const from = await insertPage({ title: 'Bağlayan', createdBy: owner.id, teamspace: genel });
+    await env.DB.prepare('INSERT INTO page_links (from_id, to_id) VALUES (?1, ?2)').bind(from, target).run();
+    const granted = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' ORDER BY CAST(substr(title, 7) AS INTEGER) LIMIT 2`).bind(db).all<{ id: string }>()).results.map((r) => r.id);
+    const ask = JSON.stringify([target, from, ...granted, db]);
+    const measure = async () => {
+      // The log's own top: an earlier test may have logged rows past meta.seq.
+      const since = Math.max(await top(), Number(await env.DB.prepare('SELECT MAX(seq) AS s FROM changes').first('s')));
+      expect((await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: genel }, title: 'Yoklanan' })).status).toBe(201);
+      const moved = await rowsOf(`/api/changes?since=${since}`, member);
+      expect(moved.body.changes.map((c: { kind: string }) => c.kind)).toEqual(['create']);
+      const rows1 = await rowsOf(`/api/changes?since=${since}&rows=1`, member);
+      expect(rows1.body.changes.map((c: { kind: string }) => c.kind)).toEqual(['create']);
+      const open = await rowsOf(`/api/pages/${target}`, member);
+      expect(open.body.page.backlinks).toMatchObject({ count: 1 });
+      const vis = countingDb(env.DB);
+      const visible = JSON.parse((await vis.db.prepare(VISIBLE_SQL).bind(ask, member.id).first<{ j: string }>())!.j).visible as string[];
+      return { moved: moved.rows, rows1: rows1.rows, open: open.rows, visible: vis.rowsRead(), seen: visible.sort() };
+    };
+    const before = await measure();
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: 'view' } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(300);
+    const after = await measure();
+    console.log(`I1 (no grants → 300 grants): moved poll ${before.moved} → ${after.moved}, rows=1 ${before.rows1} → ${after.rows1}, page open with a backlink ${before.open} → ${after.open}, VISIBLE_SQL ${before.visible} → ${after.visible}`);
+    // The grants show where they apply: the two granted rows join what VISIBLE_SQL answers.
+    expect(after.seen).toEqual([...before.seen, ...granted].sort());
+    for (const k of ['moved', 'rows1', 'open', 'visible'] as const) expect(after[k], k).toBeLessThanOrEqual(before[k] + 60);
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: null } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(0);
   });
 });

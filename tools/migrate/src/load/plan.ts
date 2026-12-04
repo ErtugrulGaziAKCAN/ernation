@@ -28,6 +28,7 @@ import {
   type Level,
   type PropertyDef,
   type Schema,
+  stripRefTitles,
 } from '@ernation/shared';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import type { Inventory } from '../inventory';
@@ -454,7 +455,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   };
   const content = (pageId: string): Block[] | null => {
     if (!trees.has(pageId)) return null;
-    const blocks = bodyOf(pageId).blocks;
+    // Page references by id only (P5b-R45): a page mention's text from Notion is not kept.
+    const blocks = stripRefTitles(bodyOf(pageId).blocks);
     const placeholders = (JSON.stringify(blocks).match(/ernfile:/g) ?? []).length;
     return cutBody(pageId, blocks, ctx.report, placeholders * 256);
   };

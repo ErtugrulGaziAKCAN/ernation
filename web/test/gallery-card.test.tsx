@@ -66,7 +66,8 @@ function Card(props: { blocks: Block[]; showTitle?: boolean }) {
 }
 
 describe('GalleryCard content preview', () => {
-  it('masks a page mention, a page link and a subpage out of reach; their stored labels never show (review I3)', () => {
+  it('masks a page mention, a page link and a subpage out of reach; their stored labels never show (review I3, P5b-R46: the route omits them)', async () => {
+    const titles = vi.spyOn(api, 'pageTitles').mockResolvedValue([]);
     const blocks: Block[] = [
       para('m1', [...text('Bkz. '), mention(HIDDEN, 'GİZLİ-ETİKET-1'), ...text(' ve '), mention(VISIBLE, 'eski ad')]),
       { id: 'l1', type: 'pageLink', props: { pageId: HIDDEN, label: 'GİZLİ-ETİKET-2' }, children: [] } as unknown as Block,
@@ -76,6 +77,14 @@ describe('GalleryCard content preview', () => {
     act(() => root.render(<Card blocks={blocks} />));
     const preview = host.querySelector('[data-testid="gallery-content"]')!;
     expect(preview.textContent).not.toMatch(/GİZLİ-ETİKET/);
+    // Until the route answers an id the tree lacks, "…"; the tree's own page needs no ask.
+    expect(preview.querySelectorAll('.gallery-content-missing')).toHaveLength(0);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(titles).toHaveBeenCalledTimes(1);
+    expect(titles.mock.calls[0]![0]).toEqual([HIDDEN]);
+    titles.mockRestore();
     expect(host.textContent).not.toMatch(/GİZLİ-ETİKET/);
     expect(preview.querySelectorAll('.gallery-content-missing')).toHaveLength(3);
     expect(preview.textContent).toContain(messages().editor.pageUnavailable);

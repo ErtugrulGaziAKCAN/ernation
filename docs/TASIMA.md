@@ -101,7 +101,7 @@ Bütün çalışma alanı bu makinedeki bir Worker'a taşınır; spec §11.6'nı
    $M verify --run prova --accept "$RUN/prova/accepted.json"
    ```
 
-   Her fark kodda (yeni görev) düzeltilir ya da — yalnız `api_unavailable`/`phase2` sınıfı için — **(kullanıcı)** `accepted.json`'da adıyla kabul edilir. Eşitlik kuralına duyarlı formül farkları (`round`, `not`/`^`, zincirli karşılaştırma) Notion'un değerleriyle karara bağlanır (F14). Kaydedilir: sayfa ve satır sayısı, dosya baytları, yorum sayısı, desteklenmeyenlerin sayıları ve D1 dosyasının boyutu:
+   Her fark kodda (yeni görev) düzeltilir ya da — yalnız `api_unavailable`/`phase2` sınıfı için — **(kullanıcı)** `accepted.json`'da adıyla kabul edilir. Tek istisna (P8-R109): Notion'da silinmiş ya da çöpte olduğu verify'ın kendi sorusuyla (404/çöp) görülen bir sayfaya `mention:unmigrated` — `accepted.json`'a **hedefin** kimliğiyle yazılır (`{ "what": "mention:unmigrated", "objects": ["<hedef kimliği>"], ... }`); hedef hâlâ canlıysa kabul geçmez. Eşitlik kuralına duyarlı formül farkları (`round`, `not`/`^`, zincirli karşılaştırma) Notion'un değerleriyle karara bağlanır (F14). Kaydedilir: sayfa ve satır sayısı, dosya baytları, yorum sayısı, desteklenmeyenlerin sayıları ve D1 dosyasının boyutu:
 
    ```sh
    ls -l "$RUN/prova/local-state/v3/d1/miniflare-D1DatabaseObject/"

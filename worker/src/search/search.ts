@@ -1,6 +1,6 @@
 import { cursorJson, isObj, parseSearchQuery, SEARCH_KINDS, type SearchInput, type SearchKind, type SearchSort } from '@ernation/shared';
 import { parentBlockSql } from '../rooms/db-parent';
-import { myAclsSql, UUID } from '../acl/acl';
+import { levelOfRankSql, myAclsSql, pageRankInSql, pageSeenSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { spaceVisibleSql } from '../pages/tree';
@@ -78,7 +78,7 @@ export function notTemplate(p: string): string {
  * idx_pages_trashed (P4-R83 I2).
  */
 function liveVisibleSql(a: string, walk = false): string {
-  return [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, `${a}.acl_id IN (SELECT acl_id FROM my_acl)`, notTemplate(a)].join(' AND ');
+  return [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, pageSeenSql(a, 'my_acl'), notTemplate(a)].join(' AND ');
 }
 
 /**
@@ -119,12 +119,13 @@ function kindsOf(kinds: readonly SearchKind[] | undefined): SearchKind[] | null 
 /**
  * The expression of the generated column `pages.search_acl`: the page's ACL as one FTS5 token, NULL in
  * the trash (0022) and on templates and the pages under them (0026, after Task 8's 0025), so none of
- * them is a result or takes a place in a search's caps. `templates`: whether the database has 0025's
- * columns (search.test.ts checks the stored column against it).
+ * them is a result or takes a place in a search's caps; a row with a grant (`row_granted`, Plan 5b's
+ * 0041) adds its own token `r<id>` (`ACL_CLAUSE` builds the same from `r:<id>`). `templates`: whether
+ * the database has 0025's columns (search.test.ts checks the stored column against it).
  */
 export function searchAclSql(templates: boolean): string {
-  const live = templates ? 'trashed_at IS NULL AND template = 0 AND under_template = 0' : 'trashed_at IS NULL';
-  return `CASE WHEN ${live} THEN replace(replace(acl_id, ':', ''), '-', '') END`;
+  if (!templates) return `CASE WHEN trashed_at IS NULL THEN replace(replace(acl_id, ':', ''), '-', '') END`;
+  return `CASE WHEN trashed_at IS NULL AND template = 0 AND under_template = 0 THEN replace(replace(acl_id, ':', ''), '-', '') || CASE WHEN kind = 'row' AND row_granted = 1 THEN ' r' || replace(id, '-', '') ELSE '' END END`;
 }
 
 /** An FTS5 string: the folded word or phrase in double quotes (a quote inside is doubled). */
@@ -249,8 +250,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
       // Title-only answers keep the tool's first shape (no hit, no snippet).
       const found = titleOnly ? '' : `, 'hit', h.hit, 'snippet', ${snippetSql(q)}`;
       const obj = `json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'kind', p.kind,
-        'level', (CASE (SELECT a.r FROM my_acl a WHERE a.acl_id = p.acl_id)
-          WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END),
+        'level', ${levelOfRankSql(`MAX(1, ${pageRankInSql('p', 'my_acl')})`)},
         'url', ${q.p(origin)} || '/p/' || p.id${found})`;
       return titleOnly ? obj : `(SELECT ${obj} FROM (SELECT ${hit} AS hit) h)`;
     }
@@ -318,16 +318,22 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     // the parent's ACL is the reader's already. A child's parent_kind is not read either: only pages and
     // databases have page ids.) A page's row is read only when it matches and the filters or the date
     // sort need it.
-    const own = `own(id, rid, acl, parent) AS MATERIALIZED (
-        SELECT o.id, o.rid, o.acl_id, o.parent_id FROM my_acl a CROSS JOIN pages o ON o.id = substr(a.acl_id, 3)
-        WHERE a.acl_id LIKE 'c:%' AND o.acl_id = a.acl_id AND ${visibleSql('o', true)})`;
-    const sub = `sub(id, rid, acl) AS (
-        SELECT r.id, r.rid, r.acl_id FROM pages r
+    // `via_acl` (R6/F1): a page reached through its ACL (1) hands that ACL to its same-ACL children; a row
+    // reached only through the reader's grant on it (`r:`, 0) hands nothing, so no sub-page of a granted
+    // row is walked: each child needs the reader's own ACL on it (`own`). `own` also takes the rows of a
+    // walked database that the reader holds only through a grant (an ACL-seen row is a same-ACL child).
+    const own = `own(id, rid, acl, parent, via) AS MATERIALIZED (
+        SELECT o.id, o.rid, o.acl_id, o.parent_id, a.acl_id LIKE 'c:%' FROM my_acl a CROSS JOIN pages o ON o.id = substr(a.acl_id, 3)
+        WHERE ((a.acl_id LIKE 'c:%' AND o.acl_id = a.acl_id)
+            OR (a.acl_id LIKE 'r:%' AND +o.kind = 'row' AND +o.acl_id NOT IN (SELECT acl_id FROM my_acl)))
+          AND ${visibleSql('o', true)})`;
+    const sub = `sub(id, rid, acl, via) AS (
+        SELECT r.id, r.rid, r.acl_id, +r.acl_id IN (SELECT acl_id FROM my_acl) FROM pages r
         WHERE r.id IN (SELECT value FROM json_each(${q.p(JSON.stringify(input.in))})) AND ${visibleSql('r', true)}
-        UNION SELECT c.id, c.rid, c.acl_id
+        UNION SELECT c.id, c.rid, c.acl_id, 1
         FROM sub CROSS JOIN pages c INDEXED BY idx_pages_acl ON c.acl_id = sub.acl AND c.parent_id = sub.id
-        WHERE c.trashed_at IS NULL AND c.template = 0
-        UNION SELECT k.id, k.rid, k.acl FROM sub CROSS JOIN own k ON k.parent = sub.id WHERE sub.id IN (SELECT parent FROM own)
+        WHERE sub.via = 1 AND c.trashed_at IS NULL AND c.template = 0
+        UNION SELECT k.id, k.rid, k.acl, k.via FROM sub CROSS JOIN own k ON k.parent = sub.id WHERE sub.id IN (SELECT parent FROM own)
         LIMIT ${SEARCH_SUBTREE_CAP + 1})`;
     // Filters and date keys read the matching pages' rows; a plain best needs their rowids only.
     const rowsNeeded = filtered || !best;
@@ -476,7 +482,7 @@ export async function listRecent(db: D1Database, me: AuthUser, input: RecentInpu
   // (P7-R80), then the reader's ACLs and the pages answered.
   const rows = (
     await db.prepare(
-      `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id))}),
+      `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id), 'none')}),
        kinds(k) AS MATERIALIZED (SELECT value FROM json_each(${q.p(JSON.stringify(kinds))})),
        cand AS (
          SELECT j.value ->> '$[0]' AS e, j.value ->> '$[1]' AS id FROM my_acl a CROSS JOIN kinds k CROSS JOIN json_each((

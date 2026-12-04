@@ -67,6 +67,7 @@ const ROWS: readonly Row[] = [
   [WRITES, '/api/pages/:id/threads/*', WRITE_COMMENTS],
   // Pages: reads.
   ['POST', '/api/pages/previews', READ], // a read sent as POST (ruling on review m6)
+  ['POST', '/api/pages/titles', READ], // a read sent as POST; the route itself is session-only (P5b-R46)
   ['GET', '/api/pages/:id', READ],
   ['GET', '/api/pages/:id/content', READ],
   ['GET', '/api/pages/:id/properties', READ],

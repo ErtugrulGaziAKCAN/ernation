@@ -149,7 +149,8 @@ async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: stri
   try {
     const page = await api.duplicatePage(pageId, inParent ? { subpage_block: false } : {});
     if (page.rewrite_incomplete) toast(messages().rowMenu.duplicateIncomplete);
-    const block = { type: inParent ? 'subpage' : 'pageLink', props: { pageId: page.id, label: page.title } };
+    // By id only (P5b-R45): every reader's editor draws the page's title from what they may see.
+    const block = { type: inParent ? 'subpage' : 'pageLink', props: { pageId: page.id } };
     if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
     else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
     void refreshTree();
@@ -528,7 +529,7 @@ export async function insertChildPage(editor: AnyEditor, blockId: string, opts: 
     }
   }
   void refreshTree({ masking: true });
-  const subpage = { type: 'subpage', props: { pageId: page.id, label: page.title } };
+  const subpage = { type: 'subpage', props: { pageId: page.id } };
   const now = editor.getBlock(blockId) as Block | undefined;
   const empty = !!now && Array.isArray(now.content) && now.content.length === 0 && now.children.length === 0;
   let placed: Block | undefined;

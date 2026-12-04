@@ -69,6 +69,8 @@ export type CompareResult = {
    * loss ruled on). Sorted ids.
    */
   toShare: string[];
+  /** What Notion said of each target of a dropped item (P8-R109): in its trash, 404, or live. Targets never asked are absent. */
+  states: Record<string, NotionState>;
   /** Extract notes whose key this build has no class for: verify fails on them (P8-R99). */
   unknownNotes: { key: string; id: string }[];
   /** Whether a comment sweep finished after the latest freeze (P8-R103): verify fails without it. */
@@ -534,8 +536,14 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     if (list !== null) {
       const named = list.filter((v) => typeof (v as { data_source_id?: unknown }).data_source_id === 'string');
       const mine = named.length > 0 ? named.filter((v) => uuidOf((v as { data_source_id: string }).data_source_id) === ds) : notionDb === r.id ? list : [];
-      // Views the transform leaves out are its report's (a form, one that does not read): counted there.
-      const skipped = items.filter((i) => i.object === r.id && (i.what === 'view:form' || (i.what === 'view:unreadable' && /:skipped:/.test(i.detail ?? '')))).length;
+      // Views the transform leaves out are its report's (a form, one that does not read): counted there. Only the
+      // database's own views count: a linked view block shows this database too, and its skipped views are reported
+      // on it as well (rehearsal 2026-12-04: +1 in three databases). An item whose view id is unknown ('?') counts.
+      const own = new Set(mine.flatMap((v) => (typeof (v as { id?: unknown }).id === 'string' ? [(v as { id: string }).id, uuidOf((v as { id: string }).id) ?? (v as { id: string }).id] : [])));
+      const viewOf = (i: { what: string; detail?: string }) => (i.what === 'view:form' ? (i.detail ?? '') : (i.detail ?? '').split(':skipped:')[0]!);
+      const skipped = items.filter(
+        (i) => i.object === r.id && (i.what === 'view:form' || (i.what === 'view:unreadable' && /:skipped:/.test(i.detail ?? ''))) && (own.has(viewOf(i)) || viewOf(i) === '?' || viewOf(i) === ''),
+      ).length;
       want = Math.max(1, mine.length - skipped);
     }
     count('views', want, m.views);
@@ -797,8 +805,10 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     let excused: NotionState | null = null;
     if (t !== null) {
       const extracted = pages.get(t);
-      if (extracted?.in_trash) excused = 'trashed';
-      else if (!extracted && opts.probe) {
+      if (extracted?.in_trash) {
+        excused = 'trashed';
+        asked.set(t, 'trashed');
+      } else if (!extracted && opts.probe) {
         if (!asked.has(t)) asked.set(t, await opts.probe(t));
         // Only Notion's trash excuses: a 404 is a deleted object or one not shared, alike (P8-R99).
         excused = asked.get(t) === 'trashed' ? 'trashed' : null;
@@ -839,6 +849,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     uncompared,
     compared,
     toShare: [...toShare].sort(),
+    states: Object.fromEntries([...asked].sort(([a], [b]) => (a < b ? -1 : 1))),
     unknownNotes,
     sweep: sweepStatus(dir),
   };

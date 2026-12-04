@@ -1,9 +1,9 @@
-import { effectiveLevel, isLevel, type Level } from '@ernation/shared';
+import { atLeast, effectiveLevel, isLevel, type GrantLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { hasCapability, isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
-import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, rankOnPageSql, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { aclRankSql, checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 import { noticeStatements, snippetOf } from '../comments/notify';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 
@@ -39,15 +39,32 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
      GROUP BY email ORDER BY email`,
   ).bind(pageId, Date.now());
-  const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
+  // Row pages only (the page is a row of a database): the people properties that grant row access, in
+  // schema order. Names and levels of the properties, never the people in them.
+  const rowAccess = db.prepare(
+    `SELECT pr.value ->> '$.name' AS property, s.value ->> 1 AS level
+     FROM pages r JOIN databases d ON d.page_id = r.parent_id
+       JOIN json_each(d.row_access_spec) s JOIN json_each(d.schema, '$.properties') pr ON pr.value ->> '$.id' = s.value ->> 0
+     WHERE r.id = ?1 AND r.kind = 'row' ORDER BY pr.key`,
+  ).bind(pageId);
+  const { access: found, extra } = await pageAccess(db, me, pageId, [pending, rowAccess]);
   const access = liveLevel(found, 'view');
   // What the menu shows is a read: the level without the import cap (P8-R74); every change is refused.
-  const { page, grants, principals, readLevel: level } = access;
+  // The `full` branch goes by the ACL level alone: a row grant never shares (R10/F5, D10).
+  const { page, grants, principals, aclLevel: level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.
   const shown = (level === 'full' ? grants : grants.filter(mine)).map((g) => (g.name === null && g.principal === `u:${me.id}` ? { ...g, name: me.name } : g));
-  const state = { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
+  // A reader without ACL access reaches the row through a grant alone: the state must not name the
+  // database's teamspace or the page it inherits from (R10/F5, R20/F15); their own entry is theirs.
+  const rowLevels = ((extra[1]?.results ?? []) as { property: string; level: GrantLevel }[]).map(({ property, level }) => ({ property, level }));
+  const state = {
+    custom: page.perm_custom === 1,
+    inherited_from: level === 'none' ? null : inheritedFrom(page),
+    grants: shown,
+    ...(rowLevels.length > 0 ? { row_access: rowLevels } : {}),
+  };
   if (level !== 'full') return state;
   const teamspace = page.space_kind === 'teamspace' ? { id: page.space_id, name: page.ts_name, access: page.ts_access } : null;
   // A private page's owner keeps full access whatever is changed; the menu shows their row read-only.
@@ -65,8 +82,15 @@ function liveLevel(access: PageAccess | null, need: 'view' | 'full'): PageAccess
   return checkLevel(access, need);
 }
 
-/** The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. */
-const requireShareable = (access: PageAccess | null): PageAccess => liveLevel(access, 'full');
+/**
+ * The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. ACL
+ * `full`, as the write's guard (`hasFullSql`): a row grant never shares or invites (R10/F5).
+ */
+function requireShareable(access: PageAccess | null): PageAccess {
+  const shareable = liveLevel(access, 'full');
+  if (!atLeast(shareable.aclLevel, 'full')) fail(403, 'forbidden');
+  return shareable;
+}
 
 /** A page people may be given access to: shareable, and no database template (they follow the database's sharing, F43). */
 function requireGrantable(access: PageAccess | null): PageAccess {
@@ -158,9 +182,10 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   const pending = db.prepare(
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
-  // The person's rank on the page before this change: a share notifies only someone who could not see it (F45).
+  // The person's ACL rank on the page before this change: a share notifies only someone with no ACL access (F45).
+  // ACL-only: a row grant that shows them the row today ends with the property, so it is no reason to skip the notice.
   const person = email ? `(SELECT id FROM users WHERE email = ?2 AND disabled_at IS NULL)` : '?2';
-  const before = db.prepare(`SELECT ${rankOnPageSql('p', person)} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, email ?? userId ?? '');
+  const before = db.prepare(`SELECT ${aclRankSql('p', person)} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, email ?? userId ?? '');
   const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending, before]);
   const shareable = requireGrantable(access);
   const { page } = shareable;

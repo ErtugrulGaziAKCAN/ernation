@@ -19,6 +19,8 @@ import type { CompareResult, Diff, ParityRule } from './compare';
 export type Accepted = { accepted: { what: string; objects: string[]; detail?: string; by: string; at: string }[] };
 
 export const ACCEPTED_FILE = 'accepted.json';
+/** The `dropped` key `accepted.json` may name, by the target's id, once Notion shows the target deleted or trashed (P8-R109). */
+export const MENTION_UNMIGRATED = 'mention:unmigrated';
 /** verify's exit when a difference, a parity-sensitive formula or an unaccepted item is left. */
 export const EXIT_VERIFY_FAILED = 3;
 
@@ -48,8 +50,10 @@ export function readAccepted(path: string): Accepted {
     if (e.detail !== undefined && typeof e.detail !== 'string') throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${i}. kaydın detail alanı metin olmalı.`);
     const cls = Object.hasOwn(REPORT_KEYS, e.what) ? REPORT_KEYS[e.what as ReportKey] : undefined;
     if (cls === undefined) throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: bilinmeyen anahtar ${e.what}.`);
-    if (cls !== 'api_unavailable' && cls !== 'phase2') {
-      throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${e.what} (${cls}) kabul edilemez; yalnız api_unavailable ve phase2 anahtarları kabul edilir.`);
+    // P8-R109: the one `dropped` key the owner may accept: a mention of a page Notion deleted. It names the TARGET ids
+    // (not the page that holds the mention) and holds only while Notion still answers 404 or trash for each one.
+    if (cls !== 'api_unavailable' && cls !== 'phase2' && e.what !== MENTION_UNMIGRATED) {
+      throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${e.what} (${cls}) kabul edilemez; yalnız api_unavailable, phase2 ve (hedef kimliğiyle) ${MENTION_UNMIGRATED} anahtarları kabul edilir.`);
     }
     out.accepted.push({ what: e.what, objects, ...(typeof e.detail === 'string' ? { detail: e.detail } : {}), by: e.by, at: e.at });
   }
@@ -65,8 +69,22 @@ export const covers = (accepted: Accepted, i: ReportItem) =>
  * schema lacks can be accepted, by `property:dropped` naming `<database id>:<property id>` (P8-R103).
  */
 export function openDiffs(r: CompareResult, accepted: Accepted): Diff[] {
-  return r.diffs.filter((d) => !(d.kind === 'missing' && d.database && d.property && covers(accepted, { kind: 'unsupported', what: 'property:dropped', object: `${d.database}:${d.property}` })));
+  return r.diffs.filter((d) => !acceptedProperty(d, accepted) && !acceptedMention(d, accepted, r.states));
 }
+
+const acceptedProperty = (d: Diff, accepted: Accepted) =>
+  d.kind === 'missing' && d.database && d.property && covers(accepted, { kind: 'unsupported', what: 'property:dropped', object: `${d.database}:${d.property}` });
+
+/**
+ * P8-R109: a `mention:unmigrated` diff whose target is named in `accepted.json` AND that Notion shows
+ * deleted (404) or trashed. A target Notion still answers for (`live`), or one never asked, stays a
+ * difference however it is listed: acceptance is explicit per id and only for a confirmed loss.
+ */
+const acceptedMention = (d: Diff, accepted: Accepted, states: CompareResult['states']) => {
+  if (d.report !== MENTION_UNMIGRATED || typeof d.notion !== 'string') return false;
+  const state = states[d.notion];
+  return (state === 'gone' || state === 'trashed') && covers(accepted, { kind: 'dropped', what: MENTION_UNMIGRATED, object: d.notion });
+};
 
 export type Verdict = { exitCode: number; problems: string[]; unaccepted: Map<string, number> };
 

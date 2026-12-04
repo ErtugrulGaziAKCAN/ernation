@@ -821,6 +821,38 @@ describe('read-back references (P8-R103 item A)', () => {
     // A page of the run still resolves to its title.
     expect(JSON.stringify(blocks[1])).toContain('Çalışma Sayfası');
   });
+
+  it('a body and a comment are stored with page references by id only; the read-back fills the run page\'s title (P5b-R45)', async () => {
+    const [page, target] = [uuid(), uuid()];
+    const outside = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Dış Başlık Qrs' }))).page.id as string;
+    const STORED = 'Notion etiketi Klm';
+    const mention = (id: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label: STORED } });
+    const body = [
+      { id: uuid(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Bak ', styles: {} }, mention(target), { type: 'text', text: ' ve ', styles: {} }, mention(outside)], children: [] },
+      { id: uuid(), type: 'subpage', props: { pageId: target, label: STORED }, children: [] },
+    ];
+    await batch([pageRec(target, { title: 'Hedef Sayfa', content: [paragraph('x', uuid())] }), pageRec(page, { title: 'Bahseden', content: body })]);
+    const t = threadRec(page, [{ ...comment(ayse.id, ''), body: [{ id: uuid(), type: 'paragraph', props: {}, content: [mention(target)], children: [] }] }]);
+    expect(statusOf(await batch([t]), t.id as string)?.status).toBe('applied');
+    // Stored by id only: the page's D1 copy and the comment body carry no label.
+    const row = (await e.DB.prepare('SELECT content_json, content_md, content_text FROM pages WHERE id = ?').bind(page).first<Rec>())!;
+    expect(JSON.stringify(row)).not.toContain(STORED);
+    expect(String(row.content_json)).toContain(target);
+    const stored = await e.DB.prepare('SELECT body FROM comments WHERE page_id = ?').bind(page).all<{ body: string }>();
+    expect(stored.results).toHaveLength(1);
+    expect(stored.results[0]!.body).not.toContain(STORED);
+    expect(stored.results[0]!.body).toContain(target);
+    // The read-back names the run page by its title; a page outside the run stays the neutral label.
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain(STORED);
+    expect(text).not.toContain('Dış Başlık Qrs');
+    const blocks = (JSON.parse(text) as { items: { blocks: Rec[] }[] }).items[0]!.blocks;
+    const runs = (blocks[0]!.paragraph as { rich_text: Rec[] }).rich_text;
+    expect(runs.filter((x) => x.type === 'mention').map((x) => x.plain_text)).toEqual(['Hedef Sayfa']);
+    expect(blocks[1]).toMatchObject({ type: 'child_page', child_page: { title: 'Hedef Sayfa' } });
+  });
 });
 
 describe('a close racing a batch (review round 2)', () => {

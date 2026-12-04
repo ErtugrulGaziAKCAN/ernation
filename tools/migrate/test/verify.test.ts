@@ -1,13 +1,13 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type ReportItem } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { mapOptionId } from '../src/transform/options';
-import { compare, type CompareResult, type Probe } from '../src/verify/compare';
+import { compare, type CompareResult, type Diff, type Probe } from '../src/verify/compare';
 import { sweepStatus } from '../src/load/delta';
-import { readAccepted, verdict, writeReport } from '../src/verify/report';
+import { openDiffs, readAccepted, verdict, writeReport } from '../src/verify/report';
 import { id, IDS, PROP, RELATED, text } from './fixtures/workspace';
 
 // Plan 8 Task 11: the verify report. The invented workspace (fixtures/workspace.ts) is extracted by
@@ -300,6 +300,27 @@ describe('verify', () => {
     expect(r.diffs).toMatchObject([{ kind: 'count', database: IDS.database, property: 'views', notion: 1, ernation: 2 }]);
   });
 
+  // Rehearsal 2026-12-04: a skipped view of a LINKED view block is reported on the database it shows; it is not one of
+  // the database's own views, so it must not lower the database's expected count (ErNation looked +1 in 3 databases).
+  it('a skipped linked view reported on the database does not lower its own views count', async () => {
+    await extracted(extended().ws);
+    const own = [
+      { object: 'view', id: '33000000-0000-4000-8000-000000000331', name: 'Tablo', type: 'table', data_source_id: IDS.dataSource },
+      { object: 'view', id: '33000000-0000-4000-8000-000000000332', name: 'Pano', type: 'table', data_source_id: IDS.dataSource },
+    ];
+    mkdirSync(join(dir, 'extract', 'views'), { recursive: true });
+    writeFileSync(join(dir, 'extract', 'views', `${IDS.database}.json`), JSON.stringify({ source: 'rest', views: own }));
+    writeFileSync(
+      join(dir, 'report', 'load-items.jsonl'),
+      `${JSON.stringify({ kind: 'manual', object: IDS.database, what: 'view:unreadable', detail: '33000000-0000-4000-8000-0000000009ff:skipped:table' })}\n`,
+    );
+    const m = mirror();
+    m.items.get(IDS.database)!.views = 2;
+    const r = await run(m);
+    expect(r.diffs.filter((d) => (d as { property?: string }).property === 'views')).toEqual([]);
+    expect(r.counts.views).toEqual({ notion: 2, ernation: 2 });
+  });
+
   // Re-review 1: a formula Notion gave no value for at all is uncompared (and --strict fails on it).
   it('a formula with no value in the page object and no property item counts as uncompared', async () => {
     const { ws } = extended();
@@ -427,7 +448,7 @@ describe('accepted.json', () => {
   const result = (unsupported: ReportItem[]): CompareResult => ({
     diffs: [], timeDependent: [], paritySensitive: [], notionTruncated: [], unsupported, dropped: [], mapped: [], people: { mapped: 0, placeholders: 0 }, counts: {},
     listed: { settle: [], closeDropped: 0, skippedFavorites: [], pending: [] }, uncompared: 0, compared: { rows: 0, values: 0, computed: 0, bodies: 0, shapes: 0 },
-    toShare: [], unknownNotes: [], sweep: { complete: true, reason: null },
+    toShare: [], states: {}, unknownNotes: [], sweep: { complete: true, reason: null },
   });
 
   it('an unaccepted api_unavailable item fails with exit 3 and passes once accepted.json lists each item by id', async () => {
@@ -455,6 +476,49 @@ describe('accepted.json', () => {
     expect(verdict(result([drive]), acc).exitCode).toBe(0);
     expect(verdict(result([drive, { ...item('block:unsupported', IDS.child), detail: 'drive' }]), acc).problems).toEqual(['kabul edilmemiş desteklenmeyen öğe: block:unsupported ×1']);
     expect(verdict(result([{ ...drive, detail: 'ai_block' }]), acc).exitCode).toBe(3);
+  });
+
+  // P8-R108: a Drive placeholder is mapped: neither a difference nor something to accept.
+  it('a mapped drive placeholder needs no acceptance', () => {
+    expect(verdict({ ...result([]), mapped: [{ ...item('block:drive'), kind: 'mapped', detail: 'drive' }] }, { accepted: [] }).exitCode).toBe(0);
+  });
+
+  // P8-R109: the one dropped key an owner may accept, by the TARGET's id, and only for a target Notion shows deleted or trashed.
+  describe('mention:unmigrated by target id (P8-R109)', () => {
+    const T = id(0x7b0);
+    const mention = (target: string): Diff => ({ page: IDS.root, kind: 'value', notion: target, ernation: null, report: 'mention:unmigrated' });
+    const accept = (objects: string[], what = 'mention:unmigrated') => {
+      writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what, objects, by: 'sahip', at: '2026-12-04' }] }));
+      return readAccepted(join(dir, 'accepted.json'));
+    };
+    const withState = (d: Diff[], states: CompareResult['states']): CompareResult => ({ ...result([]), diffs: d, states });
+
+    it('is accepted for a target Notion answers 404 or trash for; a live or never-asked target and another id stay diffs', () => {
+      const acc = accept([T]);
+      for (const state of ['gone', 'trashed'] as const) expect(openDiffs(withState([mention(T)], { [T]: state }), acc)).toEqual([]);
+      expect(openDiffs(withState([mention(T)], { [T]: 'live' }), acc)).toHaveLength(1);
+      expect(openDiffs(withState([mention(T)], {}), acc)).toHaveLength(1);
+      expect(openDiffs(withState([mention(id(0x7b1))], { [id(0x7b1)]: 'gone' }), acc)).toHaveLength(1);
+      // The page holding the mention is not the target: naming it accepts nothing.
+      expect(openDiffs(withState([mention(T)], { [T]: 'gone' }), accept([IDS.root]))).toHaveLength(1);
+      // Nothing else is accepted through it: a relation loss to the same target stays.
+      const rel: Diff = { ...mention(T), report: 'relation:target_missing' };
+      expect(openDiffs(withState([rel], { [T]: 'gone' }), accept([T]))).toHaveLength(1);
+    });
+
+    it('still refuses the other dropped keys and "all"', () => {
+      expect(() => accept([T], 'relation:target_missing')).toThrow(/kabul edilemez/);
+      writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what: 'mention:unmigrated', objects: 'all', by: 'sahip', at: '2026-12-04' }] }));
+      expect(() => readAccepted(join(dir, 'accepted.json'))).toThrow(/kimlik listesi/);
+    });
+
+    it('compare records what Notion said of each dropped target', async () => {
+      const { ws } = extended();
+      Object.assign(ws.pages.get(IDS.row2)!.properties, { Bağlı: { id: PROPS.link, type: 'relation', relation: [{ id: T }], has_more: false } });
+      await extracted(ws);
+      const r = await run(mirror(), async () => 'gone');
+      expect(r.states[T]).toBe('gone');
+    });
   });
 
   it('an accepted.json entry naming a dropped or mapped key is refused', () => {

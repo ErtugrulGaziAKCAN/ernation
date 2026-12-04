@@ -472,8 +472,13 @@ describe('the Markdown endpoints', () => {
     const json = await (await api(`/api/pages/${page}/content?format=json`)).text();
     expect(json).not.toContain(secret);
     expect(json).not.toContain('Gizli plan');
-    // The person's own session (the app) reads the page as stored.
-    expect(((await (await send('GET', `/api/pages/${page}/content`, bea)).json()) as { content: string }).content).toContain(secret);
+    // The person's own session (the app) reads it masked too (P5b-R43, final review H1), its conflict reply as well.
+    expect(((await (await send('GET', `/api/pages/${page}/content`, bea)).json()) as { content: string }).content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page>');
+    const sessionConflict = await send('PUT', `/api/pages/${page}/content`, bea, { mode: 'append', markdown: 'x', if_unchanged_since: 1 });
+    expect(sessionConflict.status).toBe(409);
+    const sessionBody = await sessionConflict.text();
+    expect(sessionBody).not.toContain(secret);
+    expect(sessionBody).not.toContain('Gizli plan');
     const conflict = await api(`/api/pages/${page}/content`, { method: 'PUT', body: JSON.stringify({ mode: 'append', markdown: 'x', if_unchanged_since: 1 }) });
     const body = await conflict.text();
     expect(conflict.status).toBe(409);

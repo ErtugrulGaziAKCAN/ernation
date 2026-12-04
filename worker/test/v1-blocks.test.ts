@@ -332,7 +332,8 @@ describe('hidden references in blocks (P7-R12/F5, P7-R52)', () => {
     // The text around a kept placeholder may change: the stored mention comes back in its place.
     const out = await ok(await v1('PATCH', `/v1/blocks/${toggle.id}`, beaToken, { toggle: { rich_text: [{ text: { content: 'Şuna bak: ' } }, read[1]] } }));
     expect(plain(out.toggle.rich_text)).toBe('Şuna bak: Erişilemeyen sayfa');
-    expect((await d1Blocks(page))[0]!.content).toEqual([t('Şuna bak: '), mention(secret, 'Gizli bordro')]);
+    // The stored mention comes back by its id only (P5b-R45).
+    expect((await d1Blocks(page))[0]!.content).toEqual([t('Şuna bak: '), mention(secret, '')]);
   });
 });
 

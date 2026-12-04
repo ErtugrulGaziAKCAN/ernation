@@ -173,8 +173,9 @@ describe('transformBlocks', () => {
     expect(String(at(20).props.url)).toMatch(/^ernfile:[0-9a-f]{64}$/);
     expect(at(21).type).toBe('pdf');
     expect(at(22)).toMatchObject({ type: 'bookmark', props: { url: 'https://example.test/makale' } });
-    expect(at(25)).toMatchObject({ type: 'subpage', props: { pageId: OTHER_PAGE, label: 'Alt sayfa' } });
-    expect(at(26)).toMatchObject({ type: 'subpage', props: { pageId: DB_FULL, label: 'Tam sayfa veritabanı' } });
+    // By id only (P5b-R45): ErNation draws each reader's title.
+    expect(at(25)).toMatchObject({ type: 'subpage', props: { pageId: OTHER_PAGE, label: '' } });
+    expect(at(26)).toMatchObject({ type: 'subpage', props: { pageId: DB_FULL, label: '' } });
     expect(at(28)).toMatchObject({ type: 'pageLink', props: { pageId: OTHER_PAGE } });
     // A link to a page outside the migration keeps its address as text and is reported.
     expect(at(29).type).toBe('paragraph');
@@ -496,16 +497,27 @@ describe('transformBlocks', () => {
   // Task 11b (P8-R95 c): the API answers a block it cannot give as `unsupported` with the real type
   // in `unsupported.block_type`; the report and the warning name that type.
   it('an unsupported block is reported and named by its block_type', () => {
-    const tree = [nb('unsupported', { block_type: 'drive' }), nb('unsupported', { block_type: 'ai_block' }), nb('unsupported', {})];
+    const tree = [nb('unsupported', { block_type: 'ai_block' }), nb('unsupported', {})];
     const ctx = makeCtx();
     const { blocks } = transformBlocks(tree, ctx);
     expect(blocks.map((b) => [b.id, b.type])).toEqual(tree.map((t) => [t.id, 'callout']));
-    expect(textOf(blocks[0]!)).toBe("Notion'daki «drive» bloğu taşınamadı.");
     expect(ctx.report.items.map((i) => [i.kind, i.what, i.detail])).toEqual([
-      ['unsupported', 'block:unsupported', 'drive'],
       ['unsupported', 'block:ai', 'ai_block'],
       ['unsupported', 'block:unsupported', 'unsupported'],
     ]);
+  });
+
+  // P8-R108: a Google Drive block has no address in the API; it becomes a labelled empty bookmark to fill in, and is mapped (never a diff).
+  it('a drive block becomes a label and an empty bookmark, reported as mapped', () => {
+    const tree = [nb('unsupported', { block_type: 'drive' })];
+    const ctx = makeCtx();
+    const { blocks } = transformBlocks(tree, ctx);
+    expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'bookmark']);
+    expect(textOf(blocks[0]!)).toBe("Google Drive bağlantısı — Notion'dan taşınamadı, buraya ekleyin");
+    expect(blocks[1]!.id).toBe(tree[0]!.id);
+    expect((blocks[1]!.props as { url: string }).url).toBe('');
+    expect(ctx.report.items.map((i) => [i.kind, i.what, i.detail])).toEqual([['mapped', 'block:drive', 'drive']]);
+    expect(structureProblem(blocks)).toBeNull();
   });
 
   it('the output passes parseBlocks and structureProblem', () => {

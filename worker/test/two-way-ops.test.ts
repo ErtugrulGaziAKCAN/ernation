@@ -642,8 +642,11 @@ describe('D1 cost (spec §12)', () => {
     // their change rows and the schema_version trigger; the reads are both databases' rows once.
     for (const m of [on, off]) {
       expect(m.calls).toBe(2);
-      expect(m.written).toBeLessThanOrEqual(2 * 500 + 10);
-      expect(m.read).toBeLessThanOrEqual(3 * 1000);
+      // Migration 0042: each partner value is also one relation_refs entry (2,008 measured, was 1,009).
+      expect(m.written).toBeLessThanOrEqual(2 * 1000 + 30);
+      // Reads: the relation_refs triggers read each rewritten row's old and new values (6,100-8,300 measured),
+      // plus Plan 5b Task 1 (0036): +1 read per partner row whose props change (~+500).
+      expect(m.read).toBeLessThanOrEqual(10 * 1000);
     }
   });
 });

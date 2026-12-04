@@ -1,4 +1,4 @@
-import { PEOPLE_NOTIFY, peopleNotify, type DateConfig, type NumberConfig, type PeopleNotify, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
+import { PEOPLE_NOTIFY, peopleNotify, type DateConfig, type GrantLevel, type Level, type NumberConfig, type PeopleNotify, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
@@ -47,6 +47,8 @@ export type DbEdit = {
   id: string;
   title: string;
   schema: Schema;
+  /** The reader's level on the database: setting a people property's row access needs `full` (P5b-R3). */
+  level: Level;
   latest(): Schema;
   apply(build: SchemaEditBuild): Promise<Schema | null>;
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
@@ -273,7 +275,12 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
     case 'unique_id':
       return <PrefixSetting prefix={prop.config.prefix} onSave={(prefix) => update({ prefix })} />;
     case 'people':
-      return <NotifySetting value={peopleNotify(prop.config)} onChange={(notify) => update({ notify })} />;
+      return (
+        <>
+          <NotifySetting value={peopleNotify(prop.config)} onChange={(notify) => update({ notify })} />
+          {db.level === 'full' && <RowAccessSetting value={prop.config.row_access ?? null} onChange={(row_access) => update({ row_access })} />}
+        </>
+      );
     case 'formula':
       return (
         <button type="button" className="menu-item db-formula-open" aria-label={m.database.formula.edit} onClick={props.onFormula} data-testid="formula-open">
@@ -307,6 +314,41 @@ function NotifySetting({ value, onChange }: { value: PeopleNotify; onChange(next
           ))}
         </select>
       </label>
+    </div>
+  );
+}
+
+const ROW_ACCESS_LEVELS: GrantLevel[] = ['full', 'edit', 'edit_content', 'comment', 'view'];
+
+/**
+ * A people property's "Satır erişimi" (Plan 5b Task 8): the level the people listed in it get on the
+ * row's page. Only a reader with `full` on the database sees it (P5b-R3); it saves like any setting.
+ */
+function RowAccessSetting({ value, onChange }: { value: GrantLevel | null; onChange(next: GrantLevel | null): void }) {
+  const m = useT();
+  const id = useId();
+  return (
+    <div className="db-settings" data-testid="people-row-access">
+      <label className="db-setting" htmlFor={`${id}-row-access`}>
+        <span className="field-label">{m.database.menu.rowAccess}</span>
+        <select
+          id={`${id}-row-access`}
+          className="text-input"
+          value={value ?? ''}
+          aria-describedby={`${id}-row-access-hint`}
+          onChange={(e) => onChange((e.currentTarget.value || null) as GrantLevel | null)}
+        >
+          <option value="">{m.database.menu.rowAccessNone}</option>
+          {ROW_ACCESS_LEVELS.map((l) => (
+            <option key={l} value={l}>
+              {m.levels[l]}
+            </option>
+          ))}
+        </select>
+      </label>
+      <span className="muted" id={`${id}-row-access-hint`}>
+        {m.database.menu.rowAccessHint}
+      </span>
     </div>
   );
 }

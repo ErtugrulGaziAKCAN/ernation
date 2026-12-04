@@ -67,6 +67,8 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   await schemaOps(t, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projects.page.id }, two_way: true, partner_name: 'Görevler' }, after: 'title' }]);
   let props = await schemaOf(t);
   const id = (name: string) => props.find((p) => p.name === name)!.id;
+  // Plan 5b Task 8: the people in Sorumlu get `edit` on their row (the share menu and property menu screens show it).
+  await schemaOps(t, [{ op: 'update', id: id('Sorumlu'), config: { row_access: 'edit' } }]);
   await schemaOps(t, [
     { op: 'add', property: { name: 'Puan × 2', type: 'formula', config: { expression: 'prop("Puan") * 2' } } },
     { op: 'add', property: { name: 'Proje sayısı', type: 'rollup', config: { relation: id('Proje'), target: 'title', function: 'count' } } },

@@ -73,6 +73,20 @@ test('mentioning "Projeler" from a page shows "1 geri bağlantı" on Projeler; t
   await expect(owner.getByTestId('page-title')).toHaveText(SOURCE);
 });
 
+test('a renamed page reads with its new title in a body that mentions it, without a reload (P5b-R45: the body keeps only its id)', async () => {
+  await open(source);
+  await expect(bodyOf(owner).getByTestId('mention')).toContainText(PROJELER);
+  const renamed = `Yeni projeler ${tag}`;
+  await apiIn(owner, 'PATCH', `/api/pages/${projeler}`, { title: renamed });
+  // The tree's change poll brings the title (every 10 s while the window has focus).
+  await expect(bodyOf(owner).getByTestId('mention')).toContainText(renamed, { timeout: 25_000 });
+  // Reads outside the editor show the current title too; the stored body never held one.
+  const read = await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${source}/content`);
+  expect(read.content).toContain(`>${renamed}</mention-page>`);
+  await apiIn(owner, 'PATCH', `/api/pages/${projeler}`, { title: PROJELER });
+  await expect(bodyOf(owner).getByTestId('mention')).toContainText(PROJELER, { timeout: 25_000 });
+});
+
 test('Sayfayı özelleştir › Geri bağlantılar: Genişletilmiş lists them under the title', async () => {
   await open(projeler);
   await owner.getByTestId('topbar').getByRole('button', { name: 'Sayfa seçenekleri' }).click();

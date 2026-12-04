@@ -4,6 +4,7 @@ import {
   displayText,
   exportBlocks,
   fileRefs,
+  fillRefTitles,
   isOwnFileUrl,
   nameKey,
   refIds,
@@ -330,6 +331,8 @@ export async function* runWorkspaceExport(opts: WorkspaceExportOptions, deps: Wo
     const problems: string[] = [];
     // Answers of /api/export/visible, kept across parts; every planned page is one the owner can open.
     const visible = new Map<string, boolean>();
+    // Titles of the pages a body names by id only (P5b-R45): the planned pages' own, the others' as the server reads them.
+    const refTitles = new Map<string, string>(plan.map((p) => [p.id, p.title]));
     // People by name, never by email (Plan 6's CSV rule), read once for the rows written with their properties.
     let people: Map<string, { name: string; email: string }> | null = null;
 
@@ -383,7 +386,9 @@ export async function* runWorkspaceExport(opts: WorkspaceExportOptions, deps: Wo
         const chunk = ask.slice(k, k + VISIBLE_IDS);
         let seen: Set<string>;
         try {
-          seen = new Set(await again(() => api.export.visible(chunk, null, signal)));
+          const answer = await again(() => api.export.visible(chunk, null, signal));
+          seen = new Set(answer.visible);
+          for (const [id, title] of Object.entries(answer.titles ?? {})) if (seen.has(id)) refTitles.set(id, title);
         } catch (e) {
           if (signal?.aborted) throw e;
           seen = new Set();
@@ -495,7 +500,7 @@ export async function* runWorkspaceExport(opts: WorkspaceExportOptions, deps: Wo
         if (n.kind === 'database') continue;
         if (failedBodies.has(n.id)) problems.push(t.failedPage(pathOf(n)));
         const own = filePaths.get(n.id);
-        const blocks = exportBlocks(bodies.get(n.id) ?? [], {
+        const blocks = exportBlocks(fillRefTitles(bodies.get(n.id) ?? [], (id) => (planned.has(id) || visible.get(id) === true ? refTitles.get(id) : undefined)), {
           origin,
           visible: (id) => planned.has(id) || visible.get(id) === true,
           pagePath: (id) => {

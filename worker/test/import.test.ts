@@ -326,15 +326,20 @@ describe('POST /api/databases/:id/rows/import { columns, cells }', () => {
 });
 
 describe('imported Markdown and pages the importer cannot see', () => {
-  it('a mention, a page link and a subpage tag of a hidden page keep the file\'s labels, never the page\'s title', async () => {
+  it('a mention, a page link and a subpage tag of a hidden page are stored by id only, never with the page\'s title (P5b-R45)', async () => {
     const { pageFor } = dbHelpers(() => ({ owner, teamspace: ts }));
     const hidden = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'private', id: owner.id }, title: 'Gizli bütçe planı' }))).page.id as string;
     const page = await pageFor([[ali, 'full']]);
     const md = [`Bak: <mention-page id="${hidden}">Dosyadaki ad</mention-page>`, `<page-link id="${hidden}">Bağlantı adı</page-link>`, `<page id="${hidden}">Alt sayfa adı</page>`].join('\n');
     expect((await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'append', markdown: md })).status).toBe(200);
+    // The stored copy keeps the references by id only: neither the file's labels nor the page's title ...
+    const stored = (await e.DB.prepare('SELECT content_md FROM pages WHERE id = ?1').bind(page).first<string>('content_md'))!;
+    expect(stored).toContain(hidden);
+    for (const label of ['Dosyadaki ad', 'Bağlantı adı', 'Alt sayfa adı', 'Gizli bütçe planı']) expect(stored).not.toContain(label);
+    // ... and the importer, who cannot see it, reads placeholders (P5b-R43), never the page's title.
     const res = await send('GET', `/api/pages/${page}/content?format=markdown`, ali);
     const content = ((await res.json()) as { content: string }).content;
-    expect(content).toContain('Dosyadaki ad');
+    expect(content).not.toContain(hidden);
     expect(content).not.toContain('Gizli bütçe planı');
     // The hidden page itself is untouched: not moved under the importer's page, not renamed.
     expect(await e.DB.prepare('SELECT parent_id, title FROM pages WHERE id = ?').bind(hidden).first()).toEqual({ parent_id: owner.id, title: 'Gizli bütçe planı' });

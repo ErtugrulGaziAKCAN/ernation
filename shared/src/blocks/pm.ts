@@ -16,6 +16,7 @@ import {
   STYLE_ORDER,
   type BlockType,
 } from './spec';
+import { propsWithoutTitles } from './ref-titles';
 import type { Block, InlineContent, Link, PmNode, StyledText, Styles, TableCell, TableContent } from './types';
 
 type Mark = NonNullable<PmNode['marks']>[number];
@@ -28,7 +29,9 @@ export function blocksToPmDoc(blocks: Block[]): PmNode {
   return { type: 'doc', content: [group] };
 }
 
-function propsToAttrs(type: BlockType, props: Block['props']): Record<string, unknown> {
+function propsToAttrs(type: BlockType, stored: Block['props']): Record<string, unknown> {
+  // A page reference goes into the document by id only (P5b-R45, ref-titles.ts).
+  const props = propsWithoutTitles(type, stored) as Block['props'];
   const attrs: Record<string, unknown> = {};
   for (const [k, d] of Object.entries(BLOCK_SPECS[type].props)) attrs[k] = props[k] ?? d;
   for (const k of Object.keys(OPTIONAL_PROPS[type] ?? {})) attrs[k] = props[k];
@@ -96,7 +99,7 @@ export function inlineToNodes(items: InlineContent[], plain = false): PmNode[] {
     else if (item.type === 'link') {
       const link: Mark = { type: 'link', attrs: { href: item.href } };
       for (const st of item.content) nodes.push(...styledTextToNodes(st, plain, [link]));
-    } else nodes.push(node(item.type, { ...INLINE_SPECS[item.type], ...item.props }));
+    } else nodes.push(node(item.type, { ...INLINE_SPECS[item.type], ...(propsWithoutTitles(item.type, item.props) as typeof item.props) }));
   }
   return joinText(nodes);
 }
@@ -187,7 +190,8 @@ function attrsToProps(type: BlockType, attrs: Record<string, unknown>): Block['p
   const props: Block['props'] = {};
   for (const [k, d] of Object.entries(BLOCK_SPECS[type].props)) props[k] = sameType(attrs[k], d) ? (attrs[k] as string | number | boolean) : d;
   for (const [k, t] of Object.entries(OPTIONAL_PROPS[type] ?? {})) if (typeof attrs[k] === t) props[k] = attrs[k] as number;
-  return props;
+  // A document stored before P5b-R45 may still hold titles: they never leave it.
+  return propsWithoutTitles(type, props) as Block['props'];
 }
 
 function nodeToBlock(n: PmNode): Block | null {
@@ -287,7 +291,7 @@ function customInline(n: PmNode): InlineContent | null {
     const d = INLINE_SPECS.mention;
     const kind = (MENTION_KINDS as readonly unknown[]).includes(attrs.kind) ? (attrs.kind as (typeof MENTION_KINDS)[number]) : d.kind;
     const str = (k: 'id' | 'date' | 'label') => (typeof attrs[k] === 'string' ? (attrs[k] as string) : d[k]);
-    return { type: 'mention', props: { kind, id: str('id'), date: str('date'), label: str('label') }, content: undefined };
+    return { type: 'mention', props: { kind, id: str('id'), date: str('date'), label: kind === 'page' ? '' : str('label') }, content: undefined };
   }
   if (n.type === 'inlineEquation') {
     return { type: 'inlineEquation', props: { latex: typeof attrs.latex === 'string' ? attrs.latex : '' }, content: undefined };

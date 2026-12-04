@@ -54,7 +54,8 @@ export function rowFlagsSql(role: string): string {
     SELECT p.id,
       ${hasBodySql('p')} AS has_body,
       EXISTS (SELECT 1 FROM pages c WHERE c.parent_id = p.id AND +c.parent_kind = 'page' AND +c.trashed_at IS NULL AND ${notTemplateSql('c')}
-        AND (+c.acl_id = p.acl_id OR +c.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}))) AS has_pages
+        AND ((+c.acl_id = p.acl_id AND +p.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}))
+          OR +c.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}))) AS has_pages
     FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value`;
 }
 

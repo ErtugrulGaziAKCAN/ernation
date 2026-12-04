@@ -781,6 +781,27 @@ export const SCREENS: Screen[] = [
       await expect(menu.getByTestId('people-notify').getByRole('combobox')).toHaveValue('all');
     },
   },
+  // ---- row access (Plan 5b Task 8): Sorumlu gives its people `edit` on their row ----
+  {
+    name: 'property-row-access',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Sorumlu');
+      const select = menu.getByTestId('people-row-access').getByRole('combobox');
+      await expect(select).toHaveValue('edit');
+      await select.focus();
+    },
+  },
+  {
+    name: 'share-row-access',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await share(page, ctx, 'taskRow');
+      const line = page.getByRole('dialog', { name: ctx.m.share.title }).getByTestId('share-row-access-line');
+      await expect(line).toHaveCount(1);
+      await expect(line).toContainText(ctx.m.share.rowAccessFrom('Sorumlu'));
+    },
+  },
   // ---- database templates (Plan 6 Task 8) ----
   {
     name: 'database-new-menu',

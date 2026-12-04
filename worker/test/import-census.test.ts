@@ -144,6 +144,7 @@ const NOT_CONTENT: Record<string, string> = {
   'PUT /api/favorites/:pageId': 'a person’s own sidebar, allowed on imported pages (P8-R2)',
   'DELETE /api/favorites/:pageId': 'a person’s own sidebar',
   'POST /api/pages/previews': 'a read sent as POST',
+  'POST /api/pages/titles': 'a read sent as POST',
   'POST /api/search': 'a read sent as POST',
   'POST /api/databases/:id/query': 'a read sent as POST',
   'POST /api/databases/:id/rows/read': 'a read sent as POST',
@@ -421,6 +422,8 @@ describe('the route census', () => {
       endStale: 'the room ending itself after a failed epoch guard', holdsNewerThanD1: 'reads the room clock', adoptEpoch: 'reads meta, sets the clock epoch (no D1 write)', noteLag: 'its own room_d1_lag row (not content)',
       exportState: 'a read (the backup door’s room state)',
       importState: 'POST /api/backup: restores a room’s state into an empty room (backup key only, Plan 9 restore)',
+      // P5b-R45: a version as the history preview reads it (masked for its reader).
+      versionSnapshot: 'a read (GET /api/pages/:id/history/:vid)',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);

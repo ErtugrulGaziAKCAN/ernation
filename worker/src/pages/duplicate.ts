@@ -12,7 +12,8 @@ import {
   type Block,
   type Schema,
 } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, pageSeenSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { importCapSql } from '../import/lock';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import type { Env } from '../env';
 import { filesStub, isStorageFull } from '../files/files-do';
@@ -22,6 +23,7 @@ import { room } from '../rooms/page-room';
 import type { RowsCtx } from '../databases/rows';
 import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
+import { grantRefusal, pairsOf, rowAccessPairsOfDatabasesStatement, type GrantBudget } from '../databases/row-access';
 import type { Caller } from '../databases/stub';
 import { pageJson } from './tree';
 import { guardWritable } from '../import/lock';
@@ -189,8 +191,9 @@ type ShardRow = { shard: number; bytes: number; full_bytes: number | null };
 export function visibleFilesStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
   return d1
     .prepare(
-      `SELECT f.id, f.page_id, f.size, f.shard FROM files f JOIN pages fp ON fp.id = f.page_id JOIN (${myAclsSql('?2')}) v ON v.acl_id = fp.acl_id
-       WHERE f.id IN (SELECT value FROM json_each(?1))`,
+      `WITH v AS MATERIALIZED (${myAclsSql('?2')})
+       SELECT f.id, f.page_id, f.size, f.shard FROM files f JOIN pages fp ON fp.id = f.page_id
+       WHERE f.id IN (SELECT value FROM json_each(?1)) AND ${pageSeenSql('fp', 'v')}`,
     )
     .bind(JSON.stringify(ids), by.id);
 }
@@ -598,7 +601,7 @@ type RootRow = {
 
 /** SQL true while user ?2 may add a page next to page `r` (its parent's rules in createPages: P4-R7). */
 const siblingRightSql = (r: string) => `(CASE ${r}.parent_kind
-    WHEN 'page' THEN EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NULL AND pp.kind <> 'database' AND ${rankOnPageSql('pp', '?2')} >= ${EDIT})
+    WHEN 'page' THEN EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NULL AND pp.kind <> 'database' AND ${importCapSql('pp', aclRankSql('pp', '?2'))} >= ${EDIT})
     WHEN 'teamspace' THEN ${teamspaceWriteSql(`${r}.parent_id`, '?2')}
     WHEN 'private' THEN ${r}.parent_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND disabled_at IS NULL AND role <> 'guest')
     ELSE 0 END)`;
@@ -624,7 +627,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
        sub(id, depth) AS (
          SELECT ?1, 0
          UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
-         WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
+         WHERE +c.trashed_at IS NULL AND ${pageSeenSql('c', 'vis')})
        SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
          ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs,
          ${BODY_SQL}
@@ -661,9 +664,9 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
     `WITH RECURSIVE vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2')}),
      sub(id, depth) AS (
        SELECT c.id, 1 FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND +c.parent_kind = 'page' AND +c.trashed_at IS NULL
-         AND +c.acl_id IN (SELECT acl_id FROM vis)
+         AND ${pageSeenSql('c', 'vis')}
        UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
-       WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
+       WHERE +c.trashed_at IS NULL AND ${pageSeenSql('c', 'vis')})
      SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
        ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs, ${BODY_SQL}
      FROM sub CROSS JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
@@ -746,19 +749,24 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
       : []),
     d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(linkHosts)),
+    // The row grants the copied databases' rows will make under their spec (Plan 5b Task 5): the caller checks them against the hour's budget.
+    ...(dbIds.length ? [rowAccessPairsOfDatabasesStatement(d1, dbIds)] : []),
   ];
   const res = await d1.batch(reads);
   let at = 0;
   const dbRows = dbIds.length ? ((res[at++]?.results ?? []) as { page_id: string; schema: string; default_template: string | null }[]) : [];
   const schemas = new Map(dbRows.map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(external.size ? ((res[at++]?.results ?? []) as { id: string }[]).map((r) => r.id) : []);
-  const links = (res[at]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  const links = (res[at++]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  const pairs = dbIds.length ? pairsOf(res[at]) : 0;
   const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
   const copies = dbIds.map((id) => ({ from: id, id: map.get(id)!, schema: copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!) }));
   // A page under a template copied along (a template of an inline database) is template content too.
   const underOf = underTemplateOf(pages, () => under);
   return {
     linkMap,
+    /** The (row, person) pairs the copied databases' rows will grant (an upper bound; 0 for a schema without row access). */
+    pairs,
     /** The copied databases (their formulas and rollups are computed by the DO after the write). */
     databases: copies.map((c) => ({ id: c.id, schema: c.schema })),
     /** Bytes the linked views' settings add (they count with the bodies, F16). */
@@ -808,7 +816,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
 }
 export type SubtreeCopy = Awaited<ReturnType<typeof planSubtreeCopy>>;
 /** A copy with nothing under it (no sub-pages, no body naming a page, database or file): nothing read, nothing written. */
-export const NO_SUBTREE: SubtreeCopy = { linkMap: new Map(), databases: [], linkBytes: 0, statements: () => [] };
+export const NO_SUBTREE: SubtreeCopy = { linkMap: new Map(), pairs: 0, databases: [], linkBytes: 0, statements: () => [] };
 
 /** Rows' body flags (as SubRow's): whether a copy must rewrite them, and their size. */
 export function bodyFlagsStatement(d1: D1Database, ids: string[]): D1PreparedStatement {
@@ -919,7 +927,7 @@ export async function duplicatePages(
   env: Env,
   by: Caller,
   rootId: string,
-  opts: { title?: string; after?: string | null; database?: boolean; limits: DuplicateLimits; stats?: DuplicateStats },
+  opts: { title?: string; after?: string | null; database?: boolean; limits: DuplicateLimits; stats?: DuplicateStats; budget?: GrantBudget },
 ): Promise<DbResult<DuplicateOut> | { row: true }> {
   const { d1, store } = ctx;
   if (!UUID.test(rootId) || (opts.after != null && !UUID.test(opts.after))) return refuse(404, 'page_not_found');
@@ -970,13 +978,18 @@ export async function duplicatePages(
   const second = await d1.batch([
     d1.prepare(`SELECT page_id, schema, default_template FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds)),
     d1.prepare(
-      `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL AND p.kind = 'row'`,
+      `WITH v AS MATERIALIZED (${myAclsSql('?2')})
+       SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL AND p.kind = 'row' AND ${pageSeenSql('p', 'v')}`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
     // The linked views of the copied bodies (F16): each copy gets its own, with a new id.
     d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(sub.filter((p) => p.kind !== 'database').map((p) => p.id))),
+    ...(dbIds.length ? [rowAccessPairsOfDatabasesStatement(d1, dbIds)] : []),
   ]);
+  // The row grants the copied databases make count against the person's hour (Plan 5b Task 5).
+  const grantLimited = grantRefusal(opts.budget, dbIds.length ? pairsOf(second[4]) : 0);
+  if (grantLimited) return grantLimited;
   const links = (second[3]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
   // Their settings count with the bodies (DUPLICATE_BODY_BYTES).
   if (sub.reduce((n, p) => n + p.body_bytes, 0) + links.reduce((n, l) => n + l.bytes, 0) > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });

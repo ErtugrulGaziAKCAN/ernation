@@ -537,7 +537,8 @@ describe('budgets (F12)', () => {
     // page's rank where the walk reaches it; the linked views and inline databases of what is
     // copied, P6-R65 I5), 91 read and 21 written (the sub-page and its change row).
     expect([l.ok, l.calls, h.ok, h.calls]).toEqual([true, 5, true, 6]);
-    expect(l.read).toBeLessThanOrEqual(70);
+    // Plan 5b Task 1 (0036): the new row's insert gate reads 1 more (measured 69 → 70, 99 → 100).
+    expect(l.read).toBeLessThanOrEqual(71);
     expect(l.written).toBeLessThanOrEqual(15);
     expect(h.read).toBeLessThanOrEqual(115);
     expect(h.written).toBeLessThanOrEqual(25);

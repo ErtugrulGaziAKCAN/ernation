@@ -131,7 +131,7 @@ export async function treeBody(db: D1Database, userId: string, role: string, noT
   // space checks run once per ACL in acl_space; a page elsewhere is checked on its own.
   const sameSpace = `p.space_kind = a.space_kind AND p.space_id = a.space_id`;
   const row = await db.prepare(
-    `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
+    `WITH my_acl AS MATERIALIZED (${myAclsSql('?1', 'none')}),
        acl_space AS MATERIALIZED (
          SELECT x.acl_id, x.r, x.space_kind, x.space_id,
                 CASE x.space_kind WHEN 'private' THEN x.space_id = ?1 ELSE ${listed('x.space_id')} END AS space_known,

@@ -85,6 +85,9 @@ describe('validateImportRecord', () => {
     expect(reasonOf(page({ position: '' }))).toBe('position');
     expect(reasonOf(page({ content: [{ id: 'c', type: 'column' }] }))).toBe('content');
     expect(reasonOf(database({ schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'r', type: 'relation', name: 'R', config: { target: DB } }] } }))).toBe('schema:phase_a_relation');
+    // An import never grants row access (Plan 5b Task 5: the grant cap has no import path): a granting people property is refused.
+    expect(reasonOf(database({ schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'kisi', type: 'people', name: 'Kişi', config: { row_access: 'view' } }] } }))).toBe('schema:row_access');
+    expect(() => database({ schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'kisi', type: 'people', name: 'Kişi', config: { row_access: null } }] } })).not.toThrow();
     expect(reasonOf(database({ uid_prefix: 'XYZ' }))).toBe('uid_prefix');
     expect(reasonOf({ ...schemas(), id: `schemas:${PROJELER}` })).toBe('id');
     expect(reasonOf({ kind: 'share', page: PAGE, grants: [{ principal: 'w', level: 'view' }], hash: HASH })).toBe('grants');

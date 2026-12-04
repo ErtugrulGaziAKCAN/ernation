@@ -61,6 +61,8 @@ export const REPORT_KEYS = {
   'block:link_preview': 'mapped',
   /** An empty media placeholder (no file, no address): nothing to lose (Task 11b, P8-R95 e). */
   'block:empty_media': 'mapped',
+  /** A Notion Google Drive block (the API gives no address): a label and an empty bookmark the designer fills in (P8-R108). */
+  'block:drive': 'mapped',
   // Lost: a difference unless the target is trashed or gone in Notion.
   'relation:target_missing': 'dropped',
   'mention:unmigrated': 'dropped',

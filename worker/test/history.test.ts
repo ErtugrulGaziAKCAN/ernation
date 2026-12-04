@@ -222,42 +222,22 @@ describe('GET /api/pages/:id/history/:vid', () => {
     expect(docTexts(d)).toEqual(['Toplantı notları', 'İkinci satır']);
   });
 
-  it('a 1.5 MB snapshot is read in chunks each within the 2,000,000-byte string cap of D1', async () => {
+  it('a large version (over 1 MB of gzip) is read by its room and goes out as its stored bytes (P5b-R45)', async () => {
     const page = await pageFor([[ali, 'edit_content']]);
-    // Random bytes do not compress: about 1.5 MB of gzip, the size of a large page's version.
-    const raw = new Uint8Array(1_500_000);
-    for (let i = 0; i < raw.length; i += 65_536) crypto.getRandomValues(raw.subarray(i, i + 65_536));
-    const gz = new Uint8Array(await gzip(raw));
-    expect(gz.byteLength).toBeGreaterThan(1_400_000);
-    const vid = crypto.randomUUID();
-    await e.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES (?1, ?2, ?3, '[]', 'auto', ?4, ?5)`)
-      .bind(vid, page, Date.now(), gz, gz.byteLength).run();
-    // Local D1 allows SQLite's default string length; remote D1 refuses any value over 2,000,000 bytes.
-    const TOO_BIG = 2_000_000;
-    const capped = new Proxy(e.DB, {
-      get(target, key) {
-        if (key === 'batch') return async (stmts: D1PreparedStatement[]) => {
-          const results = await target.batch(stmts);
-          for (const r of results) for (const row of r.results as Record<string, unknown>[]) {
-            for (const v of Object.values(row)) if (typeof v === 'string' && v.length > TOO_BIG) throw new Error('D1_ERROR: string or blob too big: SQLITE_TOOBIG');
-          }
-          return results;
-        };
-        const v = Reflect.get(target, key);
-        return typeof v === 'function' ? v.bind(target) : v;
-      },
-    });
+    // Random text barely compresses: over 1 MB of gzip, the size of a large page's version.
+    const chunk = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3000))));
+    const blocks = Array.from({ length: 360 }, () => para(chunk()));
+    const vid = await addVersion(page, Date.now(), [ali.id], blocks);
+    const raw = (await historyRows(page)).find((r) => r.id === vid)!.snapshot as ArrayBuffer | number[];
+    const stored = raw instanceof ArrayBuffer ? new Uint8Array(raw) : Uint8Array.from(raw);
+    expect(stored.byteLength).toBeGreaterThan(1_000_000);
     const ctx = createExecutionContext();
-    const res = await worker.fetch(
-      new Request(`https://ernation.test/api/pages/${page}/history/${vid}`, { headers: { cookie: ali.cookie } }),
-      { ...e, DB: capped } as never,
-      ctx,
-    );
+    const res = await worker.fetch(new Request(`https://ernation.test/api/pages/${page}/history/${vid}`, { headers: { cookie: ali.cookie } }), e as never, ctx);
     await waitOnExecutionContext(ctx);
     expect(res.status).toBe(200);
     expect(res.headers.get('content-encoding')).toBe('gzip');
     // Not passed through fetch here: the bytes as sent are the stored gzip bytes.
-    expect(new Uint8Array(await res.arrayBuffer())).toEqual(gz);
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(stored);
   });
 
   it('the hex chunks cover the largest snapshot and each stays under 1.8 MB of hex', () => {

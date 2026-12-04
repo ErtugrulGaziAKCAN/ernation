@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { myAclsSql, UUID } from '../acl/acl';
+import { myAclsSql, pageSeenSql, rowGrantAppliesSql, UUID } from '../acl/acl';
 import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { cleanName, fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
 import { hasCapability, isAgent, requireUser, type AuthUser } from '../auth/session';
@@ -42,10 +42,17 @@ export function listableUserSql(u: string, me: string, role: Role): string {
   // `+`: a lookup by id or email stays on that index, never walks the status index.
   const active = `+${u}.disabled_at IS NULL AND +${u}.status = 'active'`;
   if (role !== 'guest') return `${active} AND ${me} IS NOT NULL`;
+  // The caller's ACL set is built once (a CTE both arms read), not once per arm: each of its entries costs ~3 rows.
   return `${active} AND (${u}.id = ${me} OR 'u:' || ${u}.id IN (
-           SELECT g.principal FROM acl_grants g JOIN (${myAclsSql(me)}) m ON m.acl_id = g.acl_id
+           WITH m AS MATERIALIZED (${myAclsSql(me)})
+           SELECT g.principal FROM acl_grants g JOIN m ON m.acl_id = g.acl_id
            WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
-             AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`;
+             AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)
+           UNION
+           -- D8: the people holding a grant on a row the guest sees through their own grant (the r: entries
+           -- of the same set); a person who is only on rows the guest cannot see stays unlisted.
+           SELECT 'u:' || ra.user_id FROM m JOIN row_access ra ON ra.page_id = substr(m.acl_id, 3)
+           WHERE substr(m.acl_id, 1, 2) = 'r:'))`;
 }
 
 /**
@@ -83,10 +90,16 @@ users.get('/manage', async (c) => {
      SELECT ${placeholders} AS placeholders, (SELECT json_group_array(json_object('id', u.id, 'name', u.name,${emails ? ` 'email', u.email,` : ''} 'role', u.role, 'avatar', u.avatar,
          'disabled', json(CASE WHEN u.disabled_at IS NULL THEN 'false' ELSE 'true' END),
          'pages', json(CASE WHEN u.role = 'guest' THEN (
-           SELECT json_group_array(json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', g.level) ORDER BY p.title, p.id)
-           FROM acl_grants g JOIN pages p ON substr(g.acl_id, 1, 2) = 'c:' AND p.id = substr(g.acl_id, 3) AND p.acl_id = g.acl_id
-           WHERE g.principal = 'u:' || u.id AND g.level <> 'none' AND p.trashed_at IS NULL
-             AND g.acl_id IN (SELECT acl_id FROM mine)) ELSE '[]' END))
+           SELECT json_group_array(json_object('id', x.id, 'title', x.title, 'icon', x.icon, 'level', x.level) ORDER BY x.title, x.id) FROM (
+             SELECT p.id, p.title, p.icon, g.level
+             FROM acl_grants g JOIN pages p ON substr(g.acl_id, 1, 2) = 'c:' AND p.id = substr(g.acl_id, 3) AND p.acl_id = g.acl_id
+             WHERE g.principal = 'u:' || u.id AND g.level <> 'none' AND p.trashed_at IS NULL
+               AND g.acl_id IN (SELECT acl_id FROM mine)
+             UNION ALL
+             -- the rows they hold through a row grant, when the caller sees the row (the level is the grant's)
+             SELECT p.id, p.title, p.icon, ra.level
+             FROM row_access ra JOIN pages p ON p.id = ra.page_id AND p.parent_id = ra.database_id
+             WHERE ra.user_id = u.id AND p.trashed_at IS NULL AND ${rowGrantAppliesSql('p')} AND ${pageSeenSql('p', 'mine')}) x) ELSE '[]' END))
        ORDER BY u.disabled_at IS NOT NULL, u.name, u.id)
      FROM users u WHERE u.status = 'active' AND u.placeholder = 0) AS users`,
   ).bind(me.id).first<{ users: string; placeholders: string | null }>();

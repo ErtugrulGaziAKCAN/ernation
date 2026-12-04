@@ -18,7 +18,7 @@ const EXPECTED = {
     'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'property:unknown', 'code:language',
   ],
   mapped: [
-    'name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed', 'block:embed', 'block:link_preview', 'block:empty_media',
+    'name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed', 'block:embed', 'block:link_preview', 'block:empty_media', 'block:drive',
     'comment:anchor_table', 'comment:anchor_parent', 'comment:anchor_column', 'comment:time_invalid',
   ],
   dropped: [

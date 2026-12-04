@@ -90,10 +90,10 @@ describe('POST /api/databases/:id/placement', () => {
     expect(res.status, await res.clone().text()).toBe(200);
     expect(await json(res)).toEqual({ inline: false });
     expect(await refs(parent)).toEqual([['subpage', id, '']]);
-    // The same block (its id) changed type, labelled with the database's title.
+    // The same block (its id) changed type, by the database's id only (P5b-R45: no title in the body).
     const after = await roomBlocks(parent);
     expect(after.map((b) => b.id)).toEqual(before.map((b) => b.id));
-    expect(after.find((b) => b.type === 'subpage')!.props.label).toBe('Görevler');
+    expect(after.find((b) => b.type === 'subpage')!.props.label).toBe('');
     expect(await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(id).first<number>('inline')).toBe(0);
     // One 'schema' change on the database.
     expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ? AND kind = 'schema'`).bind(id).first<number>('n')).toBe((changes ?? 0) + 1);

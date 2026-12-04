@@ -1,3 +1,4 @@
+import { pickAddressDb, pickSmallDb, pickSmallTree, type DbCandidate, type TreeCandidate } from './planner-audit-targets';
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import { ALL_CAPABILITIES, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -168,24 +169,48 @@ async function findTargets(): Promise<void> {
   ).bind(t.root).all<{ id: string; prefix: string | null; n: number }>()).results;
   if (dbs[0]) [t.bigDb, t.bigRows] = [dbs[0].id, dbs[0].n];
   // The smallest database with enough rows: its limit stays far under the workspace, so a statement
-  // that scans the workspace shows there (review round 1, finding 7).
-  const small = [...dbs].reverse().find((d) => d.n >= SMALL_DB_MIN_ROWS && d.n <= DUPLICATE_LIMIT && d.id !== t.bigDb);
+  // that scans the workspace shows there (review round 1, finding 7). Real data may have none in range:
+  // pickSmallDb falls back to the smallest other database.
+  const small = pickSmallDb(dbs, t.bigDb, SMALL_DB_MIN_ROWS, DUPLICATE_LIMIT);
   if (small) [t.smallDb, t.smallRows] = [small.id, small.n];
-  const big = dbs[0];
-  if (big?.prefix) {
-    const num = await e.DB.prepare(`SELECT unique_num FROM pages WHERE parent_id = ?1 AND kind = 'row' AND unique_num IS NOT NULL ORDER BY unique_num DESC LIMIT 1`).bind(big.id).first<number>('unique_num');
-    if (num !== null) t.address = `${big.prefix}-${num}`;
+  // One row by its address: the largest database with a unique-ID prefix, anywhere in the workspace when
+  // the audited subtree has none (rehearsal 2026-12-04), else one the audit makes (below).
+  const withPrefix = pickAddressDb(dbs) ?? pickAddressDb((await e.DB.prepare(
+    `SELECT d.page_id AS id, d.uid_prefix AS prefix, (SELECT COUNT(*) FROM pages r WHERE r.parent_id = d.page_id AND r.kind = 'row' AND r.trashed_at IS NULL) AS n
+     FROM databases d WHERE d.uid_prefix IS NOT NULL AND d.page_id <> ?1`,
+  ).bind(t.bigDb).all<DbCandidate>()).results);
+  if (withPrefix) {
+    const num = await e.DB.prepare(`SELECT unique_num FROM pages WHERE parent_id = ?1 AND kind = 'row' AND unique_num IS NOT NULL AND trashed_at IS NULL ORDER BY unique_num DESC LIMIT 1`).bind(withPrefix.id).first<number>('unique_num');
+    if (num !== null) t.address = `${withPrefix.prefix}-${num}`;
   }
+  if (!t.address) t.address = await seedAddress();
   const deepest = (await e.DB.prepare(`${inside} SELECT id, depth FROM sub ORDER BY depth DESC LIMIT 1`).bind(t.root).first<{ id: string; depth: number }>())!;
   [t.deepest, t.depth] = [deepest.id, deepest.depth + 1];
   const pagesIn = (await e.DB.prepare(`${inside} SELECT s.id FROM sub s JOIN pages p ON p.id = s.id WHERE p.kind = 'page' AND s.id <> ?1`).bind(t.root).all<{ id: string }>()).results;
-  let smallest = Number.POSITIVE_INFINITY;
+  const trees: TreeCandidate[] = [];
   for (const { id } of pagesIn) {
     const n = await subtreeSize(id);
+    trees.push({ id, n });
     if (n > t.smallPageSize && n <= DUPLICATE_LIMIT) [t.smallPage, t.smallPageSize] = [id, n];
-    // The small tree: a page with a few pages under it, outside the largest database's way.
-    if (n >= 5 && n < smallest && n <= FLOOR && id !== t.smallPage) [t.small, smallest] = [id, n];
   }
+  // The small tree: a page with a few pages under it, outside the largest database's way (the duplicate's
+  // page is not it). Real data has fewer shapes than the fixture: pickSmallTree falls back, in order.
+  const small_ = pickSmallTree(trees, FLOOR, t.smallPage);
+  if (small_) t.small = small_.id;
+}
+
+/** A database with a unique-ID prefix and one row, made outside the audited subtree: the address the audit resolves. */
+async function seedAddress(): Promise<string> {
+  const taken = new Set((await e.DB.prepare('SELECT uid_prefix FROM databases WHERE uid_prefix IS NOT NULL').all<{ uid_prefix: string }>()).results.map((r) => r.uid_prefix));
+  const prefix = [...Array(200).keys()].map((i) => `Z${String.fromCharCode(65 + (i % 26))}${String.fromCharCode(65 + Math.floor(i / 26))}`).find((p) => !taken.has(p));
+  expect(prefix, 'a free unique-ID prefix').toBeTruthy();
+  const res = await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: t.moveTo }, title: 'Adres tablosu', properties: [{ name: 'Kod', type: 'unique_id', config: { prefix } }] });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const db = ((await res.json()) as { page: { id: string } }).page.id;
+  expect((await send('POST', `/api/databases/${db}/rows`, owner, { rows: [{ title: 'Adres satırı' }] })).status).toBe(201);
+  const num = await e.DB.prepare(`SELECT unique_num FROM pages WHERE parent_id = ?1 AND kind = 'row' ORDER BY unique_num DESC LIMIT 1`).bind(db).first<number>('unique_num');
+  expect(num, 'the seeded row has a unique id').not.toBeNull();
+  return `${prefix}-${num}`;
 }
 
 /** One request through the real Worker with every D1 statement it and the Workspace DO run counted. */

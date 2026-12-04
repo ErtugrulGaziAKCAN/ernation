@@ -448,6 +448,9 @@ function runFormulas(dir: string, live: LiveSet, full: Map<string, Schema>, tctx
   for (const u of users) seen.set(u.id, u.name ?? null);
   for (const id of seen.keys()) tctx.people.set(id, id);
   const byDb = new Map<string, NotionPage[]>();
+  // A relation value naming a page the extract reads is no loss (the load migrates it): only a target it lacks
+  // is `relation:target_missing` here (rehearsal 2026-12-04: every value was listed, 5,494 false warnings).
+  for (const p of pages) if (!p.in_trash) tctx.migrated.add(p.id);
   for (const p of pages) {
     const parent = p.parent as { type: string; data_source_id?: string };
     if (parent.type !== 'data_source_id' || p.in_trash) continue;

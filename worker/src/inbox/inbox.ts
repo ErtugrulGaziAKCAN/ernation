@@ -1,4 +1,4 @@
-import { myAclsSql } from '../acl/acl';
+import { myAclsSql, pageRankInSql, pageSeenSql } from '../acl/acl';
 import { fail, UUID } from '../auth/http';
 
 // The Inbox (Plan 6 Task 7; parity §2.16): the reader's `notifications` rows (Tasks 3 and 6), read
@@ -41,7 +41,7 @@ export type InboxView = 'inbox' | 'archive';
 const VISIBLE = `((n.kind = 'system' AND n.page_id = '' AND (SELECT su.role FROM users su WHERE su.id = ?1) = 'owner') OR (p.id IS NOT NULL AND p.trashed_at IS NULL
   AND (n.thread_id IS NOT NULL OR (p.template = 0 AND p.under_template = 0))
   AND instr(',' || (SELECT COALESCE(hu.prefs ->> '$.inbox_hidden', '') FROM users hu WHERE hu.id = ?1) || ',', ',' || n.kind || ',') = 0
-  AND +p.acl_id IN (SELECT acl_id FROM my_acl)))`;
+  AND ${pageSeenSql('p', 'my_acl')}))`;
 
 /** Unread rows the count walks at most, visible or not (review Minor 1): a reader cut off from a busy page pays for no more. */
 export const COUNT_RAW_SCAN = 300;
@@ -116,8 +116,8 @@ const ITEM_JSON = `json_object('id', k.id, 'kind', k.kind,
     'read', json(CASE WHEN k.read_at IS NULL THEN 'false' ELSE 'true' END),
     'archived', json(CASE WHEN k.archived_at IS NULL THEN 'false' ELSE 'true' END),
     'resolved', json(CASE WHEN t.resolved_at IS NOT NULL THEN 'true' ELSE 'false' END),
-    'can_reply', json(CASE WHEN k.thread_id IS NOT NULL AND k.p_acl IN (SELECT acl_id FROM my_acl WHERE r >= 2)
-      AND ((k.p_template = 0 AND k.p_under = 0) OR k.p_acl IN (SELECT acl_id FROM my_acl WHERE r >= 4)) THEN 'true' ELSE 'false' END))`;
+    'can_reply', json(CASE WHEN k.thread_id IS NOT NULL AND k.p_rank >= 2
+      AND ((k.p_template = 0 AND k.p_under = 0) OR k.p_rank >= 4) THEN 'true' ELSE 'false' END))`;
 
 /**
  * GET /api/inbox for user `uid` as JSON text built by D1: `{ items, unread, next_cursor }`, at
@@ -167,7 +167,7 @@ export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: bo
       FROM (
         SELECT ${rowid} AS rid, n.id, n.kind, n.page_id, n.thread_id, n.comment_id, n.block_id, n.property_id, n.actor_id, n.snippet,
                n.created_at, n.read_at, n.archived_at, p.title AS p_title, p.icon AS p_icon, p.kind AS p_kind,
-               p.parent_id AS p_parent, p.parent_kind AS p_parent_kind, p.acl_id AS p_acl, p.template AS p_template, p.under_template AS p_under
+               p.parent_id AS p_parent, p.parent_kind AS p_parent_kind, CASE WHEN n.thread_id IS NOT NULL THEN ${pageRankInSql('p', 'my_acl')} ELSE 0 END AS p_rank, p.template AS p_template, p.under_template AS p_under
         FROM ${source} LEFT JOIN pages p ON p.id = n.page_id
         WHERE n.user_id = ?1 AND n.archived_at IS ${archive ? 'NOT ' : ''}NULL ${unreadOnly ? 'AND n.read_at IS NULL' : ''} ${after}
           AND ${VISIBLE}
@@ -175,7 +175,7 @@ export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: bo
       LEFT JOIN users a ON a.id = k.actor_id
       LEFT JOIN comment_threads t ON t.id = k.thread_id
       LEFT JOIN pages pv ON k.p_parent_kind IN ('page', 'database') AND pv.id = k.p_parent AND pv.trashed_at IS NULL
-        AND +pv.acl_id IN (SELECT acl_id FROM my_acl)) g`;
+        AND ${pageSeenSql('pv', 'my_acl')}) g`;
 }
 
 /** The ids of a read or archive call: 1..MAX_IDS UUIDs, or a 400. */
@@ -198,7 +198,8 @@ async function withBump(db: D1Database, uid: string, stmt: D1PreparedStatement):
 }
 
 /**
- * POST /api/inbox/read: `ids` (the caller's rows among them) marked read or unread, or `all`
+ * POST /api/inbox/read: `ids` (the caller's rows among them that they can see now: a hidden item
+ * is left as it was, as a missing one is) marked read or unread, or `all`
  * (every unread item they can see now in the Inbox: a hidden one keeps its state for when it
  * shows again) marked read. Only rows that change are written; no `changes` row; the caller's
  * `inbox_seq` moves, and the answer carries it (the acting window needs no refetch). One D1 call.
@@ -207,7 +208,9 @@ export async function markRead(db: D1Database, uid: string, target: { ids: strin
   const read = 'ids' in target ? target.read : true;
   const set = read ? 'read_at = ?2' : 'read_at = NULL';
   const stmt = 'ids' in target
-    ? db.prepare(`UPDATE notifications SET ${set} WHERE user_id = ?1 AND id IN (SELECT value FROM json_each(?3)) AND read_at IS ${read ? '' : 'NOT '}NULL`)
+    ? db.prepare(`WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
+        UPDATE notifications SET ${set} WHERE user_id = ?1 AND read_at IS ${read ? '' : 'NOT '}NULL AND id IN (
+          SELECT n.id FROM json_each(?3) j JOIN notifications n ON n.id = j.value AND n.user_id = ?1 JOIN pages p ON p.id = n.page_id WHERE ${VISIBLE})`)
       .bind(uid, now, JSON.stringify(target.ids))
     : db.prepare(`WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
         UPDATE notifications SET read_at = ?2 WHERE user_id = ?1 AND archived_at IS NULL AND read_at IS NULL AND ${visibleIds('AND n.read_at IS NULL')}`).bind(uid, now);

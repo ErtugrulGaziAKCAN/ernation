@@ -489,6 +489,8 @@ type NotionTree = NotionBlock & { children?: NotionTree[] };
  * children nested under `children`, built from D1's copy of the body; `schema` a database's
  * properties; `comments` the live comments with their thread, block, author and text. Two D1 calls
  * besides the key's (the items with their pages, databases and comments; the referenced titles, limited to the run's own pages: a reference to any other page renders as the neutral unresolved label).
+ * Bodies hold page references by id only (P5b-R45): sub-page blocks and page mentions read the run
+ * page's current title from that second call.
  */
 importRoutes.post('/notion', async (c) => {
   const { runId: run } = await requireImportKey(c);
@@ -536,6 +538,8 @@ importRoutes.post('/notion', async (c) => {
     const ctx: BlockCtx = {
       origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: 'en', dataSourceOf: (id) => id,
       visible: (id) => id === r.target_id || refs.has(id), ref: (id) => refs.get(id) ?? null,
+      // A body names pages by id only (P5b-R45): a page mention reads its run page's title here.
+      titleOf: (id) => refs.get(id)?.title,
       pageId: r.target_id, times: { created_at: r.created_at, edited_at: r.edited_at, created_by: r.created_by, edited_by: r.edited_by },
     };
     const tree = (list: Block[], parentId: string | null): NotionTree[] =>

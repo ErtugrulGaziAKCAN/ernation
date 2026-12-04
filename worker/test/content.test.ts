@@ -295,7 +295,8 @@ describe('writes reach open rooms and parents', () => {
     );
     const blocks = await runInDurableObject(stub, (inst: PageRoom) => readBlocks(inst.document));
     expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'subpage']);
-    expect(blocks[1]!.props).toMatchObject({ pageId: child, label: 'Alt sayfa' });
+    // By id only (P5b-R45): the editor draws the child's title per reader.
+    expect(blocks[1]!.props).toMatchObject({ pageId: child, label: '' });
     await until(async () => ((await markdownOf(ali, parent)).includes(child)), 3000, 'the D1 copy');
     // Only the child's own create is logged: the parent's content append adds no row.
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<number>('n')).toBe((before ?? 0) + 1);

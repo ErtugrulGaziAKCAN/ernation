@@ -873,6 +873,8 @@ export const en: Messages = {
     inheritedTeamspace: (name: string) => `Inherited from the ${name} teamspace`,
     inheritedPrivate: 'Private page: only you have access.',
     custom: 'This page has its own permissions.',
+    /** A row page's share line: the people in a granting property get this level (Plan 5b Task 8). */
+    rowAccessFrom: (property: string) => `People in “${property}”`,
     reset: 'Restore inheritance',
     inviteLink: 'Invite link',
     inviteLinkNote: 'Send this link to the person you invited. Valid for 7 days, works once.',
@@ -1364,6 +1366,9 @@ export const en: Messages = {
       /** A people property's notification setting (Plan 6 Task 6, F44). */
       notify: 'Notify',
       notifyChoices: { all: 'Users and groups', users: 'Only users', none: 'None' },
+      rowAccess: 'Row access',
+      rowAccessHint: 'Give people in this property access to the page',
+      rowAccessNone: 'None',
     },
     options: {
       title: 'Options',
