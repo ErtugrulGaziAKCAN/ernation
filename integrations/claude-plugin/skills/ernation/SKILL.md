@@ -33,7 +33,7 @@ Reply in the user's language (often Turkish).
    - versions → `list-versions`, `get-version` (read-only markdown), `restore-version` (confirm first)
    - favorites → `list-favorites`, `update-favorites` (`add` / `remove`)
 3. **Comment only when asked**: a comment shows as the user, named with this connection, and notifies the discussion.
-4. **Confirm** before `trash-page` (name the page; its children go too), before `restore-version` or deleting a view, before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), before setting a people property's `row_access` (every person listed on a row then gets that level on that row's page: name database, property, level; it needs `full`, and at most 5,000 grants are made at once: `too_many_steps`), and before moving a page into a private section (it removes others' access).
+4. **Confirm** before `trash-page` (name the page; its children go too), before `restore-version` or deleting a view, before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), before setting a people property's `row_access` (every person listed on a row then gets that level on that row's page: name database, property, level; it needs `full`, and at most 2,000 grants are made at once: `too_many_steps`), and before moving a page into a private section (it removes others' access).
 5. **Report** what changed with the page titles and their `url` links.
 
 ## Rules

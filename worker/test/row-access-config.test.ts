@@ -293,18 +293,18 @@ async function seeded(pairs: number, title = 'Çok satırlı', perRow = 5) {
 
 describe('the grant cap on schema ops (R15/F10, R32)', () => {
   it('granting more than ROW_ACCESS_MAX_GRANTS is refused with { steps, max } and writes nothing', async () => {
-    expect(ROW_ACCESS_MAX_GRANTS).toBe(5000);
-    const f = await seeded(5001);
+    expect(ROW_ACCESS_MAX_GRANTS).toBe(2000);
+    const f = await seeded(2001);
     const v0 = await schemaVersion(f.db);
     const res = await patch(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
-    expect(await refusal(res)).toEqual({ status: 400, code: 'too_many_steps', params: { steps: 5001, max: 5000 } });
+    expect(await refusal(res)).toEqual({ status: 400, code: 'too_many_steps', params: { steps: 2001, max: 2000 } });
     expect(await schemaVersion(f.db)).toBe(v0);
     expect(await grants(f.db)).toBe(0);
     expect(await specOf(f.db)).toBeNull();
   }, 60_000);
 
   it('MCP update-database is refused the same way (too_many_steps, nothing written)', async () => {
-    const f = await seeded(5001, 'MCP çok');
+    const f = await seeded(2001, 'MCP çok');
     const token = await mintToken(owner);
     const r = await mcpCall(token, 'update-database', { id: f.db, changes: [{ change_type: { property: 'Sorumlu', type: 'people', row_access: 'view' } }] });
     expect(r.isError, r.text).toBe(true);
@@ -314,13 +314,13 @@ describe('the grant cap on schema ops (R15/F10, R32)', () => {
   }, 60_000);
 
   it('exactly the cap is allowed', async () => {
-    const f = await seeded(5000, 'Tam sınır');
+    const f = await seeded(2000, 'Tam sınır');
     await ops(owner, f.db, [{ op: 'update', id: f.sorumlu, config: { row_access: 'view' } }]);
-    expect(await grants(f.db)).toBe(5000);
+    expect(await grants(f.db)).toBe(2000);
   }, 60_000);
 
   it('the cap counts the property the ops set, not the people properties that stay off', async () => {
-    const f = await seeded(5001, 'İkinci alan');
+    const f = await seeded(2001, 'İkinci alan');
     const out = await ops(owner, f.db, [{ op: 'add', property: { name: 'Gözden geçiren', type: 'people', config: { row_access: 'view' } } }]);
     // The new property is empty: no pair; the 5,001 in Sorumlu (no row_access) are not counted.
     expect(rowAccessSpec(out)).toHaveLength(1);
@@ -338,7 +338,7 @@ describe('the grant cap on a text property turned into people (convertRows)', ()
     const not = pid(schema, 'Not');
     const acl = (await e.DB.prepare('SELECT acl_id, space_kind, space_id FROM pages WHERE id = ?1').bind(db).first<{ acl_id: string; space_kind: string; space_id: string }>())!;
     const text = JSON.stringify([{ type: 'text', text: emails.join(', '), styles: {} }]);
-    const ids = Array.from({ length: 1002 }, (_, i) => ({ id: crypto.randomUUID(), pos: `a${String(i).padStart(6, '0')}` }));
+    const ids = Array.from({ length: 402 }, (_, i) => ({ id: crypto.randomUUID(), pos: `a${String(i).padStart(6, '0')}` }));
     for (let i = 0; i < ids.length; i += 300) {
       await e.DB.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props)
@@ -349,8 +349,8 @@ describe('the grant cap on a text property turned into people (convertRows)', ()
     const v0 = await schemaVersion(db);
     const res = await patch(owner, db, [{ op: 'change_type', id: not, type: 'people', config: { row_access: 'view' } }]);
     const out = await refusal(res);
-    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 5000 } });
-    expect(out.params!.steps).toBe(5010);
+    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 2000 } });
+    expect(out.params!.steps).toBe(2010);
     expect(await schemaVersion(db)).toBe(v0);
     expect(await grants(db)).toBe(0);
     // Without row_access the same conversion is fine: no grant, no count.
@@ -361,28 +361,28 @@ describe('the grant cap on a text property turned into people (convertRows)', ()
 
 describe('the grant cap on every row writer (commit chokepoint)', () => {
   it('createRows (REST, MCP, forms, pages in a database all end here): one call listing more than the cap is refused', async () => {
-    const crowd = await accounts(260);
+    const crowd = await accounts(110);
     const f = await fixture('view');
     const by = { id: owner.id, role: owner.role };
     const list = Array.from({ length: 20 }, (_, i) => ({ title: `Kalabalık ${i}`, values: { [f.sorumlu]: crowd } }));
     const before = await grants(f.db);
     const res = await ws().createRows(by as never, f.db, list);
-    expect(res).toMatchObject({ ok: false, status: 400, code: 'too_many_steps', params: { steps: 5200, max: 5000 } });
+    expect(res).toMatchObject({ ok: false, status: 400, code: 'too_many_steps', params: { steps: 2200, max: 2000 } });
     expect(await grants(f.db)).toBe(before);
-    // Under the cap it goes (19 rows × 260 = 4,940).
-    const ok = await ws().createRows(by as never, f.db, list.slice(0, 19));
+    // Under the cap it goes (18 rows × 110 = 1,980).
+    const ok = await ws().createRows(by as never, f.db, list.slice(0, 18));
     expect(ok.ok).toBe(true);
-    expect(await grants(f.db)).toBe(before + 19 * 260);
+    expect(await grants(f.db)).toBe(before + 18 * 110);
   }, 60_000);
 
   it('importRows (both forms) is refused the same way', async () => {
     const crowd = await accounts(30);
     const f = await fixture('view');
     const by = { id: owner.id, role: owner.role };
-    const list = Array.from({ length: 200 }, (_, i) => ({ title: `Aktarılan ${i}`, values: { [f.sorumlu]: crowd.slice(0, 26) } }));
+    const list = Array.from({ length: 200 }, (_, i) => ({ title: `Aktarılan ${i}`, values: { [f.sorumlu]: crowd.slice(0, 11) } }));
     const res = await ws().importRows(by as never, f.db, list);
-    expect(res).toMatchObject({ ok: false, status: 400, code: 'too_many_steps', params: { steps: 5200, max: 5000 } });
-    expect((await ws().importRows(by as never, f.db, list.slice(0, 190))).ok).toBe(true);
+    expect(res).toMatchObject({ ok: false, status: 400, code: 'too_many_steps', params: { steps: 2200, max: 2000 } });
+    expect((await ws().importRows(by as never, f.db, list.slice(0, 180))).ok).toBe(true);
   }, 60_000);
 
   it('writeValues: a paste over many rows cannot exceed the cap, each PATCH is one row of at most MAX_LIST people', async () => {
@@ -403,17 +403,17 @@ describe('the grant cap on copies (the hour budget) and restores', () => {
     });
 
   it('a database duplicate counts 2 rows a pair against DUPLICATE_ROWS_PER_HOUR before it runs', async () => {
-    const f = await seeded(4000, 'Kopyalanacak', 10);
+    const f = await seeded(1600, 'Kopyalanacak', 10);
     // Grants pile up past the cap through ordinary row writes (each write is under it): the spec goes on directly.
     await rawSpec(f.db, f.sorumlu, 'view');
-    expect(await grants(f.db)).toBe(4000);
-    const was = await setHour(8000);
+    expect(await grants(f.db)).toBe(1600);
+    const was = await setHour(3200);
     try {
-      // 2 × 4,000 = 8,000 ≥ 8,000: refused, nothing copied.
+      // 2 × 1,600 = 3,200 ≥ 3,200: refused, nothing copied.
       const before = Number(await e.DB.prepare(`SELECT COUNT(*) AS n FROM databases`).first('n'));
       const res = await send('POST', `/api/databases/${f.db}/duplicate`, owner, {});
       expect(res.status).toBe(429);
-      expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { rows: 8000 } });
+      expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { rows: 3200 } });
       expect(Number(await e.DB.prepare(`SELECT COUNT(*) AS n FROM databases`).first('n'))).toBe(before);
     } finally {
       await setHour(was);
@@ -441,9 +441,9 @@ describe('the grant cap on copies (the hour budget) and restores', () => {
   });
 
   it('a restore that would apply a spec past the cap is refused like the schema op', async () => {
-    const f = await seeded(5010, 'Geri yüklenecek');
+    const f = await seeded(2010, 'Geri yüklenecek');
     await rawSpec(f.db, f.sorumlu, 'view');
-    expect(await grants(f.db)).toBe(5010);
+    expect(await grants(f.db)).toBe(2010);
     // A version of the state with the spec (a value write schedules it), then the spec goes away.
     const rowId = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' LIMIT 1`).bind(f.db).first<string>('id'))!;
     expect((await send('PATCH', `/api/pages/${rowId}/properties`, owner, { values: { [f.sorumlu]: [owner.id] } })).status).toBe(200);
@@ -453,8 +453,8 @@ describe('the grant cap on copies (the hour budget) and restores', () => {
     expect(await grants(f.db)).toBe(0);
     const res = await send('POST', `/api/pages/${f.db}/history/${withSpec}/restore`, owner, {});
     const out = await refusal(res);
-    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 5000 } });
-    expect(out.params!.steps).toBeGreaterThan(5000);
+    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 2000 } });
+    expect(out.params!.steps).toBeGreaterThan(2000);
     expect(await grants(f.db)).toBe(0);
   }, 60_000);
 });
@@ -539,20 +539,20 @@ describe('the grant cap on template uses, row duplicates and moves out of a temp
 
   it('a row duplicate with sub-items is a commit like any row write: the copies\' people are counted against the cap', async () => {
     const f = await fixture('view');
-    const crowd = await accounts(260);
+    const crowd = await accounts(110);
     const by = { id: owner.id, role: owner.role } as never;
     const withSub = await ops(owner, f.db, [{ op: 'sub_items', on: true }]);
     const parentProp = pid(withSub, 'Üst öğe');
     const root = await ws().createRows(by, f.db, [{ title: 'Kök', values: { [f.sorumlu]: crowd } }]);
     expect(root.ok).toBe(true);
     const rootId = (JSON.parse((root as { value: string }).value).rows[0] as { id: string }).id;
-    // 19 sub-items of 260 people each (4,940 pairs, under the cap as one write).
-    const kids = Array.from({ length: 19 }, (_, i) => ({ title: `Alt ${i}`, values: { [f.sorumlu]: crowd, [parentProp]: [rootId] } }));
+    // 18 sub-items of 110 people each (1,980 pairs, under the cap as one write).
+    const kids = Array.from({ length: 18 }, (_, i) => ({ title: `Alt ${i}`, values: { [f.sorumlu]: crowd, [parentProp]: [rootId] } }));
     expect((await ws().createRows(by, f.db, kids)).ok).toBe(true);
     const before = await grants(f.db);
-    // The duplicate writes the root and its 19 sub-items at once: 20 × 260 = 5,200.
+    // The duplicate writes the root and its 18 sub-items at once: 19 × 110 = 2,090.
     const res = await send('POST', `/api/databases/${f.db}/rows/${rootId}/duplicate`, owner, {});
-    expect(await refusal(res)).toEqual({ status: 400, code: 'too_many_steps', params: { steps: 5200, max: 5000 } });
+    expect(await refusal(res)).toEqual({ status: 400, code: 'too_many_steps', params: { steps: 2090, max: 2000 } });
     expect(await grants(f.db)).toBe(before);
   }, 60_000);
 
@@ -572,11 +572,11 @@ describe('the grant cap on template uses, row duplicates and moves out of a temp
     expect(await grants(t.inner.db)).toBe(0); // template content
     const stuck = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?1 AND under_template = 1`).bind(t.inner.db).first<number>('n');
     expect(stuck).toBe(2);
-    // Make the rows of the inline database list 5,010 pairs (every row under the template: still no grant).
+    // Make the rows of the inline database list 2,010 pairs (every row under the template: still no grant).
     const crowd = await accounts(5);
     const who = [owner.id, ed.id, n.id, p.id, ...crowd];
     const acl = (await e.DB.prepare('SELECT acl_id, space_kind, space_id FROM pages WHERE id = ?1').bind(t.inner.db).first<{ acl_id: string; space_kind: string; space_id: string }>())!;
-    const ids = Array.from({ length: 1002 }, (_, i) => ({ id: crypto.randomUUID(), pos: `b${String(i).padStart(6, '0')}` }));
+    const ids = Array.from({ length: 402 }, (_, i) => ({ id: crypto.randomUUID(), pos: `b${String(i).padStart(6, '0')}` }));
     for (let i = 0; i < ids.length; i += 300) {
       await e.DB.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props, under_template)
@@ -589,8 +589,8 @@ describe('the grant cap on template uses, row duplicates and moves out of a temp
     const v0 = await e.DB.prepare('SELECT parent_id FROM pages WHERE id = ?1').bind(t.sub).first<string>('parent_id');
     const res = await send('POST', `/api/pages/${t.sub}/move`, owner, { parent: { kind: 'page', id: away } });
     const out = await refusal(res);
-    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 5000 } });
-    expect(out.params!.steps).toBe(5010 + 3);
+    expect(out).toMatchObject({ status: 400, code: 'too_many_steps', params: { max: 2000 } });
+    expect(out.params!.steps).toBe(2010 + 3);
     // Nothing moved, nothing granted.
     expect(await e.DB.prepare('SELECT parent_id FROM pages WHERE id = ?1').bind(t.sub).first('parent_id')).toBe(v0);
     expect(await grants(t.inner.db)).toBe(0);

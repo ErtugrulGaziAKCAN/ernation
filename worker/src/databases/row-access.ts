@@ -10,7 +10,7 @@ import { refuse, type DbResult } from './result';
  * The most (row, person) pairs one operation may grant (O): at most 2 writes a pair and 1 a row,
  * so ≤ 10,000 + the rows' flips, a tenth of the free plan's 100,000 rows a day (P5b-R15/F10).
  */
-export const ROW_ACCESS_MAX_GRANTS = 5000;
+export const ROW_ACCESS_MAX_GRANTS = 2000;
 
 /** The refusal: 400 `too_many_steps { steps, max }` (P5b-R32: the code's existing status). */
 export const tooManyGrants = (steps: number) => refuse(400, 'too_many_steps', { steps, max: ROW_ACCESS_MAX_GRANTS });

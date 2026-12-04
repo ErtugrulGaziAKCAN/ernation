@@ -1016,7 +1016,7 @@ const PROPERTY_FIELDS = {
     .enum(GRANT_LEVELS)
     .nullable()
     .optional()
-    .describe('people only: the level every person listed in this property gets on that row\'s page (view, comment, edit_content, edit, full), or null for none. Setting or changing it needs full on the database; at most 5,000 (row, person) grants at once. / Yalnız kişi: bu alanda adı geçen herkesin o satırda alacağı düzey (null: yok); ayarlamak veritabanında full ister; tek seferde en çok 5.000 (satır, kişi) izni.'),
+    .describe('people only: the level every person listed in this property gets on that row\'s page (view, comment, edit_content, edit, full), or null for none. Setting or changing it needs full on the database; at most 2,000 (row, person) grants at once. / Yalnız kişi: bu alanda adı geçen herkesin o satırda alacağı düzey (null: yok); ayarlamak veritabanında full ister; tek seferde en çok 2.000 (satır, kişi) izni.'),
   options: z.array(OPTION_IN).max(200).optional().describe('select, multi_select, status: option names (or {name, color, group}). / Seçenekler.'),
   format: z.string().max(40).optional().describe('number: number, number_with_commas, percent, lira, euro, dollar… / Sayı biçimi.'),
   date_format: z.string().max(20).optional().describe('date: full, short, mdy, dmy, ymd, relative. / Tarih biçimi.'),
