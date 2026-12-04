@@ -154,6 +154,15 @@ describe('migrate CLI', () => {
     expect(await main(['delta', '--run', 'r'], { out: (l) => out.push(l), err: (l) => err.push(l), base, secret: async () => 'x' })).toBe(1);
     expect(err[0]).toMatch(/^delta_without_extract:/);
   });
+  it('close-report keeps the close answer\'s dropped relations in the run\'s report', async () => {
+    const dir = runDir('r', base);
+    const answerFile = join(dir, 'close-answer.json');
+    await writeFile(answerFile, JSON.stringify({ run: { state: 'closed' }, relations_dropped: { count: 1, items: [{ db: 'x', row: 'y', property: 'p', target: 'z' }] } }));
+    expect(await cli('close-report', '--run', 'r', '--answer', answerFile)).toBe(0);
+    expect(out.join('\n')).toContain('1');
+    expect(existsSync(join(dir, 'report', 'close-relations-dropped.json'))).toBe(true);
+    expect(await cli('close-report', '--run', 'r')).toBe(EXIT_USAGE);
+  });
 });
 
 /** The invented workspace extracted into `dir` through the in-memory Notion. */

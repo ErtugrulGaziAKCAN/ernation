@@ -62,6 +62,12 @@ export type FakeErnationOptions = {
   maxLines?: number;
   /** Favorites answered `skipped` (their person cannot see the page). */
   skipFavorites?: string[];
+  /** The first this many uploads answer 409 import_file_pending (an upload of the file still in flight, Task 4). */
+  fileBusy?: number;
+  /** The settle call with this number (from 1) answers 503 import_retry and computes nothing (Task 4). */
+  settleRetryAt?: number;
+  /** Problems every settle call lists (`relation_target_missing` until close, Task 4). */
+  settleProblems?: { row: string; property: string; code: string }[];
 };
 
 const enc = new TextEncoder();
@@ -99,6 +105,10 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   let batches = 0;
   /** Moves applied in the batch being answered (Task 3: one a batch). */
   let movesThisBatch = 0;
+  let fileBusy = o.fileBusy ?? 0;
+  let settleCalls = 0;
+  /** The cursor each settle call carried (null for none). */
+  const settleBodies: (string | null)[] = [];
   /** Unique numbers by database. */
   const numbers = new Map<string, string>();
   let roomCalls = 0;
@@ -374,6 +384,10 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     // Once per owner page (M4): another page's copy is its own file.
     const have = files.get(`${page}:${key}`);
     if (have) return json(200, { file: { id: have.id, url: have.url, ref: have.ref }, rows_written: 0 });
+    if (fileBusy > 0) {
+      fileBusy--;
+      return error(409, 'import_file_pending');
+    }
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (bytes.byteLength > (o.maxFileBytes ?? 20 * 1024 * 1024)) return error(413, 'file_too_large');
     const id = `f1000000-0000-4000-8000-${String(files.size + 1).padStart(12, '0')}`;
@@ -384,13 +398,16 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
 
   function settle(db: string, body: { cursor?: string | null }): Response {
     if (nodes.get(db)?.kind !== 'database') return error(404, 'page_not_found');
+    settleCalls++;
+    settleBodies.push(body.cursor ?? null);
+    if (settleCalls === o.settleRetryAt) return error(503, 'import_retry');
     const rows = [...nodes.values()].filter((n) => n.kind === 'row' && n.parent === db).map((n) => n.id).sort();
     const start = body.cursor ? rows.indexOf(body.cursor) + 1 : 0;
     const step = o.settlePerCall ?? 2;
     const slice = rows.slice(start, start + step);
     for (const r of slice) settled.set(r, (settled.get(r) ?? 0) + 1);
     const done = start + step >= rows.length;
-    return json(200, { done, cursor: done ? null : slice[slice.length - 1] ?? null, rows_written: slice.length, steps_used: slice.length * 10, wall_ms: 20, problems: [] });
+    return json(200, { done, cursor: done ? null : slice[slice.length - 1] ?? null, rows_written: slice.length, steps_used: slice.length * 10, wall_ms: 20, problems: o.settleProblems ?? [] });
   }
 
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -442,6 +459,7 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     files,
     uploads,
     settled,
+    settleBodies,
     get roomCalls() {
       return roomCalls;
     },

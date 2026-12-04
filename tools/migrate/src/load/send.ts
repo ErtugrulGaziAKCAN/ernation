@@ -15,8 +15,9 @@
 //   hint; 401 `import_key_invalid` stops and asks for a new key. The key is never printed or written.
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { estimateStatements, IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS, IMPORT_MAX_STATEMENTS, recordLineBytes, type ImportRecord } from '@ernation/shared';
+import { containerIds, estimateStatements, IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS, IMPORT_MAX_STATEMENTS, recordLineBytes, type ImportRecord } from '@ernation/shared';
 import { MigrateError, writeBudget, type MigrateConfig } from '../config';
 import { writePrivate } from '../extract/walk';
 import { INVENTORY_FILE, readInventory, type Inventory } from '../inventory';
@@ -24,7 +25,7 @@ import type { Ledger, Mark } from '../ledger';
 import { ReportSink } from '../report-keys';
 import { buildPeople, readPeopleOverrides, referencedUsers } from '../transform/people';
 import type { NotionUser } from '../transform/context';
-import { budgetMessage, COMMENT_ROWS, EXIT_BUDGET, inSettleWindow, MEASURED_ROWS_PER_PAGE, overBudget, SETTLE_WINDOW_MESSAGE, THREAD_ROWS } from './budget';
+import { budgetMessage, COMMENT_ROWS, CONTAINER_ROWS, EXIT_BUDGET, inSettleWindow, MEASURED_ROWS_PER_PAGE, overBudget, SETTLE_WINDOW_MESSAGE, THREAD_ROWS } from './budget';
 import { FILE_ROWS_ASSUMED, filePage, fileKeys, FileResolver, swapFiles, type FileState, type UploadCall } from './files';
 import { buildRecords, dependencyIndex, planExtras, recordDeps, recordHash, recordKey, type LoadRecord } from './plan';
 
@@ -199,6 +200,8 @@ export type SendCtx = {
   files?: FileResolver;
   /** Rows sent first with their Phase A values (buildRecords' extras.stubs): skipped once their key is loaded. */
   stubs?: ReadonlySet<LoadRecord>;
+  /** The wait before a file is tried again when nothing else is left to send (tests pass a fake). */
+  sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
 };
 
@@ -228,6 +231,10 @@ type Entry = {
   stub: boolean;
   /** Times it was moved behind something it waits for (a safety stop against a cycle). */
   holds: number;
+  /** Times its files were tried again later in the run (a file the server holds as uploading). */
+  fileTries: number;
+  /** It goes again only after a wait, unless other records come first. */
+  waitFirst: boolean;
 };
 type Prepared = { e: Entry; record: LoadRecord; hash: string; pending: boolean };
 type Result = { id: string; status: string; code?: string };
@@ -235,6 +242,10 @@ type Result = { id: string; status: string; code?: string };
 const utf8 = new TextEncoder();
 /** Times a record is put behind what it waits for before it is sent anyway. */
 const MAX_HOLDS = 50;
+/** Tries of a file the server cannot place yet (404, or 409 import_file_pending) after the first, later in the run. */
+const FILE_RETRIES = 3;
+/** The wait before such a try when nothing else is left to send. */
+const FILE_RETRY_WAIT_MS = 30_000;
 
 /**
  * D1 rows a record may write, for the budget check before its batch goes (review M3): a page, row or
@@ -244,6 +255,8 @@ function rowsEstimate(r: LoadRecord, perPage: number): number {
   switch (r.kind) {
     case 'page':
     case 'row':
+      // A new page with its body, and the block index of its containers (Task 4's measured costs).
+      return Math.ceil(perPage) + CONTAINER_ROWS * (r.content ? containerIds(r.content).length : 0);
     case 'teamspace':
       return Math.ceil(perPage);
     case 'database':
@@ -272,7 +285,7 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
   let queue: Entry[] = records.map((r) => {
     const key = recordKey(r);
     const stub = ctx.stubs?.has(r) ?? false;
-    return { key, final: r, deps: recordDeps(r, idx, ctx.stubs).filter((d) => d !== key), passes: 0, sends: 0, after: null, loadedBefore: ctx.ledger.get(key)?.stage === 'loaded', stub, holds: 0 };
+    return { key, final: r, deps: recordDeps(r, idx, ctx.stubs).filter((d) => d !== key), passes: 0, sends: 0, after: null, loadedBefore: ctx.ledger.get(key)?.stage === 'loaded', stub, holds: 0, fileTries: 0, waitFirst: false };
   });
   /** Keys of records still to send, with how many: a record never goes before one it waits for (review M1). */
   const queued = new Map<string, number>();
@@ -364,6 +377,12 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
         queue.splice(to + 1, 0, e);
         continue;
       }
+      if (e.waitFirst) {
+        // Only files waiting to be tried again are left before it: wait, then try.
+        if (candidates.length > 0) break;
+        e.waitFirst = false;
+        await (ctx.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))))(FILE_RETRY_WAIT_MS);
+      }
       const p = await prepare(e);
       if (p === null) {
         out.stoppedForBudget = true;
@@ -373,8 +392,15 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
       if (led?.stage === 'loaded' && led.hash === p.hash) {
         queue.splice(i, 1);
         count(e.key, -1);
-        // Its page is there and a file still is not (the route did not place it): never silently done (review I1).
-        if (p.pending) await fail(e, 'import_file_pending');
+        // Its page is there and a file still is not (the route did not place it, or holds it as still
+        // uploading: 409 import_file_pending): tried again later in the run, then failed and listed,
+        // never silently done (review I1, Task 4).
+        if (p.pending && e.fileTries < FILE_RETRIES) {
+          e.fileTries++;
+          e.waitFirst = true;
+          queue.push(e);
+          count(e.key, 1);
+        } else if (p.pending) await fail(e, 'import_file_pending');
         continue;
       }
       candidates.push(p);
@@ -558,8 +584,16 @@ type SettleOutcome = { state: 'done' | 'waiting' | 'budget'; problems: SettlePro
  * component), keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
  * window unless `settleNow`; the cursor is kept in `map/settle.json`, so a stop resumes mid-database.
  */
+const SETTLE_PROBLEMS = 'settle-problems.json';
+
+/** `report/settle-problems.json`: what settle listed, merged with what an earlier run listed. */
+async function writeSettleProblems(dir: string, problems: SettleProblem[]): Promise<void> {
+  await writePrivate(join(dir, 'report', SETTLE_PROBLEMS), `${JSON.stringify(problems, null, 2)}\n`);
+}
+
 async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: ErnationClient, now: () => number): Promise<SettleOutcome> {
-  const problems: SettleProblem[] = [];
+  const known = join(ctx.dir, 'report', SETTLE_PROBLEMS);
+  const problems: SettleProblem[] = existsSync(known) ? (JSON.parse(readFileSync(known, 'utf8')) as SettleProblem[]) : [];
   const keysOf = new Map<string, string[]>();
   const componentOf = new Map<string, string[]>();
   for (const r of records) {
@@ -608,7 +642,14 @@ async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: E
       const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
       const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
       await ctx.ledger.addRowsWritten(rows);
-      for (const p of b.problems ?? []) problems.push({ db, ...p });
+      // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
+      if ((b.problems ?? []).length > 0) {
+        for (const p of b.problems!) {
+          const item = { db, row: p.row, property: p.property, code: p.code };
+          if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+        }
+        await writeSettleProblems(ctx.dir, problems);
+      }
       if (b.done) {
         await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
         delete progress[db];
@@ -716,7 +757,7 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
   }
   let sent: SendResult;
   try {
-    sent = await sendRecords(records, { client, ledger: ctx.ledger, config: ctx.config, dir: ctx.dir, now, report, stubs: extras.stubs, ...(ctx.log ? { log: ctx.log } : {}) });
+    sent = await sendRecords(records, { client, ledger: ctx.ledger, config: ctx.config, dir: ctx.dir, now, report, stubs: extras.stubs, ...(ctx.sleep ? { sleep: ctx.sleep } : {}), ...(ctx.log ? { log: ctx.log } : {}) });
   } finally {
     await writeReports(ctx.dir, report);
   }
@@ -739,7 +780,6 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
   const failedExit = sent.failures.length > 0 || sent.pending.length > 0 || differences ? EXIT_RECORDS_FAILED : 0;
   if (sent.stoppedForBudget) return { ...sent, exitCode: EXIT_BUDGET, message: budgetMessage(writeBudget(ctx.config)), settle: 'skipped', settleProblems: [] };
   const settle = await settleAll(records, ctx, client, now);
-  if (settle.problems.length > 0) await writePrivate(join(ctx.dir, 'report', 'settle-problems.json'), `${JSON.stringify(settle.problems, null, 2)}\n`);
   if (settle.state === 'budget') return { ...sent, exitCode: EXIT_BUDGET, message: budgetMessage(writeBudget(ctx.config)), settle: 'skipped', settleProblems: settle.problems };
   if (settle.state === 'waiting') return { ...sent, exitCode: failedExit, message: SETTLE_WINDOW_MESSAGE, settle: 'waiting', settleProblems: settle.problems };
   return { ...sent, exitCode: failedExit, settle: 'done', settleProblems: settle.problems };
@@ -747,4 +787,22 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
 
 async function writeReports(dir: string, report: ReportSink): Promise<void> {
   await writePrivate(join(dir, 'report', 'load-items.jsonl'), report.items().map((i) => `${JSON.stringify(i)}\n`).join(''));
+}
+
+export const CLOSE_RELATIONS_FILE = 'close-relations-dropped.json';
+
+/**
+ * The close answer's `relations_dropped` (Task 4: relation ids that still named no page at close,
+ * dropped by the server) into `report/close-relations-dropped.json` for verify and the owner. The
+ * answer comes from the owner's close in Settings, saved to a file. Returns how many were dropped.
+ */
+export async function recordCloseAnswer(dir: string, answer: unknown): Promise<number> {
+  const raw = (answer as { relations_dropped?: { count?: unknown; items?: unknown } } | null)?.relations_dropped;
+  const dropped = {
+    count: typeof raw?.count === 'number' && Number.isInteger(raw.count) && raw.count >= 0 ? raw.count : 0,
+    items: Array.isArray(raw?.items) ? raw.items : [],
+  };
+  await mkdir(join(dir, 'report'), { recursive: true, mode: 0o700 });
+  await writePrivate(join(dir, 'report', CLOSE_RELATIONS_FILE), `${JSON.stringify(dropped, null, 2)}\n`);
+  return dropped.count;
 }

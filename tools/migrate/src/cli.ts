@@ -4,6 +4,7 @@
 // cleanup before `extract`); Task 10 wires `extract`, `load` and `delta`. `verify`, `preflight` and
 // `rehearse-sql` land in Tasks 11 and 12.
 import { realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MigrateError, readConfig, TARGETS, type MigrateConfig, type Target } from './config';
@@ -11,13 +12,13 @@ import { deltaSince, extract, extractExitCode } from './extract/walk';
 import { INVENTORY_FILE, readInventory } from './inventory';
 import { Ledger } from './ledger';
 import { delta } from './load/delta';
-import { EXIT_DATAERR, load, LoadStop, type LoadResult } from './load/send';
+import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
 import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
 import { readSecret, type SecretService } from './secrets';
 import { TransformError } from './transform/context';
 
-export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'rehearse-sql', 'clean'] as const;
+export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'rehearse-sql', 'clean', 'close-report'] as const;
 export type Command = (typeof COMMANDS)[number];
 
 /** BSD sysexits: a bad command line, and a command this build does not have yet. */
@@ -33,6 +34,8 @@ Komutlar:
   verify        Karşılaştırma raporu
   delta         Son okumadan bu yana değişenler (okuma, yükleme, Notion'da silinen satırlar)
   rehearse-sql  Yerel provadaki SQL tuzaklarını tarama
+  close-report  Kapatma yanıtının (Ayarlar'dan kaydedilen JSON) düşürülen ilişkilerini rapora yazma
+                --answer <dosya> gerekir
   clean         Diğer çalıştırmaların extract/ ve files/ klasörlerini silme (raporlar kalır)
                 --run verilirse o çalıştırma korunur; --older-than-days <n> yalnız eskileri siler
 
@@ -43,7 +46,7 @@ Seçenekler:
 Çalıştırma klasörü: ${defaultBase()}/<ad> (yalnız sizin okuyabileceğiniz klasörler).
 Notion anahtarı anahtar zincirinden okunur; komut satırına yazılmaz.`;
 
-export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true };
+export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; answer?: string };
 
 /** Switches without a value, and the commands that take them. */
 const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep'; commands: readonly Command[] }> = {
@@ -70,9 +73,11 @@ export function parseArgs(argv: readonly string[]): Args | null {
     if (flag === '--run' && args.run === undefined) args.run = value;
     else if (flag === '--target' && (TARGETS as readonly string[]).includes(value)) args.target = value as Target;
     else if (flag === '--older-than-days' && args.command === 'clean' && /^\d{1,5}$/.test(value)) args.olderThanDays = Number(value);
+    else if (flag === '--answer' && args.command === 'close-report' && args.answer === undefined) args.answer = value;
     else return null;
   }
   if (args.run === undefined && args.command !== 'clean') return null;
+  if (args.command === 'close-report' && args.answer === undefined) return null;
   return args;
 }
 
@@ -132,6 +137,11 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     const config = await readConfig(dir);
     if (args.command === 'extract') return await runExtract(dir, config, io);
     if (args.command === 'load' || args.command === 'delta') return await runLoad(args, dir, config, io);
+    if (args.command === 'close-report') {
+      const n = await recordCloseAnswer(dir, JSON.parse(await readFile(args.answer!, 'utf8')) as unknown);
+      io.out(`Kapatmada düşürülen ilişki: ${n} (report/close-relations-dropped.json).`);
+      return 0;
+    }
     io.err(`"${args.command}" komutu bu sürümde henüz yok (Plan 8).`);
     return EXIT_UNAVAILABLE;
   } catch (e) {

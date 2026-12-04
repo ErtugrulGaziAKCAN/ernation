@@ -42,8 +42,8 @@ export function filePage(r: LoadRecord): string | null {
 /** The uploader's view of the server: one multipart call that answers the status and the JSON body. */
 export type UploadCall = (path: string, form: FormData) => Promise<{ status: number; body: Record<string, unknown> }>;
 
-/** D1 rows one stored file writes when the route does not say (Task 4's review measured about 9). */
-export const FILE_ROWS_ASSUMED = 9;
+/** D1 rows one stored file writes when the route does not say (Task 4 measured 7, + 3 for the multipart size fix). */
+export const FILE_ROWS_ASSUMED = 10;
 
 export class FileResolver {
   readonly #dir: string;
@@ -103,7 +103,9 @@ export class FileResolver {
       await writePrivate(join(this.#dir, 'map', FILES_MAP), `${JSON.stringify(this.#map, null, 2)}\n`);
       return { state: up, rows };
     }
-    if (res.status === 404) return { state: 'pending', rows };
+    // The page is not there yet (404), or an upload of this file is still in flight on the server
+    // (409 import_file_pending, Task 4): tried again later in the run.
+    if (res.status === 404 || (res.status === 409 && res.body.code === 'import_file_pending')) return { state: 'pending', rows };
     const why = res.status === 413 || res.body.code === 'file_too_large' ? 'file:too_large' : 'file:failed';
     this.#failed.set(key, why);
     return { state: { fail: why }, rows };

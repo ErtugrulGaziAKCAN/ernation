@@ -23,18 +23,18 @@ export function inSettleWindow(now: number, window: MigrateConfig['settleWindow'
 }
 
 /**
- * D1 rows one imported page or row writes, until staging measures it (F30): Task 3's bench gave
- * about 14 with the change log; Plan 7's recent-pages index adds about 1.2, so 15.2. The other costs
- * are the server's as Task 4's review measured them; each includes its `import_items` row.
+ * D1 rows the import writes, as Task 4 measured them on real D1 (its fix round 1, `quota.test.ts`),
+ * each including its `import_items` row: a new page or row with a body 17 (staging may measure
+ * another figure: `measuredRowsPerPage`), a body changed through the room 10, a thread 7 and 4 a
+ * comment, a file 7 and 3 for the multipart size fix, a settled row 1.01, a container block's index 2.
  */
-export const MEASURED_ROWS_PER_PAGE = 15.2;
-/** Settle: rows one row's computed values write. */
-export const SETTLE_ROWS_PER_ROW = 4;
-/** A comment thread: its rows, and those of each comment. */
-export const THREAD_ROWS = 5;
+export const MEASURED_ROWS_PER_PAGE = 17;
+export const CHANGED_BODY_ROWS = 10;
+export const THREAD_ROWS = 7;
 export const COMMENT_ROWS = 4;
-/** One stored file. */
-export const FILE_ROWS = 9;
+export const FILE_ROWS = 10;
+export const SETTLE_ROWS_PER_ROW = 1.01;
+export const CONTAINER_ROWS = 2;
 
 export type LoadSize = {
   /** Pages and rows (Notion's rows are pages). */
@@ -43,21 +43,28 @@ export type LoadSize = {
   files: number;
   threads?: number;
   comments?: number;
-  /** Pages and rows holding files: each is written twice (once without its files, P8-R89). */
+  /** Pages and rows holding files: their body goes again once the files are up (P8-R89). */
   fileHolders?: number;
+  /** Blocks with children, tables, column lists and columns of the bodies (shared `containerIds`). */
+  containers?: number;
 };
 
 /**
- * F30's estimate with the measured costs: `(pages + rows + databases + second writes of file-holding
- * pages) × measured_per_page` + settle (every page or row, an upper bound: only rows settle) +
- * threads and their comments + files.
+ * F30's estimate at the measured costs: pages, rows and databases as new pages; the second body of
+ * each file-holding page; threads and their comments; files; settle (every page or row, an upper
+ * bound: only rows settle); the block index of the bodies' containers.
  */
 export function estimateLoadWrites(s: LoadSize, config: MigrateConfig): { perPage: number; total: number } {
   const perPage = config.measuredRowsPerPage ?? MEASURED_ROWS_PER_PAGE;
-  const holders = s.fileHolders ?? s.files;
   const total =
-    Math.ceil((s.pages + s.databases + holders) * perPage) + s.pages * SETTLE_ROWS_PER_ROW + (s.threads ?? 0) * THREAD_ROWS + (s.comments ?? 0) * COMMENT_ROWS + s.files * FILE_ROWS;
-  return { perPage, total };
+    (s.pages + s.databases) * perPage +
+    (s.fileHolders ?? s.files) * CHANGED_BODY_ROWS +
+    (s.threads ?? 0) * THREAD_ROWS +
+    (s.comments ?? 0) * COMMENT_ROWS +
+    s.files * FILE_ROWS +
+    s.pages * SETTLE_ROWS_PER_ROW +
+    (s.containers ?? 0) * CONTAINER_ROWS;
+  return { perPage, total: Math.ceil(total) };
 }
 
 /** How `total` rows spread over load days under today's budget, each day keeping `batchWriteReserve` free. */

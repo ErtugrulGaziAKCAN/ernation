@@ -11,7 +11,7 @@ import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
 import { delta } from '../src/load/delta';
 import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
-import { BatchSizer, ErnationClient, LoadStop, load, packRecords, sendRecords, type LoadResult } from '../src/load/send';
+import { BatchSizer, ErnationClient, LoadStop, load, packRecords, recordCloseAnswer, sendRecords, type LoadResult } from '../src/load/send';
 import { ReportSink } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { FAKE_IMPORT_KEY, FAKE_ORIGIN, fakeErnation, type FakeErnation, type FakeErnationOptions } from './fake-ernation';
@@ -315,17 +315,17 @@ describe('load', () => {
 
   it('the rehearsal\'s volume spreads over days under the 70,000 a day budget', async () => {
     // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, about
-    // 100 comment threads (one comment each); every file on its own page (the worst case for second
-    // writes). Measured server costs (Task 4's review): a page or row 15.2, settle 4 a row, a thread
-    // 5 + 4 a comment, a file 9; import_items rows are inside those costs.
-    const size = { pages: 5949, databases: 27, files: 144, threads: 100, comments: 100, fileHolders: 144 };
+    // 100 comment threads (one comment each), 236 container blocks; every file on its own page (the
+    // worst case for second writes). Task 4's measured costs (fix round 1): a new page with a body 17,
+    // a changed body 10, a thread 7 + 4 a comment, a file 7 + 3 (the multipart size fix), a settled
+    // row 1.01, a container block 2; import_items rows are inside those costs.
+    const size = { pages: 5949, databases: 27, files: 144, threads: 100, comments: 100, fileHolders: 144, containers: 236 };
     const est = estimateLoadWrites(size, config());
-    expect(est.perPage).toBeCloseTo(15.2);
-    expect(est.total).toBe(Math.ceil((5949 + 27 + 144) * 15.2) + 5949 * 4 + (100 * 5 + 100 * 4) + 144 * 9);
-    expect(est.total).toBe(119_016);
-    // Other use entered as 10,000 a day: 70,000 (69,400 usable): two days. Left unset (30,000
-    // assumed): 60,000 (59,400 usable): three days, by 216 rows.
-    for (const [other, budget, days] of [[10_000, 70_000, 2], [null, 60_000, 3]] as const) {
+    expect(est.perPage).toBe(17);
+    expect(est.total).toBe(Math.ceil((5949 + 27) * 17 + 144 * 10 + (100 * 7 + 100 * 4) + 144 * 10 + 5949 * 1.01 + 236 * 2));
+    expect(est.total).toBe(112_053);
+    // 70,000 a day (69,400 usable) and 60,000 (59,400 usable): two days either way.
+    for (const [other, budget, days] of [[10_000, 70_000, 2], [null, 60_000, 2]] as const) {
       const plan = planDays(est.total, config({ otherWritesPerDay: other }));
       expect(plan.budget).toBe(budget);
       expect(plan.days).toBe(days);
@@ -333,8 +333,8 @@ describe('load', () => {
       expect(plan.perDay.reduce((a, b) => a + b, 0)).toBe(est.total);
     }
 
-    // The loader itself: 5,949 pages at 16 rows written each (15.2 rounded up), under the default budget.
-    const ern = fake({ rowsWritten: () => 16 });
+    // The loader itself: 5,949 pages at 17 rows written each, under the default budget.
+    const ern = fake({ rowsWritten: () => 17 });
     const clock = { t: DAY };
     const records = manyPages(5949);
     const perDay: number[] = [];
@@ -679,6 +679,51 @@ describe('review round 1', () => {
     expect(ern.nodes.get(DS2)!.record.description).toBeNull();
     const items = readFileSync(join(dir, 'report', 'load-items.jsonl'), 'utf8');
     expect(items).toContain(`"object":"${IDS.database}","what":"text:too_long","detail":"description:${DS2}"`);
+  });
+
+  it('10c: a file the server holds as still uploading (409 import_file_pending) is tried again later in the run', async () => {
+    await extracted();
+    const ern = fake({ fileBusy: 1 });
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(r.exitCode).toBe(0);
+    expect(ern.requests.filter((q) => q.path === '/api/import/file').map((q) => q.status)).toEqual([409, 201]);
+    expect((ern.nodes.get(IDS.private)!.record as { content: Block[] }).content.find((b) => b.id === IDS.image)?.props.url).toMatch(/^\/api\/files\//);
+  });
+
+  it('10c: a file still pending at the end of the run keeps the exit code non-zero and is listed', async () => {
+    await extracted();
+    const ern = fake({ fileBusy: Number.POSITIVE_INFINITY });
+    const slept: number[] = [];
+    const r = await runLoad(ern, { slept });
+    expect(r.failures).toEqual([{ id: IDS.private, code: 'import_file_pending' }]);
+    expect(r.exitCode).toBe(2);
+    expect(readJson('report', 'load-pending.json')).toEqual([{ id: IDS.private, code: 'import_file_pending' }]);
+    expect(ern.requests.filter((q) => q.path === '/api/import/file').length).toBe(4);
+    expect(slept.length).toBeGreaterThan(0);
+  });
+
+  it('10c: settle answering 503 import_retry gets the same cursor again; relation_target_missing goes to the report at each step, never a failure', async () => {
+    await extracted();
+    const missing = { row: IDS.row1, property: '%3ARel', code: 'relation_target_missing' };
+    const ern = fake({ settlePerCall: 1, settleRetryAt: 2, settleProblems: [missing] });
+    ern.killAfter(`/api/import/settle/${IDS.database}`, 4);
+    await expect(runLoad(ern, { clock: { t: NIGHT } })).rejects.toMatchObject({ name: 'Killed' });
+    // Written at the step that found it, before the run died.
+    expect(readJson('report', 'settle-problems.json')).toEqual([{ db: IDS.database, ...missing }]);
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    expect(r.exitCode).toBe(0);
+    expect(ern.settleBodies.slice(0, 3)).toEqual([null, IDS.row1, IDS.row1]);
+    expect(readJson('report', 'settle-problems.json')).toEqual([{ db: IDS.database, ...missing }]);
+  });
+
+  it('10c: the close answer\'s dropped relations go to the report', async () => {
+    const answer = { run: { id: id(0xc10), state: 'closed' }, pages: 12, relations_dropped: { count: 2, items: [{ db: IDS.database, row: IDS.row1, property: '%3ARel', target: id(0x501) }] } };
+    await recordCloseAnswer(dir, answer);
+    expect(readJson('report', 'close-relations-dropped.json')).toEqual(answer.relations_dropped);
+    await recordCloseAnswer(dir, { run: { id: id(0xc10), state: 'closed' } });
+    expect(readJson('report', 'close-relations-dropped.json')).toEqual({ count: 0, items: [] });
   });
 
   it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
