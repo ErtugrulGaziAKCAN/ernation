@@ -332,9 +332,14 @@ describe('imported Markdown and pages the importer cannot see', () => {
     const page = await pageFor([[ali, 'full']]);
     const md = [`Bak: <mention-page id="${hidden}">Dosyadaki ad</mention-page>`, `<page-link id="${hidden}">Bağlantı adı</page-link>`, `<page id="${hidden}">Alt sayfa adı</page>`].join('\n');
     expect((await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'append', markdown: md })).status).toBe(200);
+    // The stored copy keeps the file's labels ...
+    const stored = (await e.DB.prepare('SELECT content_md FROM pages WHERE id = ?1').bind(page).first<string>('content_md'))!;
+    expect(stored).toContain('Dosyadaki ad');
+    expect(stored).not.toContain('Gizli bütçe planı');
+    // ... and the importer, who cannot see it, reads placeholders (P5b-R43), never the page's title.
     const res = await send('GET', `/api/pages/${page}/content?format=markdown`, ali);
     const content = ((await res.json()) as { content: string }).content;
-    expect(content).toContain('Dosyadaki ad');
+    expect(content).not.toContain(hidden);
     expect(content).not.toContain('Gizli bütçe planı');
     // The hidden page itself is untouched: not moved under the importer's page, not renamed.
     expect(await e.DB.prepare('SELECT parent_id, title FROM pages WHERE id = ?').bind(hidden).first()).toEqual({ parent_id: owner.id, title: 'Gizli bütçe planı' });

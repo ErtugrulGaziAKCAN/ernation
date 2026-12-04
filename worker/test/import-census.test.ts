@@ -396,6 +396,9 @@ describe('the route census', () => {
       blockRead: 'a read (GET /v1/blocks/:id)', blockFiles: 'a read (signed file urls)', blockOpsNow: 'inside blockOps', blockOpsPlanned: 'inside blockOps',
       // Plan 7 Task 9c: where the body's databases sit (databases.parent_block), written with the D1 copy of what was accepted.
       placementState: 'its own stored placement state', savePlacements: 'its own stored placement state',
+      // Final review H1 (P5b-R43): which pages the body names each connection's reader sees, and the masked sends.
+      hiddenFor: 'sockets: a read of its own reference checks', filtered: 'sockets', maskFor: 'sockets: what a connection may receive',
+      refsOfDoc: 'a read', refsUnknown: 'rechecks', holdForRefs: 'rechecks', checkRefs: 'rechecks (visibleIdsStmt, a read)',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);

@@ -262,9 +262,9 @@ async function maskJson(db: D1Database, viewer: Viewer, json: string, origin: st
   return JSON.stringify(maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang }));
 }
 
-/** A conflict's current markdown as an agent may see it (P7-R66): the same conflict, masked. */
+/** A conflict's current markdown as its writer may see it (P7-R66; any caller, P5b-R43): the same conflict, masked. */
 export async function maskedConflict(db: D1Database, me: AuthUser, e: unknown, origin: string, lang: 'tr' | 'en'): Promise<never> {
-  if (e instanceof ContentConflict && isAgent(me)) throw new ContentConflict(e.editedAt, (await maskPart(db, me, e.markdown, origin, lang, Infinity)).markdown, e.code);
+  if (e instanceof ContentConflict) throw new ContentConflict(e.editedAt, (await maskPart(db, me, e.markdown, origin, lang, Infinity)).markdown, e.code);
   throw e;
 }
 
