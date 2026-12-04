@@ -17,7 +17,9 @@ type Struct = Y.Item | Y.GC | Y.Skip;
 /** Where a new item sits: the name of its root type, GONE when Yjs drops it (a GC'd parent or neighbour), UNKNOWN when the room cannot tell. */
 const GONE = Symbol('gone');
 const UNKNOWN = Symbol('unknown');
-type Root = string | typeof GONE | typeof UNKNOWN;
+/** Inside a reference the writer cannot see (P5b-R43): `updateVerdict`'s `hidden`. */
+const HIDDEN = Symbol('hidden');
+type Root = string | typeof GONE | typeof UNKNOWN | typeof HIDDEN;
 
 /**
  * True when `update` (a Yjs v1 update from a writer's socket) must not be applied:
@@ -44,9 +46,16 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
  *   after a reconnect, before its sync step 2 (its offline edits) arrived: the update is dropped and
  *   the client asked to sync again, which brings the missing items and the dropped update together.
  */
-export type UpdateVerdict = 'ok' | 'threads' | 'forged' | 'dangling';
+export type UpdateVerdict = 'ok' | 'threads' | 'hidden' | 'forged' | 'dangling';
 
-export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
+/**
+ * `hidden` (a writer who cannot see some pages the body names, rooms/ref-mask.ts `hiddenRefItem`:
+ * 1 the reference itself, 2 inside one): an update that adds an item inside such a reference
+ * (its parent is one, or its neighbour is inside one), or deletes a live item of one, is `hidden`
+ * (refused as a threads write is). Its client got the reference as a deleted item and its inside as
+ * GC structs, so an honest editor only places items next to it: only a forged update does more.
+ */
+export function updateVerdict(doc: Y.Doc, update: Uint8Array, hidden?: (held: Y.Item) => 0 | 1 | 2): UpdateVerdict {
   const store = doc.store;
   const { structs, ds } = Y.decodeUpdate(update);
   const threads = doc.share.get(THREADS_MAP);
@@ -103,7 +112,9 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
     return null;
   };
   /** The root of an item the doc holds (its parent is a type once integrated). */
-  const rootOfHeld = (item: Y.Item): Root => {
+  const rootOfHeld = (item: Y.Item, asParent = false): Root => {
+    // A new item's parent may be no reference at all; its neighbour may be the reference itself (the client holds it, deleted).
+    if (hidden !== undefined && (asParent ? hidden(item) !== 0 : hidden(item) === 2)) return HIDDEN;
     let t: unknown = item.parent;
     while (t instanceof Y.AbstractType) {
       if (t === threads) return THREADS_MAP;
@@ -138,7 +149,7 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
       if (next === null) break; // no parent and no neighbour: unknown
       if (next.clock < Y.getState(store, next.client)) {
         const held = Y.getItem(store, next) as Struct;
-        root = held instanceof Y.Item ? rootOfHeld(held) : GONE; // a GC'd parent or neighbour: Yjs drops the item
+        root = held instanceof Y.Item ? rootOfHeld(held, parent instanceof Y.ID) : GONE; // a GC'd parent or neighbour: Yjs drops the item
         break;
       }
       cur = findFresh(next); // null: neither held nor sent (unknown)
@@ -152,6 +163,7 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
     for (const item of list) {
       const root = rootOfNew(item);
       if (root === THREADS_MAP) return 'threads';
+      if (root === HIDDEN) return 'hidden';
       if (root === UNKNOWN) dangling = true;
     }
   }
@@ -163,14 +175,17 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
     const reach = runEnd.get(client) ?? held;
     for (const r of ranges) {
       if (r.clock + r.len > reach) dangling = true; // its held part is still checked below
-      if (!threads) continue;
+      if (!threads && hidden === undefined) continue;
       const structsOf = store.clients.get(client);
       const heldEnd = Math.min(r.clock + r.len, held);
       if (!structsOf || r.clock >= heldEnd) continue;
       for (let i = Y.findIndexSS(structsOf, r.clock); i < structsOf.length; i++) {
         const st = structsOf[i]!;
         if (st.id.clock >= heldEnd) break;
-        if (st instanceof Y.Item && !st.deleted && rootOfHeld(st) === THREADS_MAP) return 'threads';
+        if (!(st instanceof Y.Item) || st.deleted) continue;
+        const root = rootOfHeld(st, true);
+        if (root === THREADS_MAP) return 'threads';
+        if (root === HIDDEN) return 'hidden';
       }
     }
   }
@@ -200,13 +215,14 @@ export function clearPending(doc: Y.Doc): boolean {
  * are (they carry clocks, no content). The update itself is returned when it holds no thread item.
  */
 export function withoutThreads(doc: Y.Doc, update: Uint8Array): Uint8Array {
+  return withoutItems(doc, update, { threads: true });
+}
+
+/** An item under the `threads` root of `doc` (false without one). */
+export function threadItem(doc: Y.Doc): (held: Y.Item) => boolean {
   const threads = doc.share.get(THREADS_MAP);
-  if (!threads) return update;
-  const store = doc.store;
-  const hiddenItem = (item: Y.Item): boolean => {
-    if (item.id.clock >= Y.getState(store, item.id.client)) return true;
-    const held = Y.getItem(store, item.id) as Struct;
-    if (!(held instanceof Y.Item)) return true;
+  return (held: Y.Item): boolean => {
+    if (!threads) return false;
     let t: unknown = held.parent;
     while (t instanceof Y.AbstractType) {
       if (t === threads) return true;
@@ -215,14 +231,41 @@ export function withoutThreads(doc: Y.Doc, update: Uint8Array): Uint8Array {
     }
     return true;
   };
+}
+
+/**
+ * `update` as `withoutThreads` gives it, generalized: with `threads`, every item under the
+ * `threads` root, and every item `hide` says (the room's item, held in `doc`) becomes a GC struct
+ * of the same id and length (the reader's hidden references, P5b-R43, rooms/ref-mask.ts). An item
+ * the room cannot place is hidden too. The update itself is returned when nothing is hidden.
+ */
+export function withoutItems(doc: Y.Doc, update: Uint8Array, opts: { threads: boolean; hide?: (held: Y.Item) => 0 | 1 | 2 }): Uint8Array {
+  const underThreads = opts.threads ? threadItem(doc) : null;
+  if (underThreads === null && opts.hide === undefined) return update;
+  if (opts.hide === undefined && !doc.share.get(THREADS_MAP)) return update;
+  const store = doc.store;
+  /** 0 sent as it is, 1 sent as a deleted item in its place (`hide`'s reference itself), 2 a GC struct. */
+  const hiddenItem = (item: Y.Item): 0 | 1 | 2 => {
+    if (item.id.clock >= Y.getState(store, item.id.client)) return 2;
+    const held = Y.getItem(store, item.id) as Struct;
+    if (!(held instanceof Y.Item)) return 2;
+    if (underThreads !== null && underThreads(held)) return 2;
+    return opts.hide === undefined ? 0 : opts.hide(held);
+  };
   const { structs, ds } = Y.decodeUpdate(update);
   const byClient = new Map<number, Struct[]>();
   let hidden = false;
   for (const s of structs as Struct[]) {
     let list = byClient.get(s.id.client);
     if (!list) byClient.set(s.id.client, (list = []));
-    if (s instanceof Y.Item && hiddenItem(s)) {
+    const place = s instanceof Y.Item ? hiddenItem(s) : 0;
+    if (place === 2) {
       list.push(new Y.GC(s.id, s.length));
+      hidden = true;
+    } else if (place === 1) {
+      // The decoded struct is this call's own: its content goes, its place in the list stays.
+      (s as Y.Item).content = new Y.ContentDeleted(s.length);
+      list.push(s);
       hidden = true;
     } else list.push(s);
   }

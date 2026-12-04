@@ -218,7 +218,9 @@ export function contentOf(res: D1Result | undefined, format: 'markdown' | 'json'
 /**
  * GET /api/pages/:id/content: the D1 copy (`content_md` or `content_json`, as text), which
  * trails live typing by up to 30 s (ROOM_FLUSH_MS), and the content's own edit time, the value
- * to pass back as `if_unchanged_since`. Needs `view`; a trashed page stays readable. One D1 batch.
+ * to pass back as `if_unchanged_since`. Needs `view`; a trashed page stays readable. One D1 batch,
+ * and one more read when the body names pages: a reference to a page the reader cannot see is its
+ * placeholder (P5b-R43), as for an agent.
  */
 export async function readContent(
   db: D1Database,
@@ -229,7 +231,7 @@ export async function readContent(
 ): Promise<{ content: string; edited_at: number; edited_by: string | null; next_offset?: number | null }> {
   // An agent (an access token) reads references to pages it cannot see masked, as on /v1 and MCP
   // (P7-R66), and its markdown in the same budgeted parts (P7-R71): `next_offset` (null at the end)
-  // is where the next part starts (`start_offset`). The app's session reads the whole copy.
+  // is where the next part starts (`start_offset`). The app's session reads the whole copy, masked.
   const agent = reader !== undefined && isAgent(me);
   const offset = reader?.offset ?? 0;
   const stmt = agent && format === 'markdown' ? contentWindowStmt(db, pageId, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD) : contentStmt(db, pageId, format);
@@ -242,7 +244,11 @@ export async function readContent(
     return { content: part.markdown, edited_at: part.edited_at, edited_by: row?.edited_by ?? null, next_offset: part.next };
   }
   const out = contentOf(extra[0], format);
-  if (!agent) return out;
+  if (reader === undefined) return out;
+  // The app's session reads the whole copy, with every reference to a page it cannot see masked too
+  // (P5b-R43, final review H1): a grant-only reader never sees the row's sub-pages, and an ACL can
+  // hide a sub-page or a linked page from a reader of its parent. One D1 read when the body names pages.
+  if (format === 'markdown') return { ...out, content: (await maskPart(db, me, out.content, reader.origin, reader.lang, Infinity)).markdown };
   return { ...out, content: await maskJson(db, me, out.content, reader.origin, reader.lang) };
 }
 
