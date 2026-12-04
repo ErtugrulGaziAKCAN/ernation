@@ -14,6 +14,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { cursorParam, extract, writePrivate, type ExtractResult } from '../extract/walk';
+import { FileStore, NOTION_FILE_HOSTS } from '../extract/files';
 import { INVENTORY_FILE, readInventory } from '../inventory';
 import type { NotionClient } from '../notion/client';
 import type { NotionBlockTree, NotionComment, NotionPage } from '../notion/types';
@@ -70,7 +71,10 @@ export async function delta(ctx: DeltaCtx): Promise<DeltaResult> {
   const unreached = await changedOutside(ctx.client, ctx.dir, ctx.since);
   await writePrivate(join(ctx.dir, 'report', 'delta-unreached.json'), `${JSON.stringify(unreached)}\n`);
   await writePrivate(join(ctx.dir, 'report', 'delta-gone.json'), `${JSON.stringify(await classifyUnreached(ctx.client, ctx.dir, loaded))}\n`);
-  if (ctx.commentsSweep) await sweepComments(ctx.client, ctx.dir, ctx.ledger, ctx.extractNow ?? (() => new Date(ctx.now?.() ?? Date.now())));
+  if (ctx.commentsSweep) {
+    const swept = await sweepComments(ctx, ctx.extractNow ?? (() => new Date(ctx.now?.() ?? Date.now())));
+    if (swept.failed > 0) ctx.log?.(`Yorum taraması: ${swept.failed} sayfanın yorumları okunamadı (report/${SWEEP_NOTES}); bir sonraki çalıştırma yeniden dener.`);
+  }
   const gone = await goneRows(ctx.client, ctx.dir, loaded);
   const result = await load({ ...ctx, inventory, gone });
   return { ...result, trashed: [...gone].sort(), unreached, extract: ex };
@@ -166,43 +170,90 @@ async function goneRows(client: NotionClient, dir: string, loaded: (id: string) 
   return gone;
 }
 
-/** Where an unfinished comment sweep keeps its start, so a run that stopped resumes it (P8-R99). */
+/** Where an unfinished comment sweep keeps the start of its pass (P8-R99). */
 const SWEEP_FILE = 'comments-sweep.json';
+/** When the current edit freeze started (P8-R103): written by `migrate freeze`, or by the first sweep that finds none. */
+export const FREEZE_FILE = 'freeze.json';
+/** Reads that failed in the sweep, by page: retried by the next run, a difference for verify until then. */
+export const SWEEP_NOTES = 'sweep-notes.json';
+
+/** Records that the edit freeze starts at `at` (the owner's `migrate freeze`, the cutover runbook's step). */
+export async function recordFreeze(dir: string, at: Date): Promise<void> {
+  await mkdir(join(dir, 'map'), { recursive: true, mode: 0o700 });
+  await writePrivate(join(dir, 'map', FREEZE_FILE), JSON.stringify({ started: at.toISOString() }));
+}
+
+const readJsonFile = <T>(path: string, empty: T): T => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as T) : empty);
 
 /**
- * Every page's and row's comments read again (P8-R65, P8-R99 review 4): the page-level list and the
+ * Every page's and row's comments read again (P8-R65, P8-R99, P8-R103): the page-level list and the
  * list of every block a comment can sit on (`richTextBlockIds` over the page's extracted tree), so a
- * comment added after the full read on a page or row whose edit time did not move is not lost. Each
- * page is a ledger unit keyed by the sweep's start (`map/comments-sweep.json`): a sweep that stopped
- * is resumed by the next run; a finished one starts afresh. Calls: one per page and row plus one per
- * such block (≈ 53k blocks of rows in the rehearsal workspace, ~5 h 52 min at 2.5 rps).
+ * comment added after the full read on a page or row whose edit time did not move is not lost; their
+ * attachments are downloaded through the extract's file store. Each page is a ledger unit keyed by
+ * the start of the pass (`map/comments-sweep.json`). An unfinished pass is resumed only when it began
+ * after the current freeze started (`map/freeze.json`); otherwise the pass starts afresh. A read that
+ * fails (a 404, the 429 limit used up, a server error) is a note on its page (`report/sweep-notes.json`,
+ * `comment:sweep_failed`) and the page is left for the next run, never fatal. A file that cannot be
+ * downloaded is recorded in the file index, which the load reports (`file:failed`). Calls: one per
+ * page and row plus one per such block (≈ 60k for the rehearsal workspace, ~6 h 40 min at 2.5 rps).
  */
-async function sweepComments(client: NotionClient, dir: string, ledger: Ledger, now: () => Date): Promise<void> {
-  const marker = join(dir, 'map', SWEEP_FILE);
-  const open = existsSync(marker) ? (JSON.parse(readFileSync(marker, 'utf8')) as { started?: string; done?: boolean }) : {};
-  const started = open.started && !open.done ? open.started : now().toISOString();
+async function sweepComments(ctx: DeltaCtx, now: () => Date): Promise<{ failed: number }> {
+  const { client, dir, ledger } = ctx;
   await mkdir(join(dir, 'map'), { recursive: true, mode: 0o700 });
+  const freezePath = join(dir, 'map', FREEZE_FILE);
+  if (!existsSync(freezePath)) await recordFreeze(dir, now());
+  const freeze = readJsonFile<{ started?: string }>(freezePath, {}).started ?? '';
+  const marker = join(dir, 'map', SWEEP_FILE);
+  const open = readJsonFile<{ started?: string; done?: boolean }>(marker, {});
+  const resume = open.started !== undefined && open.done !== true && open.started >= freeze;
+  const started = resume ? open.started! : now().toISOString();
   await writePrivate(marker, JSON.stringify({ started, done: false }));
+  const notesPath = join(dir, 'report', SWEEP_NOTES);
+  const notes = new Map((resume ? readJsonFile<{ key: string; id: string; detail?: string }[]>(notesPath, []) : []).map((n) => [n.id, n]));
+  const saveNotes = async () => {
+    await mkdir(join(dir, 'report'), { recursive: true, mode: 0o700 });
+    await writePrivate(notesPath, `${JSON.stringify([...notes.values()], null, 2)}\n`);
+  };
+  const files = await FileStore.open(join(dir, 'files'), { fetchFile: ctx.fetchFile ?? globalThis.fetch, maxFileMb: ctx.config.maxFileMb, hosts: ctx.fileHosts ?? NOTION_FILE_HOSTS });
   const list = async (blockId: string): Promise<NotionComment[]> => {
     const out: NotionComment[] = [];
     for await (const c of client.paginate<NotionComment>((cursor) => client.get(`/v1/comments?block_id=${blockId}&page_size=100${cursorParam(cursor)}`))) out.push(c);
     return out;
   };
+  let failed = 0;
   const pages = extracted<NotionPage>(dir, 'pages').filter((p) => !p.in_trash);
   for (const p of pages) {
     const key = `sweep:comments:${p.id}`;
     if (ledger.get(key)?.stage === 'extracted' && ledger.get(key)?.edited === started) continue;
     const treePath = join(dir, 'extract', 'blocks', `${p.id}.json`);
     const tree = existsSync(treePath) ? (JSON.parse(readFileSync(treePath, 'utf8')) as NotionBlockTree[]) : [];
-    const fresh = await list(p.id);
-    for (const b of richTextBlockIds(tree)) fresh.push(...(await list(b)));
+    let fresh: NotionComment[];
+    try {
+      fresh = await list(p.id);
+      for (const b of richTextBlockIds(tree)) fresh.push(...(await list(b)));
+    } catch (e) {
+      if (!(e instanceof MigrateError)) throw e;
+      failed++;
+      notes.set(p.id, { key: 'comment:sweep_failed', id: p.id, detail: e.notionCode ?? e.code });
+      await saveNotes();
+      continue;
+    }
     const path = join(dir, 'extract', 'comments', `${p.id}.json`);
     const all = [...new Map(fresh.map((c) => [c.id, c])).values()];
     if (all.length > 0 || existsSync(path)) {
       await mkdir(join(dir, 'extract', 'comments'), { recursive: true, mode: 0o700 });
       await writePrivate(path, JSON.stringify(all));
     }
+    try {
+      await files.downloadAll(all.filter((c) => (c.attachments ?? []).length > 0).map((c) => ({ value: c.attachments ?? [], refresh: () => client.get(`/v1/comments/${c.id}`) })));
+    } catch (e) {
+      // The file index holds the failure; the load reports it (file:failed).
+      if (!(e instanceof MigrateError)) throw e;
+    }
+    if (notes.delete(p.id)) await saveNotes();
     await ledger.mark(key, 'extracted', { edited: started, read: now().toISOString() });
   }
-  await writePrivate(marker, JSON.stringify({ started, done: true }));
+  await saveNotes();
+  await writePrivate(marker, JSON.stringify({ started, done: failed === 0 }));
+  return { failed };
 }

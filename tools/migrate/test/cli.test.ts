@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -161,6 +161,13 @@ describe('migrate CLI', () => {
     expect(await main(['delta', '--run', 'r'], { out: (l) => out.push(l), err: (l) => err.push(l), base, secret: async () => 'x' })).toBe(1);
     expect(err[0]).toMatch(/^delta_without_extract:/);
   });
+  // P8-R103: the owner records the start of the edit freeze; the comment sweep resumes only a pass begun after it.
+  it('freeze records when the edit freeze started', async () => {
+    expect(await cli('freeze', '--run', 'r')).toBe(0);
+    const f = JSON.parse(readFileSync(join(base, 'r', 'map', 'freeze.json'), 'utf8')) as { started: string };
+    expect(Date.parse(f.started)).toBeGreaterThan(0);
+  });
+
   it('close-report keeps the close answer\'s dropped relations in the run\'s report', async () => {
     const dir = runDir('r', base);
     const answerFile = join(dir, 'close-answer.json');

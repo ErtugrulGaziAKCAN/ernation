@@ -9,7 +9,7 @@ import { deltaSince, extract } from '../src/extract/walk';
 import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
-import { delta } from '../src/load/delta';
+import { delta, recordFreeze } from '../src/load/delta';
 import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
 import { BatchSizer, ErnationClient, LoadStop, load, packRecords, recordCloseAnswer, sendRecords, type LoadResult } from '../src/load/send';
 import { ReportSink } from '../src/report-keys';
@@ -536,6 +536,61 @@ describe('load', () => {
     const calls = notion.log.filter((r) => r.path === '/v1/comments').length;
     await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
     expect(notion.log.filter((r) => r.path === '/v1/comments').length).toBeGreaterThan(calls);
+  });
+
+  // P8-R103: a sweep resumes only a pass begun after the current freeze started; one failing read
+  // is a note (the page is read again next run), and the comments' attachments are downloaded.
+  it('--comments-sweep resumes an unfinished pass begun in this freeze, restarts one from before it, and a failing read is noted, not fatal', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const asked = (pageId: string) => notion.log.filter((r) => r.path === '/v1/comments' && r.search.get('block_id') === pageId).length;
+    // A read that keeps failing stops nothing: the delta loads, the sweep stays unfinished.
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    const first = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z', { commentsSweep: true });
+    expect(first.exitCode).not.toBe(1);
+    const notes = readJson('report', 'sweep-notes.json') as { key: string; id: string }[];
+    expect(notes).toEqual([{ key: 'comment:sweep_failed', id: IDS.child, detail: 'notion_unavailable' }]);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    // The resumed pass reads only what the first did not finish.
+    const rootBefore = asked(IDS.root);
+    const childBefore = asked(IDS.child);
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootBefore);
+    expect(asked(IDS.child)).toBe(childBefore + 1);
+    expect(readJson('report', 'sweep-notes.json')).toEqual([]);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: true });
+
+    // An unfinished pass from before a new freeze is not resumed: every page is read again.
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    await recordFreeze(dir, new Date('2026-11-26T16:00:00.000Z'));
+    const rootThen = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T17:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootThen + 1);
+  });
+
+  it('--comments-sweep downloads the attachments of the comments it finds', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const url = 'https://files.notion.test/space/c/ek-dosya.txt';
+    ws.files.set(url, { bytes: new TextEncoder().encode('yorum eki'), mime: 'text/plain' });
+    const discussion = id(0x2e1);
+    ws.comments.push({
+      object: 'comment', id: id(0x2e0), discussion_id: discussion, parent: { type: 'block_id', block_id: IDS.row1Text },
+      created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:30:00.000Z', rich_text: text('Ekli yorum'),
+      attachments: [{ category: 'file', file: { url: `${url}?sig=1`, expiry_time: '2026-11-27T10:00:00.000Z' } }],
+    });
+    const r = await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(r.failures).toEqual([]);
+    expect(notion.fileLog.some((f) => f.url.startsWith(url) && f.status === 200)).toBe(true);
+    expect(ern.threads.has(discussion)).toBe(true);
+    expect(Object.values(ern.snapshot().files).some((f) => f.name === 'ek-dosya.txt')).toBe(true);
   });
 
   it('a favorite of a row is kept; a favorite of a placeholder is not sent', async () => {

@@ -94,6 +94,8 @@ export const REPORT_KEYS = {
   'block:media_unknown': 'dropped',
   /** A linked database over several data sources, only some of them held by an extracted original (P8-R103). */
   'database:partial_copy': 'dropped',
+  /** A page whose comments the cutover sweep could not read (retried by the next run, P8-R103). */
+  'comment:sweep_failed': 'dropped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

@@ -11,7 +11,7 @@ import { MigrateError, readConfig, TARGETS, type MigrateConfig, type Target } fr
 import { deltaSince, extract, extractExitCode } from './extract/walk';
 import { INVENTORY_FILE, readInventory } from './inventory';
 import { Ledger } from './ledger';
-import { delta } from './load/delta';
+import { delta, recordFreeze } from './load/delta';
 import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
 import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
@@ -20,7 +20,7 @@ import { TransformError } from './transform/context';
 import { compare, notionProbe, type Probe } from './verify/compare';
 import { ACCEPTED_FILE, readAccepted, writeReport } from './verify/report';
 
-export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'rehearse-sql', 'clean', 'close-report'] as const;
+export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'freeze', 'rehearse-sql', 'clean', 'close-report'] as const;
 export type Command = (typeof COMMANDS)[number];
 
 /** BSD sysexits: a bad command line, and a command this build does not have yet. */
@@ -36,6 +36,8 @@ Komutlar:
   verify        Karşılaştırma raporu (report/report.md); --accept <dosya> kabul listesi (varsayılan
                 <çalıştırma>/accepted.json), --strict zamana bağlı ve Notion'da kesilmiş değerlerde de başarısız
   delta         Son okumadan bu yana değişenler (okuma, yükleme, Notion'da silinen satırlar)
+  freeze        Düzenleme dondurmasının başladığını kaydeder (yorum taraması yalnız bundan sonra
+                başlamış yarım bir geçişi sürdürür)
   rehearse-sql  Yerel provadaki SQL tuzaklarını tarama
   close-report  Kapatma yanıtının (Ayarlar'dan kaydedilen JSON) düşürülen ilişkilerini rapora yazma
                 --answer <dosya> gerekir
@@ -143,6 +145,12 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     if (args.command === 'extract') return await runExtract(dir, config, io);
     if (args.command === 'load' || args.command === 'delta') return await runLoad(args, dir, config, io);
     if (args.command === 'verify') return await runVerify(args, dir, config, io);
+    if (args.command === 'freeze') {
+      const at = new Date((io.now ?? Date.now)());
+      await recordFreeze(dir, at);
+      io.out(`Dondurma başlangıcı kaydedildi: ${at.toISOString()} (map/freeze.json).`);
+      return 0;
+    }
     if (args.command === 'close-report') {
       const n = await recordCloseAnswer(dir, JSON.parse(await readFile(args.answer!, 'utf8')) as unknown);
       io.out(`Kapatmada düşürülen ilişki: ${n} (report/close-relations-dropped.json).`);

@@ -188,7 +188,12 @@ function allItems(dir: string, rebuilt: ReportSink, unknownNotes: { key: string;
     if (!Object.hasOwn(REPORT_KEYS, i.what)) unknownNotes.push({ key: String(i.what), id: String(i.object) });
     else add(i);
   }
-  for (const n of readJson<{ key: string; id: string; detail?: string }[]>(join(dir, 'report', 'extract-notes.json'), [])) {
+  const notes = [
+    ...readJson<{ key: string; id: string; detail?: string }[]>(join(dir, 'report', 'extract-notes.json'), []),
+    // The cutover sweep's failed reads (P8-R103): a difference until a run reads them.
+    ...readJson<{ key: string; id: string; detail?: string }[]>(join(dir, 'report', 'sweep-notes.json'), []),
+  ];
+  for (const n of notes) {
     if (!Object.hasOwn(REPORT_KEYS, n.key)) {
       unknownNotes.push({ key: n.key, id: n.id });
       continue;
@@ -709,7 +714,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
 function dropKind(what: ReportKey): DiffKind {
   if (what === 'relation:target_missing' || what === 'mention:unmigrated' || what === 'link:unsafe' || what === 'formula:unsupported' || what === 'formula:reads_dropped' || what === 'path_refused') return 'value';
   if (what === 'file:failed' || what === 'file:too_large' || what === 'icon:insecure_url' || what === 'block:media_unknown') return 'file';
-  if (what === 'comment:cut' || what === 'comment:anchor_page' || what === 'thread:gone') return 'comment';
+  if (what === 'comment:cut' || what === 'comment:anchor_page' || what === 'thread:gone' || what === 'comment:sweep_failed') return 'comment';
   if (what === 'content:cut' || what === 'text:too_long' || what === 'linked_view:cut' || what === 'block:synced_missing') return 'text_length';
   return 'missing';
 }
