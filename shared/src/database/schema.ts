@@ -33,7 +33,7 @@ export const MAX_ID_CHARS = 64;
 export const MAX_DESCRIPTION_CHARS = 2000;
 /**
  * A unique ID prefix (P7-R78, Notion's characters): capital ASCII letters, digits and hyphens, at
- * most 10, a letter first and no hyphen last (`TCH-TST` → `TCH-TST-12`). A letter first (P7-R92)
+ * most 10, a letter first and no hyphen last (`ABC-DEF` → `ABC-DEF-12`). A letter first (P7-R92)
  * keeps dates and numbers (`2026-11-19`) from ever reading as a row's address.
  */
 export const UNIQUE_ID_PREFIX = /^[A-Z](?:[A-Z0-9-]{0,8}[A-Z0-9])?$/;

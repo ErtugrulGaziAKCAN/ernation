@@ -678,9 +678,12 @@ describe('blocks with staged uploads and signed files (Task 5 + Task 7)', () => 
     expect(await fileRow(up.id)).toMatchObject({ page_id: page, status: 'attached' });
     const listed = await ok(await v1('GET', `/v1/blocks/${page}/children`, ownerToken));
     expect(listed.results.find((b: { type: string }) => b.type === 'image').image.file.url).toMatch(SIGNED);
-    // A production host without FILE_URL_SECRET gives no file address (P7-R89).
+    // A production host without FILE_URL_SECRET gives no file address (P7-R89): the file object is
+    // null with a per-field marker, the rest of the answer comes (P7-R113).
     const prod = await SELF.fetch(`https://ernation.example.com/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${ownerToken}`, 'notion-version': '2025-09-03' } });
-    await notionError(prod, 503, 'file_urls_unavailable');
+    expect(prod.status, await prod.clone().text()).toBe(200);
+    const prodBlock = ((await prod.json()) as { results: { id: string; image: unknown }[] }).results.find((b) => b.id === block.id)!;
+    expect(prodBlock.image).toEqual({ caption: [], type: 'file', file: null, ernation_error: 'file_urls_unavailable' });
   });
 
   it('a block write the room refuses after the attach puts the upload back as staged', async () => {
@@ -704,7 +707,8 @@ describe('blocks with staged uploads and signed files (Task 5 + Task 7)', () => 
 
 // The Task 3/4 merge with Task 7: every Notion file object a /v1 answer gives is a signed address
 // (NotionCtx.signedFile from signFileUrls, P7-R76) that downloads without any credential; a
-// production host without FILE_URL_SECRET gives no file address at all (503 file_urls_unavailable, P7-R89).
+// production host without FILE_URL_SECRET gives no file address at all (P7-R89): each file object is
+// null with `ernation_error: 'file_urls_unavailable'` and the rest of the answer still comes (P7-R113).
 describe('signed file objects in /v1 answers (Task 3/4 + Task 7)', () => {
   const SIGNED = /\?exp=\d+&sig=[A-Za-z0-9_-]+$/;
   /** Uploads `bytes` to page `page` as the owner's session; the stored file. */
@@ -752,7 +756,7 @@ describe('signed file objects in /v1 answers (Task 3/4 + Task 7)', () => {
     expect((await download(plainPage.cover.file.url)).bytes).toEqual(new Uint8Array([9]));
   });
 
-  it('a production host without FILE_URL_SECRET answers a file object 503 file_urls_unavailable; an answer with no file still works', async () => {
+  it('a production host without FILE_URL_SECRET answers each file object as null with a per-field error; the rest of the answer still comes (P7-R113)', async () => {
     const parent = await pageFor([[owner, 'full']]);
     const made = await newDb(owner, 'Üretim ekleri', [{ name: 'Ek', type: 'files' }], [], { parent });
     const ek = pid(made.schema, 'Ek');
@@ -765,10 +769,19 @@ describe('signed file objects in /v1 answers (Task 3/4 + Task 7)', () => {
         headers: { authorization: `Bearer ${ownerToken}`, 'notion-version': '2025-09-03', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
-    await notionError(await prod(`/v1/pages/${withFile!.id}`), 503, 'file_urls_unavailable');
-    await notionError(await prod(`/v1/data_sources/${made.id}/query`, 'POST', {}), 503, 'file_urls_unavailable');
-    await notionError(await prod(`/v1/pages/${withFile!.id}/properties/${ek}`), 503, 'file_urls_unavailable');
+    expect((await send('PATCH', `/api/pages/${withFile!.id}`, owner, { icon: `file:${withFile!.id}/${a.id}` })).status).toBe(200);
+    const unavailable = { name: 'Ek', type: 'file', file: null, ernation_error: 'file_urls_unavailable' };
+    const page = await ok(await prod(`/v1/pages/${withFile!.id}`));
+    expect(page.properties.Ek.files).toEqual([unavailable]);
+    expect(page.icon).toEqual({ type: 'file', file: null, ernation_error: 'file_urls_unavailable' });
+    expect(Object.keys(page.properties).length).toBeGreaterThan(1);
+    const listed = await ok(await prod(`/v1/data_sources/${made.id}/query`, 'POST', {}));
+    expect(listed.results).toHaveLength(2);
+    expect(listed.results.find((r: { id: string }) => r.id === withFile!.id).properties.Ek.files).toEqual([unavailable]);
+    const items = await ok(await prod(`/v1/pages/${withFile!.id}/properties/${ek}`));
+    expect(items.files ?? items.results?.[0]?.files).toEqual([unavailable]);
     expect((await prod(`/v1/pages/${without!.id}`)).status).toBe(200);
+    // The MCP download tool still refuses (503): it exists only to give addresses (mcp.test.ts).
   });
 });
 

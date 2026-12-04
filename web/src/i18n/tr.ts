@@ -749,6 +749,17 @@ export const tr = {
     tooLarge: 'Bu sayfa çok büyük: arama ve dışa aktarma kopyası artık güncellenmiyor. Sayfayı alt sayfalara bölün.',
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',
+    /** The room needs a newer editor (close 4426, P6-R77): the tab reloads by itself, at most once a minute. */
+    update: 'ErNation güncellendi. Yeni sürüm için sayfa yenileniyor.',
+    reload: 'Yenile',
+    /** An old device copy kept for recovery (P6-R80, editor/LegacyCopyView.tsx): never applied to the page. */
+    legacyNotice: 'Güncellemeden önceki çevrimdışı değişiklikler uygulanmadı —',
+    legacyReview: 'gözden geçir',
+    legacyTitle: 'Güncellemeden önceki çevrimdışı kopya',
+    legacyHelp: 'Bu kopya sayfaya uygulanmadı. Metni seçip kopyalayarak değişikliklerinizi elle yeniden yapabilirsiniz.',
+    legacyEmpty: 'Kopya okunamadı.',
+    legacyDelete: 'Sil',
+    legacyClose: 'Kapat',
     locked: 'Bu sayfa kilitli.',
     /** A page, database or row the open Notion import made (Plan 8 Task 1). */
     imported: "Bu sayfa Notion'dan taşınıyor; taşıma bitene kadar salt okunur.",
@@ -1818,7 +1829,8 @@ export const tr = {
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {
-    count: (n: number) => `${n} geri bağlantı`,
+    /** The server counts up to 100 (P6-R78): from 100 on, "99+". */
+    count: (n: number) => `${n > 99 ? '99+' : n} geri bağlantı`,
     title: 'Geri bağlantılar',
     modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
     showAll: 'Tümünü göster',

@@ -201,6 +201,7 @@ export const en: Messages = {
 
     // Page rooms (live editing)
     websocket_required: 'This address expects a WebSocket connection.',
+    client_update_required: 'ErNation was updated. Reload the page to keep editing.',
     database_has_no_content: 'A database page has no text content.',
 
     // Page content (REST and MCP)
@@ -1003,6 +1004,15 @@ export const en: Messages = {
     tooLarge: 'This page is too large: its search and export copy is no longer updated. Split it into sub-pages.',
     noAccess: 'You no longer have access to this page.',
     deleted: 'This page was deleted for good.',
+    update: 'ErNation was updated. Reloading for the new version.',
+    reload: 'Reload',
+    legacyNotice: 'Offline changes from before the update were not applied —',
+    legacyReview: 'review',
+    legacyTitle: 'Offline copy from before the update',
+    legacyHelp: 'This copy was not applied to the page. Select and copy its text to redo your changes by hand.',
+    legacyEmpty: 'The copy could not be read.',
+    legacyDelete: 'Delete',
+    legacyClose: 'Close',
     locked: 'This page is locked.',
     imported: 'This page is being moved from Notion; it is read-only until the move is finished.',
     unlockForMe: 'Unlock for me',
@@ -1970,7 +1980,7 @@ export const en: Messages = {
   },
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {
-    count: (n: number) => (n === 1 ? '1 backlink' : `${n} backlinks`),
+    count: (n: number) => (n === 1 ? '1 backlink' : `${n > 99 ? '99+' : n} backlinks`),
     title: 'Backlinks',
     modes: { expanded: 'Expanded', popover: 'Show in popover', off: 'Off' },
     showAll: 'Show all',

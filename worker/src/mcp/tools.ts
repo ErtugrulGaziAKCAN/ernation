@@ -1018,7 +1018,7 @@ const PROPERTY_FIELDS = {
     .object({
       database: PAGE_ID,
       two_way: z.boolean().optional(),
-      partner: PROPERTY_NAME.optional().describe('With two_way: the other side\'s name. In the same database it is a second property (e.g. "Bağımlı Olduğu" ↔ "Bunu Bekleyen"); left out, a relation to the same database is its own other side. / Karşı alanın adı.'),
+      partner: PROPERTY_NAME.optional().describe('With two_way: the other side\'s name. In the same database it is a second property (e.g. "Önce" ↔ "Sonra"); left out, a relation to the same database is its own other side. / Karşı alanın adı.'),
       limit: z.literal(1).nullable().optional(),
     })
     .optional()
@@ -1027,7 +1027,7 @@ const PROPERTY_FIELDS = {
     .object({ relation: PROPERTY_NAME, property: PROPERTY_NAME, function: z.enum(ROLLUP_FUNCTIONS) })
     .optional()
     .describe('rollup: a relation property here, a property of the related database, a function. / Toplama.'),
-  prefix: z.string().max(10).nullable().optional().describe('unique_id: an ID prefix such as GOREV or TCH-TST (capital letters, digits, hyphens inside). / Kimlik öneki.'),
+  prefix: z.string().max(10).nullable().optional().describe('unique_id: an ID prefix such as GOREV or ABC-DEF (capital letters, digits, hyphens inside). / Kimlik öneki.'),
 };
 const TYPE_IN = z.enum([...PROPERTY_TYPES, 'phone_number']);
 const PROPERTY_IN = z.object({ name: PROPERTY_NAME, type: TYPE_IN, ...PROPERTY_FIELDS });

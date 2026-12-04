@@ -349,7 +349,7 @@ export async function* runWorkspaceExport(opts: WorkspaceExportOptions, deps: Wo
         while (chunk.length) {
           aborted(signal);
           const ask = chunk;
-          const a = await again(() => api.export.pages(ask, signal));
+          const a = await again(() => api.export.pages(ask, null, signal));
           for (const p of a.pages) bodies.set(p.id, Array.isArray(p.content) ? (p.content as Block[]) : []);
           chunk = a.next === null ? [] : chunk.filter((id) => id >= a.next!);
         }
@@ -383,7 +383,7 @@ export async function* runWorkspaceExport(opts: WorkspaceExportOptions, deps: Wo
         const chunk = ask.slice(k, k + VISIBLE_IDS);
         let seen: Set<string>;
         try {
-          seen = new Set(await again(() => api.export.visible(chunk, signal)));
+          seen = new Set(await again(() => api.export.visible(chunk, null, signal)));
         } catch (e) {
           if (signal?.aborted) throw e;
           seen = new Set();

@@ -108,6 +108,18 @@ export type BlockColor = (typeof BLOCK_COLORS)[number];
 /** The Yjs XML fragment that holds a page (one per page). */
 export const FRAGMENT = 'blocknote';
 
+/**
+ * The editor schema version (P6-R77): the web editor sends it when it joins a page room
+ * (`?schema=`, EDITOR_SCHEMA_PARAM), and a room refuses any client below it (close 4426, the client
+ * reloads for the new bundle). An editor that meets a node or mark its schema lacks deletes it from
+ * the shared document (y-prosemirror), and that deletion syncs to everyone; so raise this whenever the
+ * editor schema gains or changes a node or mark (AGENTS.md). 1: up to Plan 5 (sent nothing);
+ * 2: Plan 6 (the `comment` mark, the `button` block).
+ */
+export const EDITOR_SCHEMA_VERSION = 2;
+/** The room URL's query parameter that carries EDITOR_SCHEMA_VERSION. */
+export const EDITOR_SCHEMA_PARAM = 'schema';
+
 /** Block nesting levels (top-level blocks are level 1). Deeper markdown is flattened to this level;
  * parseBlocks and writeBlocks refuse deeper blocks. */
 export const MAX_DEPTH = 64;

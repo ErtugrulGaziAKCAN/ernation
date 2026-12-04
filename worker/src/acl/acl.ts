@@ -397,25 +397,29 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
  * Which of `ids` (pages, databases, rows) user `uid` can see: the ones that exist and on which
  * they hold a level above none (trashed or not). A missing id is never returned, so a missing page
  * reads exactly as a hidden one (P7-R12/F5). Content reads mask, and content writes refuse, the
- * references outside this set (Plan 7 Task 4). `noTemplates` (a token or AI caller, `hidesTemplates`):
- * template content is left out too, as a missing page (P7-R68).
+ * references outside this set (Plan 7 Task 4). Template content is left out, as a missing page, unless
+ * the caller opts in with `templates: true` (P7-R113: fail closed; only the web session sees templates,
+ * `templatesFor`), so a token-reachable caller that forgets the option still hides it (P7-R68).
  */
-export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, opts: { templates?: boolean } = {}): D1PreparedStatement {
   return db
-    .prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${opts.templates === true ? '' : ` AND ${templateFreeSql('p')}`}`)
     .bind(JSON.stringify(ids), uid);
 }
+
+/** The opt-in of `visibleIdsStmt` / `visibleTitlesStmt` for `user`: templates only for the web session (`hidesTemplates`). */
+export const templatesFor = (user: { via?: string }): { templates: boolean } => ({ templates: !hidesTemplates(user) });
 
 /**
  * `visibleIdsStmt` with each visible page's title, kind and whether it has a body (Plan 7 Task 5: a
  * sub-page, page link or inline database block shows its target's current title, a link names a page
- * or a database, and a sub-page shows children when its page has a body).
+ * or a database, and a sub-page shows children when its page has a body). Templates as `visibleIdsStmt`.
  */
-export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, opts: { templates?: boolean } = {}): D1PreparedStatement {
   return db
     .prepare(
       `SELECT p.id, p.title, p.kind, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
-       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
+       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${opts.templates === true ? '' : ` AND ${templateFreeSql('p')}`}`,
     )
     .bind(JSON.stringify(ids), uid);
 }

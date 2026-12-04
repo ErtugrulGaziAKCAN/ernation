@@ -49,7 +49,7 @@ describe('rollup functions', () => {
     { id: 'c', name: 'Tamam', type: 'checkbox', config: {} },
     { id: 's', name: 'Durum', type: 'status', config: { options: [{ id: 'o1', name: 'A', color: 'default' }], groups: [{ id: 'to_do', option_ids: ['o1'] }, { id: 'in_progress', option_ids: [] }, { id: 'complete', option_ids: [] }], default: 'o1' } },
     { id: 'fn', name: 'İki kat', type: 'formula', config: { expression: 'prop("Bütçe") * 2' } },
-    { id: 'fb', name: 'Bitti mi', type: 'formula', config: { expression: 'prop("Tamam")' } },
+    { id: 'fb', name: 'Onaylı mı', type: 'formula', config: { expression: 'prop("Tamam")' } },
     { id: 'ft', name: 'Etiket', type: 'formula', config: { expression: '"x"' } },
   ];
   const schema: Schema = { properties: props, sub_items: null };
@@ -88,8 +88,8 @@ describe('relation sides (P7-R78)', () => {
     expect(relationSides({ target: 'b', limit: null, two_way: true })).toEqual({ two_way: true });
     expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: '  ' })).toEqual({ two_way: true });
     expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: ' Görevler ' })).toEqual({ two_way: true, partner_name: 'Görevler' });
-    // A self relation: a name makes "Bağımlı Olduğu" ↔ "Bunu Bekleyen"; none keeps one property its own other side.
-    expect(relationSides({ target: 'a', limit: null, two_way: true, partner_name: 'Bunu Bekleyen' })).toEqual({ two_way: true, partner_name: 'Bunu Bekleyen' });
+    // A self relation: a name makes "Önce" ↔ "Sonra"; none keeps one property its own other side.
+    expect(relationSides({ target: 'a', limit: null, two_way: true, partner_name: 'Sonra' })).toEqual({ two_way: true, partner_name: 'Sonra' });
     expect(relationSides({ target: 'a', limit: null, two_way: true })).toEqual({ two_way: true });
   });
 });

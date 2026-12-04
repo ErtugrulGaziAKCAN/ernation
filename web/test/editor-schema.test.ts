@@ -8,7 +8,7 @@
 // until Task 9). editor-open.test.tsx opens a page in the real editor and checks the room's
 // document is left byte for byte as it was.
 import { ServerBlockNoteEditor } from '@blocknote/server-util';
-import { BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, FRAGMENT, INLINE_SPECS, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, EDITOR_SCHEMA_VERSION, FRAGMENT, INLINE_SPECS, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
@@ -19,6 +19,24 @@ const editor = ServerBlockNoteEditor.create({ schema: editorSchema });
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 describe('the editor schema', () => {
+  it('its nodes and marks are pinned with EDITOR_SCHEMA_VERSION (P6-R77)', () => {
+    // An editor that meets a node or mark it does not know deletes it from the page for everyone. When
+    // this fails because a node or mark was added or changed: raise EDITOR_SCHEMA_VERSION (shared
+    // blocks/spec.ts; rooms then refuse older bundles, which reload) and pin the new lists here.
+    // Version 2 also has the `comment` mark of the comments extension (editor/options.ts).
+    const pm = (editor as unknown as { editor: { pmSchema: { nodes: object; marks: object } } }).editor.pmSchema;
+    expect({ version: EDITOR_SCHEMA_VERSION, nodes: Object.keys(pm.nodes).sort(), marks: Object.keys(pm.marks).sort() }).toEqual({
+      version: 2,
+      nodes: [
+        'audio', 'blockContainer', 'blockGroup', 'bookmark', 'breadcrumb', 'bulletListItem', 'button', 'callout', 'checkListItem',
+        'codeBlock', 'column', 'columnList', 'database', 'divider', 'doc', 'equation', 'file', 'hardBreak', 'heading', 'image',
+        'inlineEquation', 'mention', 'mermaid', 'numberedListItem', 'pageLink', 'paragraph', 'pdf', 'quote', 'subpage', 'table',
+        'tableCell', 'tableHeader', 'tableParagraph', 'tableRow', 'text', 'toc', 'toggleListItem', 'video',
+      ],
+      marks: ['backgroundColor', 'bold', 'code', 'italic', 'link', 'strike', 'textColor', 'underline'],
+    });
+  });
+
   it('declares every block type and every prop of the room’s model, with the same defaults', () => {
     const declared = editorSchema.blockSchema as Record<string, { propSchema: Record<string, { default?: unknown }> }>;
     for (const type of BLOCK_TYPES) {

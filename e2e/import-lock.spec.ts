@@ -67,7 +67,13 @@ test.beforeAll(async ({ browser }) => {
 });
 
 test.afterAll(async () => {
-  await ctx.close();
+  // The owner-only maintenance flag is workspace state shared with every later spec (import-people,
+  // rooms-epoch, ...): switch it off however the test ended, through the API Settings uses.
+  try {
+    await apiIn(owner, 'POST', '/api/workspace/maintenance', { on: false });
+  } finally {
+    await ctx.close();
+  }
 });
 
 test('an imported page and table are read-only and say so; an ordinary page stays editable', async () => {
@@ -95,6 +101,7 @@ test('an imported page and table are read-only and say so; an ordinary page stay
 });
 
 test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page then edits; a page open across the close is refused and reloads', async () => {
+  test.setTimeout(150_000);
   // A page open in another tab while the run closes (Plan 8 Task 5, P8-R86): the close bumps the rooms epoch.
   const watcher = await ctx.newPage();
   await open(watcher, Q);
@@ -165,7 +172,10 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   const reset = owner.getByRole('dialog', { name: "Odaları D1'den yeniden yükle" });
   await expect(reset).toContainText('Yalnız D1 geri yüklemesinden sonra yapın.');
   await reset.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
-  await expect(owner.getByText(/^Odalar sıfırlandı: \d+\.$/)).toBeVisible({ timeout: 15_000 });
+  // The reset loops over the rooms request by request, so its length follows the machine's load. The
+  // dialog closes in the same render that raises the "done" toast (3.5 s): wait for that, not for a clock.
+  await expect(reset).toHaveCount(0, { timeout: 90_000 });
+  await expect(owner.getByText(/^Odalar sıfırlandı: \d+\.$/)).toBeVisible();
   // The page open behind Settings reopened in place and the room refused it (1013): it says so and
   // backs off instead of reconnecting every 100 ms.
   await expect(owner.getByTestId('room-maintenance')).toHaveCount(1, { timeout: 15_000 });

@@ -1,11 +1,13 @@
-import { deleteCopy, localCopyName, markUnsynced, storedUnsynced, whileUnused } from '../page/unsynced';
-import { openRoom, type Room } from './room';
+import { deleteCopy, forgetRecovery, keepForRecovery, legacyCopyNames, localCopyName, markUnsynced, recoveryCopyOf, storedUnsynced, whileUnused } from '../page/unsynced';
+import { openRoom, readCopyUpdates, type Room } from './room';
 
 // The open rooms, per page (F2). A page's editor takes its room here and gives it back when it
 // unmounts (another tab, a sidebar click, a closed tab): a room with edits it could still deliver
 // stays open in the background until the room holds them, so leaving a page while offline loses
 // nothing; then it closes and its IndexedDB copy is deleted. Taking a page again while its room is
-// still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted.
+// still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted; one
+// that ended for an update (this editor is older than the room's schema, P6-R77) closes at once and
+// keeps its copy and mark untouched: the reloaded bundle opens the room again and sends them.
 //
 // The copy is shared by every tab of this browser that has the page open, and a tab's document
 // holds only what it loaded and typed: another tab's edits written to the copy later (typed offline,
@@ -13,6 +15,13 @@ import { openRoom, type Room } from './room';
 // is cleared, only once it has read the copy again into its document and the room confirmed that
 // (P6-R75): a read that brings anything new makes the document unsynced, the room sends it and
 // waits for the room's answer, then reads the copy once more.
+//
+// Copies are named with the editor schema version (P6-R79 A). A copy an older editor wrote under its
+// own name (`legacyCopyNames`) is never merged into a room or a live document (P6-R80): that editor
+// deleted whatever it could not show, and part of such a change leaves blocks a newer editor cannot
+// build (it then deletes them whole, comments and buttons included). When this tab opens the page's
+// room: an old copy of a page the unsynced mark names is kept, read-only, for recovery (the page's
+// notice opens it, LegacyCopyView.tsx; "Sil" deletes it with the mark); any other is deleted unread.
 
 type Live = {
   room: Room;
@@ -34,6 +43,93 @@ type Live = {
 };
 const live = new Map<string, Live>();
 let owner: string | null = null;
+
+/** How live-rooms reaches the copies older editors wrote (IndexedDB; tests put a stand-in). */
+export type LegacyCopyIo = {
+  /** Of `names`, those that exist. */
+  existing(names: string[]): Promise<string[]>;
+  /** The copy's updates (y-indexeddb's `updates` store), read without opening it as a live copy. */
+  read(name: string): Promise<Uint8Array[]>;
+  remove(name: string): Promise<void>;
+  /** Runs `fn` under the copy's exclusive lock; false when another tab has it open (or without Web Locks). */
+  exclusive(name: string, fn: () => Promise<void>): Promise<boolean>;
+};
+
+function openExisting(name: string): Promise<IDBDatabase | null> {
+  return new Promise((resolve, reject) => {
+    let created = false;
+    const req = indexedDB.open(name);
+    req.onupgradeneeded = () => void (created = true);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!created && db.objectStoreNames.contains('updates')) return resolve(db);
+      db.close();
+      // Opening made an empty database: it goes again.
+      void deleteCopy(name).then(() => resolve(null));
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+const idbLegacyIo: LegacyCopyIo = {
+  async existing(names) {
+    if (typeof indexedDB === 'undefined') return [];
+    const listed = await indexedDB.databases?.().catch(() => null);
+    if (listed) return names.filter((n) => listed.some((d) => d.name === n));
+    const out: string[] = [];
+    for (const n of names) {
+      const db = await openExisting(n);
+      if (db) {
+        db.close();
+        out.push(n);
+      }
+    }
+    return out;
+  },
+  async read(name) {
+    const db = await openExisting(name);
+    if (!db) return [];
+    try {
+      return (await readCopyUpdates(db, null)).updates;
+    } finally {
+      db.close();
+    }
+  },
+  remove: deleteCopy,
+  exclusive: (name, fn) => whileUnused(name, fn),
+};
+let legacyIo: LegacyCopyIo = idbLegacyIo;
+
+/** Tests: a stand-in for IndexedDB's legacy copies (null: the real one). */
+export function setLegacyCopyIo(io: LegacyCopyIo | null) {
+  legacyIo = io ?? idbLegacyIo;
+}
+
+/**
+ * P6-R80: the copies older editors wrote of `pageId` for account `uid`. Of a page the unsynced mark
+ * named when its room opened (`marked`), each is kept for recovery; one already kept stays; any other
+ * holds nothing unsent and is deleted (under its lock: never while another tab has it open). Never read.
+ */
+export async function checkLegacyCopies(uid: string, pageId: string, marked: boolean): Promise<void> {
+  try {
+    for (const name of await legacyIo.existing(legacyCopyNames(uid, pageId))) {
+      if (marked || recoveryCopyOf(pageId) === name) keepForRecovery(uid, pageId, name);
+      else await legacyIo.exclusive(name, () => legacyIo.remove(name));
+    }
+  } catch {
+    // IndexedDB refused: nothing deleted; the next opening looks again.
+  }
+}
+
+/** The page's old copy kept for recovery: read for the recovery view (its own document, never a room's). */
+export const readRecoveryCopy = (name: string) => legacyIo.read(name);
+
+/** "Sil" in the recovery view: the old copy is deleted, and the page leaves the list and its unsynced mark. */
+export async function discardRecoveryCopy(pageId: string): Promise<void> {
+  const name = recoveryCopyOf(pageId);
+  if (name) await legacyIo.remove(name);
+  forgetRecovery(pageId);
+}
 
 /** The signed-in account: its rooms keep their local copies under its name. */
 export function setRoomsOwner(uid: string | null) {
@@ -66,7 +162,11 @@ export function acquireRoom(pageId: string): Room {
   // had them already): that copy makes no update, and the mark would otherwise stay for good.
   const stored = owner !== null && storedUnsynced(owner, pageId);
   entry.marked = stored;
+  // An older editor's copy of this page (P6-R80): kept for recovery when the page was marked, else deleted.
+  if (owner !== null && name !== null) void checkLegacyCopies(owner, pageId, stored);
   const follow = () => {
+    // The tab reloads for the new editor: the mark stays as it is, for the reloaded bundle.
+    if (room.ended.get() === 'update') return closeIfDone(pageId, entry);
     // A stale room (closed with 4410, Plan 8) is as an ended one: its copy is dropped, its edits doomed.
     const ended = !!room.ended.get() || !!room.stale.get();
     const own = room.pending.get() && !ended;
@@ -116,8 +216,16 @@ export function releaseRoom(pageId: string) {
 function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
   // A stale room (the room closed it with 4410) has nothing left to deliver: its edits are doomed.
-  if (entry.room.ended.get() || entry.room.stale.get()) return close(pageId, entry);
-  if (!entry.loaded || entry.room.pending.get()) return;
+  const end = entry.room.ended.get();
+  if (end || entry.room.stale.get()) return close(pageId, entry, { keep: end === 'update' });
+  if (entry.room.pending.get()) return;
+  if (!entry.loaded) {
+    // Given back before its copy opened (the copy waits for the room's first hello, which a page that is
+    // being left or deleted never gets): with no mark naming edits on the device there is nothing to
+    // deliver, so the room closes now (its copy stays as it is) instead of reconnecting to a page that may be gone.
+    if (!entry.marked) close(pageId, entry);
+    return;
+  }
   if (entry.settled || entry.keep) close(pageId, entry);
   else void settle(pageId, entry);
 }
