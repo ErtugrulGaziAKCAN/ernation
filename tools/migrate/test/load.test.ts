@@ -287,17 +287,18 @@ describe('load', () => {
 
   it('the daily budget stops the load with exit 75 and the resume message; the next UTC day continues', async () => {
     await extracted();
-    // 2 rows written a record; a batch holds at most 13 records here, so a reserve of 26 bounds it.
+    // 2 rows written a record; a batch holds at most 13 records here, so a reserve of 26 bounds it
+    // (and a file upload, 9 rows, still fits under 40).
     const ern = fake({ rowsWritten: () => 2 });
     const clock = { t: DAY };
-    const budget = { d1WriteBudget: 30, batchWriteReserve: 26 };
+    const budget = { d1WriteBudget: 40, batchWriteReserve: 26 };
     const first = await runLoad(ern, { clock, config: budget });
     expect(first.stoppedForBudget).toBe(true);
     expect(first.exitCode).toBe(75);
-    expect(first.message).toBe("Günlük D1 yazma bütçesi doldu (30); 03:00'ten (TSİ) sonra aynı komutla devam edin.");
+    expect(first.message).toBe("Günlük D1 yazma bütçesi doldu (40); 03:00'ten (TSİ) sonra aynı komutla devam edin.");
     const day1 = (await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten;
     expect(day1).toBeGreaterThan(0);
-    expect(day1).toBeLessThanOrEqual(30);
+    expect(day1).toBeLessThanOrEqual(40);
     // The same command later that UTC day stops at once; the next UTC day goes on, and so on until done.
     const again = await runLoad(ern, { clock, config: budget });
     expect(again).toMatchObject({ sent: 0, exitCode: 75 });
@@ -306,28 +307,30 @@ describe('load', () => {
       clock.t += 24 * 3_600_000;
       r = await runLoad(ern, { clock, config: budget });
       expect(r.sent).toBeGreaterThan(0);
-      expect((await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten).toBeLessThanOrEqual(30);
+      expect((await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten).toBeLessThanOrEqual(40);
     }
     expect(days).toBeGreaterThan(1);
     for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
   });
 
   it('the rehearsal\'s volume spreads over days under the 70,000 a day budget', async () => {
-    // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, 13,744
-    // objects, fewer than 100 comment threads; every file on its own page (the worst case for second writes).
-    const size = { pages: 5949, databases: 27, files: 144, threads: 100, fileHolders: 144, objects: 13_744 };
+    // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, about
+    // 100 comment threads (one comment each); every file on its own page (the worst case for second
+    // writes). Measured server costs (Task 4's review): a page or row 15.2, settle 4 a row, a thread
+    // 5 + 4 a comment, a file 9; import_items rows are inside those costs.
+    const size = { pages: 5949, databases: 27, files: 144, threads: 100, comments: 100, fileHolders: 144 };
     const est = estimateLoadWrites(size, config());
     expect(est.perPage).toBeCloseTo(15.2);
-    // (5,949 + 27 + 144) × 15.2 + 5,949 settle + 100 × 3 + 144 × 4 + 13,744 items.
-    expect(est.total).toBe(Math.ceil(6120 * 15.2 + 5949 + 300 + 576 + 13_744));
-    expect(est.total).toBe(113_593);
-    // Other use entered as 10,000 a day: 70,000; left unset (30,000 assumed): 60,000. Two days either way.
-    for (const [other, budget] of [[10_000, 70_000], [null, 60_000]] as const) {
-      const days = planDays(est.total, config({ otherWritesPerDay: other }));
-      expect(days.budget).toBe(budget);
-      expect(days.days).toBe(2);
-      expect(days.perDay.every((n) => n <= budget - DEFAULT_CONFIG.batchWriteReserve)).toBe(true);
-      expect(days.perDay.reduce((a, b) => a + b, 0)).toBe(est.total);
+    expect(est.total).toBe(Math.ceil((5949 + 27 + 144) * 15.2) + 5949 * 4 + (100 * 5 + 100 * 4) + 144 * 9);
+    expect(est.total).toBe(119_016);
+    // Other use entered as 10,000 a day: 70,000 (69,400 usable): two days. Left unset (30,000
+    // assumed): 60,000 (59,400 usable): three days, by 216 rows.
+    for (const [other, budget, days] of [[10_000, 70_000, 2], [null, 60_000, 3]] as const) {
+      const plan = planDays(est.total, config({ otherWritesPerDay: other }));
+      expect(plan.budget).toBe(budget);
+      expect(plan.days).toBe(days);
+      expect(plan.perDay.every((n) => n <= budget - DEFAULT_CONFIG.batchWriteReserve)).toBe(true);
+      expect(plan.perDay.reduce((a, b) => a + b, 0)).toBe(est.total);
     }
 
     // The loader itself: 5,949 pages at 16 rows written each (15.2 rounded up), under the default budget.
@@ -653,6 +656,29 @@ describe('review round 1', () => {
     expect(again.failures).toEqual([]);
     expect(notion.log.slice(before).some((q) => q.path === `/v1/data_sources/${IDS.dataSource}/query`)).toBe(false);
     expect(ern.nodes.get(IDS.database)!.trashedAt).not.toBeNull();
+  });
+
+  it('10b: a database carries its Notion description as inline content, people and pages mapped; one too long is left out and reported', async () => {
+    const ws = workspace();
+    const db = ws.databases.get(IDS.database)! as unknown as Record<string, unknown>;
+    db.description = [
+      ...text('Görevler için '),
+      { type: 'mention', plain_text: '@Bora Test', href: null, annotations: { bold: true, italic: false, strikethrough: false, underline: false, code: false, color: 'default' }, mention: { type: 'user', user: { object: 'user', id: IDS.bora } } },
+    ];
+    multiSource(ws);
+    // The second data source has its own description, which wins for its database.
+    (ws.dataSources.get(DS2)! as unknown as Record<string, unknown>).description = text('x'.repeat(200_001));
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.get(IDS.database)!.record.description).toEqual([
+      { type: 'text', text: 'Görevler için ', styles: {} },
+      { type: 'mention', props: { kind: 'user', id: ERN.bora, date: '', label: 'Bora Test' } },
+    ]);
+    expect(ern.nodes.get(DS2)!.record.description).toBeNull();
+    const items = readFileSync(join(dir, 'report', 'load-items.jsonl'), 'utf8');
+    expect(items).toContain(`"object":"${IDS.database}","what":"text:too_long","detail":"description:${DS2}"`);
   });
 
   it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
@@ -1046,7 +1072,7 @@ function synthetic(rows: number): LoadRecord[] {
     hashed({ kind: 'teamspace', id: TS, source_id: TS, mode: 'new', name: 'Takım', icon: null, access: 'open', is_default: false, members: [{ user: ERN.ayse, role: 'owner' }], hash: '' }),
     hashed({
       ...meta(DB, 'Görevler', 'a0'), kind: 'database', parent: { kind: 'teamspace', id: TS }, acl: 'inherit', data_source_id: id(0x9101), inline: false,
-      schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null } as never, views: [], uid_prefix: null, next_unique_id: 1, content: null,
+      schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null } as never, views: [], uid_prefix: null, next_unique_id: 1, description: null, content: null,
     }),
   ];
   let position: string | null = null;

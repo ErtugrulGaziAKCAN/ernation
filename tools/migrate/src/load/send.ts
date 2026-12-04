@@ -24,7 +24,7 @@ import type { Ledger, Mark } from '../ledger';
 import { ReportSink } from '../report-keys';
 import { buildPeople, readPeopleOverrides, referencedUsers } from '../transform/people';
 import type { NotionUser } from '../transform/context';
-import { budgetMessage, EXIT_BUDGET, inSettleWindow, MEASURED_ROWS_PER_PAGE, overBudget, SETTLE_WINDOW_MESSAGE } from './budget';
+import { budgetMessage, COMMENT_ROWS, EXIT_BUDGET, inSettleWindow, MEASURED_ROWS_PER_PAGE, overBudget, SETTLE_WINDOW_MESSAGE, THREAD_ROWS } from './budget';
 import { FILE_ROWS_ASSUMED, filePage, fileKeys, FileResolver, swapFiles, type FileState, type UploadCall } from './files';
 import { buildRecords, dependencyIndex, planExtras, recordDeps, recordHash, recordKey, type LoadRecord } from './plan';
 
@@ -251,7 +251,7 @@ function rowsEstimate(r: LoadRecord, perPage: number): number {
     case 'schemas':
       return 2 + r.schemas.length;
     case 'thread':
-      return 3 + r.comments.length;
+      return THREAD_ROWS + COMMENT_ROWS * r.comments.length;
     default:
       return 3;
   }

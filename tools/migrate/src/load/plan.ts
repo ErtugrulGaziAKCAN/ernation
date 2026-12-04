@@ -13,6 +13,9 @@ import {
   between,
   bodyFits,
   cleanName,
+  databaseDescription,
+  readRichText,
+  type InlineContent,
   defaultView,
   MAX_TITLE,
   plainRichText,
@@ -36,7 +39,7 @@ import { mapCover, mapIcon, type NotionCover, type NotionIcon } from '../transfo
 import { uuidv5 } from '../transform/linked-views';
 import { indexDataSources, transformSchema } from '../transform/schema';
 import { transformThreads, type NotionComment, type ThreadRecord } from '../transform/threads';
-import { rowMeta, transformValues } from '../transform/values';
+import { richTextRefs, rowMeta, transformValues } from '../transform/values';
 import { transformViews } from '../transform/views';
 
 export type { ThreadRecord };
@@ -560,9 +563,25 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       edited_by: by(db.last_edited_by ?? db.created_by),
       edited_at: ms(db.last_edited_time, db.id),
       locked: db.is_locked === true,
+      description: description(e),
       content: null,
       hash: '',
     };
+  };
+  /**
+   * A database's description (Plan 7 Task 9b): its data source's, else the Notion database's, read
+   * as rich text like every other (people and pages mapped, unsafe links dropped and reported), as
+   * the inline content the record carries; one over ErNation's text limit is left out and reported.
+   */
+  const description = (e: DbEntry): InlineContent[] | null => {
+    const own = (e.ds as { description?: unknown }).description;
+    const raw = Array.isArray(own) && own.length > 0 ? own : (e.db as { description?: unknown }).description;
+    if (!Array.isArray(raw) || raw.length === 0) return null;
+    const inline = readRichText(raw, richTextRefs(tctx, e.db.id));
+    const checked = databaseDescription(inline);
+    if (checked.ok) return checked.value;
+    ctx.report.add({ kind: 'dropped', object: e.db.id, what: 'text:too_long', detail: `description:${e.ds.id}` });
+    return null;
   };
   for (const [id, r] of rootParents) emit(id, r.parent, r.acl, r.owner);
   // Pages and databases under rows: after their rows (the order below moves them).

@@ -42,8 +42,8 @@ export function filePage(r: LoadRecord): string | null {
 /** The uploader's view of the server: one multipart call that answers the status and the JSON body. */
 export type UploadCall = (path: string, form: FormData) => Promise<{ status: number; body: Record<string, unknown> }>;
 
-/** D1 rows one stored file writes when the route does not say (the files row, its shard total, import_files and its item). */
-export const FILE_ROWS_ASSUMED = 4;
+/** D1 rows one stored file writes when the route does not say (Task 4's review measured about 9). */
+export const FILE_ROWS_ASSUMED = 9;
 
 export class FileResolver {
   readonly #dir: string;

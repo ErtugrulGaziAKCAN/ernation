@@ -24,14 +24,17 @@ export function inSettleWindow(now: number, window: MigrateConfig['settleWindow'
 
 /**
  * D1 rows one imported page or row writes, until staging measures it (F30): Task 3's bench gave
- * about 14 with the change log; Plan 7's recent-pages index (merged into plan-08-server) adds about
- * 1.2, so 15.2.
+ * about 14 with the change log; Plan 7's recent-pages index adds about 1.2, so 15.2. The other costs
+ * are the server's as Task 4's review measured them; each includes its `import_items` row.
  */
 export const MEASURED_ROWS_PER_PAGE = 15.2;
-/** Rows one stored file writes: the files row, its shard total, import_files and its item. */
-const FILE_ROWS = 4;
-/** Rows one comment thread writes (thread, comments, item), on average. */
-const THREAD_ROWS = 3;
+/** Settle: rows one row's computed values write. */
+export const SETTLE_ROWS_PER_ROW = 4;
+/** A comment thread: its rows, and those of each comment. */
+export const THREAD_ROWS = 5;
+export const COMMENT_ROWS = 4;
+/** One stored file. */
+export const FILE_ROWS = 9;
 
 export type LoadSize = {
   /** Pages and rows (Notion's rows are pages). */
@@ -39,22 +42,21 @@ export type LoadSize = {
   databases: number;
   files: number;
   threads?: number;
+  comments?: number;
   /** Pages and rows holding files: each is written twice (once without its files, P8-R89). */
   fileHolders?: number;
-  /** Objects the extract read; each may become an `import_items` row (an upper bound). */
-  objects?: number;
 };
 
 /**
- * F30's estimate: `(pages + rows) × measured_per_page` (databases at the same rate, and the second
- * write of each page holding files) + settle rows (every row's computed values once) + threads +
- * files + import_items.
+ * F30's estimate with the measured costs: `(pages + rows + databases + second writes of file-holding
+ * pages) × measured_per_page` + settle (every page or row, an upper bound: only rows settle) +
+ * threads and their comments + files.
  */
 export function estimateLoadWrites(s: LoadSize, config: MigrateConfig): { perPage: number; total: number } {
   const perPage = config.measuredRowsPerPage ?? MEASURED_ROWS_PER_PAGE;
-  const items = s.objects ?? s.pages + s.databases + s.files + (s.threads ?? 0);
   const holders = s.fileHolders ?? s.files;
-  const total = Math.ceil((s.pages + s.databases + holders) * perPage + s.pages + (s.threads ?? 0) * THREAD_ROWS + s.files * FILE_ROWS + items);
+  const total =
+    Math.ceil((s.pages + s.databases + holders) * perPage) + s.pages * SETTLE_ROWS_PER_ROW + (s.threads ?? 0) * THREAD_ROWS + (s.comments ?? 0) * COMMENT_ROWS + s.files * FILE_ROWS;
   return { perPage, total };
 }
 
