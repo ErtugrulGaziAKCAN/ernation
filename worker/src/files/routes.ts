@@ -285,6 +285,142 @@ export async function storeBytes(env: Env, id: string, pageId: string, shard: nu
   return stored.bytes;
 }
 
+/** An imported file of a page, as POST /api/import/file answers it (`ref`: icons and covers name files so). */
+export type ImportFileOut = { file: { id: string; url: string; ref: string }; created: boolean; rows_written: number };
+
+/**
+ * A reservation of an imported file not finished after this long is an upload that died (its Worker
+ * was stopped before its rollback): the next upload of that (page, key) releases it and starts again.
+ * A younger one is an upload in flight: `import_file_pending` (P8-R92 F2).
+ */
+export const IMPORT_FILE_STALE_MS = 10 * 60_000;
+
+/** What a (page, source key) holds (?1 page, ?2 source key): its file, whether it is stored, when it was reserved, and the `files` row's shard (null when gone). */
+export const IMPORTED_FILE_SQL = `SELECT i.file_id AS id, i.done, i.at, i.size, f.shard FROM import_files i LEFT JOIN files f ON f.id = i.file_id AND f.page_id = i.page_id
+  WHERE i.page_id = ?1 AND i.source_key = ?2`;
+export type ImportedFile = { id: string; done: number; at: number; size: number; shard: number | null };
+
+const importOut = (page: string, id: string, created: boolean, rows: number): ImportFileOut => ({
+  file: { id, url: `/api/files/${page}/${id}`, ref: `file:${page}/${id}` }, created, rows_written: rows,
+});
+
+/** Drops an imported file's `import_files` row by its key (never by `file_id`, which has no index: P8-R92 F11). */
+const dropImported = (db: D1Database, page: string, key: string, id: string) =>
+  db.prepare('DELETE FROM import_files WHERE page_id = ?1 AND source_key = ?2 AND file_id = ?3').bind(page, key, id).run().catch(() => undefined);
+
+/**
+ * What a (page, source key) holds for a new upload (P8-R92 F2): a stored file (`stored`), an upload
+ * in flight (`pending`), or nothing (`free`). A reservation older than IMPORT_FILE_STALE_MS, or a
+ * stored row whose file is gone (its page's purge), is released first (its `files` row and bytes, its
+ * chunks, its row), so the upload starts again. Called with what IMPORTED_FILE_SQL read.
+ */
+export async function claimImported(env: Env, page: string, key: string, row: ImportedFile | undefined, now = Date.now()): Promise<{ kind: 'stored'; id: string } | { kind: 'pending' } | { kind: 'free' }> {
+  if (!row) return { kind: 'free' };
+  if (row.done === 1 && row.shard !== null) return { kind: 'stored', id: row.id };
+  if (row.done === 0 && row.at > now - IMPORT_FILE_STALE_MS) return { kind: 'pending' };
+  if (row.shard !== null) {
+    await unreserve(env.DB, row.id, row.size);
+    try {
+      await filesStub(env, row.shard).deleteFile(row.id);
+    } catch (e) {
+      console.error('IMPORT_FILE_STALE_DELETE_FAILED', row.id, e instanceof Error ? e.name : typeof e);
+    }
+  }
+  await dropImported(env.DB, page, key, row.id);
+  return { kind: 'free' };
+}
+
+/**
+ * A file of the Notion import (Plan 8 Task 4, F52: the one reservation rule): stored once per
+ * (page, source key) (P8-R90). One D1 batch reserves it through `reserveFilesSql` (shard pick, the
+ * live-page check, `max_file_mb`, the total) with `files_bytes`, its shard's total and its pending
+ * `import_files` row (`done` 0), while that (page, key) has no row and the page is the open run's
+ * (P8-R92 F5); then `body` streams into the shard (`size`: the most it holds, a multipart part may be
+ * 2 bytes shorter: the reservation follows the bytes stored), and one batch marks the row done. The
+ * page trashed or gone: 404 page_not_found; the run closed: 409 import_closed; too large: 413
+ * file_too_large; no room: 413 storage_full; a (page, key) stored meanwhile: that file (`created`
+ * false); one still uploading: 409 import_file_pending. Credited to `owner` (the run's). Rows written
+ * are counted for the CLI's budget.
+ */
+export async function storeImportFile(
+  env: Env,
+  page: string,
+  sourceKey: string,
+  name: string,
+  size: number,
+  body: ReadableStream<Uint8Array>,
+  opts: { owner: string; mime: string; run: string },
+): Promise<ImportFileOut> {
+  const db = env.DB;
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));
+  const fresh = `NOT EXISTS (SELECT 1 FROM import_files i WHERE i.page_id = ?2 AND i.source_key = ?9)
+    AND EXISTS (SELECT 1 FROM pages rp WHERE rp.id = ?2 AND rp.import_run = ?10) AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?10 AND state = 'open')`;
+  const [reserved, bytes, shards, mapped, limits, placed, live, existing, open] = await db.batch([
+    db.prepare(
+      reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: `${LIVE_PAGE} AND ${fresh}`, total: '?5', pick: { size: '?5', prefer: null }, maxFile: 'max(?5 - 2, 0)' }),
+    ).bind(id, page, name, opts.mime, size, chunks, opts.owner, now, sourceKey, opts.run),
+    db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
+    db.prepare(ADD_TO_SHARD).bind(id),
+    db.prepare(`INSERT INTO import_files (page_id, source_key, file_id, size, done, at) SELECT ?2, ?3, ?1, ?4, 0, ?5 WHERE EXISTS (SELECT 1 FROM files WHERE id = ?1)`)
+      .bind(id, page, sourceKey, size, now),
+    db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
+    db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
+    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(page),
+    db.prepare(IMPORTED_FILE_SQL).bind(page, sourceKey),
+    db.prepare(`SELECT 1 AS open FROM pages p JOIN import_runs r ON r.id = p.import_run WHERE p.id = ?1 AND r.id = ?2 AND r.state = 'open'`).bind(page, opts.run),
+  ]);
+  const max = (limits!.results[0] as { max: number }).max;
+  if (!reserved!.meta.changes) {
+    await body.cancel().catch(() => {});
+    if (!live!.results.length) fail(404, 'page_not_found');
+    if (!open!.results.length) fail(409, 'import_closed');
+    const have = existing!.results[0] as ImportedFile | undefined;
+    if (have && have.id !== id) {
+      if (have.done === 1 && have.shard !== null) return importOut(page, have.id, false, 0);
+      fail(409, 'import_file_pending');
+    }
+    if (size - 2 > max * MB) fail(413, 'file_too_large', { params: { max } });
+    fail(413, 'storage_full');
+  }
+  let rows = [reserved, bytes, shards, mapped].reduce((n, r) => n + (r!.meta.rows_written ?? 0), 0);
+  const shard = (placed!.results[0] as { shard: number }).shard;
+  let stored: number;
+  try {
+    stored = await storeBytes(env, id, page, shard, body, size, true);
+  } catch (e) {
+    // storeBytes gave the reservation back; its import_files row goes too, so a resend uploads again.
+    await dropImported(db, page, sourceKey, id);
+    throw e;
+  }
+  if (stored > max * MB) {
+    await Promise.allSettled([unreserve(db, id, size), filesStub(env, shard).deleteFile(id), dropImported(db, page, sourceKey, id)]);
+    fail(413, 'file_too_large', { params: { max } });
+  }
+  try {
+    await settle(env, id, page, stored, shard);
+  } catch (e) {
+    await dropImported(db, page, sourceKey, id);
+    throw e;
+  }
+  // Stored: the row is done, and the reservation follows the bytes stored (the part's envelope may
+  // hold its last line break or not). One batch; the counts change only by the difference.
+  const less = size - stored;
+  const fixed = await db.batch([
+    ...(less !== 0
+      ? [
+          db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, less),
+          db.prepare('UPDATE file_shards SET bytes = bytes - ?2 WHERE shard = ?3 AND EXISTS (SELECT 1 FROM files WHERE id = ?1)').bind(id, less, shard),
+          db.prepare('UPDATE files SET size = ?2, chunks = ?3 WHERE id = ?1').bind(id, stored, Math.max(1, Math.ceil(stored / CHUNK_BYTES))),
+        ]
+      : []),
+    db.prepare('UPDATE import_files SET done = 1, size = ?4 WHERE page_id = ?1 AND source_key = ?2 AND file_id = ?3').bind(page, sourceKey, id, stored),
+  ]);
+  rows += fixed.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0);
+  return importOut(page, id, true, rows);
+}
+
 /**
  * The page a file is reserved for (?2) is live: a page in the trash or deleted for good takes no new
  * file (PR8-R1 d).

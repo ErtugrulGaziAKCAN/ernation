@@ -10,6 +10,8 @@
 import { MAX_CONTENT_JSON_BYTES } from '../blocks/spec';
 import type { Block, InlineContent } from '../blocks/types';
 import { parseBlocks, structureProblem } from '../blocks/validate';
+import { validateCommentBody } from '../comments/body';
+import { MAX_COMMENTS_PER_THREAD } from '../comments/types';
 import { UNIQUE_ID_PREFIX, validateSchema } from '../database/schema';
 import { databaseDescription } from '../database/values';
 import type { Schema } from '../database/types';
@@ -128,8 +130,26 @@ export type ImportLinkedView = {
 export type ImportShare = { kind: 'share'; page: string; grants: ImportGrant[]; hash: string };
 export type ImportFavorite = { kind: 'favorite'; user: string; page: string; position: string; hash: string };
 export type ImportTrash = { kind: 'trash'; id: string; hash: string };
+/** A comment of an imported thread: Notion's comment id, its author mapped (Task 2), its body as a comment body (Plan 6's caps). */
+export type ImportThreadComment = { id: string; author: string; body: Block[]; created_at: number; edited_at: number | null };
+/**
+ * A Notion discussion on a page or row (Task 4, F17): `id` is Notion's `discussion_id`, comment ids
+ * are kept. Written through the page's room (`threadOp` mode `import`); the DO sends a page's
+ * threads in one call. A `block` anchor names a block of the page's body (Task 9 re-anchors
+ * Notion blocks that get no ErNation block).
+ */
+export type ThreadRecord = {
+  kind: 'thread';
+  id: string;
+  page: string;
+  anchor: { kind: 'page' } | { kind: 'block'; block: string };
+  resolved_at: number | null;
+  comments: ImportThreadComment[];
+  hash: string;
+};
+export type ImportThread = ThreadRecord;
 
-export type ImportRecord = ImportTeamspace | ImportPage | ImportDatabase | ImportSchemas | ImportRow | ImportLinkedView | ImportShare | ImportFavorite | ImportTrash;
+export type ImportRecord = ImportTeamspace | ImportPage | ImportDatabase | ImportSchemas | ImportRow | ImportLinkedView | ImportShare | ImportFavorite | ImportTrash | ThreadRecord;
 export type ImportRecordKind = ImportRecord['kind'];
 
 /** A lowercase, dashed UUID of any version (Notion ids keep theirs, F39). */
@@ -327,6 +347,37 @@ function linkedView(r: Record<string, unknown>): ImportLinkedView {
   return { kind: 'linked_view', id: id(r.id, 'id'), host: id(r.host, 'host'), block, database: id(r.database, 'database'), views: v, hash: hash(r.hash) };
 }
 
+/**
+ * A thread: 1 to MAX_COMMENTS_PER_THREAD comments with distinct ids, each body a comment body
+ * within Plan 6's caps (`validateCommentBody`: 10,000 characters, 16 KB of JSON; an empty body
+ * passes: Notion had it); over a cap: `comment_too_large`.
+ */
+function thread(r: Record<string, unknown>): ThreadRecord {
+  const a = r.anchor;
+  if (!isObj(a)) return no('anchor');
+  let anchor: ThreadRecord['anchor'];
+  if (a.kind === 'page') anchor = { kind: 'page' };
+  else if (a.kind === 'block' && typeof a.block === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(a.block)) anchor = { kind: 'block', block: a.block };
+  else return no('anchor');
+  const seen = new Set<string>();
+  const raw = list(r.comments, MAX_COMMENTS_PER_THREAD, 'comments');
+  if (raw.length === 0) no('comments');
+  const comments = raw.map((c): ImportThreadComment => {
+    if (!isObj(c)) return no('comments');
+    const cid = id(c.id, 'comments');
+    if (seen.has(cid)) no('comments');
+    seen.add(cid);
+    const body = validateCommentBody(c.body, { allowEmpty: true });
+    if (!body.ok) return no(body.code === 'comment_too_large' ? 'comment_too_large' : 'comment');
+    return {
+      id: cid, author: id(c.author, 'author'), body: (body as Extract<typeof body, { ok: true }>).blocks, created_at: time(c.created_at, 'created_at'),
+      edited_at: c.edited_at === null || c.edited_at === undefined ? null : time(c.edited_at, 'edited_at'),
+    };
+  });
+  const resolved = r.resolved_at === null || r.resolved_at === undefined ? null : time(r.resolved_at, 'resolved_at');
+  return { kind: 'thread', id: id(r.id, 'id'), page: id(r.page, 'page'), anchor, resolved_at: resolved, comments, hash: hash(r.hash) };
+}
+
 function parse(r: Record<string, unknown>): ImportRecord {
   switch (r.kind) {
     case 'teamspace':
@@ -349,6 +400,8 @@ function parse(r: Record<string, unknown>): ImportRecord {
     }
     case 'trash':
       return { kind: 'trash', id: id(r.id, 'id'), hash: hash(r.hash) };
+    case 'thread':
+      return thread(r);
     default:
       return no('kind');
   }
@@ -377,7 +430,8 @@ export function validateImportRecord(input: unknown, opts: { bytes?: number } = 
 /**
  * D1 statements and room calls a record may cost (F35): teamspace 2 + member statements, page 3 +
  * grant statements, database 4 + grant statements, schemas 1 + schema statements, row 3,
- * linked_view 1, share 1 + grant statements, favorite 1, trash 2, where a list of members, grants or
+ * linked_view 1, share 1 + grant statements, favorite 1, trash 2, thread 1 + 1 room call (Task 4: the
+ * DO sends a page's threads in one room call), where a list of members, grants or
  * schemas is one multi-row statement per IMPORT_LIST_CHUNK (P8-R82); plus 1 room call for a page or
  * row that already exists and whose body changed (`bodyChanged`: the CLI knows it from the manifest);
  * plus IMPORT_MOVE_STATEMENTS for a page or database that moves (`moved`) and
@@ -411,6 +465,8 @@ function base(r: ImportRecord, granted: (a: ImportAcl) => number): number {
     case 'favorite':
       return 1;
     case 'trash':
+      return 2;
+    case 'thread':
       return 2;
   }
 }

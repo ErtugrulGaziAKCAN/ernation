@@ -26,5 +26,8 @@ export {
   type ImportSchemas,
   type ImportShare,
   type ImportTeamspace,
+  type ImportThread,
+  type ImportThreadComment,
   type ImportTrash,
+  type ThreadRecord,
 } from './records';

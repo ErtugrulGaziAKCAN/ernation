@@ -251,7 +251,8 @@ export const ERRORS = {
   import_open: 'Açık bir taşıma zaten var.',
   import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
   import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
-  import_step_pending: 'Bu taşıma adımı bu sürümde henüz yok.',
+  import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',
+  import_file_pending: 'Bu dosyanın yüklemesi sürüyor; biraz sonra yeniden gönderin.',
   // Import batches (Plan 8 Task 3: worker/src/import/apply.ts); the first three are per-record result codes.
   import_target_exists: 'Bu kimlikte ErNation\'da oluşturulmuş bir sayfa var; taşıma onu değiştirmez.',
   import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',

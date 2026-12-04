@@ -6,6 +6,9 @@ import { errorBody, fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { bumpEpoch } from '../changes';
 import { unwrap } from '../databases/result';
 import { workspace } from '../databases/stub';
+import { isZone } from '../databases/compute';
+import { filePart } from '../files/multipart';
+import { claimImported, cleanMime, fileName, IMPORTED_FILE_SQL, MB, storeImportFile, typeOfName, type ImportedFile } from '../files/routes';
 import type { AppEnv } from '../env';
 import { importUsers, parseImportUsers } from './users';
 import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
@@ -135,7 +138,8 @@ importRoutes.post('/runs/:id/keys', async (c) => {
 /**
  * GET /api/import/status (the owner's web session, or the import key: its own run): the run (null
  * before one is opened), the run's items by kind, the bytes of its files and the pages it holds
- * read-only now. One D1 call; rows read grow with the run's items, never with the rest.
+ * read-only now, and after close the relation ids it dropped (`relations_dropped`, kept on the run;
+ * null before). One D1 call; rows read grow with the run's items, never with the rest.
  */
 importRoutes.get('/status', async (c) => {
   let run: string | null = null;
@@ -148,21 +152,25 @@ importRoutes.get('/status', async (c) => {
   const pick = run === null ? `(SELECT id FROM import_runs ORDER BY created_at DESC LIMIT 1)` : '?1';
   const binds = run === null ? [] : [run];
   const [runRes, kinds, totals] = await db.batch([
-    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id = ${pick}`).bind(...binds),
+    db.prepare(`SELECT id, state, created_at, closed_at, relations_dropped FROM import_runs WHERE id = ${pick}`).bind(...binds),
     db.prepare(`SELECT kind, COUNT(*) AS n FROM import_items WHERE run_id = ${pick} GROUP BY kind`).bind(...binds),
     db.prepare(
       `SELECT (SELECT COUNT(*) FROM pages WHERE import_run = ${pick}) AS locked,
-              (SELECT COALESCE(SUM(f.size), 0) FROM import_files f JOIN import_items i ON i.target_id = f.page_id AND i.run_id = ${pick}) AS bytes`,
+              (SELECT COALESCE(SUM(f.size), 0) FROM import_files f
+                WHERE EXISTS (SELECT 1 FROM import_items i WHERE i.target_id = f.page_id AND +i.run_id = ${pick})) AS bytes`,
     ).bind(...binds),
   ]);
-  const found = (runRes?.results[0] as RunRow | undefined) ?? null;
+  const row = (runRes?.results[0] as (RunRow & { relations_dropped: string | null }) | undefined) ?? null;
+  const { relations_dropped: droppedText = null, ...found } = row ?? ({} as Partial<RunRow & { relations_dropped: string | null }>);
   const counts: Record<string, number> = Object.fromEntries(Object.values(KINDS).map((k) => [k, 0]));
   for (const r of (kinds?.results ?? []) as { kind: string; n: number }[]) {
     const k = KINDS[r.kind as keyof typeof KINDS];
     if (k) counts[k] = (counts[k] ?? 0) + r.n;
   }
   const t = totals?.results[0] as { locked: number; bytes: number } | undefined;
-  return c.json({ run: found, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0 });
+  // What the close dropped (relation ids that never arrived, P8-R92 F3), kept on the run (review round 2): Settings shows it.
+  const relationsDropped = droppedText ? (JSON.parse(droppedText) as unknown) : null;
+  return c.json({ run: row ? found : null, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0, relations_dropped: relationsDropped });
 });
 
 /**
@@ -213,15 +221,26 @@ const MANIFEST_PAGE = 1000;
 
 /**
  * GET /api/import/manifest?cursor= (import key): the run's items by Notion id, 1,000 a page, as D1
- * builds them (`{ items: [{ source_id, kind, target_id, hash }], next }`). Task 4 adds each item's
- * content counts.
+ * builds them (`{ items: [{ source_id, kind, hash, content_chars, threads, comments, files, bytes,
+ * target_id }], next }`), run items only (F7). For a page, database or row: `content_chars` is the
+ * length of its body's plain text as stored (`content_text`: `blocksToSearchText`, so the verify
+ * report compares the same text), `threads` and `comments` its live comment threads and comments,
+ * `files` and `bytes` its files; null for the other kinds. One D1 call (besides the key's); rows read:
+ * the page's items and what they count.
  */
 importRoutes.get('/manifest', async (c) => {
   const { runId: run } = await keyRun(c);
   const cursor = c.req.query('cursor') ?? '';
+  const paged = `CASE WHEN kind IN ('page', 'database', 'row') THEN`;
   const row = await c.env.DB.prepare(
     `WITH page AS MATERIALIZED (SELECT source_id, kind, target_id, hash FROM import_items WHERE run_id = ?1 AND source_id > ?2 ORDER BY source_id LIMIT ?3)
-     SELECT json_group_array(json_object('source_id', source_id, 'kind', kind, 'target_id', target_id, 'hash', hash) ORDER BY source_id) AS items,
+     SELECT json_group_array(json_object('source_id', source_id, 'kind', kind, 'hash', hash,
+              'content_chars', ${paged} (SELECT length(COALESCE(content_text, '')) FROM pages WHERE id = target_id) END,
+              'threads', ${paged} (SELECT COUNT(*) FROM comment_threads WHERE page_id = target_id AND deleted_at IS NULL) END,
+              'comments', ${paged} (SELECT COUNT(*) FROM comments WHERE page_id = target_id AND deleted_at IS NULL) END,
+              'files', ${paged} (SELECT COUNT(*) FROM files WHERE page_id = target_id) END,
+              'bytes', ${paged} (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id = target_id) END,
+              'target_id', target_id) ORDER BY source_id) AS items,
             CASE WHEN COUNT(*) = ?3 THEN MAX(source_id) END AS next FROM page`,
   ).bind(run, cursor, MANIFEST_PAGE).first<{ items: string; next: string | null }>();
   return c.body(`{"items":${row?.items ?? '[]'},"next":${JSON.stringify(row?.next ?? null)}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
@@ -237,30 +256,120 @@ async function runDatabase(c: Context<AppEnv>): Promise<{ run: string; db: strin
 }
 
 /**
- * GET /api/import/values/:dbId?cursor= (import key, a database of the run): its rows' stored values,
- * 200 a page, as D1 builds them. Task 4 moves this read into the Workspace DO (computed values at a
- * reference time, content counts).
+ * GET /api/import/values/:dbId?cursor=&at=<ms>&tz=<zone> (import key, a database of the run): its
+ * rows, 200 a page, in the trash too (`Workspace.importValues`: `{ rows: [{ id, title, values,
+ * computed, unique_num, created_by, created_at, edited_by, edited_at, content_chars, trashed }],
+ * next }`); with `at`, volatile formulas (now() and what reads it) are computed at that time in `tz`
+ * (default the workspace's) for the verify report (F31). Two D1 calls in the Worker (the key, the run item).
  */
 importRoutes.get('/values/:dbId', async (c) => {
-  const { db } = await runDatabase(c);
+  const { run, db } = await runDatabase(c);
   const cursor = c.req.query('cursor') ?? '';
-  const row = await c.env.DB.prepare(
-    `WITH page AS MATERIALIZED (
-       SELECT id, title, props, computed, unique_num, created_by, created_at, edited_by, edited_at, trashed_at FROM pages
-       WHERE parent_id = ?1 AND kind = 'row' AND id > ?2 ORDER BY id LIMIT 200)
-     SELECT json_group_array(json_object('id', id, 'title', title, 'values', json(COALESCE(props, '{}')), 'computed', json(COALESCE(computed, '{}')),
-              'unique_num', unique_num, 'created_by', created_by, 'created_at', created_at, 'edited_by', edited_by, 'edited_at', edited_at,
-              'trashed', json(CASE WHEN trashed_at IS NULL THEN 'false' ELSE 'true' END)) ORDER BY id) AS rows,
-            CASE WHEN COUNT(*) = 200 THEN MAX(id) END AS next FROM page`,
-  ).bind(db, cursor).first<{ rows: string; next: string | null }>();
-  return c.body(`{"rows":${row?.rows ?? '[]'},"next":${JSON.stringify(row?.next ?? null)}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
+  if (cursor !== '' && !UUID.test(cursor)) fail(400, 'invalid_cursor');
+  const atRaw = c.req.query('at');
+  const at = atRaw === undefined ? null : /^\d{1,15}$/.test(atRaw) ? Number(atRaw) : fail(400, 'invalid_request');
+  const tz = c.req.query('tz');
+  if (tz !== undefined && !isZone(tz)) fail(400, 'invalid_request');
+  const text = unwrap(await workspace(c.env).importValues(run, db, { cursor, at, tz: tz ?? null }));
+  return c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
 
-/** POST /api/import/settle/:dbId (import key, a database of the run): the door of Task 4's settle; nothing to settle before its batches. */
+/**
+ * POST /api/import/settle/:dbId { cursor? } (import key, a database of the run): one settle step
+ * (`Workspace.importSettle`, import/settle.ts): `{ done, cursor, rows_written, steps_used, wall_ms,
+ * problems }`; the CLI calls again with `cursor` until `done`.
+ */
 importRoutes.post('/settle/:dbId', async (c) => {
-  await runDatabase(c);
-  fail(501, 'import_step_pending');
+  const { run, db } = await runDatabase(c);
+  requireJson(c);
+  const b = await jsonBody(c, 1024);
+  const cursor = b.cursor === undefined || b.cursor === null ? null : typeof b.cursor === 'string' && b.cursor.length <= 200 ? b.cursor : fail(400, 'invalid_cursor');
+  const text = unwrap(await workspace(c.env).importSettle(run, db, cursor));
+  return c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
+
+/** The highest `max_file_mb` a workspace may set (workspace.ts): a body over it is refused before it is read. */
+const MAX_FILE_LIMIT_MB = 100;
+/** The envelope of a multipart upload around its file, at most. */
+const ENVELOPE_BYTES = 65_536;
+const SOURCE_KEY = /^[0-9a-f]{64}$/;
+
+/**
+ * POST /api/import/file?page=<id>&source_key=<64 hex> (import key; a multipart body: the field
+ * `name`, the file's name, then the part `file`, its bytes; P8-R90: names travel in the body, never
+ * the query string): a file of a page of the run, stored once per (page, source key)
+ * (`storeImportFile`). 201 `{ file: { id, url, ref }, rows_written }`; 409 import_file_pending while
+ * an upload of that (page, key) is in flight (one that died is released and started again, P8-R92); 200 with the file that (page,
+ * key) already holds, its body cancelled unread; 404 page_not_found for a page that is no run item or
+ * is in the trash (as /api/files); 413 file_too_large over `max_file_mb`, storage_full; 400
+ * invalid_file without `Content-Length`, a name or a file part. The bytes stream, never buffered.
+ */
+importRoutes.post('/file', (c) => {
+  // Under waitUntil from the start, as POST /api/files: a client that goes away cannot stop a rollback.
+  const work = importFile(c);
+  c.executionCtx.waitUntil(work.catch(() => {}));
+  return work;
+});
+
+async function importFile(c: Context<AppEnv>): Promise<Response> {
+  const { runId: run, ownerId } = await keyRun(c);
+  const page = c.req.query('page') ?? '';
+  const sourceKey = c.req.query('source_key') ?? '';
+  const body = c.req.raw.body;
+  const drop = async () => {
+    await body?.cancel().catch(() => {});
+  };
+  if (!UUID.test(page)) {
+    await drop();
+    fail(404, 'page_not_found');
+  }
+  if (!SOURCE_KEY.test(sourceKey) || c.req.query('name') !== undefined) {
+    await drop();
+    fail(400, 'invalid_request');
+  }
+  const declared = c.req.header('content-length');
+  if (declared === undefined || !/^\d{1,15}$/.test(declared)) {
+    await drop();
+    fail(400, 'invalid_file');
+  }
+  // One D1 call: the page is a run item (F7), what the (page, key) already holds, and the file limit.
+  const [item, existing, limit] = await c.env.DB.batch([
+    c.env.DB.prepare(`SELECT 1 AS here FROM import_items WHERE target_id = ?1 AND +run_id = ?2 LIMIT 1`).bind(page, run),
+    c.env.DB.prepare(IMPORTED_FILE_SQL).bind(page, sourceKey),
+    c.env.DB.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
+  ]);
+  if (!item!.results.length) {
+    await drop();
+    fail(404, 'page_not_found');
+  }
+  // Stored: that file, the body unread; in flight: pending; a reservation that died: released, then uploaded again (P8-R92 F2).
+  const held = await claimImported(c.env, page, sourceKey, existing!.results[0] as ImportedFile | undefined);
+  if (held.kind === 'stored') {
+    await drop();
+    return c.json({ file: { id: held.id, url: `/api/files/${page}/${held.id}`, ref: `file:${page}/${held.id}` }, rows_written: 0 }, 200);
+  }
+  if (held.kind === 'pending') {
+    await drop();
+    fail(409, 'import_file_pending');
+  }
+  // Over the workspace's limit by its declared size: refused unread, naming that limit (P8-R92 F10).
+  const max = (limit!.results[0] as { max: number } | undefined)?.max ?? MAX_FILE_LIMIT_MB;
+  if (Number(declared) > max * MB + ENVELOPE_BYTES) {
+    await drop();
+    fail(413, 'file_too_large', { params: { max } });
+  }
+  const part = await filePart(c.req.raw, Number(declared));
+  if (part === null) fail(400, 'invalid_file');
+  const name = fileName(part.fields.name);
+  if (name === null) {
+    await part.body.cancel().catch(() => {});
+    fail(400, 'invalid_file');
+  }
+  const named = part.type && part.type !== 'application/octet-stream' ? cleanMime(part.type) : null;
+  const mime = named ?? typeOfName(name) ?? 'application/octet-stream';
+  const out = await storeImportFile(c.env, page, sourceKey, name, part.size, part.body, { owner: ownerId, mime, run });
+  return c.json({ file: out.file, rows_written: out.rows_written }, out.created ? 201 : 200);
+}
 
 /** 100 people records with names, emails and Notion's avatar URLs fit well under this. */
 const MAX_USERS_BODY = 200_000;

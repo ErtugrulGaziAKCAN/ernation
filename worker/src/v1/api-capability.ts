@@ -151,6 +151,7 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/import/settle/:dbId', WRITE],
   ['POST', '/api/import/users', NONE],
   ['POST', '/api/import/batch', NONE],
+  ['POST', '/api/import/file', NONE], // Task 4: the import key's file upload
 ];
 
 /** A route as an anchored pattern over the decoded path. */

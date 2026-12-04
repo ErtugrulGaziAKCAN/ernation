@@ -161,3 +161,39 @@ describe('batches', () => {
     expect(estimateStatements(parse({ kind: 'trash', id: PAGE, hash: HASH }))).toBe(2);
   });
 });
+
+describe('thread records (Task 4, F17)', () => {
+  const comment = (i: number, body: unknown = [paragraph(`Yorum ${i}`, `c${i}`)]) => ({
+    id: `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`, author: AYSE, body, created_at: 1_764_000_000_000 + i, edited_at: null,
+  });
+  const thread = (more: Record<string, unknown> = {}) => ({
+    kind: 'thread', id: V1, page: PAGE, anchor: { kind: 'block', block: 'b1' }, resolved_at: null, comments: [comment(1), comment(2)], hash: HASH, ...more,
+  });
+
+  it('a Notion discussion keeps its id, comment ids, authors and times; its key is the discussion id; it costs 1 statement and 1 room call', () => {
+    const r = validateImportRecord(thread());
+    expect(r.ok, r.ok ? '' : r.reason).toBe(true);
+    if (!r.ok) return;
+    expect(r.record).toMatchObject({ kind: 'thread', id: V1, page: PAGE, anchor: { kind: 'block', block: 'b1' }, resolved_at: null });
+    expect(r.record.kind === 'thread' && r.record.comments.map((c) => [c.id, c.author, c.created_at])).toEqual([
+      [comment(1).id, AYSE, 1_764_000_000_001], [comment(2).id, AYSE, 1_764_000_000_002],
+    ]);
+    expect(importRecordKey(r.record)).toBe(V1);
+    expect(estimateStatements(r.record)).toBe(2);
+    expect(validateImportRecord(thread({ anchor: { kind: 'page' }, resolved_at: 1_764_000_000_500 })).ok).toBe(true);
+  });
+
+  it('comments over Plan 6’s caps, duplicate comment ids, a bad anchor or no comment are refused with a reason', () => {
+    const refused = (input: unknown) => {
+      const r = validateImportRecord(input);
+      return r.ok ? null : r.reason;
+    };
+    expect(refused(thread({ comments: [comment(1, [paragraph('ç'.repeat(10_001))])] }))).toBe('comment_too_large');
+    expect(refused(thread({ comments: [comment(1, [{ id: 'h', type: 'heading', props: {}, content: [], children: [] }])] }))).toBe('comment');
+    expect(refused(thread({ comments: [comment(1), comment(1)] }))).toBe('comments');
+    expect(refused(thread({ comments: [] }))).toBe('comments');
+    expect(refused(thread({ comments: Array.from({ length: 201 }, (_, i) => comment(i)) }))).toBe('comments');
+    expect(refused(thread({ anchor: { kind: 'property', property: 'puan' } }))).toBe('anchor');
+    expect(refused(thread({ page: 'Sayfa' }))).toBe('page:id');
+  });
+});

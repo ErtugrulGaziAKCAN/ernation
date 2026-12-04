@@ -1313,3 +1313,85 @@ describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
     expect(rows.hellos).toBe(2);
   });
 });
+
+describe('the import’s settle and read-back (Plan 8 Task 4, F16)', () => {
+  it('a settle step stays within the 5 M step cap and a values page stays ≤ 3 D1 calls in the Worker', async () => {
+    const run = crypto.randomUUID();
+    const key = `eri_${'k'.repeat(43)}`;
+    const { sha256Hex } = await import('../src/auth/crypto');
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).bind(run, owner.id, Date.now()),
+      env.DB.prepare(`INSERT INTO import_keys (key_hash, run_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)`).bind(await sha256Hex(key), run, Date.now(), Date.now() + 86_400_000),
+    ]);
+    const call = async (method: string, path: string, body?: string, type = 'application/json') => {
+      const counting = countingDb(env.DB);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(ORIGIN + path, { method, headers: { authorization: `Bearer ${key}`, ...(body ? { 'content-type': type } : {}) }, body }), { ...env, DB: counting.db } as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status, await res.clone().text()).toBe(200);
+      return { body: (await res.json()) as Record<string, any>, calls: counting.calls() };
+    };
+    await call('POST', '/api/import/users', JSON.stringify({ users: [{ notion_id: crypto.randomUUID(), email: 'owner@quota.test', name: 'Sahip', avatar_url: null, bot: false }] }));
+    const db = crypto.randomUUID();
+    const hash = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const meta = (id: string, title: string) => ({ id, title, icon: null, cover: null, position: 'a0', created_by: owner.id, created_at: 1, edited_by: owner.id, edited_at: 2, locked: false, hash: hash() });
+    const heavy = 'repeat("a", 5000).split("").map(current + "b" + "c" + "d" + "e" + "f" + "g" + "h").length()';
+    const records = [{
+      kind: 'database', ...meta(db, 'Ölçü'), parent: { kind: 'private', owner: owner.id }, acl: 'inherit', data_source_id: db, inline: false,
+      schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'f', type: 'formula', name: 'F', config: { expression: heavy } }], sub_items: null },
+      views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], uid_prefix: null, next_unique_id: 1, content: null,
+    }];
+    const ndjson = (rs: unknown[]) => rs.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    expect((await call('POST', '/api/import/batch', ndjson(records), 'application/x-ndjson')).body.applied).toBe(1);
+    const rows = Array.from({ length: 78 }, (_, i) => ({ kind: 'row', ...meta(crypto.randomUUID(), `Satır ${i}`), db, props: {}, unique_num: null, content: null }));
+    for (let i = 0; i < rows.length; i += 13) expect((await call('POST', '/api/import/batch', ndjson(rows.slice(i, i + 13)), 'application/x-ndjson')).body.applied).toBe(13);
+    // 78 rows × ~78,000 steps ≈ 6 M: the first step stops at the cap, the second finishes.
+    const first = await call('POST', `/api/import/settle/${db}`, '{}');
+    expect(first.body.done).toBe(false);
+    expect(first.body.steps_used).toBeLessThanOrEqual(5_000_000);
+    expect(first.body.steps_used).toBeGreaterThan(4_800_000);
+    expect(first.calls).toBe(2); // the key and the run item
+    const second = await call('POST', `/api/import/settle/${db}`, JSON.stringify({ cursor: first.body.cursor }));
+    expect(second.body.done).toBe(true);
+    console.log(`import settle: ${first.body.rows_written + second.body.rows_written} rows written for ${rows.length} rows; steps ${first.body.steps_used} + ${second.body.steps_used}`);
+    const values = await call('GET', `/api/import/values/${db}?at=${Date.now()}&tz=Europe/Istanbul`);
+    expect(values.body.rows).toHaveLength(78);
+    expect(values.calls).toBeLessThanOrEqual(3);
+    const manifest = await call('GET', '/api/import/manifest');
+    expect(manifest.calls).toBeLessThanOrEqual(2);
+
+    // Measured D1 rows written per kind (P8-R92 F4: Task 10's daily budget uses these), from the answers' rows_written.
+    const para = (text: string) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+    const page = crypto.randomUUID();
+    const pageRec = { kind: 'page', ...meta(page, 'Ölçülen'), parent: { kind: 'private', owner: owner.id }, acl: 'inherit', content: [para('Gövde bir')] };
+    const newPage = (await call('POST', '/api/import/batch', ndjson([pageRec]), 'application/x-ndjson')).body.rows_written as number;
+    const changedBody = (await call('POST', '/api/import/batch', ndjson([{ ...pageRec, content: [para('Gövde iki')], hash: hash() }]), 'application/x-ndjson')).body.rows_written as number;
+    const thread = (n: number) => ({
+      kind: 'thread', id: crypto.randomUUID(), page, anchor: { kind: 'page' }, resolved_at: null, hash: hash(),
+      comments: Array.from({ length: n }, (_, i) => ({ id: crypto.randomUUID(), author: owner.id, body: [para(`Yorum ${i}`)], created_at: 10 + i, edited_at: null })),
+    });
+    const thread1 = (await call('POST', '/api/import/batch', ndjson([thread(1)]), 'application/x-ndjson')).body.rows_written as number;
+    const thread3 = (await call('POST', '/api/import/batch', ndjson([thread(3)]), 'application/x-ndjson')).body.rows_written as number;
+    const form = new FormData();
+    form.append('name', 'ölçü.txt');
+    form.append('file', new Blob(['ölçülen dosya']), 'blob');
+    const fileCtx = createExecutionContext();
+    const encoded = new Response(form);
+    const formBytes = await encoded.arrayBuffer();
+    const fileRes = await worker.fetch(new Request(`${ORIGIN}/api/import/file?page=${page}&source_key=${'ab'.repeat(32)}`, {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': encoded.headers.get('content-type')!, 'content-length': String(formBytes.byteLength) }, body: formBytes,
+    }), env as never, fileCtx);
+    await waitOnExecutionContext(fileCtx);
+    expect(fileRes.status, await fileRes.clone().text()).toBe(201);
+    const file = ((await fileRes.json()) as { rows_written: number }).rows_written;
+    const settled = first.body.rows_written + second.body.rows_written;
+    const costs = { newPage, changedBody, thread1, thread3, perComment: (thread3 - thread1) / 2, file, settlePerRow: settled / rows.length };
+    console.log(`import costs (rows written): ${JSON.stringify(costs)}`);
+    expect(costs.settlePerRow).toBeLessThanOrEqual(1.05); // 1 a row (computed has no index or trigger) and the database's synced once
+    expect(costs.perComment).toBeLessThanOrEqual(4);
+    expect(costs.thread1).toBeLessThanOrEqual(12);
+    expect(costs.file).toBeLessThanOrEqual(10);
+    expect(costs.changedBody).toBeLessThanOrEqual(10);
+    await env.DB.prepare(`UPDATE import_runs SET state = 'closed' WHERE id = ?1`).bind(run).run();
+  });
+});

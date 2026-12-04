@@ -1,4 +1,7 @@
+import * as sha256 from 'lib0/hash/sha256';
 import {
+  blockRefs,
+  containerIds,
   blocksToMarkdown,
   blocksToSearchText,
   cleanName,
@@ -44,6 +47,7 @@ import {
   type Level,
   type PropertyDef,
   type Schema,
+  type ThreadRecord,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { customizeSql, rankOnPageSql } from '../acl/acl';
@@ -53,6 +57,8 @@ import { refuse } from '../databases/result';
 import { formulaTypes } from '../databases/schema-ops';
 import { pageCover, pageIcon } from '../pages/write';
 import { rowFits } from '../rooms/flush';
+import type { ThreadImportOp, ThreadImportResult } from '../comments/thread-ops';
+import type { ImportContentResult } from '../rooms/page-room';
 
 // The Notion import's writer (Plan 8 Task 3, spec §11): the import records of one batch, applied by
 // the Workspace DO (`Workspace.importBatch`) in one D1 read batch and one D1 write batch. Pure
@@ -87,9 +93,19 @@ import { rowFits } from '../rooms/flush';
 //   never to a disabled or pending account. Only a delta `share` record runs the share statements.
 // - Pages and rows are written as Plan 6's page writers write them (F17): `content_json`, its
 //   markdown, `blocksToSearchText` text and folded search body (made once per line before the
-//   Workspace lock: `parseLines`), `search_title`, rows' `search_props`; only when the page row is
-//   new. A changed body of an existing page goes through its room (`PageRoom.importContent`, Task 4):
-//   until that exists, such a record is refused with `import_step_pending` and nothing of it is written.
+//   Workspace lock: `parseLines`), `search_title`, rows' `search_props` (the search index: `search_acl`
+//   is generated from the ACL), the body's baseline `page_links` (no notification; Task 3b, P8-R79);
+//   only when the page row is new. A database keeps Notion's data source id in Plan 7's
+//   `databases.data_source_id` (NULL when it is the database's own id). A changed body of an
+//   existing page or row goes through its room (`PageRoom.importContent`, Task 4: D1 first, no
+//   snapshot, its threads kept) after the write batch; its item (the hash) is stored only once the
+//   room wrote it, so a record whose room call failed is sent again.
+// - Comment threads (Task 4, F17) go only through the page's room (`threadOp` mode `import`): one
+//   call per page with that page's threads of the batch, after the write batch (a page and its
+//   threads may share a batch) and after the page's body. Authors are people the import mapped (or
+//   the run's owner), mentions people of the workspace (placeholders included). Their items are
+//   stored once the room wrote them. A room's retry answer or a failed call is `deferred`; any other
+//   refusal refuses the record.
 // - Rows: values are checked as a normal write checks them (`normalizeValue`): an option given by
 //   name resolves to its id, an unknown option name refuses the whole batch (400, naming the record
 //   and property: P8-R82); people are people the import mapped or placeholders; `unique_num` is
@@ -128,7 +144,15 @@ export type BodyColumns = { cj: string | null; cm: string | null; ct: string | n
  * and a page's or row's body columns, made here so the Workspace lock never waits on them (P8-R82;
  * null when they do not fit one D1 row: `content_too_large`).
  */
-export type ImportLine = { key: string; record: ImportRecord | null; refusal?: { reason: string }; bytes: number; body?: BodyColumns | null };
+export type ImportLine = {
+  key: string; record: ImportRecord | null; refusal?: { reason: string }; bytes: number; body?: BodyColumns | null;
+  /** The pages a page's or row's body links to (Plan 6 `blockRefs`: page mentions, page links, /p/ links), made before the lock. */
+  links?: string[];
+  /** The body's container block ids (Plan 7 `containerIds`: what `block_index` holds), made before the lock. */
+  containers?: string[];
+  /** The digest of the body as the record sends it (`import_items.body`, P8-R94), made before the lock. */
+  bodyHash?: string;
+};
 
 /** What the DO's cache learns from a batch (it is updated in place, never reconciled; F9). */
 export type CacheNews = {
@@ -258,7 +282,12 @@ export function parseLines(lines: Uint8Array[]): ImportLine[] {
     if (checked.ok) {
       const r = checked.record;
       const line: ImportLine = { key: importRecordKey(r), record: r, bytes: bytes.byteLength };
-      if (r.kind === 'page' || r.kind === 'row') line.body = bodyColumns(r.content);
+      if (r.kind === 'page' || r.kind === 'row') {
+        line.body = bodyColumns(r.content);
+        line.links = r.content ? [...blockRefs(r.content, r.id).pages].sort() : [];
+        line.containers = r.content ? containerIds(r.content) : [];
+        line.bodyHash = bodyDigest(r.content);
+      }
       return line;
     }
     const raw = input as Record<string, unknown> | null;
@@ -294,7 +323,8 @@ function bodyColumns(content: Block[] | null): BodyColumns | null {
 
 // --- the read ----------------------------------------------------------------------------------------
 
-type ItemRow = { source_id: string; kind: string; target_id: string; hash: string; run_id: string };
+/** `body`: the digest of the body the item was last imported with (P8-R94); null for other kinds and items written before it. */
+type ItemRow = { source_id: string; kind: string; target_id: string; hash: string; run_id: string; body?: string | null };
 type PageRead = {
   id: string; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_kind: string; space_kind: 'teamspace' | 'private'; space_id: string;
   acl_id: string; perm_custom: number; under_row: number; import_run: string | null; trashed_at: number | null;
@@ -321,6 +351,30 @@ const parseJson = <T>(text: string | null | undefined, fallback: T): T => {
 };
 
 /** Every id the batch's records name, by what is read about them. */
+/**
+ * The id an imported block takes when another page owns its id in Plan 7's `block_index` (P8-R93):
+ * derived from the page and the Notion id (SHA-256, UUID-shaped, version 8), so every plan, resend and
+ * delta of the record, and a thread anchored to the block in a later batch, find the same one.
+ */
+export function remapBlockId(page: string, id: string): string {
+  const h = [...sha256.digest(new TextEncoder().encode(`ernation-block:${page}:${id}`)).slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${h.slice(18, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Blocks with the ids of `map` renamed (the rest as they are). */
+function renameBlocks(blocks: Block[], map: ReadonlyMap<string, string>): Block[] {
+  return blocks.map((b) => ({ ...b, id: map.get(b.id) ?? b.id, children: renameBlocks(b.children ?? [], map) }) as Block);
+}
+
+/**
+ * The digest of a body as Notion's record sends it (P8-R94): what `import_items.body` keeps, so a delta
+ * finds a changed body by its source, never by D1's body (block ids renamed at import, P8-R93).
+ */
+export function bodyDigest(content: Block[] | null): string {
+  const bytes = sha256.digest(new TextEncoder().encode(JSON.stringify(content ?? [])));
+  return [...bytes.slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 function referenced(lines: ImportLine[]) {
   const pages = new Set<string>();
   const dbs = new Set<string>();
@@ -331,6 +385,9 @@ function referenced(lines: ImportLine[]) {
   const prefixes = new Set<string>();
   const keys = new Set<string>();
   const numbers: [string, number][] = [];
+  const sources = new Set<string>();
+  /** Block ids whose `block_index` owner is read: bodies' containers, threads' block anchors and their remapped ids (P8-R93). */
+  const blocks = new Set<string>();
   const parentOf = (p: ImportParent) => {
     if (p.kind === 'teamspace') teamspaces.add(p.id);
     else if (p.kind === 'private') users.add(p.owner);
@@ -339,9 +396,10 @@ function referenced(lines: ImportLine[]) {
   const granted = (gs: ImportGrant[]) => {
     for (const g of gs) (g.principal.startsWith('u:') ? users : teamspaces).add(g.principal.slice(2));
   };
-  for (const { key, record: r } of lines) {
+  for (const { key, record: r, containers } of lines) {
     if (!r) continue;
     keys.add(key);
+    if ((r.kind === 'page' || r.kind === 'row') && containers) for (const c of containers) blocks.add(c).add(remapBlockId(r.id, c));
     switch (r.kind) {
       case 'teamspace':
         teamspaces.add(r.id);
@@ -358,6 +416,7 @@ function referenced(lines: ImportLine[]) {
           if (r.uid_prefix) prefixes.add(r.uid_prefix);
           keys.add(r.data_source_id);
           pages.add(r.data_source_id);
+          sources.add(r.data_source_id);
         }
         break;
       case 'row':
@@ -389,9 +448,17 @@ function referenced(lines: ImportLine[]) {
       case 'trash':
         pages.add(r.id);
         break;
+      case 'thread':
+        pages.add(r.page);
+        if (r.anchor.kind === 'block') blocks.add(r.anchor.block).add(remapBlockId(r.page, r.anchor.block));
+        for (const c of r.comments) {
+          users.add(c.author);
+          for (const m of blockRefs(c.body).users) users.add(m.user);
+        }
+        break;
     }
   }
-  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers };
+  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers, sources, blocks };
 }
 
 const USER_COLUMNS = 'id, role, disabled_at, placeholder, source, status';
@@ -402,7 +469,7 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
   const pages = ids([...ref.pages, ...ref.teamspaces]);
   return d1.batch([
     d1.prepare(`SELECT created_by, state FROM import_runs WHERE id = ?1`).bind(run),
-    d1.prepare(`SELECT source_id, kind, target_id, hash, run_id FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.keys)),
+    d1.prepare(`SELECT source_id, kind, target_id, hash, run_id, body FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.keys)),
     // `+run_id`: driven by import_items_run_kind the planner would read every item of the run (a trap that grows with the load).
     d1.prepare(`SELECT DISTINCT target_id, kind FROM import_items WHERE +run_id = ?2 AND target_id IN (SELECT value FROM json_each(?1))`).bind(pages, run),
     d1.prepare(
@@ -429,6 +496,10 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
       `SELECT p.parent_id AS db, p.unique_num AS n, p.id FROM json_each(?1) j
        JOIN pages p ON p.parent_id = (j.value ->> '$[0]') AND p.unique_num = (j.value ->> '$[1]') AND p.kind = 'row'`,
     ).bind(JSON.stringify(ref.numbers)),
+    // Databases already holding the data source ids the batch names (Plan 7's databases_data_source index is unique).
+    d1.prepare(`SELECT page_id, data_source_id FROM databases WHERE data_source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.sources)),
+    // Which page owns each block id the bodies hold (Plan 7 `block_index`, first owner wins: P8-R93).
+    d1.prepare(`SELECT block_id, page_id FROM block_index WHERE block_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.blocks)),
   ]);
 }
 
@@ -442,6 +513,9 @@ type Move = {
   trashed: number | null;
 };
 
+/** A changed body for its room: the record's key, kind and hash (its item once written), the blocks, Notion's editor and time. */
+type RoomBody = { key: string; kind: 'page' | 'row'; id: string; hash: string; blocks: Block[]; by: string; at: number; body: string | null };
+
 type Plan = {
   teamspacesNew: { id: string; name: string; icon: string | null; access: string; is_default: number }[];
   teamspacesChanged: { id: string; name: string; icon: string | null; access: string }[];
@@ -451,17 +525,27 @@ type Plan = {
   replaced: { p: string; g: [string, Level][] }[];
   customize: { page: string; acl: string }[];
   moves: Move[];
-  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number; desc: InlineContent[] | null }[];
-  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number; desc?: InlineContent[] | null }[];
+  /** `ds`: Notion's data source id (Plan 7's `databases.data_source_id`), null when it is the database's own id; `desc`: its description (Plan 7 Task 9b). */
+  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number; ds: string | null; desc: InlineContent[] | null }[];
+  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number; ds?: string | null; desc?: InlineContent[] | null }[];
   /** Databases whose version moves once in this batch (their rows' `dbv` is that version). */
   bump: Set<string>;
   pagesNew: PageColumns[];
   pagesChanged: PageColumns[];
   counters: Map<string, number>;
   links: { id: string; host: string; block: string; db: string; views: string }[];
+  /** Plan 6's `page_links` of new pages' and rows' bodies: [from, to]. */
+  pageLinks: [string, string][];
+  /** Plan 7's `block_index` rows of new pages' and rows' containers: [page, block] (P8-R93). */
+  blockIndex: [string, string][];
+  /** Changed bodies of existing pages and rows: through their rooms after the write batch (Task 4). */
+  bodies: RoomBody[];
+  /** Comment threads: through their pages' rooms after the bodies (Task 4). */
+  threads: { key: string; record: ThreadRecord }[];
   favorites: { u: string; p: string; o: string; key: string }[];
   trash: string[];
-  items: [string, string, string, string][];
+  /** [key, kind, target, hash, body digest (P8-R94) or null]. */
+  items: [string, string, string, string, string | null][];
   creates: string[];
   rowDbs: Set<string>;
   acl: [string, string][];
@@ -471,7 +555,7 @@ type Plan = {
 
 const emptyPlan = (): Plan => ({
   teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], moves: [], dbsNew: [], dbsChanged: [], bump: new Set(),
-  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], blockIndex: [], bodies: [], threads: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
   shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
 });
 
@@ -493,12 +577,18 @@ class Batch {
   private readonly members = new Set<string>();
   private readonly users = new Map<string, UserRead>();
   private readonly prefixes = new Map<string, string>();
+  /** Block id → the page owning it in Plan 7's `block_index` (D1, then claims of this batch: P8-R93). */
+  private readonly blockOwners = new Map<string, string>();
+  /** Data source id → the database holding it in D1 (`databases.data_source_id`). */
+  private readonly sources = new Map<string, string>();
   private readonly links = new Map<string, LinkRead>();
   private readonly hostLinks = new Map<string, Set<string>>();
   /** `db:n` → the row holding unique number n in database db (D1 and this batch). */
   private readonly numbers = new Map<string, string>();
-  /** Pages whose body changed although they exist: refused until Task 4's room path (`import_step_pending`). */
+  /** Pages and rows whose body changed although they exist: their body goes through the room (`plan.bodies`). */
   bodyChanged = new Set<string>();
+  /** Each page or row line's source body digest by key (P8-R94: stored with its item). */
+  bodyHashes = new Map<string, string>();
   /** Estimated statements of the batch (its records'; a move or an own-ACL share adds its set when planned: P8-R85). */
   estimate = 0;
   /** A move's new parent → its ancestors in D1 (the second read), so a cycle at any depth is found (P8-R85). */
@@ -509,7 +599,7 @@ class Batch {
     readonly now: number,
     res: D1Result[],
   ) {
-    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers] = res;
+    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers, sources, owners] = res;
     const runRow = runRes?.results[0] as { created_by: string; state: string } | undefined;
     this.owner = runRow?.created_by ?? '';
     this.closed = runRow?.state !== 'open';
@@ -541,6 +631,32 @@ class Batch {
       if (l.deleted_at === null) this.hostSet(l.host_id).add(l.id);
     }
     for (const n of (numbers?.results ?? []) as { db: string; n: number; id: string }[]) this.numbers.set(`${n.db}:${n.n}`, n.id);
+    for (const s of (sources?.results ?? []) as { page_id: string; data_source_id: string }[]) this.sources.set(s.data_source_id, s.page_id);
+    for (const o of (owners?.results ?? []) as { block_id: string; page_id: string }[]) this.blockOwners.set(o.block_id, o.page_id);
+  }
+
+  /**
+   * A body as page `page` imports it (P8-R93): its container ids that another page owns in
+   * `block_index` (or another record of this batch claimed) take `remapBlockId` ids, and every
+   * container it then holds is claimed for `page` (the rest of the batch and its threads see it), so
+   * no room ever renames an imported block. Null when nothing is renamed.
+   */
+  freshBlocks(page: string, content: Block[] | null, containers: string[] | undefined): { content: Block[]; containers: string[] } | null {
+    if (!content || !containers || containers.length === 0) return null;
+    const map = new Map<string, string>();
+    for (const c of containers) {
+      const owner = this.blockOwners.get(c);
+      if (owner !== undefined && owner !== page) map.set(c, remapBlockId(page, c));
+    }
+    const final = containers.map((c) => map.get(c) ?? c);
+    for (const c of final) this.blockOwners.set(c, page);
+    return map.size === 0 ? null : { content: renameBlocks(content, map), containers: final.sort() };
+  }
+
+  /** A thread's block anchor on `page` as the page imported it: the remapped id when the block took one (P8-R93). */
+  anchorOf(page: string, block: string): string {
+    const mapped = remapBlockId(page, block);
+    return this.blockOwners.get(block) !== page && this.blockOwners.get(mapped) === page ? mapped : block;
   }
 
   /**
@@ -561,7 +677,7 @@ class Batch {
       [this.madeTeamspaces, [...this.madeTeamspaces]], [this.nodes, [...this.nodes].map(([k, n]) => [k, { ...n }])],
       [this.dbs, [...this.dbs].map(([k, d]) => [k, { ...d }])], [this.teamspaces, [...this.teamspaces]], [this.members, [...this.members]],
       [this.prefixes, [...this.prefixes]], [this.links, [...this.links]], [this.hostLinks, [...this.hostLinks].map(([k, x]) => [k, new Set(x)])],
-      [this.numbers, [...this.numbers]],
+      [this.numbers, [...this.numbers]], [this.sources, [...this.sources]], [this.blockOwners, [...this.blockOwners]],
     ];
     return () => {
       for (const [k, n] of lists) (p[k as keyof Plan] as unknown[]).length = n;
@@ -629,13 +745,42 @@ class Batch {
     return s;
   }
 
-  /** Records whose page exists and whose hash changed (their bodies are compared in a second read). */
+  /**
+   * Records whose page exists, whose hash changed and whose item keeps no body digest (written before
+   * P8-R94): their bodies are compared with D1's in a second read. Items with a digest are judged by it
+   * (`bodyChangedBySource`), never by D1's body, which may hold block ids renamed at import (P8-R93).
+   */
   changedBodies(lines: ImportLine[]): Record<string, string | null> {
     const out: Record<string, string | null> = {};
     for (const { key, record: r, body } of lines) {
       if (!r || (r.kind !== 'page' && r.kind !== 'row') || !body) continue;
       const item = this.items.get(key);
-      if (item && item.hash !== r.hash && this.nodes.has(r.id)) out[r.id] = body.cj;
+      if (item && item.hash !== r.hash && (item.body ?? null) === null && this.nodes.has(r.id)) out[r.id] = body.cj;
+    }
+    return out;
+  }
+
+  /** Records whose page exists, whose hash changed and whose body differs from the source digest the item keeps (P8-R94). */
+  bodyChangedBySource(lines: ImportLine[]): string[] {
+    const out: string[] = [];
+    for (const { key, record: r, bodyHash } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'row') || bodyHash === undefined) continue;
+      const item = this.items.get(key);
+      if (item && item.hash !== r.hash && typeof item.body === 'string' && item.body !== bodyHash && this.nodes.has(r.id)) out.push(r.id);
+    }
+    return out;
+  }
+
+  /**
+   * Pages and rows whose item is room-pending (ROOM_PENDING: their room's D1 write landed, the room's
+   * own write or the item's hash did not): their body goes to the room again, whatever D1 holds (P8-R92 F1).
+   */
+  roomPending(lines: ImportLine[]): string[] {
+    const out: string[] = [];
+    for (const { key, record: r } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'row')) continue;
+      const item = this.items.get(key);
+      if (item?.hash === ROOM_PENDING && item.run_id === this.run && this.nodes.has(r.id)) out.push(r.id);
     }
     return out;
   }
@@ -670,8 +815,8 @@ class Batch {
     return { existing };
   }
 
-  private noteItem(key: string, kind: string, target: string, hash: string): void {
-    this.plan.items.push([key, kind, target, hash]);
+  private noteItem(key: string, kind: string, target: string, hash: string, body: string | null = null): void {
+    this.plan.items.push([key, kind, target, hash, body]);
     this.items.set(key, { source_id: key, kind, target_id: target, hash, run_id: this.run });
   }
 
@@ -803,15 +948,15 @@ class Batch {
 
   // --- kinds ----------------------------------------------------------------------------------------
 
-  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined): Outcome {
+  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined, links: string[] = [], containers: string[] = []): Outcome {
     switch (r.kind) {
       case 'teamspace':
         return this.teamspace(r);
       case 'page':
       case 'database':
-        return this.page(key, r, body);
+        return this.page(key, r, body, links, containers);
       case 'row':
-        return this.row(key, r, body);
+        return this.row(key, r, body, links, containers);
       case 'schemas':
         return this.schemas(key, r);
       case 'linked_view':
@@ -822,7 +967,31 @@ class Batch {
         return this.favorite(key, r);
       case 'trash':
         return this.trash(key, r);
+      case 'thread':
+        return this.thread(key, r);
     }
+  }
+
+  /**
+   * A Notion discussion (Task 4, F17): on a page or row of the run (else deferred / forbidden), its
+   * authors people the import mapped from Notion or the run's owner, its mentions people of the
+   * workspace (Notion's: placeholders and people who left included). Written by the page's room
+   * after the write batch; its item once the room wrote it.
+   */
+  private thread(key: string, r: ThreadRecord): Outcome {
+    const it = this.item(key, 'thread', r.hash);
+    if ('done' in it) return it.done;
+    const page = this.runNode(r.page);
+    if ('status' in page) return page;
+    if (page.kind === 'database') return invalid('page');
+    for (const c of r.comments) {
+      if (!(c.author === this.owner || this.notionPerson(c.author))) return invalid('author');
+      for (const m of blockRefs(c.body).users) if (!this.user(m.user)) return invalid('mention');
+    }
+    // A block that took a new id at import (another page owned its id: P8-R93) is anchored by that id.
+    const anchor = r.anchor.kind === 'block' ? { kind: 'block' as const, block: this.anchorOf(r.page, r.anchor.block) } : r.anchor;
+    this.plan.threads.push({ key, record: anchor === r.anchor ? r : { ...r, anchor } });
+    return APPLIED;
   }
 
   /**
@@ -880,10 +1049,24 @@ class Batch {
     const item = this.items.get(r.data_source_id);
     if (item && (item.kind !== 'data_source' || item.target_id !== r.id)) return invalid('data_source_id');
     if (this.nodes.has(r.data_source_id)) return invalid('data_source_id');
+    const holder = this.sources.get(r.data_source_id);
+    if (holder !== undefined && holder !== r.id) return invalid('data_source_id');
     return null;
   }
 
-  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined): Outcome {
+  /**
+   * A page's or row's body as it is imported (P8-R93): its blocks with the container ids another page
+   * owns renamed (`freshBlocks`), their body columns made again when any was, and its containers (the
+   * `block_index` rows a new page writes). Null when the renamed body no longer fits one D1 row.
+   */
+  private imported(id: string, content: Block[] | null, containers: string[], body: BodyColumns): { blocks: Block[] | null; body: BodyColumns; containers: string[] } | null {
+    const fresh = this.freshBlocks(id, content, containers);
+    if (!fresh) return { blocks: content, body, containers };
+    const cols = bodyColumns(fresh.content);
+    return cols ? { blocks: fresh.content, body: cols, containers: fresh.containers } : null;
+  }
+
+  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined, links: string[], containers: string[] = []): Outcome {
     const it = this.item(key, r.kind, r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -906,13 +1089,14 @@ class Batch {
       }
       db = { schema: r.schema, views };
     }
-    if (target) return this.changedPage(key, r, target, db, body);
+    if (target) return this.changedPage(key, r, target, db, body, containers);
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     // An inline database lives in a page's (or a row page's) body (Plan 5 Task 10).
     if (r.kind === 'database' && r.inline && !where.node) return invalid('inline');
     // Every check before anything is queued (P8-R85): the body, then the grants.
-    const cols = r.kind === 'page' ? body : EMPTY_BODY;
+    const made = r.kind === 'page' && body ? this.imported(r.id, r.content, containers, body) : null;
+    const cols = r.kind === 'page' ? (made?.body ?? null) : EMPTY_BODY;
     if (!cols) return invalid('content_too_large');
     const grants = r.acl === 'inherit' ? null : this.grantsOf(r.acl.grants, { kind: where.space_kind, id: where.space_id });
     if (grants && 'status' in grants) return grants;
@@ -923,15 +1107,20 @@ class Batch {
     this.plan.pagesNew.push(page);
     if (page.tr === null) this.plan.creates.push(r.id);
     this.addNode(page);
+    for (const to of links) this.plan.pageLinks.push([r.id, to]);
+    for (const c of made?.containers ?? []) this.plan.blockIndex.push([r.id, c]);
     if (r.kind === 'database') {
-      this.plan.dbsNew.push({ id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id, desc: r.description });
+      this.plan.dbsNew.push({
+        id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id,
+        ds: r.data_source_id === r.id ? null : r.data_source_id, desc: r.description,
+      });
       this.dbs.set(r.id, { schema: db!.schema, views: db!.views, version: null, next: r.next_unique_id, prefix: r.uid_prefix });
       if (r.uid_prefix !== null) this.prefixes.set(r.uid_prefix, r.id);
       this.plan.news.schemas.set(r.id, db!.schema);
       this.bumpDb(r.id);
       this.noteSource(r);
     }
-    this.noteItem(key, r.kind, r.id, r.hash);
+    this.noteItem(key, r.kind, r.id, r.hash, r.kind === 'page' ? (this.bodyHashes.get(key) ?? null) : null);
     return APPLIED;
   }
 
@@ -939,10 +1128,9 @@ class Batch {
    * A changed record of the run's own page or database: its own columns, and a move when its parent
    * changed (F10; one a batch, others deferred). Its ACL changes only through `share` records.
    */
-  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined): Outcome {
+  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined, containers: string[] = []): Outcome {
     // A new body too large for one D1 row is refused like a new page's (P8-R85), never stored as seen.
     if (r.kind === 'page' && !body) return invalid('content_too_large');
-    if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     let move: Move | null = null;
@@ -967,7 +1155,13 @@ class Batch {
       if (move.trashed !== null) target.trashed = move.trashed;
     }
     if (r.kind === 'database') this.databaseChanged(r, db!);
-    this.noteItem(key, r.kind, r.id, r.hash);
+    // A changed body goes through the room; the item waits for it (Task 4).
+    if (r.kind === 'page' && this.bodyChanged.has(r.id)) {
+      const made = this.imported(r.id, r.content, containers, body!);
+      if (!made) return invalid('content_too_large');
+      this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at, body: this.bodyHashes.get(key) ?? null });
+    }
+    else this.noteItem(key, r.kind, r.id, r.hash, r.kind === 'page' ? (this.bodyHashes.get(key) ?? null) : null);
     return APPLIED;
   }
 
@@ -980,7 +1174,7 @@ class Batch {
     const stored = this.dbs.get(r.id);
     const linked = stored?.schema.properties.some((p) => p.type === 'relation' || p.type === 'rollup') ?? false;
     this.plan.dbsChanged.push({
-      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id, desc: r.description,
+      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id, ds: r.data_source_id === r.id ? null : r.data_source_id, desc: r.description,
       ...(linked ? {} : { schema: JSON.stringify(db.schema), views: JSON.stringify(db.views), prefix: r.uid_prefix }),
     });
     if (!linked) {
@@ -993,12 +1187,16 @@ class Batch {
   }
 
   /**
-   * Notion's data source id of a database, kept in `import_items` (kind `data_source`): Plan 7's
-   * `databases.data_source_id` column is not on this branch yet (P8-R79); once it is, the database
-   * statements write it too. A data source id equal to the database's own id needs no entry.
+   * Notion's data source id of a database (P8-R79): Plan 7's `databases.data_source_id` (written by
+   * the database statements; NULL when it is the database's own id), and an `import_items` entry
+   * (kind `data_source`) so a later record cannot take it (F8). A data source id equal to the
+   * database's own id needs no entry.
    */
   private noteSource(r: ImportDatabase): void {
-    if (r.data_source_id !== r.id) this.noteItem(r.data_source_id, 'data_source', r.id, r.hash);
+    if (r.data_source_id !== r.id) {
+      this.noteItem(r.data_source_id, 'data_source', r.id, r.hash);
+      this.sources.set(r.data_source_id, r.id);
+    }
   }
 
   /** Views normalized for `schema` (formula result types from `schemas`), within the set limits; else the refusal. */
@@ -1015,7 +1213,7 @@ class Batch {
     return out;
   }
 
-  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined): Outcome {
+  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined, links: string[], containers: string[] = []): Outcome {
     const it = this.item(key, 'row', r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -1041,8 +1239,9 @@ class Batch {
     const props = Object.keys(values.values).length > 0 ? JSON.stringify(values.values) : null;
     const rowCols = { props, sp: searchPropsText(db.schema, values.values) || null, n: r.unique_num, pe: r.edited_at };
     if (!body) return invalid('content_too_large');
+    const made = this.imported(r.id, r.content, containers, body);
+    if (!made) return invalid('content_too_large');
     if (target) {
-      if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
       // A row in the trash stays there: the cache takes it as trashed (P8-R85).
       const cols = {
         ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY, this.trashedAt(target)),
@@ -1053,18 +1252,21 @@ class Batch {
     } else {
       // A row of a database in the trash is in the trash with it (F4).
       const cols = {
-        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, body, this.trashedAt(dbNode)),
+        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, made.body, this.trashedAt(dbNode)),
         ...rowCols,
       };
       this.plan.pagesNew.push(cols);
       this.addNode(cols);
       this.noteRow(r.db, cols);
+      for (const to of links) this.plan.pageLinks.push([r.id, to]);
+      for (const c of made.containers) this.plan.blockIndex.push([r.id, c]);
     }
     if (r.unique_num !== null) {
       this.numbers.set(`${r.db}:${r.unique_num}`, r.id);
       this.plan.counters.set(r.db, Math.max(this.plan.counters.get(r.db) ?? 0, r.unique_num + 1));
     }
-    this.noteItem(key, 'row', r.id, r.hash);
+    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at, body: this.bodyHashes.get(key) ?? null });
+    else this.noteItem(key, 'row', r.id, r.hash, this.bodyHashes.get(key) ?? null);
     return APPLIED;
   }
 
@@ -1428,8 +1630,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // Databases: new ones (version 0, moved to 1 below), then changed ones (only the run's own).
   if (plan.dbsNew.length) {
     add(
-      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version, description)
-       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0, ${v('desc')} ${from}
+      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version, data_source_id, description)
+       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0, ${v('ds')}, ${v('desc')} ${from}
        WHERE ${open} AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.page_id = ${v('id')})`,
       plan.dbsNew,
     );
@@ -1440,6 +1642,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
          views_version = views_version + CASE WHEN ${v('views')} IS NULL THEN 0 ELSE 1 END,
          uid_prefix = CASE WHEN json_type(u.v, '$.prefix') IS NULL THEN uid_prefix ELSE ${v('prefix')} END,
          inline = COALESCE(${v('inline')}, inline), next_unique_id = MAX(next_unique_id, COALESCE(${v('next')}, 0)),
+         data_source_id = CASE WHEN json_type(u.v, '$.ds') IS NULL THEN data_source_id ELSE ${v('ds')} END,
          description = CASE WHEN json_type(u.v, '$.desc') IS NULL THEN description ELSE ${v('desc')} END
        ${from} WHERE databases.page_id = ${v('id')} AND ${open}
          AND EXISTS (SELECT 1 FROM pages g WHERE g.id = databases.page_id AND g.import_run = ?2)`,
@@ -1483,6 +1686,27 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
          dbv = CASE WHEN kind = 'row' THEN (SELECT version FROM databases WHERE page_id = pages.parent_id) ELSE dbv END
        ${from} WHERE pages.id = ${v('id')} AND pages.import_run = ?2 AND ${open}`,
       part,
+    );
+  }
+  // Plan 6's links of the new bodies (P8-R79): what the room's D1 copy writes (rooms/refs.ts), with no
+  // notification. A target the run loads in a later batch is linked already: an imported body names
+  // only pages the run imports (Task 9 turns mentions of others into text), so the link is live once
+  // its target lands, without a rewrite of the linking body.
+  if (plan.pageLinks.length) {
+    add(
+      `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.value ->> '$[0]', j.value ->> '$[1]' FROM json_each(?1) j
+       WHERE ${open} AND EXISTS (SELECT 1 FROM pages f WHERE f.id = (j.value ->> '$[0]') AND f.import_run = ?2)`,
+      plan.pageLinks,
+    );
+  }
+  // Plan 7's block index of the new bodies (P8-R93): the import owns its containers from the start, so
+  // no room renames an imported block later (ids another page held were renamed before the write).
+  if (plan.blockIndex.length) {
+    add(
+      `INSERT INTO block_index (block_id, page_id) SELECT j.value ->> '$[1]', j.value ->> '$[0]' FROM json_each(?1) j
+       WHERE ${open} AND EXISTS (SELECT 1 FROM pages f WHERE f.id = (j.value ->> '$[0]') AND f.import_run = ?2)
+       ON CONFLICT (block_id) DO NOTHING`,
+      plan.blockIndex,
     );
   }
   // Moves (F10): one page a batch, `movePage`'s statements.
@@ -1549,14 +1773,16 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // when it was written (P8-R82), and a key never changes kind (F8).
   if (plan.items.length) {
     add(
-      `INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
-       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', j.value ->> '$[3]', ?2, ?3 FROM json_each(?1) j WHERE ${open}
+      `INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at, body)
+       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', j.value ->> '$[3]', ?2, ?3, j.value ->> '$[4]' FROM json_each(?1) j WHERE ${open}
          AND CASE WHEN (j.value ->> '$[1]') IN ('page', 'database', 'row', 'data_source', 'trash')
                     THEN EXISTS (SELECT 1 FROM pages t WHERE t.id = (j.value ->> '$[2]') AND t.import_run = ?2)
                   WHEN (j.value ->> '$[1]') = 'favorite'
                     THEN EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = substr(j.value ->> '$[0]', 10, 36) AND f.page_id = (j.value ->> '$[2]'))
+                  WHEN (j.value ->> '$[1]') = 'thread'
+                    THEN EXISTS (SELECT 1 FROM comment_threads t WHERE t.id = (j.value ->> '$[2]'))
                   ELSE 1 END
-       ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at
+       ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at, body = COALESCE(excluded.body, import_items.body)
          WHERE import_items.run_id = excluded.run_id AND import_items.kind = excluded.kind`,
       plan.items, now,
     );
@@ -1590,6 +1816,107 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   return { stmts: out, versionsAt, favoritesAt };
 }
 
+// --- the rooms (Task 4) ------------------------------------------------------------------------------
+
+/** How the DO reaches a page's room: its body (`PageRoom.importContent`) and its threads (`threadOp` mode `import`). */
+export type ImportRooms = {
+  /** `item`: the record's `import_items` key, marked room-pending in the room's D1 batch until the DO stores its hash (P8-R92 F1). */
+  content(page: string, blocks: Block[], by: string, at: number, item: string): Promise<ImportContentResult>;
+  threads(page: string, op: ThreadImportOp): Promise<ThreadImportResult>;
+};
+
+/**
+ * The `import_items.hash` a body's room writes in its own D1 batch (`PageRoom.importContent`): D1 holds
+ * the body, the room may not yet. Never a record's hash (64 hex), so the record is never `unchanged`
+ * while it stands, and its body goes to the room again (P8-R92 F1). The DO stores the record's hash
+ * once the room answered.
+ */
+export const ROOM_PENDING = 'room-pending';
+
+/** Room answers that mean "try again" (the record is `deferred`, the CLI resends it). */
+const RETRY: ReadonlySet<string> = new Set(['content_save_retry', 'comment_save_retry']);
+
+/**
+ * Changed bodies through their rooms (`PageRoom.importContent`), before the write batch, each page's
+ * room once, in parallel. A body the room wrote gives its record's item (written by the caller once
+ * the batch is in); a retry answer or a failed call makes the record `deferred`, another refusal
+ * refuses it with the room's code: both are in `failed`, and the batch is planned again without them.
+ */
+async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): Promise<{ calls: number; items: [string, string, string, string, string | null][]; failed: Map<string, Outcome>; rows: number }> {
+  const items: [string, string, string, string, string | null][] = [];
+  const failed = new Map<string, Outcome>();
+  let rows = 0;
+  await Promise.all(bodies.map(async (b) => {
+    let r: ImportContentResult;
+    try {
+      r = await rooms.content(b.id, b.blocks, b.by, b.at, b.key);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page: b.id, error: String(e) }));
+      r = { ok: false, code: 'content_save_retry' };
+    }
+    if (r.ok) {
+      items.push([b.key, b.kind, b.id, b.hash, b.body]);
+      rows += r.rows_written ?? 0;
+    } else failed.set(b.key, RETRY.has(r.code) ? DEFERRED : refused({ code: r.code as ErrorCode }));
+  }));
+  void run;
+  return { calls: bodies.length, items, failed, rows };
+}
+
+/**
+ * Each page's threads of the batch in one room call (`threadOp` mode `import`), in parallel, after the
+ * write batch. A page whose body did not land gets its threads `deferred` (their anchors may be in that
+ * body). A thread the room wrote gives its item; a retry answer or a failed call is `deferred`; another
+ * refusal refuses the record with the room's code.
+ */
+async function roomThreads(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[], failed: ReadonlySet<string>): Promise<{ calls: number; items: [string, string, string, string, string | null][]; rows: number }> {
+  const items: [string, string, string, string, string | null][] = [];
+  let rows = 0;
+  const set = (key: string, status: ImportStatus, code?: string, params?: ErrorParams) => {
+    const r = results.find((x) => x.id === key);
+    if (!r) return;
+    r.status = status;
+    if (status === 'refused' && code) Object.assign(r, { code: code as ErrorCode, ...(params ? { params } : {}) });
+  };
+  const outcome = (key: string, code: string, params?: ErrorParams) => (RETRY.has(code) ? set(key, 'deferred') : set(key, 'refused', code, params));
+  let calls = 0;
+  const byPage = new Map<string, { key: string; record: ThreadRecord }[]>();
+  for (const t of plan.threads) {
+    let list = byPage.get(t.record.page);
+    if (!list) byPage.set(t.record.page, (list = []));
+    list.push(t);
+  }
+  await Promise.all([...byPage].map(async ([page, list]) => {
+    if (failed.has(page)) {
+      for (const t of list) set(t.key, 'deferred');
+      return;
+    }
+    calls++;
+    const op: ThreadImportOp = {
+      op: 'import', run, threads: list.map(({ record: r }) => ({ id: r.id, anchor: r.anchor, resolved_at: r.resolved_at, comments: r.comments })),
+    };
+    let r: ThreadImportResult;
+    try {
+      r = await rooms.threads(page, op);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page, error: String(e) }));
+      r = { ok: false, status: 503, code: 'comment_save_retry' };
+    }
+    if (!r.ok) {
+      for (const t of list) outcome(t.key, r.code, r.params);
+      return;
+    }
+    rows += r.rows_written ?? 0;
+    for (const t of list) {
+      const got = r.imported.find((x) => x.id === t.record.id);
+      if (got?.ok) items.push([t.key, 'thread', t.record.id, t.record.hash, null]);
+      else if (got) outcome(t.key, got.code, got.params);
+      else set(t.key, 'deferred');
+    }
+  }));
+  return { calls, items, rows };
+}
+
 // --- the call ----------------------------------------------------------------------------------------
 
 /**
@@ -1602,16 +1929,18 @@ export async function applyImport(
   d1: D1Database,
   run: string,
   lines: ImportLine[],
-  opts: { started: number; takeBytes: number; now?: number; fault?: string | null },
+  opts: { started: number; takeBytes: number; now?: number; fault?: string | null; rooms?: ImportRooms; beforeWrite?: (() => Promise<void>) | null },
 ): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
   const now = opts.now ?? Date.now();
   let subrequests = 1;
-  const state = new Batch(run, now, await readStatements(d1, run, lines));
-  if (state.closed) return refuse(409, 'import_closed');
-  state.estimate = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
-  const changed = Object.entries(state.changedBodies(lines));
-  const people = state.unknownPeople(lines);
-  const parents = state.moveParents(lines);
+  const read = await readStatements(d1, run, lines);
+  const probe = new Batch(run, now, read);
+  if (probe.closed) return refuse(409, 'import_closed');
+  const changed = Object.entries(probe.changedBodies(lines));
+  const people = probe.unknownPeople(lines);
+  const parents = probe.moveParents(lines);
+  let second: D1Result[] | null = null;
+  let compared = 0;
   if (changed.length > 0 || people.length > 0 || parents.length > 0) {
     subrequests++;
     // Changed bodies compared with D1's, in parameters of at most PARAM_BYTES (a large one in pieces: P8-R85).
@@ -1624,7 +1953,8 @@ export async function applyImport(
       const ps = pieces(cj ?? '');
       compare.push(d1.prepare(`SELECT id FROM pages WHERE id = ?1 AND content_json IS NOT ${joined(ps.length, 2).sql}`).bind(id, ...ps));
     }
-    const res = await d1.batch([
+    compared = compare.length;
+    second = await d1.batch([
       ...compare,
       d1.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(people)),
       // A move's new parent and its ancestors (a cycle at any depth is refused, P8-R85).
@@ -1636,48 +1966,111 @@ export async function applyImport(
          SELECT start, id FROM up`,
       ).bind(JSON.stringify(parents)),
     ]);
-    for (const r of res.slice(0, compare.length)) for (const x of (r.results ?? []) as { id: string }[]) state.bodyChanged.add(x.id);
-    state.learnUsers(res[compare.length]);
-    state.learnAncestors(res[compare.length + 1]);
   }
-  const results: ImportResult[] = [];
-  let taken = 0;
-  let takenBytes = 0;
-  for (const line of lines) {
-    if (!line.record) {
-      const why = refuse(400, 'invalid_import_record', { reason: line.refusal?.reason ?? 'invalid' });
-      results.push({ id: line.key, status: 'refused', code: why.code, params: why.params! });
-      continue;
+  /**
+   * The plan of the batch from its reads, record by record; `forced`: records whose room refused or
+   * could not take their body (P8-R92 F8): answered as given, nothing of them planned.
+   */
+  const plan = (forced: ReadonlyMap<string, Outcome>): { state: Batch; results: ImportResult[] } | ReturnType<typeof refuse> => {
+    const state = new Batch(run, now, read);
+    state.estimate = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
+    if (second) {
+      for (const r of second.slice(0, compared)) for (const x of (r.results ?? []) as { id: string }[]) state.bodyChanged.add(x.id);
+      state.learnUsers(second[compared]);
+      state.learnAncestors(second[compared + 1]);
     }
-    if (taken > 0 && takenBytes >= opts.takeBytes) {
-      results.push({ id: line.key, status: 'deferred' });
-      continue;
+    // A body D1 holds but its room may not (a room call that failed after its D1 write): the room again (P8-R92 F1).
+    for (const id of state.roomPending(lines)) state.bodyChanged.add(id);
+    // A body whose Notion source changed, by the digest its item keeps (P8-R94), not by D1's body.
+    for (const l of lines) if (l.bodyHash !== undefined) state.bodyHashes.set(l.key, l.bodyHash);
+    for (const id of state.bodyChangedBySource(lines)) state.bodyChanged.add(id);
+    const results: ImportResult[] = [];
+    let taken = 0;
+    let takenBytes = 0;
+    for (const line of lines) {
+      if (!line.record) {
+        const why = refuse(400, 'invalid_import_record', { reason: line.refusal?.reason ?? 'invalid' });
+        results.push({ id: line.key, status: 'refused', code: why.code, params: why.params! });
+        continue;
+      }
+      if (taken > 0 && takenBytes >= opts.takeBytes) {
+        results.push({ id: line.key, status: 'deferred' });
+        continue;
+      }
+      taken++;
+      takenBytes += line.bytes;
+      const given = forced.get(line.key);
+      if (given) {
+        results.push(given.status === 'refused' ? { id: line.key, status: 'refused', code: given.code, ...(given.params ? { params: given.params } : {}) } : { id: line.key, status: given.status });
+        continue;
+      }
+      // Everything the record queues is dropped unless it applies (P8-R85).
+      const restore = state.mark();
+      let out: Outcome;
+      try {
+        out = state.apply(line.key, line.record, line.body, line.links, line.containers);
+        // Tests: a record that fails after its plan is built (`Workspace.importFault`).
+        if (opts.fault === line.key) throw new Error('import fault (test)');
+      } catch (e) {
+        // An option by a name its property lacks refuses the batch: nothing of it is written (P8-R82).
+        if (e instanceof UnknownOption) return refuse(400, 'invalid_import_record', { reason: 'option', record: e.record, property: e.property });
+        // Anything else unexpected refuses this record only, never the batch with a 500.
+        console.error(JSON.stringify({ event: 'IMPORT_RECORD_FAILED', record: line.key, error: String(e) }));
+        out = invalid('internal');
+      }
+      if (out.status !== 'applied') restore();
+      results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
     }
-    taken++;
-    takenBytes += line.bytes;
-    // Everything the record queues is dropped unless it applies (P8-R85).
-    const restore = state.mark();
-    let out: Outcome;
-    try {
-      out = state.apply(line.key, line.record, line.body);
-      // Tests: a record that fails after its plan is built (`Workspace.importFault`).
-      if (opts.fault === line.key) throw new Error('import fault (test)');
-    } catch (e) {
-      // An option by a name its property lacks refuses the batch: nothing of it is written (P8-R82).
-      if (e instanceof UnknownOption) return refuse(400, 'invalid_import_record', { reason: 'option', record: e.record, property: e.property });
-      // Anything else unexpected refuses this record only, never the batch with a 500.
-      console.error(JSON.stringify({ event: 'IMPORT_RECORD_FAILED', record: line.key, error: String(e) }));
-      out = invalid('internal');
+    return { state, results };
+  };
+  let planned = plan(new Map());
+  if (!('state' in planned)) return planned;
+  // Changed bodies go to their rooms before the write batch (P8-R92 F8): a body the room does not take
+  // takes its record's other columns with it (the batch is planned again without the record).
+  const roomItems: [string, string, string, string, string | null][] = [];
+  /** D1 rows the rooms wrote (their own batches): counted in the answer's `rows_written` (P8-R92 F4). */
+  let roomRows = 0;
+  const failedPages = new Set<string>();
+  if (planned.state.plan.bodies.length > 0) {
+    if (!opts.rooms) {
+      const forced = new Map(planned.state.plan.bodies.map((b): [string, Outcome] => [b.key, DEFERRED]));
+      for (const b of planned.state.plan.bodies) failedPages.add(b.id);
+      planned = plan(forced);
+    } else {
+      const bodies = await roomBodies(opts.rooms, run, planned.state.plan.bodies);
+      subrequests += bodies.calls;
+      roomRows += bodies.rows;
+      roomItems.push(...bodies.items);
+      if (bodies.failed.size > 0) {
+        for (const b of planned.state.plan.bodies) if (bodies.failed.has(b.key)) failedPages.add(b.id);
+        planned = plan(bodies.failed);
+      }
     }
-    if (out.status !== 'applied') restore();
-    results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
+    if (!('state' in planned)) return planned;
   }
-  let rowsWritten = 0;
+  const { state, results } = planned;
+  let rowsWritten = roomRows;
+  // Tests: a close racing the batch, between its plan and its write.
+  if (opts.beforeWrite) await opts.beforeWrite();
   const { stmts, versionsAt, favoritesAt } = writeStatements(d1, run, now, { id: state.owner }, state.plan);
+  /** Records the close made a no-op of: their writes were guarded by the open run (review round 2). */
+  const closedNow = () => {
+    for (const r of results) {
+      if (r.status !== 'applied' && r.status !== 'skipped') continue;
+      Object.assign(r, { status: 'refused', code: 'import_closed' as ErrorCode });
+    }
+    state.plan.news.rows.clear();
+    state.plan.news.schemas.clear();
+    state.plan.news.versions.clear();
+  };
+  let open = true;
   if (stmts.length > 0) {
     subrequests++;
+    // The run's state as the batch saw it (a batch is atomic): every write above held only while it was open.
+    stmts.push(d1.prepare(`SELECT state FROM import_runs WHERE id = ?1`).bind(run));
     const res = await d1.batch(stmts);
     for (const r of res) rowsWritten += r.meta.rows_written ?? 0;
+    open = (res.at(-1)?.results[0] as { state?: string } | undefined)?.state === 'open';
     for (const v of (res[versionsAt]?.results ?? []) as { id: string; version: number; next: number }[]) {
       const known = state.plan.news.versions.get(v.id);
       state.plan.news.versions.set(v.id, { before: known?.before ?? null, after: v.version, next: v.next });
@@ -1688,6 +2081,44 @@ export async function applyImport(
         if (written.has(f.key)) continue;
         const r = results.find((x) => x.id === f.key);
         if (r) r.status = 'skipped';
+      }
+    }
+    if (!open) closedNow();
+  }
+  // Task 4: the comment threads through their rooms (after the write batch: a page and its threads may
+  // share one), then the items of what the rooms wrote, bodies included.
+  if (state.plan.threads.length > 0 && open) {
+    if (opts.rooms) {
+      const threads = await roomThreads(opts.rooms, run, state.plan, results, failedPages);
+      subrequests += threads.calls;
+      rowsWritten += threads.rows;
+      roomItems.push(...threads.items);
+    } else {
+      for (const t of state.plan.threads) {
+        const r = results.find((x) => x.id === t.key);
+        if (r) r.status = 'deferred';
+      }
+    }
+  }
+  if (roomItems.length > 0 && open) {
+    subrequests++;
+    const { stmts: itemStmts } = writeStatements(d1, run, now, { id: state.owner }, { ...emptyPlan(), items: roomItems });
+    itemStmts.push(d1.prepare(`SELECT state FROM import_runs WHERE id = ?1`).bind(run));
+    try {
+      const res = await d1.batch(itemStmts);
+      for (const r of res) rowsWritten += r.meta.rows_written ?? 0;
+      if ((res.at(-1)?.results[0] as { state?: string } | undefined)?.state !== 'open') {
+        for (const [key] of roomItems) {
+          const r = results.find((x) => x.id === key);
+          if (r) Object.assign(r, { status: 'refused', code: 'import_closed' as ErrorCode });
+        }
+      }
+    } catch (e) {
+      // The rooms wrote; without their items the CLI sends them again, and a resend is idempotent (never a 500, P8-R82).
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_ITEMS_FAILED', error: String(e) }));
+      for (const [key] of roomItems) {
+        const r = results.find((x) => x.id === key);
+        if (r) r.status = 'deferred';
       }
     }
   }

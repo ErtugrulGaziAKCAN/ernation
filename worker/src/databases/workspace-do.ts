@@ -5,7 +5,10 @@ import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
-import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
+import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
+import { roomStub } from '../rooms/page-room';
+import { parts, SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
+import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows, sqlSnapshot, type SqlSnapshot } from './query';
@@ -66,6 +69,57 @@ const HOUR_MS = 3_600_000;
 const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
+/** Relation ids a close drops that its answer names (the count is whole). */
+const CLOSE_DROPPED_LISTED = 200;
+/** Relation ids one round of the close's drop reads at most (its read and write stay bounded: review round 2). */
+const CLOSE_DROP_ROUND = 2_000;
+
+/** What a close dropped (P8-R92 F3): kept on the run row (`import_runs.relations_dropped`). */
+export type DroppedRelations = { count: number; items: { row: string; property: string; id: string }[] };
+
+/**
+ * The close's drop of relation ids that name no page at all, in the rows (live or in the trash) of
+ * databases `dbs` (P8-R92: settle keeps them while the run is open, as their targets may still load),
+ * added to `report`. In rounds of at most CLOSE_DROP_ROUND ids: one D1 read, then one batch that moves
+ * each affected database's version once, writes the cleaned values with that version as `dbv` (the
+ * rows-version trigger stays off) in parameters of at most ~900 KB (`parts`), and stores the report on
+ * the run row (review round 2). Safe to run again: a retry finds nothing left and the report stands.
+ */
+async function dropMissingRelations(d1: D1Database, runId: string, dbs: string[], report: DroppedRelations): Promise<number> {
+  let dropped = 0;
+  for (;;) {
+    const found = await d1.prepare(
+      `SELECT p.id AS row, p.parent_id AS db, p.props AS props, x.key AS property, v.value AS id
+       FROM pages p, json_each(p.props) x, json_each(x.value) v
+       WHERE p.parent_id IN (SELECT value FROM json_each(?1)) AND p.kind = 'row' AND x.type = 'array'
+         AND x.key IN (SELECT r.value ->> '$.id' FROM databases d, json_each(d.schema, '$.properties') r WHERE d.page_id = p.parent_id AND r.value ->> '$.type' = 'relation')
+         AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = v.value)
+       ORDER BY p.id LIMIT ?2`,
+    ).bind(JSON.stringify(dbs), CLOSE_DROP_ROUND).all<{ row: string; db: string; props: string; property: string; id: string }>();
+    if (found.results.length === 0) return dropped;
+    const rows = new Map<string, { db: string; props: Record<string, unknown> }>();
+    for (const f of found.results) {
+      let r = rows.get(f.row);
+      if (!r) rows.set(f.row, (r = { db: f.db, props: JSON.parse(f.props) as Record<string, unknown> }));
+      const cur = r.props[f.property];
+      if (!Array.isArray(cur)) continue;
+      const list = cur.filter((x) => x !== f.id);
+      if (list.length > 0) r.props[f.property] = list;
+      else delete r.props[f.property];
+    }
+    report.count += found.results.length;
+    for (const f of found.results) if (report.items.length < CLOSE_DROPPED_LISTED) report.items.push({ row: f.row, property: f.property, id: f.id });
+    await d1.batch([
+      d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify([...new Set([...rows.values()].map((r) => r.db))])),
+      ...parts([...rows].map(([id, r]) => ({ id, p: r.props }))).map((part) =>
+        d1.prepare(`UPDATE pages SET props = json(j.value -> '$.p'), dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id)
+          FROM json_each(?1) j WHERE pages.id = (j.value ->> '$.id') AND +pages.kind = 'row'`).bind(part)),
+      d1.prepare(`UPDATE import_runs SET relations_dropped = ?2 WHERE id = ?1`).bind(runId, JSON.stringify(report)),
+    ]);
+    dropped += found.results.length;
+  }
+}
+
 /** Imported databases a close reads and snapshots at a time (the cache is trimmed between, P8-R73). */
 const IMPORT_CLOSE_CHUNK = 4;
 
@@ -128,6 +182,11 @@ export class Workspace extends DurableObject {
   importTakeBytes = IMPORT_TAKE_BYTES;
   /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
   importFault: string | null = null;
+  /** Tests only: runs between an import batch's plan and its write batch (a close racing the batch). */
+  importBeforeWrite: (() => Promise<void>) | null = null;
+  /** Formula steps and rows one settle step may take (SETTLE_STEPS, SETTLE_ROWS: F16; tests lower them). */
+  settleSteps = SETTLE_STEPS;
+  settleRows = SETTLE_ROWS;
   /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
   blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
@@ -1259,7 +1318,7 @@ export class Workspace extends DurableObject {
    * Safe to run again (the close's retry, P8-R73): a database whose last version is its current one
    * gets none, and the databases are read and snapshotted a few at a time, the cache trimmed between.
    */
-  async importClose(runId: string): Promise<{ databases: number; versions: number }> {
+  async importClose(runId: string): Promise<{ databases: number; versions: number; relations_dropped: DroppedRelations }> {
     if (this.importCloseFailures > 0) {
       this.importCloseFailures--;
       throw new Error('importClose failed (test)');
@@ -1274,13 +1333,19 @@ export class Workspace extends DurableObject {
         .bind(runId)
         .all<{ id: string; owner: string }>();
       const ids = found.results.map((r) => r.id);
-      if (ids.length === 0) return { databases: 0, versions: 0 };
+      // What an earlier try of this close dropped stands (a retry answers it again: review round 2).
+      const stored = await this.d1.prepare('SELECT relations_dropped AS r FROM import_runs WHERE id = ?1').bind(runId).first<{ r: string | null }>();
+      const dropped: DroppedRelations = stored?.r ? (JSON.parse(stored.r) as DroppedRelations) : { count: 0, items: [] };
+      if (ids.length === 0) return { databases: 0, versions: 0, relations_dropped: dropped };
       const ctx = this.rowsCtx();
       const owner = found.results[0]!.owner;
       const sql = this.ctx.storage.sql;
       let versions = 0;
       for (let i = 0; i < ids.length; i += IMPORT_CLOSE_CHUNK) {
         const chunk = ids.slice(i, i + IMPORT_CLOSE_CHUNK);
+        // Relation ids that never arrived (P8-R92): settle kept them while the run was open; now they go, reported.
+        const gone = await dropMissingRelations(this.d1, runId, chunk, dropped);
+        if (gone > 0) for (const id of chunk) this.cache.evict(id);
         const before = new Map(chunk.map((id) => [id, lastSnapshotVersion(sql, id)]));
         const done = await writeSnapshots(ctx, sql, chunk.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
         for (const [id, v] of done) {
@@ -1294,7 +1359,7 @@ export class Workspace extends DurableObject {
         }
         this.cache.trim(new Set());
       }
-      return { databases: ids.length, versions };
+      return { databases: ids.length, versions, relations_dropped: dropped };
     });
   }
 
@@ -1317,11 +1382,54 @@ export class Workspace extends DurableObject {
     const tooLarge = batchRefusal(lines);
     if (tooLarge) return tooLarge;
     return this.lock(async () => {
-      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault });
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault, rooms: this.importRooms(runId), beforeWrite: this.importBeforeWrite });
       if (!r.ok) return r;
       this.learnImport(runId, r.news);
       return ok(JSON.stringify(r.answer));
     });
+  }
+
+  /**
+   * POST /api/import/settle/:dbId (Plan 8 Task 4, import/settle.ts): one settle step of the run's
+   * database `dbId`: its formulas and rollups row by row through the engine `reconcile` uses, at most
+   * `settleSteps` formula steps, `settleRows` rows or SETTLE_WALL_MS, resumed from `cursor`. Answers
+   * `{ done, cursor, rows_written, steps_used, wall_ms, problems }` as JSON. Under the plain lock (the
+   * import key is no token caller); the cache takes the computed values in place.
+   */
+  importSettle(runId: string, dbId: string, cursor: string | null): Promise<DbResult<string>> {
+    const started = Date.now();
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await settleStep(ctx, runId, dbId, cursor, { steps: this.settleSteps, rows: this.settleRows, started });
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * GET /api/import/values/:dbId (Plan 8 Task 4, F31): one page of the run's database `dbId`'s rows
+   * for the verify report, with volatile formulas computed at `at` in `tz` when `at` is given.
+   */
+  importValues(runId: string, dbId: string, opts: { cursor: string; at: number | null; tz: string | null }): Promise<DbResult<string>> {
+    void runId;
+    return this.lock(async () => {
+      const r = await valuesPage(this.rowsCtx(), dbId, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * The rooms of the import's pages (Task 4): a changed body (`PageRoom.importContent`) and a page's
+   * threads (`threadOp` mode `import`, at level `full` as the run's owner: the import key is no
+   * person and no token, so no connection, no notification budget), each one call on a plain stub.
+   */
+  private importRooms(runId: string): ImportRooms {
+    const env = this.env as unknown as Env;
+    return {
+      content: (page, blocks, by, at, item) => roomStub(env, page).importContent(blocks, { id: by }, { pageId: page, editedAt: at, run: runId, item }),
+      threads: async (page, op) => (await roomStub(env, page).threadOp(op, { id: SYSTEM.id, name: '', level: 'full' }, page)) as ThreadImportResult,
+    };
   }
 
   /**

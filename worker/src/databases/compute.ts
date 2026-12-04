@@ -219,6 +219,15 @@ export class Computer {
     return this.planSet().plans.get(key(db, prop))?.volatile ?? false;
   }
 
+  /**
+   * Whether a formula or rollup of cached database `db` reads computed values of rows of `db` itself
+   * through a relation (a self relation): the import's settle then passes over its rows again after
+   * a pass changed values (import/settle.ts).
+   */
+  readsOwnRows(db: string): boolean {
+    return (this.planSet().byDb.get(db) ?? []).some((p) => p.paths.some((path) => path.some((h) => h.db === db)) && p.reads.some((r) => r.startsWith(`${db}\u0000`)));
+  }
+
   /** The volatile formulas of a cached database (recomputed at read with the reader's clock and zone). */
   volatileProps(db: string): Set<string> {
     return new Set((this.planSet().byDb.get(db) ?? []).filter((p) => p.volatile && !p.fixed).map((p) => p.prop.id));
@@ -261,8 +270,9 @@ export class Computer {
    * The computed values of `row` (a cached row, or one outside the cache such as a row in the trash)
    * evaluated now, with what each one read; `only`: just these properties. Stores nothing.
    */
-  evaluate(db: string, row: CachedRow, opts: { now: number; tz: string; only?: ReadonlySet<string> }): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
-    const run = new Run(this, this.store, new Map([[row.id, { db, row }]]), opts.now, opts.tz);
+  evaluate(db: string, row: CachedRow, opts: { now: number; tz: string; only?: ReadonlySet<string>; cut?: Set<string> }): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
+    // `cut` (the import's settle): collects the values the call's budget cut, so the row is computed again later instead of stored too_complex.
+    const run = new Run(this, this.store, new Map([[row.id, { db, row }]]), opts.now, opts.tz, undefined, opts.cut);
     return run.evalRow(db, row, opts.only);
   }
 
