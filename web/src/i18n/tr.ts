@@ -173,6 +173,7 @@ export const tr = {
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
       import: "Notion'dan taşıma",
+      backups: 'Yedekler',
     },
     /** Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only). */
     importer: {
@@ -211,7 +212,7 @@ export const tr = {
       discardPaused: 'Bugünün D1 payı doldu; taşımayı atma kaldığı yerde durdu. {time} sonrasında yeniden basın: oradan sürer.',
       maintenance: 'Bakım',
       resetRooms: "Odaları D1'den yeniden yükle",
-      resetRoomsHint: "Yalnız D1 Time Travel ile geri yüklemeden sonra (docs/TASIMA.md §7): her sayfanın odası sakladığı kopyayı bırakır ve bir sonraki açılışta D1'den yüklenir. Önce herkes ErNation sekmelerini kapatmalı.",
+      resetRoomsHint: "Yalnız D1 Time Travel ile geri yüklemeden sonra (docs/YEDEK.md §1): her sayfanın odası sakladığı kopyayı bırakır ve bir sonraki açılışta D1'den yüklenir. Önce herkes ErNation sekmelerini kapatmalı.",
       resetRoomsConfirm: "Her sayfanın odasının sakladığı kopya silinir ve sayfalar D1'den yeniden yüklenir; açık sayfalar kapanır. Yalnız D1 geri yüklemesinden sonra yapın.",
       resetRoomsProgress: 'Odalar sıfırlanıyor… {count}',
       resetRoomsDone: 'Odalar sıfırlandı: {count}.',
@@ -225,6 +226,25 @@ export const tr = {
       reconcile: 'Sahipsiz dosya parçalarını temizle',
       reconcileProgress: 'Dosya parçaları taranıyor… silinen {count}',
       reconcileDone: 'Sahipsiz dosya: {count} silindi.',
+      /** The "Bakım" room reset's help (Plan 8 Task 12) points to the backups (Plan 9 Task 3, F24). */
+      backupsHint: 'Yedekten geri dönüş için: Ayarlar › Yedekler.',
+    },
+    /** Ayarlar › Çalışma alanı › Yedekler (Plan 9 Task 3; the owner only). */
+    backups: {
+      lastNightly: 'Son gece yedeği',
+      /** "{when} önce · {size} · {files} dosya" (`files` already in the reader's digits). */
+      lastNightlyValue: (when: string, size: string, files: number, filesText: string) => `${when} önce · ${size} · ${filesText} dosya`,
+      lastFailure: 'Son hata: {code}',
+      lastDrill: 'Son geri yükleme provası',
+      /** The last drill's age (ours), and the same when it failed. */
+      lastDrillValue: '{when} önce',
+      lastDrillFailed: '{when} önce · başarısız',
+      none: 'Henüz yok',
+      notSetUp: 'Yedek kurulmadı. Adımlar: docs/KURULUM.md §10',
+      /** While a restore is open (`restoring` in the status; Plan 9 Task 6). */
+      restoring: 'Geri yükleme sürüyor; çalışma alanı kapanana kadar salt okunur.',
+      /** D1 Time Travel's window from the status (`time_travel_days`, 7 on the Free plan). */
+      timeTravel: (days: number) => `Zaman yolculuğu: son ${days} günün herhangi bir dakikasına dönülebilir. Adımlar: docs/YEDEK.md §1`,
     },
     // Hesabım
     profile: 'Profil',
@@ -436,6 +456,8 @@ export const tr = {
     confirmBody: (title: string) => `“${title}” ve altındaki her şey kalıcı olarak silinecek. Bu işlem geri alınamaz.`,
     confirm: 'Evet, kalıcı olarak sil',
     cancel: 'Vazgeç',
+    /** The permanent delete's backup line (Plan 9 Task 3, F33). */
+    confirmBackups: 'Şifreli yedeklerde en çok 6 ay kalır; geri yükleme o geceye döner.',
     deleted: 'Sayfa kalıcı olarak silindi.',
   },
   inbox: {
@@ -476,6 +498,12 @@ export const tr = {
     failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
     /** The reply box's send button (ours). */
     send: 'Gönder',
+    /** The owners' backup alerts (Plan 9 Task 3): `system` items, by their snippet's code. */
+    system: {
+      backup_stale: 'Gece yedeği {hours} saattir alınamadı.',
+      backup_failed: 'Son gece yedeği başarısız oldu ({code}).',
+      drill_due: 'Yedekten geri yükleme provası {days} gündür yapılmadı.',
+    },
   },
   home: {
     title: 'Ana sayfa',
@@ -1776,6 +1804,33 @@ export const tr = {
     tooLarge: (pages: number, mb: number) => `Çok büyük: en çok ${pages} sayfa ve ${mb} MB dosya.`,
     inaccessible: 'Erişilemeyen sayfa',
   },
+  /** The whole-workspace export (Plan 9 Task 7): Ayarlar › Çalışma alanı › Genel, the owner only. */
+  workspaceExport: {
+    entry: 'Çalışma alanını dışa aktar',
+    note: 'Yalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.',
+    archivedNote: "Arşivlenmiş teamspace'ler dahil edilmez; onlar da gece yedeğindedir.",
+    snapshotNote: 'Dışa aktarma anlık bir kopya değildir: sürerken yapılan değişiklikler dahil olabilir ya da olmayabilir.',
+    /** While the plan is read (the total is not known yet). */
+    planning: 'Hazırlanıyor…',
+    progress: (done: number, total: number, part: number) => `Hazırlanıyor… ${done}/${total} · parça ${part}`,
+    /** The note in the first part's root folder. */
+    readmeName: 'OKUBENI.txt',
+    readme: (parts: number) =>
+      `ErNation çalışma alanı dışa aktarması (${parts} parça).\r\n\r\nHer parçayı aynı klasöre çıkarın: her parçanın kök klasörü aynıdır, birlikte bütün ağacı yeniden kurarlar.\r\nYalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir. Arşivlenmiş teamspace'ler dahil edilmez; onlar da gece yedeğindedir.\r\nDışa aktarma anlık bir kopya değildir: sürerken yapılan değişiklikler dahil olabilir ya da olmayabilir.\r\nDışa aktarılamayan öğeler varsa son parçadaki HATALAR.txt dosyasında listelenir.\r\n`,
+    /** What could not be exported, in the last part's root folder. */
+    errorsName: 'HATALAR.txt',
+    errorsHeader: 'Bu öğeler dışa aktarılamadı:',
+    failedFile: (path: string) => `Dosya alınamadı: ${path}`,
+    skippedFile: (path: string) => `Dosya parçaya sığmadı: ${path}`,
+    failedPage: (path: string) => `Sayfa gövdesi alınamadı (yalnız başlığı yazıldı): ${path}`,
+    failedCsv: (path: string) => `Veritabanının CSV’si alınamadı: ${path}`,
+    failedProps: (path: string) => `Satırın özellikleri alınamadı: ${path}`,
+    failedVisible: (n: number) => `${n} bağlantının hedefi denetlenemedi; "Erişilemeyen sayfa" olarak yazıldı`,
+    zipTooLarge: 'Bir parça ZIP biçimi için çok büyük oldu.',
+    finished: (parts: number) => `Dışa aktarma bitti: ${parts} parça`,
+    problems: (n: number) => `${n} öğe dışa aktarılamadı; ayrıntılar HATALAR.txt dosyasında`,
+  },
+
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {

@@ -281,7 +281,7 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
 ## 7. Geri dönüş
 
-(Şimdilik geri sarmanın tek rehberi §7.2'dir; Plan 9 genel bir geri yükleme rehberi getirince §7.2 ona işaret edecek.)
+(Geri sarmanın tek rehberi docs/YEDEK.md §1'dir; §7.2 ona işaret eder.)
 
 **Kural: yorumlar (ya da ErNation'da yazılan başka içerik) oluştuktan sonra geri alınmaz, ileri düzeltilir.** D1 Time Travel o andan sonraki bütün yazmaları siler; ekip ErNation'da çalışmaya başladıysa sorun bir düzeltme dağıtımıyla giderilir. Her adım Cloudflare'de ya da ErNation'da durum değiştirir: **(kullanıcı)** onaylar.
 
@@ -297,26 +297,11 @@ Notion hâlâ kaynaktır; sıradan ErNation düzenlemeleri korunur.
 
 ### 7.2 Kapatmadan sonra: D1 Time Travel (yalnız 7 gün içinde, kurala göre)
 
-Sıra değişmez (P8-R101): **bakım açık → D1 geri yükleme → oda sıfırlama (sonunda oda dönemi) → dosya parçaları → bakım kapalı.** Bakım açıkken her yazma (uygulama, AI'lar, `/v1`, MCP, taşıma aracı) 503 `maintenance` ile bekler, okumak serbesttir (`/v1`'in POST okumaları dahil: veri kaynağı sorgusu, arama); odalar bağlantı almaz (1013), açık bağlantılar bir sonraki erişim denetiminde kapanır ve hiçbir oda D1'e gövde yazamaz. Arka planda kendiliğinden yazanlar da bekler (P8-R105): günlük cron'un hiçbir işi çalışmaz, Workspace DO'nun alarmı (veritabanı sürümleri, ilişki temizliği, dolum, yeniden hesaplama) 5 dakikada bir yeniden bakar, odaların otomatik sürümleri, okumayla yazılan `block_index` kayıtları ve yorum kimliği taşımaları reddedilir. Açık sekmeler 1013'te hemen yeniden bağlanmaz: 1 sn'den başlayıp ikiye katlanarak 30 sn'ye kadar bekler ve sayfada "Bakım yapılıyor" yazar. Böylece geri yüklemeden sonra eski belgeyi ya da önbelleği tutan hiçbir şey geri alınmış D1'e yazamaz. Odaları yeniden yükleme ve dosya parçalarını temizleme **yalnız bakım açıkken** çalışır (yoksa 409 `maintenance_required`; Ayarlar'daki düğmeler bakım kapalıyken pasiftir ve nedenini söyler).
+Geri dönüş adımları tek yerde: docs/YEDEK.md §1 (bakım anahtarı, Time Travel, göçler, rewind-sql, çalışma alanı sıfırlama, oda sıfırlama döngüsü).
 
-0. **(kullanıcı)** Ekibe duyurulur; açık bütün ErNation sekmeleri ve masaüstü pencereleri kapatılır, AI ajanları, `/chairman-memory` becerisi ve Atlas durdurulur.
-1. **(kullanıcı) Bakımı aç:** Ayarlar › Notion'dan taşıma › Bakım › **Bakımı aç**. En az bir dakika beklenir (`ROOM_RECHECK_MS`: açık odalar bu sürede kapanır; odaların son kopyaları en çok 30 sn sonra yazılmak istenir ve reddedilir).
-2. **(kullanıcı) D1 geri yükleme, ardından hemen bakım bayrağı ve değişiklik günlüğünün dönemi.** Geri yüklenen D1'de bakım bayrağı yoktur (yer imi ondan öncedir): aynı satırda yeniden yazılır, arada geçen birkaç saniye dışında yazmalar bekler. Dönem, istemcileri ve Web Atlas'ı baştan okutur (P7-R108). Yer imi `$RUN/canli/bookmarks.txt`'ten seçilir (kapatmadan önceki son yer imi, §5.2):
+Taşımaya özgü olanlar burada kalır:
 
-   ```sh
-   npx wrangler d1 time-travel restore ernation --bookmark=<yer imi> --config worker/wrangler.jsonc \
-     && npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "INSERT INTO meta (key, value) VALUES ('maintenance', '1') ON CONFLICT (key) DO UPDATE SET value = '1'; UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
-   ```
-
-3. **(kullanıcı) Odaları D1'den yeniden yükle:** Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; yalnız bakım açıkken, P8-R105: bakım kapalıyken geri yüklenen dönemi taşıyan bir cihaz kopyası, son dönem değişmeden sıfırlanmış bir odaya bağlanıp geri alınan düzenlemeleri geri getirebilirdi). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz. İlk çağrı Workspace DO'sunun önbelleğini bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); her çağrı sıradaki 40 sayfanın odasını boşaltır, açık bağlantılarını 4410 (`stale`) ile kapatır (cihaz kopyasını bırakıp yeniden yükler, "silindi" demez) ve yerini sunucuda tutar: hata olursa yeniden basınca kaldığı yerden sürer, üç çağrı üst üste ilerlemezse pencere durur ve söyler. **Son çağrı oda dönemini yeni, rastgele bir değere taşır** (`bumpRoomsEpoch`; asla `+1` değil, P9-R57: geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar). Sıfırlama yarıda kalır ve elle dönem gerekirse:
-
-   ```sh
-   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'"
-   ```
-
-   **Bilinen boşluk (P9 F7):** oda D1'den yeniden yüklenirken metindeki yorum işaretleri (vurgular ve odanın yorum dizisi eşlemesi) yeniden kurulmaz. Yorum dizileri (yorum paneli, yanıtlar, çözme) çalışmaya devam eder, ama metindeki vurguları kaybolur; Plan 9 Task 2 onları yeniden kuracak.
-4. **(kullanıcı) Sahipsiz dosya parçaları:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, `files` satırları geri yüklemeyle gider; hiçbir temizlik onlara ulaşmaz (D1'de olmayan bir sayfayı hiçbir çöp ya da cron silmez), kendiliğinden hiç gitmezler. Ayarlar › Bakım › **Sahipsiz dosya parçalarını temizle** (`POST /api/workspace/files/reconcile`; yalnız bakım açıkken, sahibin web oturumu, çağrı başına en çok 6.000 dosya kimliği, kaldığı yerden sürer) D1'de satırı olmayan dosyaların parçalarını siler. Sekiz shard'ın hepsini tarar (P8-R105): yer iminden sonra ilk kez kullanılan bir shard geri yüklenen `file_shards`'ta yoktur. Shard sayaçları D1'den gelir, geri yüklemeyle zaten doğrudur.
-5. **(kullanıcı) Bakımı kapat:** Ayarlar › Bakım › **Bakımı kapat**. Sonra ekibe duyurulur; AI'lar ve Atlas yeniden başlatılır.
-6. Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
+- Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
+- Bakım açıkken her yazma 503 `maintenance` ile bekler, okumak serbesttir; odaları yeniden yükleme ve sahipsiz dosya parçalarını temizleme yalnız bakım açıkken çalışır (Ayarlar › Notion'dan taşıma › Bakım).
 
 D1 Time Travel'ı taşımanın açılışından öncesine götürmek kullanılmaz: taşınan sayfaların kimlikleri D1'den çıkar ama odaları kalır, oda sıfırlama onları bulamaz ve aynı kimliklerle yapılacak bir yeniden taşıma eski oda kopyalarına düşer. Kapatmadan önce geri dönüş §7.1'dir.

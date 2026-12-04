@@ -53,7 +53,9 @@ export default defineConfig({
     // import-*.spec.ts (plan 8): the Notion import's lock and settings (Task 1) and its people (Task 2: placeholders, "Davet et", claiming); a leaf off 'signup'.
     { name: 'import', testMatch: /\/import-[^/]*\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // rooms-epoch.spec.ts (plan 8 Task 5): a device copy of another rooms epoch is dropped before it syncs; a leaf off 'signup'.
-    { name: 'rooms', testMatch: /rooms-epoch\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    { name: 'rooms', testMatch: /(rooms-epoch|rewind)\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // backups.spec.ts (plan 9 Task 3): Ayarlar › Yedekler, backup alerts in the Inbox, the permanent delete's backup line; a leaf off 'signup'.
+    { name: 'backups', testMatch: /\/backups\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

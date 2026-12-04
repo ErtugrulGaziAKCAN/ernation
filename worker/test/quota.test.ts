@@ -15,7 +15,7 @@ import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
 import type { PageRoom } from '../src/rooms/page-room';
 import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
-import { bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { b64url, bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
 // must read a small constant number of rows, and /api/tree rows linear in the
@@ -1474,6 +1474,53 @@ describe('the import’s settle and read-back (Plan 8 Task 4, F16)', () => {
     expect(costs.file).toBeLessThanOrEqual(10);
     expect(costs.changedBody).toBeLessThanOrEqual(10);
     await env.DB.prepare(`UPDATE import_runs SET state = 'closed' WHERE id = ?1`).bind(run).run();
+  });
+});
+
+describe('D1 rows of the backup door (Plan 9 Task 1, spec §12)', () => {
+  it('a rows answer of 500 pages, a byte-cut answer and an ids answer of 1,000 versions: rows read and D1 calls recorded', async () => {
+    // A key made for this run; the door compares its SHA-256.
+    const key = `erb_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+    const hash = await sha256Hex(key);
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+       INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) SELECT ${uuidSql}, ?1, i, '[]', 'auto', randomblob(200), 200 FROM n`,
+    ).bind(genel).run();
+    const read = async (path: string) => {
+      const counting = countingDb(env.DB);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request(ORIGIN + path, { headers: { authorization: `Bearer ${key}` } }),
+        { ...env, DB: counting.db, BACKUP_KEY_SHA256: hash } as never,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      return { rows: counting.rowsRead(), written: counting.rowsWritten(), calls: counting.calls(), body: (await res.json()) as Record<string, unknown[]> };
+    };
+    const rows = await read('/api/backup/rows/pages');
+    expect(rows.body.rows).toHaveLength(500);
+    // 600 pages of 5 KB bodies at the end: their window stops at 1,500,000 bytes (the running-sum path).
+    const lastRid = (await env.DB.prepare('SELECT MAX(rid) AS r FROM pages').first<number>('r'))!;
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, ?1, 'teamspace', 'teamspace', ?1, ?2, 'Gövdeli ' || i, '', '', replace(hex(zeroblob(400)), '00', 'gövde ') || i, ?3, 1, ?3, 1 FROM n`,
+    ).bind(genel, `t:${genel}`, owner.id).run();
+    const cutRows = await read(`/api/backup/rows/pages?after=${lastRid}`);
+    expect(cutRows.body.rows!.length).toBeGreaterThan(200);
+    expect(cutRows.body.rows!.length).toBeLessThan(500);
+    const ids = await read('/api/backup/ids/history');
+    expect(ids.body.ids).toHaveLength(1000);
+    console.log(`backup rows answer of 500 pages: ${rows.rows} rows read in ${rows.calls} D1 calls; a byte-cut answer of ${cutRows.body.rows!.length} pages: ${cutRows.rows} rows read; ids answer of 1,000 versions: ${ids.rows} rows read in ${ids.calls} D1 calls`);
+    // The schema lookup reads sqlite_schema (~130 rows after the Plans 6–8 merge) and the table's columns (~50). A window
+    // that fits reads its rows twice, sizes then JSON (500 pages: 1,184 rows read; 1,219 after the merge); a byte-cut one
+    // adds a running sum over its expected cut (measured: 466 pages of 500 candidates, 3,016 rows read; after the merge
+    // 464 pages, 3,041). An ids answer reads its rows once (1,000 versions: 1,118 rows read; 1,149 after the merge).
+    expect(rows.rows).toBeLessThanOrEqual(2 * 500 + 300);
+    expect(cutRows.rows).toBeLessThanOrEqual(500 + 5 * cutRows.body.rows!.length + 300);
+    expect(ids.rows).toBeLessThanOrEqual(1000 + 300);
+    expect([rows.calls, cutRows.calls, ids.calls, rows.written, ids.written]).toEqual([2, 2, 2, 0, 0]);
   });
 });
 

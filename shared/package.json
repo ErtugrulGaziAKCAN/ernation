@@ -5,6 +5,11 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./backup": "./src/backup/index.ts",
+    "./src/*": "./src/*.ts"
+  },
   "scripts": {
     "test": "vitest run"
   },
@@ -13,6 +18,7 @@
   },
   "dependencies": {
     "lib0": "0.2.120",
-    "yjs": "13.6.33"
+    "yjs": "13.6.33",
+    "zod": "4.6.7"
   }
 }

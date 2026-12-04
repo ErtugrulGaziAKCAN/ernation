@@ -4,6 +4,7 @@ import { jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { EXPORT_CHUNK_BYTES, EXPORT_PAGE_IDS, EXPORT_VISIBLE_IDS, exportPlan, exportRoot, idList, pagesSql, requireSession, visibleSql } from './export';
+import { workspacePlan } from './workspace';
 
 /** A visible call's body: up to 1,000 ids. */
 const MAX_BODY = 64 * 1024;
@@ -62,4 +63,16 @@ exportRoutes.post('/visible', async (c) => {
   const root = exportRoot(input.root);
   const row = await c.env.DB.prepare(visibleSql(me.role)).bind(JSON.stringify(ids), me.id, root).first<{ j: string }>();
   return jsonText(c, row!.j);
+});
+
+/**
+ * POST /api/export/workspace/plan { cursor? } → { spaces (first call only), pages: { id, parent_id,
+ * kind, title, icon, space_id, bytes }[], next } (Plan 9 Task 7): the owner's web session only
+ * (403 export_owner_only; an agent 403 account_session_required), ≤ 2,000 pages a call, more than
+ * 50,000 → 413 export_too_large.
+ */
+exportRoutes.post('/workspace/plan', async (c) => {
+  const me = await requireUser(c);
+  requireSession(me);
+  return jsonText(c, await workspacePlan(c.env.DB, me, await body(c)));
 });

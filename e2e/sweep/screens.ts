@@ -2491,6 +2491,28 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    // An owner's backup alerts (Plan 9 Task 3): page-less `system` items in their own group (the
+    // list is staged: the sweep's workspace has no backups).
+    name: 'inbox-system',
+    who: 'owner',
+    open: async (page, { m }) => {
+      const now = Date.now();
+      const sys = (id: string, snippet: string, at: number, read: boolean) => ({
+        id, kind: 'system', page: null, thread_id: null, comment_id: null, block_id: null, property_id: null, property_name: null, actor: null,
+        snippet, created_at: at, read, archived: false, resolved: false, can_reply: false,
+      });
+      const items = [
+        sys('00000000-0000-4000-8000-000000000001', 'backup_stale:37', now - 5 * 60_000, false),
+        sys('00000000-0000-4000-8000-000000000002', 'backup_failed:store_upload_failed', now - 2 * 3_600_000, false),
+        sys('00000000-0000-4000-8000-000000000003', 'drill_due:36', now - 3 * 86_400_000, true),
+      ];
+      await page.route(/\/api\/inbox(\?.*)?$/, (route) => route.fulfill({ json: { items, unread: 2, next_cursor: null } }));
+      await page.route('**/api/inbox/count', (route) => route.fulfill({ json: { unread: 2 } }));
+      const box = await inboxPanel(page, m);
+      await expect(box.locator('[data-testid="inbox-item"][data-kind="system"]')).toHaveCount(3);
+    },
+  },
+  {
     name: 'inbox-items',
     who: 'member',
     open: async (page, { m }) => {
@@ -2759,6 +2781,38 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    // Ayarlar › Yedekler (Plan 9 Task 3): the backup tool's last good night, an older failure and the
+    // last drill (the status answer is staged: the sweep's workspace has no backups).
+    name: 'settings-backups',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const now = Date.now();
+      await page.route('**/api/backup/status', (route) =>
+        route.fulfill({
+          json: {
+            configured: true,
+            last_ok: { at: now - 3 * 3_600_000, manifest: 'gece-2026-12-04', bytes: 2_500_000_000, files: 1234 },
+            last_failure: { at: now - 29 * 3_600_000, code: 'store_upload_failed' },
+            last_drill: { at: now - 10 * 86_400_000, ok: true },
+            time_travel_days: 7,
+          },
+        }),
+      );
+      const win = await settings(page, ctx, 'backups', 'settings-backups');
+      await expect(win.getByTestId('backups-last-ok')).toBeVisible();
+      await expect(win.getByTestId('backups-last-drill')).toBeVisible();
+    },
+  },
+  {
+    // Before the backup tool has reported once: where the setup steps are (the real, empty answer).
+    name: 'settings-backups-empty',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'backups', 'settings-backups');
+      await expect(win.getByTestId('backups-not-set-up')).toHaveText(ctx.m.settings.backups.notSetUp);
+    },
+  },
+  {
     name: 'settings-workspace',
     who: 'owner',
     open: async (page, ctx) => {
@@ -2776,6 +2830,33 @@ export const SCREENS: Screen[] = [
       );
       const win = await settings(page, ctx, 'workspace', 'settings-workspace');
       await expect(win.getByTestId('storage-warning')).toBeVisible();
+    },
+  },
+  {
+    // Plan 9 Task 7: "Çalışma alanını dışa aktar"'s window (Genel, the owner only).
+    name: 'settings-export-workspace',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await win.getByTestId('workspace-export-open').click();
+      await expect(page.getByTestId('workspace-export-dialog')).toBeVisible();
+    },
+  },
+  {
+    name: 'export-workspace-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // No folder picker (its window is the system's, not the page's), and a plan that never
+      // answers: the window stays on its progress.
+      await page.addInitScript(() => {
+        delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker;
+      });
+      await page.route('**/api/export/workspace/plan', () => {});
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await win.getByTestId('workspace-export-open').click();
+      const dialog = page.getByTestId('workspace-export-dialog');
+      await dialog.getByTestId('workspace-export-start').click();
+      await expect(dialog.getByTestId('workspace-export-progress')).toBeVisible();
     },
   },
   { name: 'settings-people-members', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'members')) },

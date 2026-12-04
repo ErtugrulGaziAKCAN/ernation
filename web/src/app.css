@@ -1275,6 +1275,11 @@ body.resizing {
   font-size: 12px;
   line-height: 16px;
 }
+/* The permanent delete's backup line (Plan 9 Task 3, F33): secondary to the warning above it. */
+.purge-confirm-backups {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
 .panel-title {
   padding: 8px;
   font-weight: 600;

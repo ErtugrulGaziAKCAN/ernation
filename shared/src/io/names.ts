@@ -16,10 +16,19 @@ function clean(title: string, max: number): string {
 /** Windows takes `CON`, `con.txt` and `CON .txt` alike: the part before the first dot, its trailing spaces and dots dropped. */
 const reserved = (s: string) => RESERVED.test(s.split('.')[0]!.replace(/[ .]+$/, ''));
 
+/**
+ * The key two names collide under on macOS and Windows: NFC, then a case fold that also folds the
+ * Turkish dotted and dotless i (ı, I, i, İ all to `i`; NTFS's upcase table maps ı to I), so "Işık"
+ * and "ışık" are one file (Plan 9 Task 7 review F14). Sets of used names hold these keys.
+ */
+export function nameKey(name: string): string {
+  return name.normalize('NFC').replace(/[İIı]/g, 'i').toLowerCase();
+}
+
 function unique(stem: string, ext: string, used: Set<string>): string {
   let name = stem + ext;
-  for (let n = 2; used.has(name.toLowerCase()); n++) name = `${stem} ${n}${ext}`;
-  used.add(name.toLowerCase());
+  for (let n = 2; used.has(nameKey(name)); n++) name = `${stem} ${n}${ext}`;
+  used.add(nameKey(name));
   return name;
 }
 
@@ -27,7 +36,7 @@ function unique(stem: string, ext: string, used: Set<string>): string {
  * A name for `title`: without `/ \ : * ? " < > |` and control characters, spaces and dots trimmed,
  * in NFC, at most `max` (100) characters, `_` after a Windows reserved name (CON, PRN, AUX, NUL, COM1–9,
  * LPT1–9, CONIN$, CONOUT$; also before an extension or trailing spaces),
- * and " 2", " 3"… after a name `used` already holds, ignoring case; empty → `untitled`. The name is
+ * and " 2", " 3"… after a name `used` already holds, ignoring case (`nameKey`); empty → `untitled`. The name is
  * added to `used`.
  */
 export function safeName(title: string, used: Set<string>, untitled: string, max = MAX_CHARS): string {

@@ -891,7 +891,10 @@ describe('after close (Task 2 review M7)', () => {
     expect(closed.status, await closed.clone().text()).toBe(200);
     closeAnswer = (await closed.clone().json()) as typeof closeAnswer;
     const edited = { ...mentionCan, content: [...mentionCan.content, { type: 'text', text: ', tamam', styles: {} }] };
-    const res = await send('PUT', `/api/pages/${page}/threads/${t.id}/comments/${c.id}`, ayse, { comment: { body: [edited] } });
+    // The close moved the rooms epoch (bumpRoomsEpoch): a room that recorded the old one fails its first D1 write
+    // (Plan 9 epoch guard, comment_save_retry), resets itself and answers the retry.
+    let res = await send('PUT', `/api/pages/${page}/threads/${t.id}/comments/${c.id}`, ayse, { comment: { body: [edited] } });
+    if (res.status === 503) res = await send('PUT', `/api/pages/${page}/threads/${t.id}/comments/${c.id}`, ayse, { comment: { body: [edited] } });
     expect(res.status, await res.clone().text()).toBe(200);
     // Bora's comment adding the placeholder anew is refused (new mentions must be listable).
     const b = await send('POST', `/api/pages/${page}/threads/${t.id}/comments`, bora, { comment: { body: [paragraph('ok')] } });

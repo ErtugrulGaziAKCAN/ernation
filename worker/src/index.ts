@@ -5,6 +5,7 @@ import { withRateLimit } from './rate-limit';
 import type { Env } from './env';
 import { recountFilesBytes } from './files/routes';
 import { purgeArchivedNotifications } from './inbox/inbox';
+import { backupWatch } from './backup/report';
 import { thinHistory } from './history/thin';
 import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
 import { cleanupLinkedViews, isCleanupDay } from './databases/linked-cleanup';
@@ -13,7 +14,7 @@ import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
 import { purgePendingSignups } from './users/signups';
 import { purgeExpiredUploads } from './v1/file-uploads';
-import { maintenanceOn } from './maintenance';
+import { isMaintenance } from './maintenance';
 import { purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
@@ -91,7 +92,8 @@ export default {
    * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts);
    * it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63), it
    * deletes notifications archived more than 180 days ago (F48), and it drops staged uploads
-   * (/v1/file_uploads) an hour old and never attached, with their chunks.
+   * (/v1/file_uploads) an hour old and never attached, with their chunks; and it tells the owners
+   * when the nightly backup or the restore drill has gone stale (Plan 9 Task 3, backup/report.ts).
    * The room purge runs after the others, so their D1 calls are spent when it takes its share.
    * Each purge runs on its own: one failing is logged and the others still run; the run then
    * fails so the dashboard shows it.
@@ -100,7 +102,7 @@ export default {
     const now = controller.scheduledTime;
     // The owner's maintenance (P8-R105): during a rollback every job here writes (purges, recounts, the
     // relation cleanup from the Workspace DO's stale cache, the backfill), so none runs; tomorrow's does.
-    if (await maintenanceOn(env.DB)) {
+    if (await isMaintenance(env)) {
       console.log(JSON.stringify({ event: 'CRON_SKIPPED_MAINTENANCE' }));
       return;
     }
@@ -127,6 +129,9 @@ export default {
       ['notifications', () => purgeArchivedNotifications(env.DB, now)],
       // Staged uploads (/v1/file_uploads) an hour old and never attached: their chunks and reservations.
       ['file uploads', () => purgeExpiredUploads(env, now, (n) => (uploadFiles = n))],
+      // Plan 9 Task 3: a nightly backup not done for 36 h or a restore drill not done for 35 days
+      // becomes an item in the owners' Inbox; backup_runs rows older than 400 days go.
+      ['backup watch', () => backupWatch(env, now)],
     ] as const;
     const first = await Promise.allSettled(purges.map(([, run]) => run()));
     const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS) - uploadFiles)]);

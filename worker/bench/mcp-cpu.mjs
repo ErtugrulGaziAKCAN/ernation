@@ -161,7 +161,10 @@ const filesStub = {
   deleteFile: async () => {},
 };
 const FILES = { idFromName: (n) => n, get: () => filesStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', FILE_URL_SECRET: 'bench-file-url-secret-of-32-characters!', PAGE_ROOM, WORKSPACE, FILES, API_LIMIT: { limit: async () => ({ success: true }) } };
+// The backup door (Plan 9 Task 1): a key made for this run; the Worker holds only its SHA-256.
+const backupKey = `erb_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')}`;
+const BACKUP_KEY_SHA256 = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(backupKey))).toString('hex');
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', FILE_URL_SECRET: 'bench-file-url-secret-of-32-characters!', PAGE_ROOM, WORKSPACE, FILES, API_LIMIT: { limit: async () => ({ success: true }) }, BACKUP_KEY_SHA256 };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -368,6 +371,25 @@ const attachmentText = JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/ca
 let attachmentReady = null;
 // As bytes: the client encodes the text, not the Worker (the runtime hands the Worker a byte stream).
 const attachmentBody = () => (attachmentReady ??= new TextEncoder().encode(attachmentText.replace('@PAGE@', bodyPage)));
+// Backup door (Plan 9 Task 1): 12 pages of ~150 KB of Turkish text after the pages above, so one rows answer
+// stops at 1,500,000 bytes; and a piece of the 1.7 MB body (500,000 source bytes, 1 MB of hex).
+const backupAfter = sql.prepare('SELECT MAX(rid) AS r FROM pages').get().r;
+for (let i = 0; i < 12; i++) {
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, ?3, '', '', ?4, ?5, 'x', 1, 'x', 1)`).run(crypto.randomUUID(), ts, `Yedek ${i}`, `Yedek ${i} ${'çalışma ğüş öç '.repeat(7_000)}`, `y${i}`);
+}
+const bigRid = sql.prepare('SELECT rid FROM pages WHERE id = ?').get(bigPage).rid;
+const backup = (path) => call(path, { headers: { authorization: `Bearer ${backupKey}` } });
+{
+  const res = await backup(`/api/backup/rows/pages?after=${backupAfter}`);
+  const text = await res.text();
+  const bytes = new TextEncoder().encode(text).length;
+  const rows = JSON.parse(text).rows.length;
+  if (res.status !== 200 || rows < 5 || rows >= 12 || bytes < 1_200_000 || bytes > 1_500_000) throw new Error(`the backup rows case answers ${res.status}, ${rows} rows, ${bytes} bytes`);
+  console.log(`backup rows case: ${rows} rows, ${bytes} bytes`);
+  const piece = await backup(`/api/backup/cell/pages/content_md?key=${bigRid}&offset=500000`);
+  if (piece.status !== 200 || (await piece.text()).length !== 1_000_000) throw new Error('the backup cell case does not answer a 500,000-byte piece');
+}
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
@@ -457,6 +479,8 @@ const scenarios = [
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
+  // Plan 9 Task 7: the whole-workspace export's plan (the owner's session): D1 builds the 2,000 pages' JSON, the Worker joins strings.
+  ['POST /api/export/workspace/plan (2,000 pages, first call with the count and spaces)', () => call('/api/export/workspace/plan', json('POST', {}, { cookie }))],
   // Plan 7 Task 3: Atlas's query through /v1 (token, pageAccess with the data source lookup, one DO
   // call whose 100 page objects pass through), and a data source read (its schema parsed and masked here).
   ['POST /v1/data_sources/:id/query (100 rows, DO stubbed with recorded text)', () => {
@@ -485,6 +509,9 @@ const scenarios = [
     name: 'query',
     arguments: { mode: 'sql', data_sources: [`collection://${gorevler}`, `collection://${projeler}`], query: `SELECT g."Ad", count(*) FROM "collection://${gorevler}" g, json_each(g."Proje") j JOIN "collection://${projeler}" p ON p.url = j.value WHERE g."Durum" = ? GROUP BY 1`, params: ['Sürüyor'] },
   })],
+  // Plan 9 Task 1: the backup door; D1 builds the answer, the Worker joins strings (schema lookup + window = 2 D1 calls).
+  ['backup rows 1.5 MB', () => backup(`/api/backup/rows/pages?after=${backupAfter}`)],
+  ['backup cell piece', () => backup(`/api/backup/cell/pages/content_md?key=${bigRid}&offset=500000`)],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   // Plan 7 Task 7 review (F3, P7-R81): create-attachment at its 1 MB data_base64 cap (a 1.4 MB JSON-RPC body; P7-R89).
   // The request text is built once, outside the measured call (the client's work, not the Worker's).

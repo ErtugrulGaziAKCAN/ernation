@@ -1,4 +1,4 @@
-import { maintenanceOn } from '../maintenance';
+import { maintenanceOn, restoreModeOn } from '../maintenance';
 import {
   foldCase,
   type Capability,
@@ -1774,7 +1774,7 @@ export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, arg
   try {
     if (tool.capability !== null) requireCapability(ctx.me, tool.capability);
     // The owner's maintenance (P8-R101): a tool that writes waits; reads go on. One D1 read.
-    if (tool.annotations.readOnlyHint !== true && (await maintenanceOn(ctx.db))) fail(503, 'maintenance');
+    if (tool.annotations.readOnlyHint !== true && (restoreModeOn(ctx.env) || (await maintenanceOn(ctx.db)))) fail(503, 'maintenance');
     return text(await tool.run(ctx, args as never));
   } catch (e) {
     if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });

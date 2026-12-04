@@ -266,11 +266,21 @@ export const en: Messages = {
     invalid_reaction: 'The reaction is not valid.',
     export_too_large: 'Too large to export: at most {max} pages.',
     export_not_allowed: 'Guests can export only pages they have full access to.',
+    export_owner_only: 'Only the owner can export the whole workspace.',
 
     // Notion import
     import_key_invalid: 'The import key is invalid or has expired.',
     invalid_import_record: 'An import record is not valid: {reason}.',
     placeholder_not_shareable: 'This person has no account yet; invite them first.',
+    // Backup
+    backup_key_invalid: 'The backup key isn’t valid.',
+    backup_table_unknown: 'This table isn’t backed up.',
+    restore_target_not_empty: 'A restore only goes into an empty database.',
+    restore_not_open: 'No restore is open.',
+    restore_manifest_mismatch: 'The open restore belongs to another night; continue with the same one.',
+    restore_order: 'Parent rows must be restored first: a row’s parent is not there yet.',
+    file_exists: 'This file’s bytes are already there.',
+    room_not_empty: 'This room already has state; reset the rooms first.',
 
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
@@ -445,6 +455,7 @@ export const en: Messages = {
       people: 'People',
       teamspaces: 'Teamspaces',
       import: 'Import from Notion',
+      backups: 'Backups',
     },
     importer: {
       hint: 'The migration tool (tools/migrate) loads the Notion workspace with this key. The import happens once; pages that come from Notion stay read-only until it is finished.',
@@ -482,7 +493,7 @@ export const en: Messages = {
       discardPaused: 'Today’s D1 budget is spent; the discard stopped where it was. Press again after {time}: it goes on from there.',
       maintenance: 'Maintenance',
       resetRooms: 'Reload rooms from D1',
-      resetRoomsHint: 'Only after a D1 Time Travel restore (docs/TASIMA.md §7): every page’s room drops its stored copy and loads from D1 when next opened. Everyone closes their ErNation tabs first.',
+      resetRoomsHint: 'Only after a D1 Time Travel restore (docs/YEDEK.md §1): every page’s room drops its stored copy and loads from D1 when next opened. Everyone closes their ErNation tabs first.',
       resetRoomsConfirm: 'Every page room’s stored copy is deleted and pages load from D1 again; open pages close. Only do this after a D1 restore.',
       resetRoomsProgress: 'Resetting rooms… {count}',
       resetRoomsDone: 'Rooms reset: {count}.',
@@ -496,6 +507,19 @@ export const en: Messages = {
       reconcile: 'Remove orphaned file chunks',
       reconcileProgress: 'Scanning file chunks… {count} removed',
       reconcileDone: 'Orphaned files removed: {count}.',
+      backupsHint: 'To go back to a backup: Settings › Backups.',
+    },
+    backups: {
+      lastNightly: 'Last nightly backup',
+      lastNightlyValue: (when: string, size: string, files: number, filesText: string) => `${when} ago · ${size} · ${filesText} ${files === 1 ? 'file' : 'files'}`,
+      lastFailure: 'Last failure: {code}',
+      lastDrill: 'Last restore drill',
+      lastDrillValue: '{when} ago',
+      lastDrillFailed: '{when} ago · failed',
+      none: 'None yet',
+      notSetUp: 'Backups are not set up. Steps: docs/KURULUM.md §10',
+      restoring: 'A restore is in progress; the workspace is read-only until it closes.',
+      timeTravel: (days: number) => `Time travel: any minute of the last ${days === 1 ? 'day' : `${days} days`} can be restored. Steps: docs/YEDEK.md §1`,
     },
     // My account
     profile: 'Profile',
@@ -706,6 +730,7 @@ export const en: Messages = {
     confirmBody: (title: string) => `“${title}” and everything in it will be deleted for good. This can’t be undone.`,
     confirm: 'Yes, delete permanently',
     cancel: 'Cancel',
+    confirmBackups: 'Encrypted backups keep it for up to 6 months; a restore returns to that night.',
     deleted: 'Page deleted permanently.',
   },
   inbox: {
@@ -740,6 +765,11 @@ export const en: Messages = {
     someone: 'Someone',
     failed: 'Couldn’t update the Inbox. Try again.',
     send: 'Send',
+    system: {
+      backup_stale: 'The nightly backup hasn’t run for {hours} hours.',
+      backup_failed: 'The last nightly backup failed ({code}).',
+      drill_due: 'No restore drill for {days} days.',
+    },
   },
   home: {
     title: 'Home',
@@ -1980,6 +2010,29 @@ export const en: Messages = {
     tooLarge: (pages: number, mb: number) => `Too large: at most ${pages} pages and ${mb} MB of files.`,
     inaccessible: 'Inaccessible page',
   },
+  workspaceExport: {
+    entry: 'Export all workspace content',
+    note: 'Only pages you can open are included; the nightly backup holds the full copy.',
+    archivedNote: 'Archived teamspaces are not included; the nightly backup holds them too.',
+    snapshotNote: 'The export is not a snapshot: changes made while it runs may or may not be included.',
+    planning: 'Preparing…',
+    progress: (done: number, total: number, part: number) => `Preparing… ${done}/${total} · part ${part}`,
+    readmeName: 'README.txt',
+    readme: (parts: number) =>
+      `ErNation workspace export (${parts} parts).\r\n\r\nExtract every part into the same folder: each part has the same root folder, and together they rebuild the whole tree.\r\nOnly pages you can open are included; the nightly backup holds the full copy. Archived teamspaces are not included; the nightly backup holds them too.\r\nThe export is not a snapshot: changes made while it ran may or may not be included.\r\nAnything that could not be exported is listed in ERRORS.txt in the last part.\r\n`,
+    errorsName: 'ERRORS.txt',
+    errorsHeader: 'These items could not be exported:',
+    failedFile: (path: string) => `File could not be read: ${path}`,
+    skippedFile: (path: string) => `File did not fit in its part: ${path}`,
+    failedPage: (path: string) => `Page body could not be read (title only): ${path}`,
+    failedCsv: (path: string) => `Database CSV could not be read: ${path}`,
+    failedProps: (path: string) => `Row properties could not be read: ${path}`,
+    failedVisible: (n: number) => `${n} links could not be checked; written as "Inaccessible page"`,
+    zipTooLarge: 'A part grew too large for the ZIP format.',
+    finished: (parts: number) => `Export finished: ${parts} parts`,
+    problems: (n: number) => `${n} items could not be exported; see ERRORS.txt`,
+  },
+
   templates: {
     newRow: 'New',
     more: 'Templates and empty page',

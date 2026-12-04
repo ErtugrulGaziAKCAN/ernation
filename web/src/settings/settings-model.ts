@@ -18,11 +18,12 @@ export function roleChoices(me: Role, target: Role): Role[] {
 export const isPeopleAdmin = (role: Role) => role === 'owner' || role === 'membership_admin';
 
 /**
- * Whether `role` may open settings section `tab`: Genel and Notion'dan taşıma (Plan 8 Task 1) are
- * the owner's, Kişiler and Teamspace'ler every non-guest's, the account sections everyone's.
+ * Whether `role` may open settings section `tab`: Genel, Notion'dan taşıma (Plan 8 Task 1) and
+ * Yedekler (Plan 9 Task 3) are the owner's, Kişiler and Teamspace'ler every non-guest's, the account
+ * sections everyone's.
  */
 export function settingsTabAllowed(tab: SettingsTab, role: Role): boolean {
-  if (tab === 'workspace' || tab === 'import') return role === 'owner';
+  if (tab === 'workspace' || tab === 'import' || tab === 'backups') return role === 'owner';
   if (tab === 'people' || tab === 'teamspaces') return role !== 'guest';
   return true;
 }

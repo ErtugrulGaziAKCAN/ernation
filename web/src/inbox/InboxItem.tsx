@@ -1,16 +1,17 @@
-import { Archive, ArchiveRestore, Check, CircleDot } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, CircleDot, DatabaseBackup } from 'lucide-react';
 import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { api, type InboxItem as Item } from '../api';
+import { api, type InboxItem as Item, type PageInboxItem, type SystemInboxItem } from '../api';
 import { useLocale, useT, type Locale } from '../i18n';
 import { Avatar } from '../ui/Avatar';
 import { toast } from '../ui/toast';
-import { inbox, openItem } from './inbox-store';
+import { inbox, openItem, systemLine } from './inbox-store';
 
 // One Inbox item (Plan 6 Task 7): who did what ("{actor} sizden bahsetti"), when, the snippet, an
 // unread dot, and on hover "Okundu say / Okunmadı say" and "Arşivle / Arşivden çıkar". Comment
 // kinds show the comment's text with a reply box ("Yanıtla…", Enter sends) and "Çöz" ("Çözüldü"
 // once resolved) for readers who may comment there. A click on the line or the snippet opens the
-// place (itemPath) and marks the item read.
+// place (itemPath) and marks the item read. An owner's backup alert (Plan 9 Task 3, a `system` item)
+// has no actor and no page: its sentence comes from its code, and a click opens Ayarlar › Yedekler.
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -30,6 +31,56 @@ export function timeAgo(at: number, now: number, locale: Locale): string {
 const isComment = (i: Item) => i.thread_id !== null;
 
 export function InboxItemRow({ item, now }: { item: Item; now: number }) {
+  return item.kind === 'system' ? <SystemItemRow item={item} now={now} /> : <PageItemRow item={item} now={now} />;
+}
+
+/** Opens the item on Enter or Space, as a click does. */
+const onOpenKey = (open: () => void) => (e: KeyboardEvent) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    open();
+  }
+};
+
+/** A backup alert: the sentence (a link to Ayarlar › Yedekler), when, the unread dot and the read and archive actions. */
+function SystemItemRow({ item, now }: { item: SystemInboxItem; now: number }) {
+  const m = useT();
+  const locale = useLocale();
+  const open = () => openItem(item);
+  return (
+    <div className={`inbox-item${item.read ? '' : ' unread'}`} data-testid="inbox-item" data-kind={item.kind} data-read={item.read}>
+      <span className="inbox-avatar inbox-system-icon" aria-hidden>
+        <DatabaseBackup size={20} />
+      </span>
+      <div className="inbox-main">
+        <div className="inbox-line">
+          <span className="inbox-sentence" role="link" tabIndex={0} onClick={open} onKeyDown={onOpenKey(open)} data-testid="inbox-open">
+            {systemLine(item, m)}
+          </span>
+          <time className="inbox-time" dateTime={new Date(item.created_at).toISOString()}>{timeAgo(item.created_at, now, locale)}</time>
+        </div>
+      </div>
+      {!item.read && <span className="inbox-dot" aria-hidden data-testid="inbox-dot" />}
+      <ItemActions item={item} />
+    </div>
+  );
+}
+
+function ItemActions({ item }: { item: Item }) {
+  const m = useT();
+  return (
+    <div className="inbox-actions">
+      <Action label={item.read ? m.inbox.markUnread : m.inbox.markRead} onClick={() => void inbox.setRead([item.id], !item.read)}>
+        {item.read ? <CircleDot size={16} /> : <Check size={16} />}
+      </Action>
+      <Action label={item.archived ? m.inbox.unarchive : m.inbox.archiveItem} onClick={() => void inbox.setArchived([item.id], !item.archived)}>
+        {item.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
+      </Action>
+    </div>
+  );
+}
+
+function PageItemRow({ item, now }: { item: PageInboxItem; now: number }) {
   const m = useT();
   const locale = useLocale();
   const [draft, setDraft] = useState('');
@@ -46,12 +97,6 @@ export function InboxItemRow({ item, now }: { item: Item; now: number }) {
     item.kind === 'assigned' ? lines.assigned(MARK, item.property_name ?? '') : item.kind === 'share' ? lines.share(MARK) : lines[item.kind](MARK);
   const [before, after] = sentence.split(MARK) as [string, string?];
   const open = () => openItem(item);
-  const onOpenKey = (e: KeyboardEvent) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      open();
-    }
-  };
 
   const send = async () => {
     const text = draft.trim();
@@ -88,7 +133,7 @@ export function InboxItemRow({ item, now }: { item: Item; now: number }) {
       </span>
       <div className="inbox-main">
         <div className="inbox-line">
-          <span className="inbox-sentence" role="link" tabIndex={0} onClick={open} onKeyDown={onOpenKey} data-testid="inbox-open">
+          <span className="inbox-sentence" role="link" tabIndex={0} onClick={open} onKeyDown={onOpenKey(open)} data-testid="inbox-open">
             {before}
             <strong>{actor}</strong>
             {after}
@@ -128,14 +173,7 @@ export function InboxItemRow({ item, now }: { item: Item; now: number }) {
         )}
       </div>
       {!item.read && <span className="inbox-dot" aria-hidden data-testid="inbox-dot" />}
-      <div className="inbox-actions">
-        <Action label={item.read ? m.inbox.markUnread : m.inbox.markRead} onClick={() => void inbox.setRead([item.id], !item.read)}>
-          {item.read ? <CircleDot size={16} /> : <Check size={16} />}
-        </Action>
-        <Action label={item.archived ? m.inbox.unarchive : m.inbox.archiveItem} onClick={() => void inbox.setArchived([item.id], !item.archived)}>
-          {item.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
-        </Action>
-      </div>
+      <ItemActions item={item} />
     </div>
   );
 }

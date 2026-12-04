@@ -36,6 +36,14 @@ export function richText(v: unknown, visible: (id: string) => boolean, inaccessi
 }
 
 /**
+ * SQL true when page `p`'s body holds something: text, or a block other than one empty paragraph
+ * (an image, a bookmark, a database…; review M8). The rule a row gets its own file by, in Plan 6's
+ * export and the whole-workspace export (Plan 9 Task 7, review F7).
+ */
+export const hasBodySql = (p: string) => `(COALESCE(${p}.content_text, '') <> '' OR (json_valid(${p}.content_json) AND (json_array_length(${p}.content_json) > 1
+        OR ${p}.content_json ->> '$[0].type' <> 'paragraph' OR json_array_length(${p}.content_json, '$[0].children') > 0)))`;
+
+/**
  * Per row of ?1 (a JSON array of row ids) for user ?2: `has_body`, its body holds something (text,
  * or a block other than one empty paragraph: an image, a bookmark, a database…; review M8), and
  * `has_pages`, a live page they can see (a guest: with full access) is right under it, no template
@@ -44,8 +52,7 @@ export function richText(v: unknown, visible: (id: string) => boolean, inaccessi
 export function rowFlagsSql(role: string): string {
   return `WITH vis AS MATERIALIZED (${myAclsSql('?2')})
     SELECT p.id,
-      (COALESCE(p.content_text, '') <> '' OR (json_valid(p.content_json) AND (json_array_length(p.content_json) > 1
-        OR p.content_json ->> '$[0].type' <> 'paragraph' OR json_array_length(p.content_json, '$[0].children') > 0))) AS has_body,
+      ${hasBodySql('p')} AS has_body,
       EXISTS (SELECT 1 FROM pages c WHERE c.parent_id = p.id AND +c.parent_kind = 'page' AND +c.trashed_at IS NULL AND ${notTemplateSql('c')}
         AND ((+c.acl_id = p.acl_id AND +p.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}))
           OR +c.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}))) AS has_pages

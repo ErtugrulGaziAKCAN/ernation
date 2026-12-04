@@ -18,11 +18,18 @@ b64u="A-Za-z0-9_-"
   echo "key=ern_$(rand 43 "$b64u")"              # token at end of file, no newline after
 } > "$tmp/leaky/ern.txt"
 printf 'x ern_%s' "$(rand 42 'A-Za-z0-9_')-" > "$tmp/leaky/ern-eof.txt"
+{
+  echo "ERNATION_BACKUP_KEY=erb_$(rand 42 'A-Za-z0-9_')-"   # 43 chars, ends in '-'
+  echo "\"erb_$(rand 43 "$b64u")\""                       # quoted
+} > "$tmp/leaky/erb.txt"
+printf 'x erb_%s' "$(rand 43 "$b64u")" > "$tmp/leaky/erb-eof.txt"
+# An age identity (the backup's private key): caught by gitleaks' default age-secret-key rule.
+echo "AGE-SECRET-KEY-1$(rand 58 'QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L')" > "$tmp/leaky/age.txt"
 echo "NOTION=ntn_$(rand 46)" > "$tmp/leaky/notion-ntn.txt"
 echo "NOTION=secret_$(rand 43)" > "$tmp/leaky/notion-secret.txt"
 echo "GOOGLE=GOCSPX-$(rand 28 "$b64u")" > "$tmp/leaky/google.txt"
 echo "const password = \"$(rand 32)\";" > "$tmp/leaky/generic.txt"
-printf 'This file mentions ern_ tokens, ntn_ and GOCSPX- prefixes but holds no secrets.\n' > "$tmp/clean/readme.txt"
+printf 'This file mentions ern_ and erb_ keys, ntn_ and GOCSPX- prefixes but holds no secrets.\n' > "$tmp/clean/readme.txt"
 
 run() { # <source dir> <report>
   gitleaks detect --no-git --no-banner --redact --source "$1" --config .gitleaks.toml \
@@ -42,6 +49,9 @@ check() { # <rule id> <file name> [min findings]
 }
 check ernation-access-token ern.txt 3
 check ernation-access-token ern-eof.txt
+check ernation-backup-key erb.txt 2
+check ernation-backup-key erb-eof.txt
+check age-secret-key age.txt
 check notion-token notion-ntn.txt
 check notion-token notion-secret.txt
 check google-oauth-client-secret google.txt

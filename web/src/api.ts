@@ -83,15 +83,16 @@ export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: num
 export type Changes = { epoch: string; seq: number; more: boolean; inbox?: number; changes: { seq: number; page_id: string; kind: string }[] };
 export type InboxKind = 'mention' | 'comment' | 'reply' | 'assigned' | 'share';
 export type InboxView = 'inbox' | 'archive';
+/** The page an Inbox item is about; `parent_id`/`parent_title` only when the reader can see the parent. */
+export type InboxPageRef = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
 /**
- * One Inbox item (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page they can
- * see now. `parent_id`/`parent_title` only when the reader can see the parent; `property_name` for
- * an assignment; `resolved` and `can_reply` for comment kinds.
+ * One Inbox item on a page (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page
+ * they can see now. `property_name` for an assignment; `resolved` and `can_reply` for comment kinds.
  */
-export type InboxItem = {
+export type PageInboxItem = {
   id: string;
   kind: InboxKind;
-  page: { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
+  page: InboxPageRef;
   thread_id: string | null;
   comment_id: string | null;
   block_id: string | null;
@@ -106,6 +107,29 @@ export type InboxItem = {
   resolved: boolean;
   can_reply: boolean;
 };
+/**
+ * An owner's backup alert (Plan 9 Task 3, P9-R75): no page, no actor; `snippet` is `<code>:<n>`
+ * (`backup_stale:<hours>`, `backup_failed:<code>`, `drill_due:<days>`). It opens Settings › Yedekler.
+ */
+export type SystemInboxItem = {
+  id: string;
+  kind: 'system';
+  page: null;
+  thread_id: null;
+  comment_id: null;
+  block_id: null;
+  property_id: null;
+  property_name: null;
+  actor: null;
+  snippet: string;
+  created_at: number;
+  read: boolean;
+  archived: boolean;
+  resolved: boolean;
+  can_reply: boolean;
+};
+/** One Inbox item (GET /api/inbox): a page item, or an owner's page-less `system` item. */
+export type InboxItem = PageInboxItem | SystemInboxItem;
 export type InboxPage = { items: InboxItem[]; unread: number; next_cursor: string | null };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
@@ -126,6 +150,20 @@ export type ImportStatus = {
 };
 /** What a close dropped: the count, and the first 200 as `{ row, property, id }`. */
 export type ImportDropped = { count: number; items: { row: string; property: string; id: string }[] };
+/**
+ * GET /api/backup/status (Plan 9 Task 3; the owner only): the newest nightly backup, the newest failed
+ * one, the newest restore drill, and D1 Time Travel's window in days. `configured`: the backup tool
+ * has reported at least once.
+ */
+export type BackupStatus = {
+  configured: boolean;
+  last_ok: { at: number; manifest: string | null; bytes: number | null; files: number | null } | null;
+  last_failure: { at: number; code: string | null } | null;
+  last_drill: { at: number; ok: boolean } | null;
+  time_travel_days: number;
+  /** A restore is open (`RESTORE_MODE`): the workspace is read-only until it closes. */
+  restoring: boolean;
+};
 /** A new import key: shown once (the server keeps only its SHA-256). */
 export type ImportKey = { key: string; key_expires_at: number };
 
@@ -341,6 +379,27 @@ export type TemplateUse = { template?: string | null; view?: string | null; valu
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
 /** POST /api/export/plan rows (Plan 6 Task 9). */
 export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
+/**
+ * POST /api/export/workspace/plan (Plan 9 Task 7, the owner only): one call's pages in id order
+ * (≤ 2,000 and ≤ about 1.5 MB), the spaces with the first call. A parent or space the owner may not know is null;
+ * `bytes`: the body as Markdown plus the page's files, what a ZIP part is packed by.
+ */
+export type WorkspacePlanPage = {
+  id: string;
+  parent_id: string | null;
+  kind: 'page' | 'database' | 'row';
+  title: string;
+  icon: string | null;
+  space_id: string | null;
+  bytes: number;
+  /** The files' part of `bytes` and their number (packing without files and by ZIP entries). */
+  file_bytes: number;
+  files: number;
+  /** A row: whether its body holds something (Plan 6's `has_body`); null for other kinds. */
+  has_body: boolean | null;
+};
+export type WorkspacePlanSpace = { id: string; kind: 'teamspace' | 'private'; name: string; archived: boolean };
+export type WorkspacePlan = { spaces?: WorkspacePlanSpace[]; pages: WorkspacePlanPage[]; next: string | null };
 /** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
 export type ExportCsvAnswer = {
   header: string[] | null;
@@ -528,6 +587,7 @@ export const api = {
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   importStatus: () => request<ImportStatus>('GET', '/api/import/status'),
+  backupStatus: () => request<BackupStatus>('GET', '/api/backup/status'),
   openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
   newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
   closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
@@ -705,15 +765,17 @@ export const api = {
     /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
     planRows: (roots: string[], signal?: AbortSignal) =>
       request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
+    /** The whole workspace's plan (the owner only), ≤ 2,000 pages a call after `cursor` (≤ 50,000 in all: 413 export_too_large). */
+    workspacePlan: (cursor: string | null, signal?: AbortSignal) => request<WorkspacePlan>('POST', '/api/export/workspace/plan', cursor ? { cursor } : {}, signal),
     /**
      * Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller
      * may not export are absent (a guest's without full access; template content unless `root`, the export's root, is one).
      */
-    pages: (ids: string[], root: string, signal?: AbortSignal) =>
-      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids, root }, signal),
+    pages: (ids: string[], root: string | null, signal?: AbortSignal) =>
+      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', root === null ? { ids } : { ids, root }, signal),
     /** Which of ≤ 1,000 ids the caller may export (as `pages`), with their titles (a body names pages by id only, P5b-R45). */
-    visible: (ids: string[], root: string, signal?: AbortSignal) =>
-      request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', { ids, root }, signal),
+    visible: (ids: string[], root: string | null, signal?: AbortSignal) =>
+      request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', root === null ? { ids } : { ids, root }, signal),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
     csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),

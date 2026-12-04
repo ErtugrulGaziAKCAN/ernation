@@ -133,6 +133,8 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/export/pages', WRITE],
   ['POST', '/api/export/plan', WRITE],
   ['POST', '/api/export/visible', WRITE],
+  // The whole-workspace export's plan (Plan 9 Task 7): the owner's web session only.
+  ['POST', '/api/export/workspace/plan', READ],
   // The Inbox (Plan 6 Task 7; the web session, F26). Its items include comments: reading it needs
   // read_comments too, so it never opens comment text to a token without it.
   ['GET', '/api/inbox', READ_COMMENTS],
@@ -162,6 +164,13 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/import/users', NONE],
   ['POST', '/api/import/batch', NONE],
   ['POST', '/api/import/file', NONE], // Task 4: the import key's file upload
+  // The backup door (Plan 9, P9-R69/F14): backup key only, never requireUser; a token or a session is
+  // 401 backup_key_invalid at the door, so these rows never open a route to one. A route of the door
+  // that needs the owner's session (GET /api/backup/status, Plan 9 Task 3) gets its own row above this one.
+  // Settings › Yedekler (Plan 9 Task 3): the owner's web session (an access token gets 403
+  // workspace_session_required after this row).
+  ['GET', '/api/backup/status', READ],
+  [['GET', ...WRITES], '/api/backup/*', NONE],
 ];
 
 /** A route as an anchored pattern over the decoded path. */

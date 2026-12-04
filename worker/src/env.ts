@@ -37,6 +37,8 @@ export interface Env {
   SQL_RUNNER: DurableObjectNamespace<SqlRunner>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
   ROOM_FLUSH_MS?: string;
+  /** Worker secret (Plan 9 Task 6): `on` while a backup is restored into this database; implies maintenance and opens the restore routes. */
+  RESTORE_MODE?: string;
   /** Tests only: pages one import discard call deletes (default DISCARD_BATCH, import/routes.ts). */
   IMPORT_DISCARD_BATCH?: string;
   /** Tests only: the discard's daily D1 caps (DISCARD_DAY_WRITES, DISCARD_DAY_READS). */
@@ -62,6 +64,13 @@ export interface Env {
    * count the credential as one that proves someone (review m1). Not a binding.
    */
   AUTH_PROOF?: { proven: boolean };
+  /**
+   * SHA-256 (lowercase hex) of the backup key `erb_…` (Worker secret, Plan 9). Unset: the backup
+   * door (`/api/backup`) does not exist and answers as an unknown route.
+   */
+  BACKUP_KEY_SHA256?: string;
+  /** The next backup key's hash during a rotation (P9-R82); the door takes either. */
+  BACKUP_KEY_SHA256_NEXT?: string;
 }
 
 /** `lang` is set by the /v1 door from Accept-Language (Notion-shaped labels such as an inaccessible page's). */

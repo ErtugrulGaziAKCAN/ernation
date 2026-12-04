@@ -13,19 +13,20 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
-import { reconcileMarks, runThreadImport, runThreadOp, type ThreadActor, type ThreadImportOp, type ThreadImportResult, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, reseedThreads, runThreadImport, runThreadOp, type ThreadActor, type ThreadImportOp, type ThreadImportResult, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessAndMaintenance, checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { epochGuard, EpochStale, isEpochGuardFailure } from './epoch';
 import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { fileSigner, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
-import { MAINTENANCE_ABORT_SQL } from '../maintenance';
+import { MAINTENANCE_ABORT_SQL, restoreModeOn } from '../maintenance';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
-import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { copyBackoff, dueWork, newClock, nextAlarm, type LagReason, type RoomClock } from './schedule';
 import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 import { VISIBLE_SQL } from '../export/export';
@@ -432,9 +433,14 @@ export class PageRoom extends YServer {
    * "too large" state, and never copies to D1. That state is stored, so D1 is not read again.
    */
   private async seed(): Promise<void> {
-    const row = await this.roomEnv.DB.prepare('SELECT content_json, content_edited_at, content_edited_by FROM pages WHERE id = ?')
-      .bind(this.name).first<{ content_json: string | null; content_edited_at: number | null; content_edited_by: string | null }>();
+    // One statement: the page, the rooms epoch its state will belong to (P9-R11) and whether threads wait for the reseed (P9-R62).
+    const row = await this.roomEnv.DB.prepare(
+      `SELECT content_json, content_edited_at, content_edited_by, (SELECT value FROM meta WHERE key = 'rooms_epoch') AS rooms_epoch,
+         EXISTS (SELECT 1 FROM comment_threads WHERE page_id = ?1) AS has_threads
+       FROM pages WHERE id = ?1`,
+    ).bind(this.name).first<{ content_json: string | null; content_edited_at: number | null; content_edited_by: string | null; rooms_epoch: string | null; has_threads: number }>();
     if (!row) return;
+    this.clock.roomsEpoch = row.rooms_epoch ?? '0';
     // The content's own time carries over, so a conflict check against what an AI read from D1 holds.
     if (row.content_edited_at !== null) {
       this.clock.lastEditAt = row.content_edited_at;
@@ -453,7 +459,113 @@ export class PageRoom extends YServer {
       this.clock.seedRejected = true;
       this.clock.oversize = true;
     }
+    // The threads map and the comment marks come from D1 (a reseed after a reset or a rewind loses both otherwise).
+    if (row.has_threads === 1) {
+      try {
+        const orphans = await reseedThreads({ doc: this.document, db: this.roomEnv.DB, pageId: this.name }, SEED);
+        if (orphans > 0) this.warnOnce('ROOM_THREAD_MARKS_ORPHANED', String(orphans));
+      } catch (e) {
+        this.warnOnce('ROOM_THREADS_RESEED_FAILED', errorKind(e));
+      }
+    }
     this.saveLocal();
+    if (this.clock.seedRejected) await this.noteLag('unreadable');
+  }
+
+  /**
+   * Every D1 write of this room goes through here (P9-R64): the epoch guard first (rooms/epoch.ts), so a
+   * room whose state belongs to a rooms epoch D1 no longer holds writes nothing. The guard's own result
+   * is cut off, so callers index their statements' results as before. A failed guard ends the room
+   * (`endStale`) and throws EpochStale; a room without a recorded epoch (stored before it existed, no
+   * hello yet) sends no guard. test/room-batch-guard.test.ts keeps a raw `.batch(` out of this folder.
+   */
+  private async roomBatch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    // A restore in progress (RESTORE_MODE, Plan 9 Task 6): a room that survived into the new D1 keeps its copy
+    // waiting (the batch fails like any D1 failure and the alarm retries) until the restore is closed and the
+    // rooms are reset; its post-backup content must never land in the half-restored database.
+    if (restoreModeOn(this.roomEnv)) throw new Error('restore_mode');
+    const db = this.roomEnv.DB;
+    const epoch = this.clock.roomsEpoch;
+    if (epoch === null) return db.batch(statements);
+    try {
+      return (await db.batch([epochGuard(db, epoch), ...statements])).slice(1);
+    } catch (e) {
+      if (!isEpochGuardFailure(e)) throw e;
+      // A room whose D1 copy lags holds the only up-to-date content: it keeps its state and takes D1's
+      // current epoch, so its next copy lands (a rewind resets rooms explicitly, rooms/reset).
+      if (this.holdsNewerThanD1()) await this.adoptEpoch();
+      else this.endStale();
+      throw new EpochStale();
+    }
+  }
+
+  /** One write statement through `roomBatch`. */
+  private async roomRun(statement: D1PreparedStatement): Promise<D1Result> {
+    return (await this.roomBatch([statement]))[0]!;
+  }
+
+  /** The room's D1 for code that batches on its own (comment threads): its `batch` is `roomBatch`. */
+  private guardedDb(): D1Database {
+    return new Proxy(this.roomEnv.DB, {
+      get: (target, key) => {
+        if (key === 'batch') return (statements: D1PreparedStatement[]) => this.roomBatch(statements);
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+  }
+
+  /** Whether this room holds content its D1 copy does not (a lag row, a refused or failing copy). */
+  private holdsNewerThanD1(): boolean {
+    const c = this.clock;
+    return c.lag !== null || c.oversize || c.seedRejected || c.copyFailures > 0;
+  }
+
+  /** The epoch D1 holds now becomes this room's (it keeps its state); a failed read changes nothing and the next guard failure tries again. */
+  private async adoptEpoch(): Promise<void> {
+    console.warn(JSON.stringify({ event: 'ROOM_EPOCH_ADOPTED_LAGGING', page: this.name }));
+    try {
+      const row = await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<{ value: string }>();
+      this.clock.roomsEpoch = row?.value ?? '0';
+      this.saveClock();
+    } catch (e) {
+      this.warnOnce('ROOM_EPOCH_ADOPT_FAILED', errorKind(e));
+    }
+  }
+
+  /**
+   * The guard failed: D1 was rewound (or its rooms epoch moved) and this room holds a document from before.
+   * It stops writing at once (`purged`), closes its sockets with 4410 (devices drop their copy and reload,
+   * Plan 8) and empties its storage through `purge({ reset })`, which also ends this instance: its next
+   * use seeds from D1. Not awaited: the caller's own D1 failure answer must come back first.
+   */
+  private endStale(): void {
+    console.warn(JSON.stringify({ event: 'ROOM_EPOCH_STALE', page: this.name }));
+    void this.purge({ reset: true, stale: true }).catch((e: unknown) => {
+      if (!String(e).includes(ROOM_RESET)) console.error('ROOM_STALE_RESET_FAILED', this.name, errorKind(e));
+    });
+  }
+
+  /**
+   * Keeps `room_d1_lag` in step with the room (migration 0039): one row while the D1 copy lags (`reason`),
+   * written once per state, none (`null`) once a copy landed. A failure here is logged and changes nothing
+   * else (the row is for the backup; the next run tries again).
+   */
+  private async noteLag(reason: LagReason | null): Promise<void> {
+    const c = this.clock;
+    if (c.lag === reason || this.purged) return;
+    const db = this.roomEnv.DB;
+    try {
+      await this.roomBatch([
+        reason === null
+          ? db.prepare('DELETE FROM room_d1_lag WHERE page_id = ?1').bind(this.name)
+          : db.prepare('INSERT INTO room_d1_lag (page_id, since, reason) VALUES (?1, ?2, ?3) ON CONFLICT (page_id) DO UPDATE SET since = excluded.since, reason = excluded.reason').bind(this.name, Date.now(), reason),
+      ]);
+      c.lag = reason;
+      this.saveClock();
+    } catch (e) {
+      if (!(e instanceof EpochStale)) this.warnOnce('ROOM_LAG_NOTE_FAILED', errorKind(e));
+    }
   }
 
   /** Edit attribution and the schedule's clock; the seed and the stored state are not edits. */
@@ -586,7 +698,7 @@ export class PageRoom extends YServer {
       // The epoch and the owner's maintenance flag (P8-R101) in one read.
       const rows = (await this.roomEnv.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('rooms_epoch', 'maintenance')`).all<{ key: string; value: string }>()).results;
       roomsEpoch = rows.find((r) => r.key === 'rooms_epoch')?.value ?? '0';
-      maintenance = rows.some((r) => r.key === 'maintenance' && r.value === '1');
+      maintenance = restoreModeOn(this.roomEnv) || rows.some((r) => r.key === 'maintenance' && r.value === '1');
     } catch (e) {
       // Without the epoch a device copy could not be judged: the client reconnects and asks again.
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
@@ -611,6 +723,11 @@ export class PageRoom extends YServer {
       return;
     }
     this.unverified.delete(connection.id);
+    // A room stored before it recorded its epoch adopts what this first hello read (P9-R11): no further D1 call.
+    if (this.clock.roomsEpoch === null) {
+      this.clock.roomsEpoch = roomsEpoch;
+      this.saveClock();
+    }
     if (connection.readyState !== OPEN) return;
     this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', roomsEpoch }));
     super.onConnect(connection, ctx);
@@ -728,6 +845,7 @@ export class PageRoom extends YServer {
     let maintenance = false;
     try {
       ({ results, maintenance } = await checkRoomAccessAndMaintenance(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)));
+      maintenance ||= restoreModeOn(this.roomEnv);
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
     }
@@ -1070,7 +1188,7 @@ export class PageRoom extends YServer {
         copy = 'refused';
       } else {
         try {
-          const results = await db.batch(out.statements);
+          const results = await this.roomBatch(out.statements);
           if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
           if (placementChanged(prevPlaced, out.placed)) this.savePlacements(out.placed);
           // A baseline past the day's index budget (P7-R98 F7) landed no row: the room stays unindexed.
@@ -1085,6 +1203,17 @@ export class PageRoom extends YServer {
           c.copyFailures = 0;
           c.copyRetryAt = null;
         } catch (e) {
+          // The room's epoch is not D1's any more: it is ending itself (endStale); nothing of this run is kept.
+          if (e instanceof EpochStale) {
+            // A room that kept its state (adoptEpoch) still owes this copy: due again at once.
+            if (!this.purged) {
+              c.d1Dirty = true;
+              c.flushedAt = before;
+              c.flushActors = [...new Set([...actors, ...c.flushActors])];
+              await this.schedule();
+            }
+            return { ...NOTHING, copy: 'retrying' };
+          }
           if (TOO_BIG.test(e instanceof Error ? e.message : '')) {
             // D1 can never hold this row: the "too large" state, until an edit makes it fit.
             c.copyFailures = 0;
@@ -1114,6 +1243,10 @@ export class PageRoom extends YServer {
         fits = true;
       }
       if (tooLarge) c.oversize = true;
+      // room_d1_lag (migration 0039): one row while D1 lags this room, gone once a copy lands.
+      if (flushed) await this.noteLag(null);
+      else if (tooLarge) await this.noteLag(c.seedRejected ? 'unreadable' : 'too_large');
+      else if (copy === 'retrying' && c.copyFailures >= 3) await this.noteLag('retrying');
     }
     let snapshot = false;
     if (snap) {
@@ -1129,7 +1262,7 @@ export class PageRoom extends YServer {
         try {
           // A page purged meanwhile gets no orphan history row.
           // Refused while the owner's maintenance is on (P8-R105): a post-bookmark body never lands as a version.
-          await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), db.prepare(
+          await this.roomBatch([db.prepare(MAINTENANCE_ABORT_SQL), db.prepare(
             `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
              SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
           ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
@@ -1137,6 +1270,14 @@ export class PageRoom extends YServer {
           c.snapFailures = 0;
           c.snapLost = false;
         } catch (e) {
+          if (e instanceof EpochStale) {
+            if (!this.purged) {
+              c.snapFirstAt = Math.min(first, c.snapFirstAt ?? first);
+              c.snapActors = [...new Set([...actors, ...c.snapActors])];
+              await this.schedule();
+            }
+            return { ...NOTHING, copy: 'retrying' };
+          }
           if (++c.snapFailures >= MAX_TRIES) {
             c.snapFailures = 0;
             c.snapLost = true;
@@ -1584,7 +1725,7 @@ export class PageRoom extends YServer {
         const idx = blockIndexStatements(db, this.name, next, null);
         // Within the day's index budget (P7-R98 F7); past it, a later read or copy tries again.
         // Refused while the owner's maintenance is on (P8-R105): the room's document may be post-bookmark.
-        const out = indexOutcome(await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), ...idx.statements]), idx, 1);
+        const out = indexOutcome(await this.roomBatch([db.prepare(MAINTENANCE_ABORT_SQL), ...idx.statements]), idx, 1);
         owned = out.owned;
         if (out.held) this.saveIndex(next.filter((id) => !owned.includes(id)));
       } catch (e) {
@@ -1612,7 +1753,7 @@ export class PageRoom extends YServer {
       db.prepare(`UPDATE ${table} SET block_id = (SELECT j.value FROM json_each(?2) j WHERE j.key = ${table}.block_id) WHERE page_id = ?1 AND block_id IN (SELECT key FROM json_each(?2))`).bind(this.name, JSON.stringify(map));
     try {
       // Refused while the owner's maintenance is on (P8-R105).
-      await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), remap('comment_threads'), remap('comments')]);
+      await this.roomBatch([db.prepare(MAINTENANCE_ABORT_SQL), remap('comment_threads'), remap('comments')]);
     } catch (e) {
       this.warnOnce('ROOM_RENAME_FAILED', errorKind(e));
       return false;
@@ -1910,7 +2051,7 @@ export class PageRoom extends YServer {
       if (this.purged) return { ok: false, status: 404, code: 'page_not_found' };
       const room = {
         doc: this.document,
-        db: this.roomEnv.DB,
+        db: this.guardedDb(),
         pageId: this.name,
         apply: (fn: () => void) => {
           this.document.transact(fn, THREAD_OP);
@@ -1977,7 +2118,7 @@ export class PageRoom extends YServer {
       ];
       let written: D1Result[];
       try {
-        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark, ...indexes]);
+        written = await this.roomBatch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark, ...indexes]);
       } catch (e) {
         this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
         return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
@@ -2107,10 +2248,10 @@ export class PageRoom extends YServer {
     let written = false;
     if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
       try {
-        const res = await db.prepare(
+        const res = await this.roomRun(db.prepare(
           `INSERT INTO history (id, page_id, at, actors, kind, restored_from, restored_from_at, snapshot, bytes)
            SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
-        ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, row!.at, gz, gz.byteLength).run();
+        ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, row!.at, gz, gz.byteLength));
         written = (res.meta.changes ?? 0) > 0;
         if (!written) refuse('page_not_found');
       } catch (e) {
@@ -2180,15 +2321,15 @@ export class PageRoom extends YServer {
       try {
         if (id === null) {
           id = crypto.randomUUID();
-          const res = await db.prepare(
+          const res = await this.roomRun(db.prepare(
             `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
              SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
-          ).bind(id, this.name, at, JSON.stringify(actors), gz, gz.byteLength).run();
+          ).bind(id, this.name, at, JSON.stringify(actors), gz, gz.byteLength));
           // The page was deleted for good meanwhile: nothing to keep, nothing to restore.
           if ((res.meta.changes ?? 0) === 0) refuse('page_not_found');
         } else {
-          await db.prepare('UPDATE history SET at = ?2, actors = ?3, snapshot = ?4, bytes = ?5 WHERE id = ?1')
-            .bind(id, at, JSON.stringify(actors), gz, gz.byteLength).run();
+          await this.roomRun(db.prepare('UPDATE history SET at = ?2, actors = ?3, snapshot = ?4, bytes = ?5 WHERE id = ?1')
+            .bind(id, at, JSON.stringify(actors), gz, gz.byteLength));
         }
       } catch (e) {
         if (e instanceof Refused) throw e;
@@ -2292,10 +2433,96 @@ export class PageRoom extends YServer {
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+    // The room no longer holds anything D1 lacks (a reset reseeds, a purged page has no copy to wait for).
+    // Unguarded on purpose: deleting this one row is right under any epoch.
+    try {
+      await this.roomEnv.DB.batch([this.roomEnv.DB.prepare('DELETE FROM room_d1_lag WHERE page_id = ?1').bind(this.name)]);
+    } catch (e) {
+      this.warnOnce('ROOM_LAG_DROP_FAILED', errorKind(e));
+    }
     if (!opts.reset) return;
     await this.ctx.storage.sync();
     if (this.loaded) this.ctx.abort(ROOM_RESET);
     this.purged = false;
+  }
+
+  /**
+   * The room's stored Yjs state, as it is in the DO's storage (`ydoc` chunks in order), for the nightly
+   * backup of a page whose D1 copy lags (Plan 9 Task 2, P9-R52, F30/F48). It never resets, seeds or
+   * checks the epoch: a plain stub calls it without loading the room, and a room that is stale is served
+   * all the same (the backup keeps what exists). A loaded room saves its unsaved changes first. An empty
+   * room gives 0 bytes.
+   */
+  async exportState(): Promise<ReadableStream<Uint8Array>> {
+    const sql = this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
+    if (this.loaded && this.localDirty && !this.purged) this.saveLocal();
+    const chunks = sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(new Uint8Array(c.data));
+        controller.close();
+      },
+    });
+  }
+
+  /**
+   * Restores a room's state from `exportState`'s bytes (Plan 9 Task 6's restore of lagging pages), only into
+   * a room that holds nothing: no stored state and not loaded in this instance (a room that was seeded or
+   * edited answers `room_not_empty`; the restore resets rooms first). Its derived storage (`refs`,
+   * `containers`, `placements`, `cursors`) is cleared, so the next copy writes baselines (P9-R65), and
+   * the clock is dirty at the current rooms epoch, so the next run copies the document to D1 or records the lag.
+   * The flush is armed at once (P9-R87): an alarm for that run, and a `room_d1_lag` row (`retrying`, written
+   * unguarded like `purge`'s delete, since the restored D1 holds none: the table is not backed up), so the room
+   * is in every later nightly until its copy lands, even if nobody opens the page. Under RESTORE_MODE the alarm's
+   * copy waits (roomBatch) and retries until the restore is over.
+   * `size` must equal the body's length; the bytes must apply as a Yjs update and stay within the room's cap.
+   */
+  async importState(body: ReadableStream<Uint8Array>, size: number): Promise<{ ok: true } | { ok: false; code: 'room_not_empty' }> {
+    const sql = this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    if (this.loaded || this.purged || sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM ydoc').one().n > 0) return { ok: false, code: 'room_not_empty' };
+    if (!Number.isSafeInteger(size) || size < 0 || size > this.maxDocBytes) throw new RangeError('state_size');
+    const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+    if (bytes.byteLength !== size) throw new RangeError('state_size');
+    // It must be a Yjs update (a clean exception otherwise, before anything is stored).
+    const probe = new Y.Doc();
+    try {
+      Y.applyUpdate(probe, bytes);
+    } finally {
+      probe.destroy();
+    }
+    let epoch: string | null = null;
+    try {
+      epoch = (await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value')) ?? '0';
+    } catch (e) {
+      this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
+    }
+    const now = Date.now();
+    // `flushedAt` now: the copy is due one flush interval later (the alarm below), not the moment the room wakes.
+    const clock: RoomClock = { ...newClock(), d1Dirty: true, lastEditAt: now, flushedAt: now, roomsEpoch: epoch };
+    const n = Math.max(1, Math.ceil(bytes.byteLength / CHUNK));
+    this.ctx.storage.transactionSync(() => {
+      // Their rows are what the last landed copy of the replaced life knew; onLoad creates the tables when they are not there yet.
+      for (const t of ['refs', 'containers', 'placements', 'cursors']) {
+        if (sql.exec('SELECT 1 FROM sqlite_schema WHERE type = \'table\' AND name = ?', t).toArray().length > 0) sql.exec(`DELETE FROM ${t}`);
+      }
+      for (let i = 0; i < n; i++) sql.exec('INSERT INTO ydoc (i, data) VALUES (?, ?)', i, bytes.slice(i * CHUNK, (i + 1) * CHUNK).buffer);
+      sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(clock));
+    });
+    // The room's content is newer than D1's row until its copy lands: the next nightly takes its state. A failed
+    // write leaves `lag` unset, so the room's own copy failures record it later.
+    try {
+      await this.roomEnv.DB.batch([
+        this.roomEnv.DB.prepare('INSERT INTO room_d1_lag (page_id, since, reason) VALUES (?1, ?2, ?3) ON CONFLICT (page_id) DO UPDATE SET since = excluded.since, reason = excluded.reason').bind(this.name, now, 'retrying'),
+      ]);
+      sql.exec('UPDATE clock SET json = ? WHERE id = 1', JSON.stringify({ ...clock, lag: 'retrying' }));
+    } catch (e) {
+      this.warnOnce('ROOM_LAG_NOTE_FAILED', errorKind(e));
+    }
+    await this.ctx.storage.setAlarm(nextAlarm(clock, now, this.timing) ?? now);
+    return { ok: true };
   }
 
   /**

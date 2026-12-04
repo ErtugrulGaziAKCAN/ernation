@@ -5,7 +5,7 @@ import { useSyncExternalStore } from 'react';
 // with a pending-requests badge opens Kişiler on its Katılma istekleri tab:
 // `people` names the Kişiler tab asked for (a new object per request).
 
-export type SettingsTab = 'account' | 'preferences' | 'connections' | 'workspace' | 'people' | 'teamspaces' | 'import';
+export type SettingsTab = 'account' | 'preferences' | 'connections' | 'workspace' | 'people' | 'teamspaces' | 'import' | 'backups';
 
 export type PeopleTab = 'members' | 'guests' | 'invites' | 'requests';
 

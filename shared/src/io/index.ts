@@ -1,7 +1,7 @@
 // Import and export (Plan 6 Tasks 9 and 10): ZIP, CSV, file names and page bodies as files.
 export { crc32, zipParts, ZipTooLarge, type ZipEntry } from './zip';
 export { parseCsv, readCsv, toCsv, type CsvDelimiter, type CsvRead } from './csv';
-export { safeFileName, safeName } from './names';
+export { nameKey, safeFileName, safeName } from './names';
 export { exportBlocks, isOwnFileUrl, refIds, titleHeading, type ExportCtx } from './export-blocks';
 export { importMarkdownParts, isUnsafeLink, MARKDOWN_IMPORT_MAX_BYTES, splitMarkdown, textToMarkdown } from './split-markdown';
 export {

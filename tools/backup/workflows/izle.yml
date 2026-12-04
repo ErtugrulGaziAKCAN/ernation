@@ -1,0 +1,48 @@
+# The morning watchdog. A template for the private backup repository (<yedek-deposu>), like yedek.yml:
+# the last good night must have started at most 24 hours ago (so one missed 03:47 night fails this 09:15
+# run), every night's manifest must be readable, and every part every kept night names must be stored with
+# its size; on Sundays each of those parts is downloaded and its SHA-256 checked. A failure fails the run,
+# and GitHub emails the owner. It needs no backup key and no age (nothing is decrypted).
+name: izle
+on:
+  schedule:
+    - cron: '15 9 * * *'
+  workflow_dispatch:
+concurrency:
+  group: izle
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  izle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: ERNATION_REF must be a commit SHA
+        env:
+          ERNATION_REF: ${{ vars.ERNATION_REF }}
+        run: |
+          if ! printf '%s' "$ERNATION_REF" | grep -Eqx '[0-9a-f]{40}'; then
+            echo "vars.ERNATION_REF 40 karakterlik bir commit SHA'sı olmalı (dal adı değil)." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ErtugrulGaziAKCAN/ernation
+          ref: ${{ vars.ERNATION_REF }}
+          path: ernation
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ernation/.nvmrc
+      - name: Install (no install scripts)
+        working-directory: ernation
+        run: npm ci --ignore-scripts
+      - name: Watch
+        working-directory: ernation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          deep=""
+          if [ "$(date -u +%u)" = 7 ]; then deep="--deep"; fi
+          npx tsx tools/backup/src/cli.ts watch --store github:${{ github.repository }} $deep

@@ -58,6 +58,21 @@ export async function dropFromRelations(ctx: RowsCtx, rows: { id: string; db: st
   return writeDrops(ctx, gone, found, by);
 }
 
+/**
+ * The rows of `rows` (database rows deleted for good, with their databases) that some row's relation
+ * value still names (Workspace.resetAfterRewind: after a D1 rewind the cleanup of a purge made before
+ * the rewound moment may never have finished). One scan, as `dropFromRelations` reads.
+ */
+export async function stillReferenced(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<{ id: string; db: string }[]> {
+  if (rows.length === 0) return [];
+  const named = new Set<string>();
+  for (const h of await scan(ctx, rows)) {
+    const values = JSON.parse(h.props ?? '{}') as Record<string, unknown>;
+    for (const k of h.keys) for (const id of strings(values[k])) named.add(id);
+  }
+  return rows.filter((r) => named.has(r.id));
+}
+
 /** A row whose relation values (under `keys`, relations targeting `db`'s rows' database) name a row that left. */
 export type Holder = { id: string; db: string; keys: string[] };
 type Found = Holder & { props: string | null };

@@ -527,7 +527,7 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 |---|---|---|---|---|
 | Markdown ve CSV dışa aktarma | Sayfa Markdown, veritabanı CSV + satır başına Markdown; callout HTML olarak; CSV'de ilişkiler metin olur | hayır | 1 | 8 |
 | Alt sayfaları dahil etme | Alt sayfalar ayrı dosya; alt sayfalar için klasör seçeneği | hayır | 1 | 8 |
-| Tüm çalışma alanını dışa aktarma | Yalnız sahip; tüm teamspace'ler, başkalarının özel sayfaları hariç | hayır | 1 | 9 |
+| Tüm çalışma alanını dışa aktarma | Yalnız sahip; tüm teamspace'ler, başkalarının özel sayfaları hariç | yapıldı (Plan 9): yalnız sahibin açabildiği sayfalar | 1 | 9 |
 | Markdown ve metin içe aktarma | Dosyalar sayfa olur | hayır | 1 | 6 |
 | CSV içe aktarma | Satırlar sayfa olur; yalnız ekler, var olanı güncellemez | hayır | 1 | 6 |
 | İçe aktarma dosya sınırları | Notion'da ücretsiz 5 MB, ücretli 50 MB (PDF 20 MB); ZIP 5 GB. Bizde (Plan 6 Task 10, ölçülen; spec §12): Markdown/metin dosyası en çok 270 KB (bir sayfanın 1,8 MB'lık D1 kopyasına sığan yoğun dosya), en çok 100 dosya; CSV en çok 1.400 satır (satır başına ~10 yazma, bir saatlik 15.000'lik içe aktarma bütçesi) ve 500 sütun | hayır | 1 | 6 |

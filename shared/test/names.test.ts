@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { safeFileName, safeName } from '../src/io';
+import { nameKey, safeFileName, safeName } from '../src/io';
 
 describe('safeName', () => {
   it('illegal characters, empty titles, duplicates and CON', () => {
@@ -36,5 +36,20 @@ describe('safeName', () => {
     expect(safeName('a'.repeat(50), new Set(), 'x', 20)).toBe('a'.repeat(20));
     // A long file name is cut before its extension (review O1).
     expect(safeFileName(`${'b'.repeat(150)}.png`, new Set(), 'x', 30)).toBe(`${'b'.repeat(26)}.png`);
+  });
+
+  it('names are unique under the Turkish case fold too (ı, I, i, İ): Windows’ NTFS folds ı to I (Plan 9 Task 7 review F14)', () => {
+    expect(nameKey('Işık')).toBe(nameKey('ışık'));
+    expect(nameKey('İstanbul')).toBe(nameKey('istanbul'));
+    expect(nameKey('ISTANBUL')).toBe(nameKey('İstanbul'));
+    expect(nameKey('S\u0327irket')).toBe(nameKey('şirket'));
+    const used = new Set<string>();
+    expect(safeName('Işık', used, 'x')).toBe('Işık');
+    expect(safeName('ışık', used, 'x')).toBe('ışık 2');
+    expect(safeName('İstanbul', used, 'x')).toBe('İstanbul');
+    expect(safeName('istanbul', used, 'x')).toBe('istanbul 2');
+    const files = new Set<string>([nameKey('Rapor.md')]);
+    expect(safeFileName('RAPOR.MD', files, 'x')).toBe('RAPOR 2.MD');
+    expect(safeFileName('rapor.md', files, 'x')).toBe('rapor 3.md');
   });
 });

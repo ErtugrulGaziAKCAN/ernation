@@ -17,6 +17,10 @@ import type { RoomTiming } from './timing';
  *   doubles from one flush interval up to COPY_BACKOFF_MAX_MS, until it lands (no banner);
  * - `snapFailures`: failed snapshot batches in a row; the third gives the snapshot up;
  * - `seedRejected`: the page's D1 content could not be read; the room started empty, is read-only and never copies to D1;
+ * - `roomsEpoch`: the `meta.rooms_epoch` the stored state belongs to (Plan 9 Task 2): seed() records it, a room stored
+ *   before this field adopts the value its first hello reads (null until then: its batches carry no guard); a
+ *   batch whose guard finds another value resets the room (rooms/epoch.ts);
+ * - `lag`: the reason of this page's `room_d1_lag` row while it has one (written once per state, deleted by the next landed copy);
  * - `snapLost`: a snapshot was given up (too large, or the third failure in a row): the current state may be in no version,
  *   so a restore saves it first (cleared when a snapshot is written).
  */
@@ -36,11 +40,16 @@ export type RoomClock = {
   snapFailures: number;
   seedRejected: boolean;
   snapLost: boolean;
+  roomsEpoch: string | null;
+  lag: LagReason | null;
 };
+
+/** Why a page's D1 copy lags its room (migration 0039 `room_d1_lag.reason`). */
+export type LagReason = 'too_large' | 'unreadable' | 'retrying';
 
 export function newClock(): RoomClock {
   return { lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], flushActors: [], mentionBy: {}, oversize: false,
-    retryAt: null, copyFailures: 0, copyRetryAt: null, snapFailures: 0, seedRejected: false, snapLost: false };
+    retryAt: null, copyFailures: 0, copyRetryAt: null, snapFailures: 0, seedRejected: false, snapLost: false, roomsEpoch: null, lag: null };
 }
 
 /** The longest wait between two tries of a failing D1 copy. */

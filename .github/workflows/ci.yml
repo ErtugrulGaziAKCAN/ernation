@@ -20,12 +20,50 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      # tools/backup's encryption suites run the real `age` (REQUIRE_AGE=1 fails them when it is missing).
+      - name: Install age (pinned, checksum verified)
+        run: |
+          V=1.3.2
+          curl -fsSL -o age.tgz "https://github.com/FiloSottile/age/releases/download/v${V}/age-v${V}-linux-amd64.tar.gz"
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  age.tgz" | sha256sum -c -
+          sudo tar xzf age.tgz -C /usr/local/bin --strip-components=1 age/age age/age-keygen
+          rm age.tgz
+          age --version
       - run: npm test
+        env:
+          REQUIRE_AGE: '1'
       - run: npm run build -w web
       # Both Worker scripts build as wrangler deploys them (the SQL runner is its own script, ernation-sql;
       # P7-R110): dry runs, nothing reaches Cloudflare. Workers Builds deploys ernation-sql first (docs/KURULUM.md §5).
       - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation-sql" --config worker/wrangler.sql.jsonc
       - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation" --config worker/wrangler.jsonc
+      # The backup manifest's zod schema stays out of every web chunk, lazy ones included
+      # (web/test/first-load.test.ts guards only the first load's static imports).
+      - name: No zod in the web bundle
+        run: |
+          if grep -l 'ZodError' web/dist/assets/*.js; then echo 'zod reached the web bundle (@ernation/shared/backup?)'; exit 1; fi
+  # Plan 9 Task 6: the backup tool's end-to-end path on two local Workers (nightly, restore, check, heal, drill).
+  backup-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install age (pinned, checksum verified)
+        run: |
+          V=1.3.2
+          curl -fsSL -o age.tgz "https://github.com/FiloSottile/age/releases/download/v${V}/age-v${V}-linux-amd64.tar.gz"
+          echo "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10  age.tgz" | sha256sum -c -
+          sudo tar xzf age.tgz -C /usr/local/bin --strip-components=1 age/age age/age-keygen
+          rm age.tgz
+          age --version
+      - run: npm ci
+      - run: npm run test:e2e -w tools/backup
+        env:
+          REQUIRE_AGE: '1'
   desktop:
     runs-on: ubuntu-latest
     steps:

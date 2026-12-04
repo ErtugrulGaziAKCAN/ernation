@@ -76,6 +76,13 @@
 .io-actions {
   margin-top: 16px;
 }
+/* The whole-workspace export's note (Plan 9 Task 7). */
+.io-note {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  line-height: 16px;
+}
 
 /* The import window (ImportDialog.tsx, CsvMapping.tsx; Task 10). */
 

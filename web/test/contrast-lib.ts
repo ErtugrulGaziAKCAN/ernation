@@ -242,6 +242,15 @@ add('inbox reply box: text on input-bg', 'text', 'input-bg', TEXT);
 add('inbox reply placeholder: text-tertiary on input-bg', 'text-tertiary', 'input-bg', LARGE);
 add('inbox switch on: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
 add('inbox switch off track: switch-off vs menu-bg', 'switch-off', 'menu-bg', LARGE);
+// Backups (Plan 9 Task 3): a backup alert's icon in the Inbox (resting and hovered row); Ayarlar ›
+// Yedekler's values and the time-travel line, and a failure newer than the last good night, in the
+// settings window (menu-bg); the permanent delete's backup line in its dialog (menu-bg).
+add('inbox backup alert icon: icon-secondary on menu-bg', 'icon-secondary', 'menu-bg', LARGE);
+add('inbox backup alert icon: icon-secondary on bg-hover over menu-bg', 'icon-secondary', ['menu-bg', 'bg-hover'], LARGE);
+add('settings backups values and time travel: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+add('settings backups not set up: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('settings backups failing: danger-text on menu-bg', 'danger-text', 'menu-bg', TEXT);
+add('permanent delete backup line: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
 // Quick find (Plan 6 Task 2): the box and its placeholder, the filter buttons (off, on, hovered),
 // a result's title, path, snippet, "Alan değeri" tag and date on the window and on the selected
 // row, "Daha fazla", the truncation hint and the key hint; the date panel's pressed choice.

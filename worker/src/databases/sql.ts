@@ -53,6 +53,10 @@ export class SentKeys {
   forget(keys: string[]): void {
     for (const k of keys) this.keys.delete(k);
   }
+  /** Forgets every key (the Workspace DO after a D1 rewind: each table is sent whole once more, P9-R63). */
+  clear(): void {
+    this.keys.clear();
+  }
 }
 
 /** What runSql needs of the Workspace DO besides the snapshots. */

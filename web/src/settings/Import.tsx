@@ -257,6 +257,9 @@ export function ImportPanel() {
             </p>
           )}
           <p className="settings-row-hint">{t.resetRoomsHint}</p>
+          <p className="settings-row-hint" data-testid="import-backups-hint">
+            {t.backupsHint}
+          </p>
         </div>
       )}
       {confirm === 'discard' && run && (
