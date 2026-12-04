@@ -69,8 +69,8 @@ vi.mock('../src/editor/room', async (orig) => {
 
 import { writeBlocks, type Block } from '@ernation/shared';
 import * as Y from 'yjs';
-import { acquireRoom, flushStoredRooms, isLive, releaseRoom, setLegacyCopyIo, setRoomsOwner, type LegacyCopyIo } from '../src/editor/live-rooms';
-import { hasUnsynced, markUnsynced, onPageHide, setUnsyncedOwner } from '../src/page/unsynced';
+import { acquireRoom, discardRecoveryCopy, flushStoredRooms, isLive, releaseRoom, setLegacyCopyIo, setRoomsOwner, type LegacyCopyIo } from '../src/editor/live-rooms';
+import { hasUnsynced, markUnsynced, onPageHide, recoveryCopyOf, setUnsyncedOwner } from '../src/page/unsynced';
 
 const UID = 'u1';
 const marker = () => JSON.parse(localStorage.getItem(`ern.unsynced.${UID}`) ?? '[]') as string[];
@@ -260,16 +260,16 @@ describe('live rooms and the unsynced marker', () => {
   });
 });
 
-describe('device copies written by an older editor (P6-R79 A)', () => {
+describe('device copies written by an older editor (P6-R80)', () => {
   const legacy = (pageId: string) => `ern-page-${UID}-${pageId}`;
-  /** An IndexedDB stand-in for the legacy copies: what exists, what was read and removed, and whether another tab holds one. */
-  function fakeIo(copies: Record<string, Uint8Array[]>, held = new Set<string>()) {
+  /** An IndexedDB stand-in for the legacy copies: what exists, what was read and removed. */
+  function fakeIo(copies: Record<string, Uint8Array[]>) {
     const calls = { read: [] as string[], removed: [] as string[] };
     const io: LegacyCopyIo = {
       existing: async (names) => names.filter((n) => n in copies),
       read: async (name) => (calls.read.push(name), copies[name] ?? []),
       remove: async (name) => void (calls.removed.push(name), delete copies[name]),
-      exclusive: async (name, fn) => (held.has(name) ? false : (await fn(), true)),
+      exclusive: async (_name, fn) => (await fn(), true),
     };
     setLegacyCopyIo(io);
     return calls;
@@ -282,6 +282,7 @@ describe('device copies written by an older editor (P6-R79 A)', () => {
   const settleAll = async () => {
     for (let i = 0; i < 5; i++) await tick();
   };
+  const docText = (f: Fake) => JSON.stringify(f.room.doc.getXmlFragment('blocknote').toJSON());
 
   beforeEach(() => {
     localStorage.clear();
@@ -290,28 +291,27 @@ describe('device copies written by an older editor (P6-R79 A)', () => {
     setRoomsOwner(UID);
   });
 
-  it('a marked page\'s legacy copy is merged once the room is synced, then deleted; nothing settles or clears the mark before', async () => {
+  it('a marked page\'s old copy is never read or merged: it is kept for recovery, and the page works as usual', async () => {
     localStorage.setItem(`ern.unsynced.${UID}`, JSON.stringify(['m1']));
     const calls = fakeIo({ [legacy('m1')]: offline('Çevrimdışı yazılan') });
     acquireRoom('m1');
     const f = fakes.get('m1')!;
     f.loaded();
-    await settleAll();
-    // Not synced yet: the copy is not read, the current copy not settled, the mark kept.
-    expect(calls.read).toEqual([]);
-    expect(f.rereads).toBe(0);
-    expect(marker()).toEqual(['m1']);
     f.status('synced');
     await settleAll();
-    expect(calls.read).toEqual([legacy('m1')]);
-    expect(calls.removed).toEqual([legacy('m1')]);
-    expect(JSON.stringify(f.room.doc.getXmlFragment('blocknote').toJSON())).toContain('Çevrimdışı yazılan');
+    expect(calls.read).toEqual([]);
+    expect(calls.removed).toEqual([]);
+    expect(docText(f)).not.toContain('Çevrimdışı yazılan');
+    expect(recoveryCopyOf('m1')).toBe(legacy('m1'));
+    // The room's own copy settles and closes as before (the old copy is not its business).
     releaseRoom('m1');
     await settleAll();
+    expect(isLive('m1')).toBe(false);
+    expect(recoveryCopyOf('m1')).toBe(legacy('m1'));
     setLegacyCopyIo(null);
   });
 
-  it('an unmarked page\'s legacy copy holds nothing unsent: it is deleted unread', async () => {
+  it('an unmarked page\'s old copy holds nothing unsent: it is deleted unread', async () => {
     const calls = fakeIo({ [legacy('m2')]: offline('Gönderilmiş') });
     acquireRoom('m2');
     const f = fakes.get('m2')!;
@@ -320,42 +320,32 @@ describe('device copies written by an older editor (P6-R79 A)', () => {
     await settleAll();
     expect(calls.read).toEqual([]);
     expect(calls.removed).toEqual([legacy('m2')]);
-    expect(JSON.stringify(f.room.doc.getXmlFragment('blocknote').toJSON())).not.toContain('Gönderilmiş');
+    expect(recoveryCopyOf('m2')).toBeNull();
     releaseRoom('m2');
     await settleAll();
     setLegacyCopyIo(null);
   });
 
-  it('a legacy copy another tab still has open is left alone, and the page keeps its mark and its copy', async () => {
+  it('a copy kept for recovery stays when the page is opened again unmarked; "Sil" deletes the copy and clears the mark', async () => {
     localStorage.setItem(`ern.unsynced.${UID}`, JSON.stringify(['m3']));
-    const calls = fakeIo({ [legacy('m3')]: offline('Eski sekmede açık') }, new Set([legacy('m3')]));
+    const calls = fakeIo({ [legacy('m3')]: offline('Kurtarılacak') });
     acquireRoom('m3');
-    const f = fakes.get('m3')!;
-    f.loaded();
-    f.status('synced');
+    fakes.get('m3')!.loaded();
     await settleAll();
-    expect(calls.read).toEqual([]);
-    expect(calls.removed).toEqual([]);
+    expect(recoveryCopyOf('m3')).toBe(legacy('m3'));
     releaseRoom('m3');
     await settleAll();
-    expect(isLive('m3')).toBe(false);
-    expect(marker()).toEqual(['m3']);
-    setLegacyCopyIo(null);
-  });
-
-  it('a room that ends for no access drops the legacy copy unread, as its own (P6-R76)', async () => {
-    localStorage.setItem(`ern.unsynced.${UID}`, JSON.stringify(['m4']));
-    const calls = fakeIo({ [legacy('m4')]: offline('Erişim gitti') });
-    acquireRoom('m4');
-    const f = fakes.get('m4')!;
-    f.loaded();
-    (f.room.ended as unknown as { set(v: RoomEnd): void }).set('no_access');
+    localStorage.setItem(`ern.unsynced.${UID}`, JSON.stringify(['m3']));
+    acquireRoom('m3');
+    fakes.get('m3')!.loaded();
     await settleAll();
-    expect(calls.read).toEqual([]);
-    expect(calls.removed).toEqual([legacy('m4')]);
-    releaseRoom('m4');
+    expect(calls.removed).toEqual([]);
+    await discardRecoveryCopy('m3');
+    expect(calls.removed).toEqual([legacy('m3')]);
+    expect(recoveryCopyOf('m3')).toBeNull();
+    expect(marker()).not.toContain('m3');
+    releaseRoom('m3');
     await settleAll();
     setLegacyCopyIo(null);
   });
 });
-

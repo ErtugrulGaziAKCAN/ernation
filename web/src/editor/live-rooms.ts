@@ -1,7 +1,4 @@
-import { messages } from '../i18n';
-import { deleteCopy, legacyCopyNames, localCopyName, markUnsynced, storedUnsynced, whileUnused } from '../page/unsynced';
-import { toast } from '../ui/toast';
-import { legacyVersionOf, mergeLegacyCopy } from './legacy-copy';
+import { deleteCopy, forgetRecovery, keepForRecovery, legacyCopyNames, localCopyName, markUnsynced, recoveryCopyOf, storedUnsynced, whileUnused } from '../page/unsynced';
 import { openRoom, readCopyUpdates, type Room } from './room';
 
 // The open rooms, per page (F2). A page's editor takes its room here and gives it back when it
@@ -20,11 +17,11 @@ import { openRoom, readCopyUpdates, type Room } from './room';
 // waits for the room's answer, then reads the copy once more.
 //
 // Copies are named with the editor schema version (P6-R79 A). A copy an older editor wrote under its
-// own name (`legacyCopyNames`) is handled once, when this tab opens the page's room: unmarked, it holds
-// nothing unsent and is deleted unread; marked, it is merged into the room's document once the room is
-// synced (legacy-copy.ts: its inserts, and only the deletions that touch nothing that editor lacked),
-// sent like any edit, then deleted. Until then the room keeps its mark and does not settle or close. A
-// legacy copy another tab still has open, or one that cannot be read, is left with the page's mark.
+// own name (`legacyCopyNames`) is never merged into a room or a live document (P6-R80): that editor
+// deleted whatever it could not show, and part of such a change leaves blocks a newer editor cannot
+// build (it then deletes them whole, comments and buttons included). When this tab opens the page's
+// room: an old copy of a page the unsynced mark names is kept, read-only, for recovery (the page's
+// notice opens it, LegacyCopyView.tsx; "Sil" deletes it with the mark); any other is deleted unread.
 
 type Live = {
   room: Room;
@@ -41,8 +38,6 @@ type Live = {
   marked: boolean;
   /** The copy could not be read again: it is kept, with its mark. */
   keep: boolean;
-  /** An older editor's copy of the page is being looked for or merged (P6-R79 A): no settling or closing meanwhile. */
-  migrating: boolean;
   /** Brings the mark up to the room's state and closes an unused room that is done. */
   follow: () => void;
 };
@@ -110,60 +105,30 @@ export function setLegacyCopyIo(io: LegacyCopyIo | null) {
   legacyIo = io ?? idbLegacyIo;
 }
 
-/** The origin of a legacy copy's merge: an edit of this browser (sent, and kept in the current copy). */
-const LEGACY_MERGE = Symbol('legacy copy');
-
-/** Resolves once the room is synced (true) or ended (false). */
-function syncedOrEnded(room: Room): Promise<boolean> {
-  return new Promise((resolve) => {
-    const check = () => {
-      if (room.ended.get()) return done(false);
-      if (room.status.get() === 'synced') done(true);
-    };
-    const offs = [room.status.subscribe(check), room.ended.subscribe(check)];
-    const done = (v: boolean) => {
-      for (const off of offs) off();
-      resolve(v);
-    };
-    check();
-  });
-}
-
-/** P6-R79 A: the copies older editors wrote of `pageId` (see the header). */
-async function migrateLegacy(pageId: string, entry: Live, names: string[], marked: boolean): Promise<void> {
-  let dropped = 0;
+/**
+ * P6-R80: the copies older editors wrote of `pageId` for account `uid`. Of a page the unsynced mark
+ * named when its room opened (`marked`), each is kept for recovery; one already kept stays; any other
+ * holds nothing unsent and is deleted (under its lock: never while another tab has it open). Never read.
+ */
+export async function checkLegacyCopies(uid: string, pageId: string, marked: boolean): Promise<void> {
   try {
-    const found = await legacyIo.existing(names);
-    if (found.length === 0) return;
-    if (!marked) {
-      for (const n of found) await legacyIo.exclusive(n, () => legacyIo.remove(n));
-      return;
-    }
-    await entry.room.loaded.catch(() => undefined);
-    const synced = await syncedOrEnded(entry.room);
-    const end = entry.room.ended.get();
-    if (!synced) {
-      // An ended room's edits can never be confirmed (P6-R76); one ended for an update leaves them to the reloaded bundle.
-      if (end !== 'update') for (const n of found) await legacyIo.exclusive(n, () => legacyIo.remove(n));
-      else entry.keep = true;
-      return;
-    }
-    for (const n of found) {
-      const done = await legacyIo.exclusive(n, async () => {
-        const updates = await legacyIo.read(n);
-        if (live.get(pageId) !== entry || entry.room.ended.get()) throw new Error('room gone');
-        dropped += mergeLegacyCopy(entry.room.doc, updates, legacyVersionOf(n), LEGACY_MERGE).dropped;
-        await legacyIo.remove(n);
-      });
-      if (!done) entry.keep = true;
+    for (const name of await legacyIo.existing(legacyCopyNames(uid, pageId))) {
+      if (marked || recoveryCopyOf(pageId) === name) keepForRecovery(uid, pageId, name);
+      else await legacyIo.exclusive(name, () => legacyIo.remove(name));
     }
   } catch {
-    entry.keep = true;
-  } finally {
-    entry.migrating = false;
-    if (dropped > 0) toast(messages().editor.legacyDropped);
-    if (live.get(pageId) === entry) entry.follow();
+    // IndexedDB refused: nothing deleted; the next opening looks again.
   }
+}
+
+/** The page's old copy kept for recovery: read for the recovery view (its own document, never a room's). */
+export const readRecoveryCopy = (name: string) => legacyIo.read(name);
+
+/** "Sil" in the recovery view: the old copy is deleted, and the page leaves the list and its unsynced mark. */
+export async function discardRecoveryCopy(pageId: string): Promise<void> {
+  const name = recoveryCopyOf(pageId);
+  if (name) await legacyIo.remove(name);
+  forgetRecovery(pageId);
 }
 
 /** The signed-in account: its rooms keep their local copies under its name. */
@@ -186,18 +151,15 @@ export function acquireRoom(pageId: string): Room {
   // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
   const lock = name ? holdShared(name) : null;
   const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
-  const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false, settled: false, settling: false, marked: false, keep: false, migrating: false, follow: () => {} };
+  const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false, settled: false, settling: false, marked: false, keep: false, follow: () => {} };
   // A copy the account's marker names (a window closed before the room confirmed its edits): this
   // room takes the mark over, pending until the copy is in the document. Then the mark follows the
   // room's own edits, so it is cleared even when the copy holds nothing the room lacks (the room
   // had them already): that copy makes no update, and the mark would otherwise stay for good.
   const stored = owner !== null && storedUnsynced(owner, pageId);
   entry.marked = stored;
-  // An older editor's copy of this page (P6-R79 A): looked for (and merged when marked) before anything settles.
-  if (owner !== null && name !== null) {
-    entry.migrating = true;
-    void migrateLegacy(pageId, entry, legacyCopyNames(owner, pageId), stored);
-  }
+  // An older editor's copy of this page (P6-R80): kept for recovery when the page was marked, else deleted.
+  if (owner !== null && name !== null) void checkLegacyCopies(owner, pageId, stored);
   const follow = () => {
     // The tab reloads for the new editor: the mark stays as it is, for the reloaded bundle.
     if (room.ended.get() === 'update') return closeIfDone(pageId, entry);
@@ -208,10 +170,10 @@ export function acquireRoom(pageId: string): Room {
       entry.settled = false;
     }
     // A mark stays until the copy is loaded and, once nothing waits, read again with nothing new.
-    const pending = own || (entry.marked && (!entry.settled || entry.migrating) && !ended);
+    const pending = own || (entry.marked && !entry.settled && !ended);
     // Only the room's own edits are at risk: a copy not loaded or read again yet stays on the device with its mark.
     markUnsynced(pageId, { pending, atRisk: own && room.status.get() !== 'synced' });
-    if (!own && !ended && entry.loaded && !entry.settled && entry.marked && !entry.migrating) void settle(pageId, entry);
+    if (!own && !ended && entry.loaded && !entry.settled && entry.marked) void settle(pageId, entry);
     closeIfDone(pageId, entry);
   };
   entry.follow = follow;
@@ -250,7 +212,7 @@ function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
   const end = entry.room.ended.get();
   if (end) return close(pageId, entry, { keep: end === 'update' });
-  if (!entry.loaded || entry.migrating || entry.room.pending.get()) return;
+  if (!entry.loaded || entry.room.pending.get()) return;
   if (entry.settled || entry.keep) close(pageId, entry);
   else void settle(pageId, entry);
 }
@@ -262,7 +224,7 @@ function closeIfDone(pageId: string, entry: Live) {
  * room closes. A read that fails keeps the copy and its mark (the next start sends what it holds).
  */
 async function settle(pageId: string, entry: Live) {
-  if (entry.settling || entry.migrating) return;
+  if (entry.settling) return;
   entry.settling = true;
   try {
     await entry.room.rereadLocal();

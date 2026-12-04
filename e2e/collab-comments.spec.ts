@@ -631,7 +631,7 @@ test('offline and back: typing offline and a comment made meanwhile merge, and n
   expect(await closes(owner)).not.toContain(4400);
 });
 
-test('an old tab\'s device copy that deleted a comment never deletes it from the room; its offline text arrives (P6-R79 A)', async () => {
+test('an old tab\'s device copy is never merged: the page keeps its comment, says so, and shows the copy read-only until "Sil" (P6-R80)', async () => {
   const id = await newPage('Eski kopya');
   await write(id, ['Yorumlanacak cümle burada.', 'Düz satır.'].join('\n\n'));
   await open(owner, id);
@@ -679,22 +679,33 @@ test('an old tab\'s device copy that deleted a comment never deletes it from the
     const marked = JSON.parse(localStorage.getItem(key) ?? '[]') as string[];
     localStorage.setItem(key, JSON.stringify([...marked, id]));
   }, { name: legacyName, bytes: copy, uid, id });
-  // The new bundle opens the page: the copy is merged once the room is synced, its deletion refused.
+  // The new bundle opens the page: the copy is not merged; the page says so.
   await open(owner, id);
-  await expect(owner.getByText('Güncellemeden önceki çevrimdışı düzenlemelerinizin bir kısmı bu sayfaya uygulanmadı.')).toBeVisible({ timeout: 10_000 });
+  await expect(owner.getByTestId('legacy-copy-notice')).toContainText('Güncellemeden önceki çevrimdışı değişiklikler uygulanmadı', { timeout: 10_000 });
   for (const page of [owner, member]) {
-    await expect(bodyOf(page)).toContainText('Eski sekmeden çevrimdışı satır', { timeout: 5_000 });
     await expect(marked(page, 'Yorumlanacak')).toBeVisible();
-    // (The other person's cursor label can sit inside the sentence: the block is matched, not the run.)
     await expect(blockOf(page, 'cümle burada.')).toHaveCount(1);
+    await expect(bodyOf(page)).not.toContainText('Eski sekmeden çevrimdışı satır');
   }
+  // "gözden geçir": the old copy, read-only and selectable, in its own window.
+  await owner.getByTestId('legacy-copy-review').click();
+  const text = owner.getByTestId('legacy-copy-text');
+  await expect(text).toContainText('Eski sekmeden çevrimdışı satır');
+  await expect(text).toContainText('Düz satır.');
+  expect(await text.evaluate((el) => getComputedStyle(el).userSelect)).not.toBe('none');
+  await text.selectText();
+  expect(await owner.evaluate(() => getSelection()?.toString() ?? '')).toContain('Eski sekmeden çevrimdışı satır');
+  // Reading it sent nothing.
+  await expect(bodyOf(member)).not.toContainText('Eski sekmeden çevrimdışı satır');
+  // "Sil": the copy and the mark go, and so does the notice.
+  await owner.getByTestId('legacy-copy-delete').click();
+  await expect(owner.getByTestId('legacy-copy-notice')).toHaveCount(0);
   await expect
     .poll(() => owner.evaluate(async (name) => ((await indexedDB.databases()).some((d) => d.name === name)), legacyName), { timeout: 10_000 })
     .toBe(false);
-  // The D1 copy has the comment's sentence too.
-  await expect
-    .poll(async () => (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content, { timeout: 10_000 })
-    .toContain('Eski sekmeden çevrimdışı satır');
-  expect((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content).toContain('Yorumlanacak cümle burada.');
+  expect(await owner.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? '[]') as string[], `ern.unsynced.${uid}`)).not.toContain(id);
+  // The D1 copy keeps the commented sentence and never got the old copy's line.
+  const content = (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content;
+  expect(content).toContain('Yorumlanacak cümle burada.');
+  expect(content).not.toContain('Eski sekmeden çevrimdışı satır');
 });
-

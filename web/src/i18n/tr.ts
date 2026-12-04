@@ -637,8 +637,14 @@ export const tr = {
     /** The room needs a newer editor (close 4426, P6-R77): the tab reloads by itself, at most once a minute. */
     update: 'ErNation güncellendi. Yeni sürüm için sayfa yenileniyor.',
     reload: 'Yenile',
-    /** A device copy an older version wrote held deletions of content that version did not know (P6-R79 A): they were not applied. */
-    legacyDropped: 'Güncellemeden önceki çevrimdışı düzenlemelerinizin bir kısmı bu sayfaya uygulanmadı. Sayfayı gözden geçirin.',
+    /** An old device copy kept for recovery (P6-R80, editor/LegacyCopyView.tsx): never applied to the page. */
+    legacyNotice: 'Güncellemeden önceki çevrimdışı değişiklikler uygulanmadı —',
+    legacyReview: 'gözden geçir',
+    legacyTitle: 'Güncellemeden önceki çevrimdışı kopya',
+    legacyHelp: 'Bu kopya sayfaya uygulanmadı. Metni seçip kopyalayarak değişikliklerinizi elle yeniden yapabilirsiniz.',
+    legacyEmpty: 'Kopya okunamadı.',
+    legacyDelete: 'Sil',
+    legacyClose: 'Kapat',
     locked: 'Bu sayfa kilitli.',
     unlockForMe: 'Bana aç',
     unlockForEveryone: 'Herkese aç',

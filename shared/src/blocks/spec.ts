@@ -120,16 +120,6 @@ export const EDITOR_SCHEMA_VERSION = 2;
 /** The room URL's query parameter that carries EDITOR_SCHEMA_VERSION. */
 export const EDITOR_SCHEMA_PARAM = 'schema';
 
-/**
- * What each editor schema version added (P6-R79): the node and mark names an older editor does not
- * know. A device copy an older editor wrote (web/src/editor/legacy-copy.ts) is sent without any
- * deletion that touches these, since that editor deletes what it cannot show. Every version from 2 to
- * EDITOR_SCHEMA_VERSION has an entry (web/test/editor-schema.test.ts checks it).
- */
-export const EDITOR_SCHEMA_ADDED: Readonly<Record<number, { nodes: readonly string[]; marks: readonly string[] }>> = {
-  2: { nodes: ['button'], marks: ['comment'] },
-};
-
 /** Block nesting levels (top-level blocks are level 1). Deeper markdown is flattened to this level;
  * parseBlocks and writeBlocks refuse deeper blocks. */
 export const MAX_DEPTH = 64;
