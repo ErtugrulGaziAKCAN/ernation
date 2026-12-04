@@ -1,4 +1,4 @@
-import { atLeast, fromNotionPropertyInput, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
+import { atLeast, fromNotionPropertyInput, fromRichText, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type NotionCtx, type RichInline, type PageMeta, type PropertyInput } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess, rankOnPageSql, type PageAccess } from '../acl/acl';
 import { fail, jsonBody } from '../auth/http';
@@ -6,7 +6,8 @@ import type { AuthUser } from '../auth/session';
 import { appendSubpages, relinkRestored } from '../content/content';
 import { dataSourceStmt, type AddressRow } from '../databases/address';
 import { unwrap } from '../databases/result';
-import { createDatabase } from '../databases/routes';
+import { createDatabase, DESCRIPTION_MAX_BODY } from '../databases/routes';
+import { descriptionVisibility, parseDescription } from '../databases/description';
 import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
@@ -26,19 +27,23 @@ export const V1_MAX_BODY = 65_536;
 
 /** A /v1 request body: JSON (no content type required: the bearer token is no ambient credential), at most 64 KB; none is `{}`. */
 export const v1Body = (c: Context<AppEnv>) => jsonBody(c, V1_MAX_BODY);
+/** A /v1 body that may carry a database's description (P7-R92 F9): as /api's, 20,000 characters in any script fit. */
+export const v1DescribedBody = (c: Context<AppEnv>) => jsonBody(c, DESCRIPTION_MAX_BODY);
 
 /** A database's own row as `databaseRowStmt` reads it. */
 export type DatabaseRow = {
   id: string; title: string; icon: string | null; cover: string | null; locked: number; trashed_at: number | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; parent_kind: string; parent_id: string | null; space_kind: string;
   schema: string; data_source_id: string | null; inline: number; parent_seen: number;
+  /** Its description's stored JSON (P7-R78), unmasked: databaseObject masks it with `seen`. */
+  description: string | null;
 };
 
 /** The database page and its `databases` row (?1 the database, ?2 the caller): `parent_seen` says whether the caller sees its parent page. */
 export function databaseRowStmt(db: D1Database, id: string, userId: string): D1PreparedStatement {
   return db.prepare(
     `SELECT p.id, p.title, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.parent_kind, p.parent_id, p.space_kind,
-            d.schema, d.data_source_id, d.inline,
+            d.schema, d.data_source_id, d.inline, d.description,
             (p.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND ${rankOnPageSql('pp', '?2')} > 0)) AS parent_seen
      FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
   ).bind(id, userId);
@@ -136,8 +141,12 @@ async function seenAddresses(c: Context<AppEnv>, me: AuthUser, values: [string |
   for (const n of named) if (n.ids.some((id) => !seen.has(id))) fail(400, n.code);
 }
 
-/** Notion's database object (data_sources: its one data source) from its row; `signedFile`: its file icon and cover signed (`databaseSigner`). */
-export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, signedFile?: FileSigner): Record<string, unknown> {
+/**
+ * The database object of `row`. `seen`: which pages its description names the reader sees
+ * (`descriptionOf`); a page they cannot see reads as Notion's inaccessible placeholder (P7-R78).
+ * `signedFile`: its file icon and cover signed (`databaseSigner`, P7-R76).
+ */
+export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, seen: (id: string) => boolean = () => false, signedFile?: FileSigner): Record<string, unknown> {
   const meta: PageMeta = {
     id: row.id, parent_kind: row.parent_kind, parent_id: row.parent_id, space_kind: row.space_kind, icon: row.icon, cover: row.cover,
     locked: row.locked === 1, trashed_at: row.trashed_at, created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at,
@@ -149,7 +158,7 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, signedFile?
     object: 'database',
     id: row.id,
     title: toRichText(row.title ? [{ type: 'text', text: row.title, styles: {} }] : [], ctx),
-    description: [],
+    description: toRichText(parseDescription(row.description) ?? [], workerNotionCtx(c, seen)),
     icon: page.icon,
     cover: page.cover,
     parent: page.parent,
@@ -165,12 +174,36 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, signedFile?
   };
 }
 
-/** The database object of `raw` as `me` sees it: one D1 call (two for a differing data source id). */
+/**
+ * Which pages the description of `row` names the caller sees (P7-R78): one D1 call when it names
+ * any, none otherwise.
+ */
+export const descriptionOf = (c: Context<AppEnv>, me: AuthUser, row: DatabaseRow) =>
+  descriptionVisibility(c.env.DB, callerOf(me), new URL(c.req.url).origin, parseDescription(row.description));
+
+/**
+ * A /v1 description input (Notion rich text; null or [] removes it) parsed, its `$hidden`
+ * placeholders marked: the Workspace DO merges it against the stored value when it writes
+ * (`describeDatabase`, P7-R92 F3), POST against none. Not rich text → 400.
+ */
+export function descriptionInput(raw: unknown): RichInline[] | null {
+  if (raw === null) return null;
+  const r = fromRichText(raw);
+  if (!r.ok) return fail(400, r.code, r.params ? { params: r.params } : {});
+  return r.inline;
+}
+
+/** Writes a /v1 description through the Workspace DO (merged against the stored value under its lock). */
+export async function writeDescription(c: Context<AppEnv>, me: AuthUser, id: string, description: RichInline[] | null): Promise<void> {
+  unwrap(await workspace(c.env).describe(callerOf(me), id, { description, merge: 'notion', origin: new URL(c.req.url).origin, lang: c.get('lang') ?? 'tr' }));
+}
+
+/** The database object of `raw` as `me` sees it: one D1 call (two for a differing data source id; one more when its description names pages). */
 async function databaseAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): Promise<Response> {
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(databaseObject(c, row, await databaseSigner(c, row)));
+  return c.json(databaseObject(c, row, await descriptionOf(c, me, row), await databaseSigner(c, row)));
 }
 
 export const v1Databases = new Hono<AppEnv>();
@@ -178,7 +211,7 @@ export const v1Databases = new Hono<AppEnv>();
 v1Databases.get('/:id', (c) => databaseAnswer(c, v1User(c, 'read_content'), c.req.param('id')));
 
 /**
- * POST /v1/databases { parent: { type: 'page_id', page_id }, title?, icon?, is_inline?,
+ * POST /v1/databases { parent: { type: 'page_id', page_id }, title?, description?, icon?, is_inline?,
  * initial_data_source: { properties } } (`insert_content`): a database under a page, as POST
  * /api/databases makes it (a workspace parent → 400 invalid_request). The title property takes the
  * name given there; relations, rollups and formulas go through PATCH /v1/data_sources/:id (Plan 4's
@@ -186,7 +219,7 @@ v1Databases.get('/:id', (c) => databaseAnswer(c, v1User(c, 'read_content'), c.re
  */
 v1Databases.post('/', async (c) => {
   const me = v1User(c, 'insert_content');
-  const body = await v1Body(c);
+  const body = await v1DescribedBody(c);
   const parent = body.parent;
   if (!isObj(parent) || (parent.type !== undefined && parent.type !== 'page_id') || parent.page_id === undefined) fail(400, 'invalid_request');
   const pageId = uuidOf(parent.page_id) ?? fail(404, 'page_not_found');
@@ -206,14 +239,17 @@ v1Databases.post('/', async (c) => {
   if (typeof inline !== 'boolean') fail(400, 'invalid_request');
   const icon = body.icon !== undefined ? fileInput(body.icon, true, 'invalid_icon') : undefined;
   await seenAddresses(c, me, [[icon, 'invalid_icon']]);
+  // Its description (P7-R78): no stored value, so no placeholder and no hidden reference passes.
+  const description = body.description !== undefined ? descriptionInput(body.description) : undefined;
   const { page } = await createDatabase(c.env.DB, me, {
     parent: { kind: 'page', id: pageId },
     title: plainOf(body.title) ?? '',
     ...(icon !== undefined ? { icon } : {}),
+    ...(description !== undefined ? { description } : {}),
     inline,
     properties,
     ...(titleName !== undefined ? { title_name: titleName } : {}),
-  });
+  }, { origin: new URL(c.req.url).origin, merge: 'notion' });
   if (!page) fail(404, 'page_not_found');
   // As POST /api/databases: the parent's body gets the database's block after the response.
   c.executionCtx.waitUntil(appendSubpages(c.env, pageId, [{ id: page.id, title: page.title, inline }], me.id));
@@ -221,8 +257,8 @@ v1Databases.post('/', async (c) => {
 });
 
 /**
- * PATCH /v1/databases/:id { title?, icon?, cover?, is_locked?, is_inline?, in_trash? | archived? }
- * (`update_content`): the database page's title, icon, cover and lock (patchPage: `edit`, a lock
+ * PATCH /v1/databases/:id { title?, description?, icon?, cover?, is_locked?, is_inline?, in_trash? | archived? }
+ * (`update_content`): the database page's title, description (P7-R78), icon, cover and lock (patchPage: `edit`, a lock
  * `full`), its placement (the DO, as POST /api/databases/:id/placement), its trash (trashPage /
  * restorePage, `full`). Answers the database object.
  *
@@ -233,7 +269,7 @@ v1Databases.post('/', async (c) => {
  */
 v1Databases.patch('/:id', async (c) => {
   const me = v1User(c, 'update_content');
-  const body = await v1Body(c);
+  const body = await v1DescribedBody(c);
   const trash = body.in_trash ?? body.archived;
   if (trash !== undefined && typeof trash !== 'boolean') fail(400, 'invalid_request');
   if (body.is_inline !== undefined && typeof body.is_inline !== 'boolean') fail(400, 'invalid_request');
@@ -245,9 +281,11 @@ v1Databases.patch('/:id', async (c) => {
   if (title !== undefined) meta.title = title;
   if (body.icon !== undefined) meta.icon = fileInput(body.icon, true, 'invalid_icon');
   if (body.cover !== undefined) meta.cover = fileInput(body.cover, false, 'invalid_cover');
+  const describes = body.description !== undefined;
+  const description = describes ? descriptionInput(body.description) : undefined;
   const { id, access } = await resolveDatabase(c, me, c.req.param('id'));
   const named = Object.keys(meta).length > 0;
-  const edits = named || inline !== undefined;
+  const edits = named || describes || inline !== undefined;
   // A database's lock and trash need `full` (P5-R71), the rest `edit`; a trashed one takes nothing
   // but its restore; a locked one takes edits only with its unlock.
   if (!atLeast(access.level, trash !== undefined || lock !== undefined ? 'full' : 'edit')) fail(403, 'forbidden');
@@ -259,6 +297,8 @@ v1Databases.patch('/:id', async (c) => {
   if (trash === false) await restorePage(db, me, id, (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env);
   if (lock === false) await patchPage(db, me, id, { ...meta, locked: false }, onMeta);
   if (inline !== undefined) unwrap(await workspace(c.env).inline(callerOf(me), id, inline));
+  // The description (P7-R78), merged against the stored value in the Workspace DO (P7-R92 F3), before a lock.
+  if (description !== undefined) await writeDescription(c, me, id, description);
   if (lock !== false && (named || lock === true)) await patchPage(db, me, id, { ...meta, ...(lock === true ? { locked: true } : {}) }, onMeta);
   if (trash === true) await trashPage(db, me, id, c.env);
   return databaseAnswer(c, me, id);

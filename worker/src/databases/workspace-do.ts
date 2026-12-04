@@ -17,6 +17,7 @@ import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
+import { describeDatabase, type DescribeAnswer, type DescribeInput } from './description';
 import { setLayout } from './layout';
 import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
 import { noTemplatesFor, type Caller } from './stub';
@@ -237,8 +238,8 @@ export class Workspace extends DurableObject {
   }
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
-  private rowsCtx(): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
+  private rowsCtx(origin?: string, raw = false): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set(), ...(origin ? { origin } : {}), ...(raw ? { raw } : {}) };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     const env = this.env as unknown as Env;
@@ -460,6 +461,19 @@ export class Workspace extends DurableObject {
       if (!r.ok) return r;
       notify(this.ctx, r.value.db, 'views', r.value.views_version);
       return ok(r.value.text);
+    });
+  }
+
+  /**
+   * A database's description (P7-R78, P7-R92 F3/F6; description.ts): merged against the value
+   * stored now, under the lock, so a hidden reference written meanwhile is never dropped. A change
+   * moves schema_version and the database's sockets get `{"t":"schema",…}`, as a schema op's do.
+   */
+  describe(by: Caller, dbId: string, input: DescribeInput): Promise<DbResult<DescribeAnswer>> {
+    return this.lockFor(by, [dbId], async () => {
+      const r = await describeDatabase(this.d1, by, dbId, input);
+      if (r.ok && r.value.changed) notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? 0, r.value.schema_version);
+      return r;
     });
   }
 
@@ -938,9 +952,9 @@ export class Workspace extends DurableObject {
    * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
    * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
-  query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+  query(by: Caller, dbId: string, input: unknown, access: { level: Level }, origin?: string): Promise<DbResult<string>> {
     return this.lockFor(by, [dbId], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(origin);
       const r = await queryRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
@@ -968,9 +982,9 @@ export class Workspace extends DurableObject {
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
    * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; raw?: boolean } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [opts.db], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(opts.origin, opts.raw === true);
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
@@ -1016,9 +1030,9 @@ export class Workspace extends DurableObject {
    * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
    * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
    */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite } = {}): Promise<DbResult<string>> {
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; origin?: string } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [dbId], async () => {
-      const ctx = this.rowsCtx();
+      const ctx = this.rowsCtx(opts.origin);
       const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
@@ -1050,10 +1064,10 @@ export class Workspace extends DurableObject {
    * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean } = {}): Promise<DbResult<string>> {
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean; origin?: string } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [rowId], async () => {
-      const ctx = this.rowsCtx();
-      const { session, ...rest } = opts;
+      const ctx = this.rowsCtx(opts.origin);
+      const { session, origin: _origin, ...rest } = opts;
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })

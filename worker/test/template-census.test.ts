@@ -79,10 +79,19 @@ const V1: Record<string, Case[]> = {
   'GET /users/:id': [{ lists: () => rest('GET', `/v1/users/${owner.id}`) }],
   'GET /databases/:id': [{ byId: (id) => rest('GET', `/v1/databases/${id}`) }],
   'POST /databases': [{ byId: (id) => rest('POST', '/v1/databases', { parent: { type: 'page_id', page_id: id }, title: [{ type: 'text', text: { content: 'Ajan' } }], initial_data_source: { properties: {} } }) }],
-  'PATCH /databases/:id': [{ byId: (id) => rest('PATCH', `/v1/databases/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) }],
+  'PATCH /databases/:id': [
+    { byId: (id) => rest('PATCH', `/v1/databases/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) },
+    // Task 9b: the description (P7-R78).
+    { byId: (id) => rest('PATCH', `/v1/databases/${id}`, { description: [{ type: 'text', text: { content: 'Ajan açıklaması' } }] }) },
+  ],
   'POST /data_sources': [{ byId: (id) => rest('POST', '/v1/data_sources', { parent: { type: 'database_id', database_id: id }, properties: {} }) }],
   'GET /data_sources/:id': [{ byId: (id) => rest('GET', `/v1/data_sources/${id}`) }],
-  'PATCH /data_sources/:id': [{ byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) }],
+  'PATCH /data_sources/:id': [
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) },
+    // Task 9b: the description and a self two-way relation with a distinct partner.
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { description: [{ type: 'text', text: { content: 'Ajan açıklaması' } }] }) },
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { properties: { Önce: { relation: { data_source_id: id, type: 'dual_property', dual_property: { synced_property_name: 'Sonra' } } } } }) },
+  ],
   'POST /data_sources/:id/query': [{ byId: (id) => rest('POST', `/v1/data_sources/${id}/query`, {}) }],
   'GET /pages/:id/properties/:propId': [{ byId: (id) => rest('GET', `/v1/pages/${id}/properties/title`) }],
   // Task 4's pages and Markdown routes (merged with Task 3).
@@ -177,9 +186,16 @@ const API: Record<string, Case[]> = {
   'GET /api/pages/:id/history/:vid': [{ byId: (id) => rest('GET', `/api/pages/${id}/history/${crypto.randomUUID()}`) }],
   'POST /api/pages/:id/history/:vid/restore': [{ byId: (id) => rest('POST', `/api/pages/${id}/history/${crypto.randomUUID()}/restore`, {}) }],
   'GET /api/databases/:id': [{ byId: (id) => rest('GET', `/api/databases/${id}`) }],
-  'PATCH /api/databases/:id/schema': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Ajan', type: 'number' } }] }) }],
+  'PATCH /api/databases/:id/schema': [
+    { byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Ajan', type: 'number' } }] }) },
+    // Task 9b: a self two-way relation with a distinct partner.
+    { byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: id } }, two_way: true, partner_name: 'Sonra' }] }) },
+  ],
+  // Task 9b: the description (P7-R78).
+  'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'Ajan', styles: {} }] }) }],
   'PATCH /api/databases/:id/views': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/views`, { ops: [] }) }],
   'PATCH /api/databases/:id/layout': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/layout`, { layout: { pinned: [], sections: [], visibility: {}, relations: {} } }) }],
+  'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'x', styles: {} }] }) }],
   'POST /api/databases/:id/placement': [{ byId: (id) => rest('POST', `/api/databases/${id}/placement`, { inline: false }) }],
   'POST /api/databases/:id/rows': [{ byId: (id) => rest('POST', `/api/databases/${id}/rows`, { rows: [{ title: 'Ajan' }] }) }],
   'POST /api/databases/:id/rows/read': [
@@ -235,6 +251,7 @@ const DO_ROUTES: Record<string, string[] | string> = {
   updateSchema: ['PATCH /api/databases/:id/schema'],
   updateViews: ['PATCH /api/databases/:id/views'],
   setLayout: ['PATCH /api/databases/:id/layout'],
+  describe: ['PATCH /api/databases/:id/description'],
   createLinkedView: ['POST /api/linked-views'],
   deleteLinkedView: 'by a linked view id, never a page id',
   inline: ['POST /api/databases/:id/placement'],
@@ -293,7 +310,12 @@ const MCP: Record<string, Case[]> = {
   'get-self': [{ lists: () => tool('get-self', {}) }],
   query: [{ byId: (id) => tool('query', { database: id }) }],
   'create-database': [{ byId: (id) => tool('create-database', { parent: { type: 'page', id }, title: 'Ajan' }) }],
-  'update-database': [{ byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) }],
+  'update-database': [
+    { byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) },
+    // Task 9b: the description, and a self two-way relation with a distinct partner.
+    { byId: (id) => tool('update-database', { id, description: 'Ajan açıklaması', changes: [] }) },
+    { byId: (id) => tool('update-database', { id, changes: [{ add: { name: 'Önce', type: 'relation', target: id, two_way: true, partner_name: 'Sonra' } }] }) },
+  ],
   'duplicate-page': [{ byId: (id) => tool('duplicate-page', { id }) }],
   'create-comment': [
     { byId: (id) => tool('create-comment', { page: id, markdown: 'Ajan' }) },

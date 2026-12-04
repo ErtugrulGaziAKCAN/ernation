@@ -283,8 +283,11 @@ export async function createPage(env: Env, db: D1Database, me: AuthUser, body: R
  * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
  */
 /** A database page's `databases` row, inserted in the page's own batch (POST /api/databases). */
-/** `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5). */
-export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean };
+/**
+ * `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5);
+ * `description`: its description's JSON (P7-R78), null for none.
+ */
+export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean; description?: string | null };
 
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
@@ -383,9 +386,9 @@ export async function createPages(
   if (database) {
     stmts.push(
       db.prepare(
-        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version)
-         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
-      ).bind(ids[0], database.schema, database.views, database.uid_prefix, database.inline ? 1 : 0),
+        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, description)
+         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
+      ).bind(ids[0], database.schema, database.views, database.uid_prefix, database.inline ? 1 : 0, database.description ?? null),
     );
   }
   stmts.push(bumpSeq(db));

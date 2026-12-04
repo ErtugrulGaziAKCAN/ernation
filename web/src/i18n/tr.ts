@@ -919,6 +919,8 @@ export const tr = {
   /** Databases (Plan 4 Task 10): the table, its cells and the row page. */
   database: {
     defaultTitle: 'Ad',
+    /** A database's description under its title (P7-R78). */
+    description: { add: 'Açıklama ekle', edit: 'Açıklamayı düzenle', label: 'Açıklama', placeholder: 'Bu veritabanı ne için?' },
     /** Inline databases and linked views in a page's body (Plan 5 Task 10). */
     inline: {
       pickerTitle: 'Bir veritabanı seçin',
@@ -1079,6 +1081,8 @@ export const tr = {
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
       partnerName: (db: string) => `${db} üzerindeki adı`,
+      partnerSelf: 'Karşı alanın adı',
+      partnerSelfHint: 'Boşsa bu alanın kendisi',
       twoWay: 'Çift yönlü ilişki',
       offText: (name: string, db: string) => `“${name}” alanı ${db} veritabanında silinecek ve değerleri gidecek. Devam edilsin mi?`,
       remove: 'Kaldır',

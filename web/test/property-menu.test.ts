@@ -80,3 +80,16 @@ describe('rollup functions', () => {
     expect(rollupFunctionsFor({ id: 'r', name: 'R', type: 'rollup', config: { relation: 'x', target: 'title', function: 'count' } }, env)).toEqual([]);
   });
 });
+
+describe('relation sides (P7-R78)', () => {
+  it('a typed partner name names the other side, in another database or as a second property of this one; empty lets the server decide', async () => {
+    const { relationSides } = await import('../src/database/RelationSettings');
+    expect(relationSides({ target: 'b', limit: null, two_way: false, partner_name: 'X' })).toEqual({});
+    expect(relationSides({ target: 'b', limit: null, two_way: true })).toEqual({ two_way: true });
+    expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: '  ' })).toEqual({ two_way: true });
+    expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: ' Görevler ' })).toEqual({ two_way: true, partner_name: 'Görevler' });
+    // A self relation: a name makes "Bağımlı Olduğu" ↔ "Bunu Bekleyen"; none keeps one property its own other side.
+    expect(relationSides({ target: 'a', limit: null, two_way: true, partner_name: 'Bunu Bekleyen' })).toEqual({ two_way: true, partner_name: 'Bunu Bekleyen' });
+    expect(relationSides({ target: 'a', limit: null, two_way: true })).toEqual({ two_way: true });
+  });
+});
