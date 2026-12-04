@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
@@ -19,15 +19,19 @@ const DAY = 86_400_000;
 const NIGHT_1 = Date.UTC(2026, 11, 2, 3, 0);
 const MIGRATIONS = { '0001_init.sql': 'CREATE TABLE pages (rid INTEGER PRIMARY KEY);\n', '0002_pages.sql': 'ALTER TABLE pages ADD COLUMN title TEXT;\n' };
 
-/** A DirStore that records every put in order. */
+/** A DirStore that records every put in order; `hidden` sets are left out of listings (a bad listing). */
 class RecordingStore implements BackupStore {
   readonly puts: string[] = [];
+  readonly hidden = new Set<string>();
   readonly inner: DirStore;
   constructor(root: string) {
     this.inner = new DirStore(root);
   }
-  listSets() {
-    return this.inner.listSets();
+  async listSets() {
+    return (await this.inner.listSets()).filter((s) => !this.hidden.has(s.name));
+  }
+  findSet(set: string) {
+    return this.inner.findSet(set);
   }
   async put(set: string, name: string, file: string) {
     this.puts.push(`${set}/${name}`);
@@ -38,6 +42,9 @@ class RecordingStore implements BackupStore {
   }
   deleteSet(set: string) {
     return this.inner.deleteSet(set);
+  }
+  deleteAsset(set: string, name: string) {
+    return this.inner.deleteAsset(set, name);
   }
 }
 
@@ -77,7 +84,8 @@ describeAge('nightly', () => {
     return { id, bytes };
   };
 
-  const ctx = (previous: Manifest | null, now: number, extra: Partial<NightlyContext> = {}): NightlyContext => ({
+  /** `previous` undefined: the nightly picks it from the store, as the CLI runs it. */
+  const ctx = (previous: Manifest | null | undefined, now: number, extra: Partial<NightlyContext> = {}): NightlyContext => ({
     target: new Target(FAKE_ORIGIN, FAKE_KEY, fake.fetch, { sleep: async (ms) => void sleeps.push(ms) }),
     store,
     recipients: [keys.recipient],
@@ -252,6 +260,42 @@ describeAge('nightly', () => {
     expect(m.tables.find((t) => t.name === 'changes')).toEqual(first.tables.find((t) => t.name === 'changes'));
   });
 
+  it('a changes chain past 30 parts restarts with a fresh full base in one part; at 29 it still appends', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    const e8 = fake.epoch.slice(0, 8);
+    const base = first.appends[0]!.parts[0]!;
+    /**
+     * The first night's manifest with a chain of `n` parts (stand-ins: copies of the first part, stored, so
+     * the listing check finds every part the night names; a restart drops them).
+     */
+    const withChain = async (n: number): Promise<Manifest> => {
+      for (let i = 2; i <= n; i++) await copyFile(join(dir, 'store', base.set, base.name), join(dir, 'store', base.set, `changes-${e8}-${i}.ndjson.gz.age`));
+      return { ...first, appends: [{ ...first.appends[0]!, parts: Array.from({ length: n }, (_, i) => ({ ...base, name: `changes-${e8}-${i + 1}.ndjson.gz.age` })) }] };
+    };
+    addPages(3);
+
+    const appended = await nightly(ctx(await withChain(29), NIGHT_1 + DAY));
+    expect(appended.appends[0]!.parts).toHaveLength(30);
+    expect(appended.appends[0]!.parts.at(-1)).toMatchObject({ name: `changes-${e8}-30.ndjson.gz.age`, rows: 3, first: 6, through: 8 });
+
+    store.puts.length = 0;
+    const restarted = await nightly(ctx(await withChain(30), NIGHT_1 + 2 * DAY));
+    const chain = restarted.appends[0]!;
+    // One part holding every row from the start; its number continues the old chain's, so names stay unique.
+    expect(chain.parts).toHaveLength(1);
+    expect(chain.parts[0]).toMatchObject({ set: 'parca-2026-12-04', name: `changes-${e8}-31.ndjson.gz.age`, rows: 8, first: 1, through: 8 });
+    expect(chain.through).toBe(8);
+    expect((await ndjson(chain.parts[0]!)).map((r) => r[0])).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(restarted.tables.find((t) => t.name === 'changes')).toEqual({ name: 'changes', kind: 'append', rows: 8, plain_sha256: sha(chain.parts[0]!.plain_sha256) });
+    expect(store.puts).toContain(`parca-2026-12-04/changes-${e8}-31.ndjson.gz.age`);
+    expect(log).toContain('changes: zincir yeniden başladı (31. parça), 8 satır');
+    // The night after appends to the new chain again.
+    addPages(1);
+    const next = await nightly(ctx(restarted, NIGHT_1 + 3 * DAY));
+    expect(next.appends[0]!.parts.map((p) => p.name)).toEqual([`changes-${e8}-31.ndjson.gz.age`, `changes-${e8}-32.ndjson.gz.age`]);
+    expect(next.appends[0]!.parts[1]).toMatchObject({ rows: 1, first: 9, through: 9 });
+  });
+
   it("the night's live history ids are in d1.tar.gz.age as d1/history.ids; an item deleted since an older part is not in them", async () => {
     const first = await nightly(ctx(null, NIGHT_1));
     const firstIds = (await readFile(join(await d1Files(first.d1), 'history.ids'), 'utf8')).split('\n').filter(Boolean);
@@ -416,6 +460,89 @@ describeAge('nightly', () => {
     expect(markers.length).toBeGreaterThan(20);
     for (const m of markers) expect(text).not.toContain(m);
     expect(text).not.toContain(FAKE_KEY);
+  });
+
+  it('picks the newest readable night from the store; a corrupt newest manifest starts a fresh full night, stores it and alerts', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    addPages(2);
+    const second = await nightly(ctx(undefined, NIGHT_1 + DAY));
+    // Picked from the store: the chain continues from the first night.
+    expect(second.stats.first_night).toBe(false);
+    expect(second.appends[0]!.parts).toHaveLength(2);
+    expect(second.store_nights).toEqual([first.id]);
+
+    await writeFile(join(dir, 'store', second.id, 'manifest.json.gz'), 'bozuk');
+    addPages(1);
+    fake.reports.length = 0;
+    const err = await nightly(ctx(undefined, NIGHT_1 + 2 * DAY)).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'previous_manifest_unreadable', manifest: 'gece-2026-12-04' });
+    // The night is whole and self-contained: a new chain from the first row, every history item and file again.
+    const third = await storedManifest('gece-2026-12-04');
+    expect(third.stats.first_night).toBe(true);
+    expect(third.appends[0]!.parts).toHaveLength(1);
+    expect(third.appends[0]!.parts[0]).toMatchObject({ set: 'parca-2026-12-04', first: 1, through: 8 });
+    expect(third.segments[0]!.parts.every((p) => p.set === 'parca-2026-12-04')).toBe(true);
+    expect(third.file_parts.every((p) => p.set === 'parca-2026-12-04')).toBe(true);
+    expect(log).toContain(`yedek listesi okunamadı: ${second.id}`);
+    expect(fake.reports).toEqual([{ kind: 'nightly', ok: false, started_at: NIGHT_1 + 2 * DAY, finished_at: expect.any(Number), code: 'previous_manifest_unreadable' }]);
+
+    // Nights go on: the next one builds on the fresh night (still alerting while the corrupt night stays,
+    // since its parts are unknown and retention refuses to delete).
+    fake.reports.length = 0;
+    const fourth = await nightly(ctx(undefined, NIGHT_1 + 3 * DAY)).catch((e: unknown) => e);
+    expect(fourth).toMatchObject({ code: 'prune_manifest_unreadable' });
+    expect((await storedManifest('gece-2026-12-05')).appends[0]!.parts.map((p) => p.set)).toEqual(['parca-2026-12-04']);
+  });
+
+  it('a night the listing misses is found by a direct lookup: its name is not reused and nothing is deleted', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    store.hidden.add(first.id);
+    store.hidden.add('parca-2026-12-02');
+    fake.reports.length = 0;
+    // A second run the same day: the listing shows nothing, but gece-2026-12-02 exists.
+    const err = await nightly(ctx(undefined, NIGHT_1 + 3_600_000)).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'prune_listing_incomplete', manifest: 'gece-2026-12-02-2' });
+    expect(await storedManifest(first.id)).toEqual(first);
+    const m = await storedManifest('gece-2026-12-02-2');
+    expect(m.store_nights).toEqual([first.id]);
+    expect(log).toContain('budama reddedildi: prune_listing_incomplete');
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: false, code: 'prune_listing_incomplete' })]);
+  });
+
+  it('a staged upload is not downloaded: it is counted in stats.staged and absent from files and file_parts', async () => {
+    const staged = addFile();
+    fake.db.prepare('UPDATE files SET page_id = NULL WHERE id = ?').run(staged.id);
+    const m = await nightly(ctx(null, NIGHT_1));
+    expect(fake.asked.filter((p) => p.startsWith('/files/'))).toHaveLength(2);
+    expect(fake.asked).not.toContain(`/files/${staged.id}`);
+    expect(m.stats.staged).toBe(1);
+    expect(m.files.map((f) => f.id)).not.toContain(staged.id);
+    expect(m.files).toHaveLength(2);
+    expect(m.dangling.files).toEqual([]);
+    const untarred = await mkdtemp(join(dir, 'files-'));
+    await untar(await open(m.file_parts[0]!), untarred);
+    expect(await readdir(untarred)).not.toContain(staged.id);
+    expect(m.file_parts[0]!.total_bytes).toBe(m.files.reduce((n, f) => n + f.size, 0));
+    // The row itself still travels in d1/files.ndjson (the restore's close drops it).
+    const rows = (await readFile(join(await d1Files(m.d1), 'files.ndjson'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as unknown[]);
+    expect(rows.find((r) => r[0] === staged.id)).toEqual([staged.id, null, expect.any(String), 'image/png', staged.bytes.length]);
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: true, files: 2 })]);
+
+    // Attached the next night: downloaded then, like any new file.
+    fake.db.prepare("UPDATE files SET page_id = 'page-0002' WHERE id = ?").run(staged.id);
+    const next = await nightly(ctx(m, NIGHT_1 + DAY));
+    expect(next.stats.staged).toBe(0);
+    expect(next.files.find((f) => f.id === staged.id)).toMatchObject({ page_id: 'page-0002', size: staged.bytes.length });
+  });
+
+  it('the nightly logs rows read per full table and no cell value', async () => {
+    addPages(2);
+    await nightly(ctx(null, NIGHT_1));
+    // `<table>: <rows>` for each full table, then the total.
+    for (const line of ['meta: 2', 'pages: 7', 'files: 2', 'notes: 0', 'page_links: 0']) expect(log).toContain(line);
+    expect(log).toContain('d1: 6 tablo, 11 satır');
+    const text = log.join('\n');
+    for (const m of markers) expect(text).not.toContain(m);
   });
 
   it('the manifest validates with manifestSchema and holds no title or file name', async () => {
