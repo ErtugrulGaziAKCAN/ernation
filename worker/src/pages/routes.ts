@@ -7,10 +7,11 @@ import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
 import { appendCopyBlock, type DuplicateAnswer } from './duplicate';
+import { pageBacklinks } from './backlinks';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, purgePage, putFavorite, restorePage, trashPage } from './write';
 import { drainRoomPurges } from '../rooms/purge';
 import { CRON_SUBREQUESTS } from '../cron-budget';
-import { getProperties, patchProperties } from '../databases/routes';
+import { applyTemplateRoute, getProperties, patchProperties } from '../databases/routes';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 
@@ -58,8 +59,12 @@ pages.patch('/:id', async (c) => {
   // A new cover, lock or view option reaches the page's open editors after the response.
   return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
 });
+// The pages linking to this one that the reader can see (Plan 6 Task 6).
+pages.get('/:id/backlinks', async (c) => jsonText(c, await pageBacklinks(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);
+// A database template applied to an empty row (Plan 6 Task 8).
+pages.post('/:id/apply-template', applyTemplateRoute);
 pages.delete('/:id', async (c) => {
   const me = await requireUser(c);
   return c.json(await trashPage(c.env.DB, me, c.req.param('id'), c.env));
@@ -69,10 +74,15 @@ pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
   return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
 });
+// `subpage_block: false`: the caller brought the block back itself (the editor's ⌘Z), so the room
+// is not asked to: its own Yjs update may not have reached the room yet, and the room would append
+// a second block (seen in CI). Omitted: true.
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
-  await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env));
+  const { subpage_block: subpageBlock = true } = await body(c);
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const relink = subpageBlock ? (p: Parameters<typeof relinkRestored>[1]) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)) : () => {};
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), relink, c.env));
 });
 /**
  * POST /api/pages/:id/duplicate {subpage_block?}: a copy of the page with what is under it, right
@@ -134,7 +144,7 @@ tree.delete('/trash/:id', async (c) => {
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);
   const n = Number(c.req.query('since') ?? 0);
-  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0));
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, me.inbox_seq));
 });
 tree.put('/favorites/:pageId', async (c) => {
   const me = await requireUser(c);

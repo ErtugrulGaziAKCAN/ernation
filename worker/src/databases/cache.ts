@@ -22,7 +22,7 @@ export type CachedRow = QueryRow & { acl_id: string; icon: string | null; cover?
 
 export type DbCache = {
   id: string;
-  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string };
+  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template?: number };
   schema: Schema;
   /** The stored views as D1 holds them (a Plan 4 view lacks Plan 5's fields until a view write normalizes it). */
   views: FullView[];
@@ -36,7 +36,9 @@ export type DbCache = {
   synced: { self: number; targets: Record<string, number> };
   next_unique_id: number;
   uid_prefix: string | null;
-  /** Live rows by id (trashed rows are dropped). */
+  /** `databases.default_template` (Plan 6 Task 8): the template "Yeni" uses in a view with no default of its own. */
+  default_template: string | null;
+  /** Live rows by id (trashed rows are dropped), templates (`template: true`, F10) among them: every row consumer skips those (`isRow`). */
   rows: Map<string, CachedRow>;
   /** Moves whenever the schema text changes: compiled formulas are keyed on it. */
   schemaRev: number;
@@ -53,13 +55,15 @@ export type DbCache = {
 
 type DbRowOut = {
   id: string; schema: string; views: string; layout: string | null; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
-  acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string;
+  default_template: string | null;
+  acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template: number;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
 export type PageRowOut = {
   id: string; title: string; icon: string | null; cover: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string;
   unique_num: number | null; props: string | null; computed: string | null; acl_id: string; props_edited_at: number | null; trashed_at: number | null; dbv: number;
   locked?: number;
+  template?: number;
 };
 
 /** The cache's memory budget (estimated): the rest of the DO's 128 MB is the regex cache, compiled formulas and request work. */
@@ -103,6 +107,22 @@ export function emailEntry(userId: string): string {
   return e;
 }
 
+/**
+ * A touched-set entry for a page a rich text value names (backport of P7-R103): a page mention or
+ * a relative `/p/<id>` link. A computed value that read one is restricted for a reader who cannot
+ * see that page (its label would show through).
+ */
+export const REF_MARK = '#';
+export const refEntry = (pageId: string) => REF_MARK + pageId;
+/** The page a touched-set entry names by reference, else null. */
+export function refReadOf(entry: string): string | null {
+  return entry.startsWith(REF_MARK) ? entry.slice(REF_MARK.length) : null;
+}
+
+/** A relative link to a page of this workspace (`/p/<id>`): its id; null for any other address. */
+const OWN_PAGE_LINK = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+export const linkedPage = (href: unknown): string | null => (typeof href === 'string' ? OWN_PAGE_LINK.exec(href.trim())?.[1]?.toLowerCase() ?? null : null);
+
 /** The person a touched-set entry names when it is an email read, else null (a row id). */
 export function emailReadOf(entry: string): string | null {
   return entry.startsWith(EMAIL_MARK) ? entry.slice(EMAIL_MARK.length) : null;
@@ -130,12 +150,17 @@ export function rowOf(r: PageRowOut, schema: Schema): CachedRow {
     parent_item: parentItemOf(schema, values), acl_id: r.acl_id, icon: r.icon, props_edited_at: r.props_edited_at, dbv: r.dbv,
     ...(r.cover ? { cover: r.cover } : {}),
     ...(r.locked ? { locked: 1 } : {}),
+    ...(r.template ? { template: true as const } : {}),
   };
 }
 
+/** A live row of a view, count, relation or computed value: not a template (Plan 6 Task 8, F10). */
+export const isRow = (r: { template?: true }): boolean => !r.template;
+
 // `locked` changes go through PATCH /api/pages/:id, which also sets edited_at: rows_version_au catches them up;
-// `cover` is in that trigger's column list itself (0019, F12).
-export const ROW_COLUMNS = `id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked`;
+// `cover` is in that trigger's column list itself (0019, F12). `template` (0025) never changes on a
+// page once written (a template stays one; its copies are written with 0).
+export const ROW_COLUMNS = `id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked, template`;
 
 /** The relation targets of a schema (a self relation included). */
 export function targetsOfSchema(schema: Schema): Set<string> {
@@ -400,8 +425,8 @@ export class DbCacheStore {
         ? []
         : [
             db.prepare(
-              `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix,
-                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title
+              `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix, d.default_template,
+                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title, p.under_template
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
             ...ids.map((id, i) =>
@@ -442,7 +467,7 @@ export class DbCacheStore {
         if (entry) this.evict(id);
         entry = {
           id, page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
-          rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
+          default_template: d.default_template, rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);
         fresh.add(id);
@@ -450,7 +475,10 @@ export class DbCacheStore {
         const e = entry!;
         const schemaMoved = JSON.stringify(e.schema) !== JSON.stringify(schema);
         const subItemsMoved = JSON.stringify(e.schema.sub_items) !== JSON.stringify(schema.sub_items);
-        Object.assign(e, { page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix, used: this.tick });
+        Object.assign(e, {
+          page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
+          default_template: d.default_template, used: this.tick,
+        });
         if (schemaMoved) e.schemaRev = ++this.revs;
         if (subItemsMoved) for (const r of e.rows.values()) r.parent_item = parentItemOf(schema, r.values);
       }
@@ -468,7 +496,8 @@ export class DbCacheStore {
 
   /**
    * Brings the given databases up to date in one D1 batch (`ensureStatements`). `changed`: per
-   * database, the ids of the rows read.
+   * database, the ids of the rows read. A read only: even a cold `ensure` writes nothing (rows'
+   * search_props are filled by the backfill, backfill.ts, never by a read; Plan 6 F17).
    */
   async ensure(dbIds: string[]): Promise<Ensured> {
     const { stmts, apply } = this.ensureStatements(dbIds);
@@ -478,7 +507,7 @@ export class DbCacheStore {
 }
 
 function pageOf(d: DbRowOut): DbCache['page'] {
-  return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title };
+  return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title, under_template: d.under_template };
 }
 
 /**

@@ -108,8 +108,19 @@ const KV = {
 };
 
 // Page rooms: content writes are one RPC to the page's Durable Object, which converts the
-// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here.
-const roomStub = { writeContent: async () => ({ ok: true, editedAt: Date.now() }) };
+// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here. A
+// comment-thread write (Plan 6 Task 3) is one `threadOp` RPC too, answered with the thread.
+const threadAnswer = (body) => {
+  const at = new Date();
+  return {
+    type: 'thread', id: crypto.randomUUID(), createdAt: at, updatedAt: at, resolved: false, metadata: { anchor: 'page' },
+    comments: [{ type: 'comment', id: crypto.randomUUID(), userId: 'x', createdAt: at, updatedAt: at, reactions: [], metadata: { author: { id: 'x', name: 'Sahip' } }, body }],
+  };
+};
+const roomStub = {
+  writeContent: async () => ({ ok: true, editedAt: Date.now() }),
+  threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
+};
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
 // The Workspace DO (Plan 4 Task 8): row values and queries are one RPC each, answered with JSON
 // text the DO builds (recorded shapes below); only the Worker's side is measured here.
@@ -120,6 +131,7 @@ const workspaceStub = {
   createRows: async (_by, _db, rows) => ({ ok: true, value: dbAnswers.created(rows.length) }),
   writeValues: async () => ({ ok: true, value: dbAnswers.written }),
   duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
+  exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
 const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
@@ -140,6 +152,20 @@ const token = (await (await call('/api/tokens', json('POST', { label: 'Ölçüm'
 sql.prepare(`WITH RECURSIVE n(i, h) AS (SELECT 1, lower(hex(randomblob(16))) UNION ALL SELECT i + 1, lower(hex(randomblob(16))) FROM n WHERE i < 3000)
   INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
   SELECT substr(h, 1, 8) || '-' || substr(h, 9, 4) || '-4' || substr(h, 14, 3) || '-8' || substr(h, 18, 3) || '-' || substr(h, 21, 12), ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Belge ' || i, 'belge ' || i, '', 'b' || printf('%05d', i), 'x', 1, 'x', 1 FROM n`).run(ts);
+
+// A 401-page subtree for the search `in` filter: a root, 20 children, 19 grandchildren under each.
+const dalRoot = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Dal kökü', 'dal koku', '', 'a2', 'x', 1, 'x', 1)`).run(dalRoot, ts);
+for (let i = 0; i < 20; i++) {
+  const kid = crypto.randomUUID();
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'page', 'teamspace', ?3, 't:' || ?3, ?4, ?5, '', ?6, 'x', 1, 'x', 1)`).run(kid, dalRoot, ts, `Dal belgesi ${i}`, `dal belgesi ${i}`, `c${i}`);
+  for (let j = 0; j < 19; j++) {
+    sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+      VALUES (?1, ?2, 'page', 'teamspace', ?3, 't:' || ?3, ?4, ?5, '', ?6, 'x', 1, 'x', 1)`).run(crypto.randomUUID(), kid, ts, `Dal belgesi alt ${j}`, `dal belgesi alt ${j}`, `d${j}`);
+  }
+}
 
 // A page with a 50 KB body (markdown in D1, as the room copies it).
 const body50 = Array.from({ length: 500 }, (_, i) => `Paragraf ${i}: ${'içerik '.repeat(13)}`).join('\n').slice(0, 50_000);
@@ -214,6 +240,27 @@ dbAnswers = {
     next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
   }),
 };
+// Export (Plan 6 Task 9): four page bodies of ~480 KB (420,000 characters; a 1.5 MB answer stops
+// after three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
+const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 420_000), styles: {} }], children: [] }]);
+const exportPages = Array.from({ length: 4 }, () => crypto.randomUUID()).sort();
+for (const [i, id] of exportPages.entries()) {
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_json, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, ?3, '', '', ?4, ?5, 'x', 1, 'x', 1)`).run(id, ts, `Dışa ${i}`, exportBody(i), `e${i}`);
+}
+const visibleIds = sql.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1000`).all(ts).map((r) => r.id);
+dbAnswers.csv = JSON.stringify({
+  header: null,
+  csv: Array.from({ length: 1000 }, (_, i) => `"Görev ${i}: raporu gözden geçir",Sürüyor,"acil, iç",2 Aralık 2026,Sahip,${i},+90 555 000 00 00,Evet,GOREV-${i + 1},Proje A,${1000 + i},${2 * i}\r\n`).join(''),
+  rows: Array.from({ length: 1000 }, (_, i) => ({ id: crypto.randomUUID(), title: `Görev ${i}: raporu gözden geçir`, has_body: i % 3 === 0 })),
+  next_cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9',
+});
+{
+  const first = await (await call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))).json();
+  const bytes = new TextEncoder().encode(JSON.stringify(first)).length;
+  if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
+  console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
+}
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
@@ -228,13 +275,20 @@ const tool = async (name, args) => {
   return JSON.parse(result.content[0].text);
 };
 
+/** A REST call with the owner's session that must answer 200. */
+const rest = async (path, body) => {
+  const res = await call(path, json('POST', body, { cookie }));
+  if (res.status !== 200) throw new Error(`${path}: ${res.status} ${await res.text()}`);
+  return res;
+};
+
 /** CPU (ms) of one request: total minus SQLite, and its D1 round trips. */
 async function measure(fn) {
   sqliteCpu = 0; roundTrips = 0;
   const t0 = cpu();
   const res = await fn();
   // A refused call would measure the refusal: stop instead.
-  if (res?.text && /"isError":true/.test(await res.text())) throw new Error(`the measured call was refused: ${current}`);
+  if (res?.status >= 400 || (res?.text && /"isError":true/.test(await res.text()))) throw new Error(`the measured call was refused: ${current}`);
   const total = cpu() - t0;
   return { worker: (total - sqliteCpu) / 1000, sqlite: sqliteCpu / 1000, d1: roundTrips };
 }
@@ -245,6 +299,11 @@ const scenarios = [
   ['initialize', () => mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'bench', version: '0' } })],
   ['tools/list', () => mcp('tools/list')],
   ['search "bel" (3,000 matches)', () => mcp('tools/call', { name: 'search', arguments: { query: 'bel' } })],
+  // Plan 6 Task 1: POST /api/search (REST shape; the MCP tool above is its 'mcp' shape).
+  ['POST /api/search best "bel" (3,000 matches)', () => rest('/api/search', { q: 'bel' })],
+  ['POST /api/search edited_desc "bel" (1,000 of 3,000 matches)', () => rest('/api/search', { q: 'bel', sort: 'edited_desc' })],
+  ['POST /api/search "belgesi" in a 401-page subtree', () => rest('/api/search', { q: 'belgesi', in: [dalRoot] })],
+  ['POST /api/search best "bel", a filter no one matches (1,000 matches read)', () => rest('/api/search', { q: 'bel', created_by: ['00000000-0000-4000-8000-000000000000'] })],
   ['fetch', async () => { const id = (await tool('search', { query: 'belge 17' })).results[0].id; return () => mcp('tools/call', { name: 'fetch', arguments: { id } }); }],
   ['get-teamspace (≤ 100 of 3,000 top pages)', () => mcp('tools/call', { name: 'get-teamspace', arguments: { id: ts } })],
   ['create-pages ×20', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'teamspace', id: ts }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Yeni ${i}` })) } })],
@@ -265,6 +324,17 @@ const scenarios = [
   ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
   // Plan 4 Task 9: the Worker resolves the id and passes the DO's JSON through.
   ['duplicate-page (DO stubbed)', () => mcp('tools/call', { name: 'duplicate-page', arguments: { id: gorevRow } })],
+  // Plan 6 Task 3: a comment write over REST (session, pageAccess, one threadOp RPC; the room stubbed).
+  ['POST /api/pages/:id/threads, a short comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Bu bölümü gözden geçirelim.', styles: {} }] }] }, metadata: { anchor: 'page' },
+  }, { cookie }))],
+  ['POST /api/pages/:id/threads, a 16 KB comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'uzun yorum '.repeat(1450), styles: {} }] }] }, metadata: { anchor: 'page' },
+  }, { cookie }))],
+  // Plan 6 Task 9: export through the web session (an access token is refused, F26); D1 builds the JSON.
+  ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
+  ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
+  ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

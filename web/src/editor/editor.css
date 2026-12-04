@@ -1359,3 +1359,119 @@
   box-shadow: var(--shadow-menu);
   transform: translateX(-50%);
 }
+
+/* The button block (Plan 6 Task 11): a gray rounded button with an emoji and a name; a gear beside
+   it, shown on hover and focus, opens its settings. A reader who cannot edit sees it disabled. */
+.ern-editor .ern-button-block {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 2px 0;
+}
+.ern-editor .ern-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--button-bg);
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
+}
+.ern-editor .ern-button:hover {
+  background: var(--button-bg-hover);
+}
+.ern-editor .ern-button[aria-disabled='true'] {
+  cursor: default;
+}
+.ern-editor .ern-button[aria-disabled='true']:hover {
+  background: var(--button-bg);
+}
+.ern-editor .ern-button-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ern-editor .ern-button-gear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--icon-secondary);
+  cursor: pointer;
+  opacity: 0;
+}
+.ern-editor .ern-button-block:hover .ern-button-gear,
+.ern-editor .ern-button-block:focus-within .ern-button-gear {
+  opacity: 1;
+}
+.ern-editor .ern-button-gear:hover {
+  background: var(--button-hover);
+}
+.ern-button-settings {
+  padding: 12px;
+}
+.ern-button-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ern-button-name-row {
+  display: flex;
+  gap: 6px;
+}
+.ern-button-icon-pick {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  color: var(--icon-secondary);
+  font-size: 18px;
+  cursor: pointer;
+}
+.ern-button-name-row .text-input {
+  flex: 1;
+  min-width: 0;
+}
+.ern-button-action {
+  color: var(--text);
+  font-size: var(--menu-text-size);
+}
+.ern-button-where {
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.ern-button-radio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  color: var(--text);
+  font-size: var(--menu-text-size);
+}
+.ern-button-editor-frame {
+  max-height: 260px;
+  overflow: auto;
+  padding: 4px 4px 4px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+}
+.ern-button-foot {
+  display: flex;
+  justify-content: flex-end;
+}

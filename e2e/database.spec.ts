@@ -100,7 +100,7 @@ test('add a row, type a title, set Sayı, Seçim (new option), Tarih, Onay kutus
   await openDb(owner, db.page.id);
   await expect(owner.getByTestId('db-empty')).toHaveText('Henüz satır yok. Eklemek için “Yeni”ye tıklayın.');
 
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${db.page.id}/rows`) && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${db.page.id}/rows/from-template`) && r.ok());
   await owner.getByTestId('db-new-row').click();
   const rowId = ((await (await created).json()) as { rows: { id: string }[] }).rows[0]!.id;
   // The new row's title is a field already.

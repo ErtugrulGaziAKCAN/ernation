@@ -1,8 +1,10 @@
-import { api, type After, type ParentRef, type User } from '../api';
+import { useSyncExternalStore } from 'react';
+import { api, ApiError, TIMED_OUT, type After, type ParentRef, type User } from '../api';
 import { errorText, messages } from '../i18n';
 import { updateMe } from '../me';
 import { resolvedTheme, setTheme } from '../theme';
 import { toast } from '../ui/toast';
+import { startTypeAhead } from '../ui/type-ahead';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
 import { expandRow } from './sidebar-prefs';
@@ -18,19 +20,59 @@ export function openPage(pageId: string, opts: { newTab?: boolean; title?: strin
   tabsStore().open(pageId, opts);
 }
 
-/** A new page under `parent`; it opens in the active tab with its title focused. */
+/**
+ * A new page under `parent`; it opens in the active tab with its title focused. One at a time per
+ * parent (Plan 6 Task 13, P6-R71 I1): pressing the same "Yeni sayfa" or "+" again while its page is
+ * being made makes none (that button shows it is busy), while another parent's "+" makes its own
+ * page, as in Notion. What is typed meanwhile lands in the new title (ui/type-ahead.ts). The
+ * request gives up after CREATE_TIMEOUT_MS, so a stuck one never keeps a button busy.
+ */
 export async function createPage(parent: ParentRef, opts: { after?: After; expandKey?: string } = {}) {
+  const key = parentKey(parent);
+  if (creating.has(key)) return null;
+  setCreating(key, true);
+  // In the press's own handler: the keyboard leaves the button (or the page body) at once. The text
+  // goes to this page's title only (with two parents in flight, to the one pressed last).
+  let made: string | null = null;
+  const typed = startTypeAhead({ target: (el) => made !== null && el.classList.contains('page-title') && el.dataset.pageId === made });
   try {
     const page = await api.createPage(parent, { after: opts.after });
+    made = page.id;
     if (opts.expandKey) expandRow(opts.expandKey);
     await refreshTree();
     focusTitleOf = page.id;
     openPage(page.id, { title: '' });
+    // Its title takes the focus (and the kept keys) on its first render; never hold the keys longer.
+    setTimeout(() => typed.stop(), 3000);
     return page;
   } catch (e) {
+    typed.stop('failed');
     fail(e);
+    // A create that timed out may still land on the server: the tree shows it if it did (the
+    // message says so), so a retry is not made blindly. Not awaited: a stalled server must not
+    // keep the button busy (P6-R71 re-review 2, R2).
+    if (e instanceof ApiError && e.code === TIMED_OUT) void refreshTree();
     return null;
+  } finally {
+    setCreating(key, false);
   }
+}
+
+const parentKey = (p: ParentRef) => `${p.kind}:${p.id}`;
+/** Parents a page is being made under (createPage): their buttons show it and do nothing meanwhile. */
+const creating = new Set<string>();
+const creatingListeners = new Set<() => void>();
+function setCreating(key: string, on: boolean) {
+  if (on) creating.add(key);
+  else creating.delete(key);
+  for (const l of [...creatingListeners]) l();
+}
+const subscribeCreating = (l: () => void) => (creatingListeners.add(l), () => void creatingListeners.delete(l));
+/** Whether a page is being made under `parent` (null: never): its "Yeni sayfa" or "+" is busy. */
+export function useCreatingPage(parent: ParentRef | null): boolean {
+  const key = parent ? parentKey(parent) : null;
+  const read = () => key !== null && creating.has(key);
+  return useSyncExternalStore(subscribeCreating, read, read);
 }
 
 /** The page whose title should take focus when it opens (just created). */
@@ -67,7 +109,7 @@ export async function movePage(id: string, parent: ParentRef, after?: After) {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /**
@@ -104,7 +146,7 @@ export async function trashPage(id: string) {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /** Restore from the trash; false (with the server's message shown) when it did not happen. */
@@ -117,7 +159,7 @@ export async function restorePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 
@@ -131,7 +173,7 @@ export async function purgePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 

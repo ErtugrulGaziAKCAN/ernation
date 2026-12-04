@@ -3,13 +3,14 @@ import { SuggestionMenuController, useBlockNoteEditor, type SuggestionMenuProps 
 import { Calendar, CalendarDays, FileText } from 'lucide-react';
 import { useMemo } from 'react';
 import { api, type Person, type TreePage } from '../api';
+import { currentUser } from '../me';
 import { useT, type Messages } from '../i18n';
 import { en } from '../i18n/en';
 import { tr } from '../i18n/tr';
 import { treeModel } from '../shell/tree-store';
 import { Avatar } from '../ui/Avatar';
 import { editorHost, type AnyEditor } from './actions';
-import { FLOATING_LAYER, SuggestionList, type MenuEntry } from './SlashMenu';
+import { SUGGESTION_LAYER, SuggestionList, type MenuEntry } from './SlashMenu';
 import { PageIcon } from '../page/PageIcon';
 
 // The "@" and "[[" menus (parity 2.7 "`[[` ile sayfa bağlantısı", 2.8 "`@` menüsü"): "@"
@@ -19,16 +20,17 @@ import { PageIcon } from '../page/PageIcon';
 // Reminders are Aşama 2; mention notifications come with Plan 6.
 
 const PEOPLE_TTL = 60_000;
-let people: { at: number; list: Promise<Person[]> } | null = null;
+let people: { at: number; reader: string; list: Promise<Person[]> } | null = null;
 
-/** The people list, fetched at most once a minute. */
-function peopleList(): Promise<Person[]> {
-  if (!people || Date.now() - people.at > PEOPLE_TTL) {
+/** The people list (GET /api/users: the people this reader may list), fetched at most once a minute, and again for another account. */
+export function peopleList(): Promise<Person[]> {
+  const reader = currentUser()?.id ?? '';
+  if (!people || people.reader !== reader || Date.now() - people.at > PEOPLE_TTL) {
     const list = api.users().catch(() => {
       people = null;
       return [] as Person[];
     });
-    people = { at: Date.now(), list };
+    people = { at: Date.now(), reader, list };
   }
   return people.list;
 }
@@ -67,8 +69,8 @@ function pageEntry(editor: AnyEditor, m: Messages, p: TreePage, heading?: string
   };
 }
 
-/** The "@" rows: people, pages, dates (each group under its heading). */
-async function atEntries(editor: AnyEditor, m: Messages, query: string): Promise<MenuEntry[]> {
+/** The "@" rows: people, pages, dates (each group under its heading); in a comment people and pages only. */
+async function atEntries(editor: AnyEditor, m: Messages, query: string, withDates = true): Promise<MenuEntry[]> {
   const q = normalizeForSearch(query.trim());
   const out: MenuEntry[] = [];
   // Names that start with the query first ("üye" → "Üye Kişi" before "Yeni Üye Kişi").
@@ -87,6 +89,7 @@ async function atEntries(editor: AnyEditor, m: Messages, query: string): Promise
     }),
   );
   pagesFor(q, 6).forEach((p, i) => out.push(pageEntry(editor, m, p, i === 0 ? m.editor.mention.pages : undefined)));
+  if (!withDates) return out;
   const t = m.editor.mention;
   const dates = [
     { id: 'today', title: t.today, date: isoDay(0), aliases: tr_en('today') },
@@ -125,7 +128,11 @@ function pageLinkEntries(editor: AnyEditor, m: Messages, query: string): MenuEnt
   return pagesFor(q, 12).map((p, i) => pageEntry(editor, m, p, i === 0 ? m.editor.mention.linkToPage : undefined));
 }
 
-export function MentionMenus() {
+/**
+ * The page body's "@" and "[[" menus; `comment`: the comment editors' "@" menu (Plan 6 Task 4),
+ * people and pages only (a mention of a person notifies them; comments/CommentEditor.tsx).
+ */
+export function MentionMenus({ comment = false }: { comment?: boolean }) {
   const editor = useBlockNoteEditor() as unknown as AnyEditor;
   const m = useT();
   const List = useMemo(
@@ -142,12 +149,14 @@ export function MentionMenus() {
       },
     [m],
   );
-  const at = useMemo(() => (query: string) => atEntries(editor, m, query), [editor, m]);
+  const at = useMemo(() => (query: string) => atEntries(editor, m, query, !comment), [editor, m, comment]);
   const links = useMemo(() => async (query: string) => pageLinkEntries(editor, m, query), [editor, m]);
   return (
     <>
-      <SuggestionMenuController triggerCharacter="@" getItems={at} suggestionMenuComponent={List} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
-      <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
+      <SuggestionMenuController triggerCharacter="@" getItems={at} suggestionMenuComponent={List} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={SUGGESTION_LAYER} />
+      {!comment && (
+        <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={SUGGESTION_LAYER} />
+      )}
     </>
   );
 }

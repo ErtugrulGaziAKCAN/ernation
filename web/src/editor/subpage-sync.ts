@@ -159,7 +159,7 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
       api.trashPage(id).then(
         () => {
           toast(messages().rowMenu.trashed);
-          void refreshTree();
+          void refreshTree({ masking: true });
         },
         (e: unknown) => {
           trashedHere.delete(id);
@@ -170,10 +170,12 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
     }
     for (const id of restore) {
       trashedHere.delete(id);
-      api.restorePage(id).then(
+      // The block is already back in this editor: the server must not add another while this
+      // change is still on its way to the room.
+      api.restorePage(id, { subpageBlock: false }).then(
         () => {
           toast(messages().trash.restored);
-          void refreshTree();
+          void refreshTree({ masking: true });
         },
         (e: unknown) => toast((e as Error).message || messages().unexpected),
       );

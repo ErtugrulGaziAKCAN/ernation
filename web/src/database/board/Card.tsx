@@ -3,7 +3,7 @@ import { FileText } from 'lucide-react';
 import { type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { useLocale, useT } from '../../i18n';
 import { usePageRef } from '../../editor/blocks/page-ref';
-import { formatMentionDate } from '../../editor/blocks/mention';
+import { formatMentionDate } from '../../editor/blocks/logic';
 import { PageIcon } from '../../page/PageIcon';
 import { isFileUrl } from '../../page/icons';
 import { cellView, type CellCtx } from '../cells';

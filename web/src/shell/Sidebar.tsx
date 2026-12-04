@@ -1,12 +1,16 @@
-import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Import, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
+import { currentPlatform, shortcutLabel } from '../editor/shortcuts';
+import { openSearch } from '../search/SearchDialog';
+import { openImport } from '../io/import-ui';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
-import { createPage, movePage } from './actions';
+import { createPage, movePage, useCreatingPage } from './actions';
 import { InboxPanel } from './InboxPanel';
+import { useInbox } from '../inbox/inbox-store';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
 import { clampWidth, SIDEBAR_DEFAULT, sidebarLayout } from './sidebar-prefs';
@@ -22,7 +26,7 @@ import { workspaceLabel } from '../settings/settings-model';
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
 // Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler (with "Teamspace'lere göz at"
 // and a hover "+" that creates one), Paylaşılanlar, Özel; then
-// Ayarlar (the settings window), Çöp kutusu. Şablonlar stays hidden until Plan 3.
+// Ayarlar (the settings window), İçe aktar (not for guests), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: {
   user: User; model: Model; activePageId: string | null; floating?: boolean; onEnter?: () => void; onLeave?: () => void;
@@ -54,6 +58,7 @@ export function Sidebar(props: {
     void movePage(dragged, { kind: 'private', id: user.id });
   };
   const newPrivatePage = () => void createPage({ kind: 'private', id: user.id });
+  const newBusy = useCreatingPage({ kind: 'private', id: user.id });
 
   return (
     <nav
@@ -101,19 +106,24 @@ export function Sidebar(props: {
             </button>
           )}
           {!isGuest && (
-            <button type="button" className="icon-button" aria-label={m.sidebar.newPage} title={m.sidebar.newPage} onClick={newPrivatePage}>
+            <button type="button" className="icon-button" aria-label={m.sidebar.newPage} title={m.sidebar.newPage} aria-busy={newBusy} onClick={newPrivatePage}>
               <SquarePen size={18} />
             </button>
           )}
         </div>
-        <NavRow icon={<Search size={18} />} label={m.sidebar.search} disabled title={m.sidebar.searchSoon} />
+        <NavRow
+          icon={<Search size={18} />}
+          label={m.sidebar.search}
+          title={`${m.sidebar.search} (${shortcutLabel(currentPlatform(), { mod: true, key: 'K' })})`}
+          onClick={() => openSearch({ mode: 'open' })}
+        />
         <NavRow
           icon={<Home size={18} />}
           label={m.sidebar.home}
           active={activePageId === null}
           onClick={() => navigate('/')}
         />
-        <NavRow icon={<Inbox size={18} />} label={m.sidebar.inbox} onClick={(el) => togglePanel('inbox', el)} />
+        <InboxRow onClick={(el) => togglePanel('inbox', el)} />
       </div>
 
       <div className="sidebar-scroll">
@@ -159,6 +169,8 @@ export function Sidebar(props: {
             badgeLabel={pending ? m.settings.pendingRequests(pending) : undefined}
             onClick={() => (pending ? openSettings('people', 'requests') : openSettings('account'))}
           />
+          {/* "İçe aktar" (Plan 6 Task 10): asks where the result goes; not for guests. */}
+          {!isGuest && <NavRow icon={<Import size={18} />} label={m.importer.entry} onClick={() => openImport({ target: null })} />}
           <NavRow icon={<Trash2 size={18} />} label={m.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>
@@ -166,8 +178,18 @@ export function Sidebar(props: {
       {!floating && <ResizeHandle />}
       {panel?.kind === 'workspace' && <WorkspaceMenu anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
       {panel?.kind === 'trash' && <TrashPanel anchor={panel.anchor} model={model} onClose={() => setPanel(null)} />}
-      {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} onClose={() => setPanel(null)} />}
+      {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
     </nav>
+  );
+}
+
+/** "Gelen Kutusu" with the unread count as its badge (≥ 1; "99+" past 99): "Gelen Kutusu, 3 okunmamış" to screen readers. */
+function InboxRow({ onClick }: { onClick: (el: HTMLElement) => void }) {
+  const m = useT();
+  const { unread } = useInbox();
+  const shown = unread > 99 ? m.inbox.many : unread;
+  return (
+    <NavRow icon={<Inbox size={18} />} label={m.sidebar.inbox} onClick={onClick} badge={unread > 0 ? shown : undefined} badgeLabel={unread > 0 ? m.inbox.unread(shown) : undefined} />
   );
 }
 
@@ -178,7 +200,7 @@ export function Sidebar(props: {
  */
 export function NavRow(props: {
   icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean;
-  badge?: number; badgeLabel?: string;
+  badge?: number | string; badgeLabel?: string;
 }) {
   const { icon, label, onClick, active, disabled, title, muted, badge, badgeLabel } = props;
   return (

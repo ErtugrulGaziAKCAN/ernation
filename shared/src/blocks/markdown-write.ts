@@ -1,4 +1,5 @@
 // Block[] -> ErNation markdown (see markdown.ts for the dialect).
+import { buttonTemplate } from './button';
 import { attrs, escAttr, escapeLabel, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
 import type { Block, InlineContent, TableContent } from './types';
 
@@ -152,6 +153,8 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
       let info = lang === 'text' && !p.wrap && !caption ? '' : langToken + (p.wrap ? ' wrap' : '') + (caption ? ` caption="${escAttr(caption)}"` : '');
       // A plain ```mermaid fence is a diagram; mark a code block in that language as code.
       if (info === 'mermaid') info = 'mermaid caption=""';
+      // The same for the button fence: the reader takes `ernation-button` without a caption as a button.
+      if (lang === 'ernation-button' && !caption) info += ' caption=""';
       fence(plainText(b), info, ind, out);
       return children();
     }
@@ -205,6 +208,14 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
       out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeLabel(str(p.label))}</${tag}>`);
       return children();
     }
+    case 'button': {
+      // The template is the fence's body, written as markdown; the fence outgrows any backtick run in it.
+      const body: string[] = [];
+      writeList(buttonTemplate(b), 0, body);
+      const pos = str(p.position) === 'above' ? 'above' : 'below';
+      fence(body.join('\n'), 'ernation-button' + attrs([['name', str(p.name)], ['icon', str(p.icon)], ['position', pos]]), ind, out);
+      return children();
+    }
     case 'database':
       // An inline database (its own block) or a linked view of one (F32): no text of its own.
       out.push(`${ind}<database${attrs([['id', str(p.databaseId)], ['link', str(p.linkId) || undefined]])}/>`);
@@ -215,9 +226,17 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
   }
 }
 
+/** A table written as GFM rows: any line after it that holds a `|` would be read as one more row. */
+const gfmTable = (b: Block) => b.type === 'table' && !Array.isArray(b.content) && b.content?.type === 'tableContent' && isGfm(b.content);
+
 function writeList(blocks: Block[], depth: number, out: string[]): void {
   let prev: number | null = null;
+  let afterGfm = false;
   for (const b of blocks) {
+    // A blank line ends a GFM table (the reader skips it): the next block, a table or a line with a
+    // `|`, is never read as more of its rows (Task 10 re-review N1).
+    if (afterGfm) out.push('');
+    afterGfm = gfmTable(b);
     let number: number | undefined;
     if (b.type === 'numberedListItem') {
       number = typeof b.props.start === 'number' ? b.props.start : prev === null ? 1 : prev + 1;

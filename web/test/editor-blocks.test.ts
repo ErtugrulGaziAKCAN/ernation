@@ -2,7 +2,8 @@
 // The DOM-free logic of the editor's blocks (web/src/editor/blocks/logic.ts).
 import { describe, expect, it } from 'vitest';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
-import { isNewTabClick, knownLanguage, listMarker, pageRef, searchLanguages, tocEntries, toAlpha, toRoman } from '../src/editor/blocks/logic';
+import { knownLanguage, searchLanguages } from '../src/editor/blocks/languages';
+import { isNewTabClick, listMarker, pageRef, tocEntries, toAlpha, toRoman } from '../src/editor/blocks/logic';
 
 describe('numbered list markers', () => {
   it('follow the nesting depth: decimal, then lower-alpha, then lower-roman, repeating', () => {

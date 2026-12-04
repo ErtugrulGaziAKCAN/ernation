@@ -1,17 +1,21 @@
-import { FRAGMENT } from '@ernation/shared';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, FRAGMENT, holdAfterRefusals, THREADS_MAP, type RefusalProvider } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
+import { reloadForUpdate } from './update-reload';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
 // right), the connection state the editor shows, and the room's own messages:
 // `readonly` / `writable` (the write right changed; a frozen room is read-only until a version
 // restore thaws it), `too_large` (the D1 copy stopped), `fits` (it is current again) and
-// `meta` (cover, lock or view options changed). Close code 4403 (no access any more) and
-// 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
-// reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
-// them when the socket is back.
+// `meta` (cover, lock, view options or comment options changed). Close code 4403 (no access any more),
+// 4404 (the page was deleted for good) and 4426 (the room needs a newer editor: the URL carries
+// EDITOR_SCHEMA_VERSION, P6-R77; the tab reloads, update-reload.ts) are final: no reconnect loop.
+// A refused threads write (4400) reconnects after 1 s, doubling to 30 s, until the room accepts this
+// client's edits or a socket stays open 10 s without one (shared rooms/refusals.ts).
+// Every other close reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and
+// merges them when the socket is back.
 //
 // Unsynced edits (F2): this browser's own updates count as unsynced until the room's state vector
 // (asked with `sv?`, answered `sv`) holds them. A room opened with `persistAs` also keeps its
@@ -20,14 +24,25 @@ import * as Y from 'yjs';
 
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
-export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
+/**
+ * `backlinks`: how the page shows them (Plan 6 Task 6, F39); `comments_top` / `comments_inline`: the
+ * page's comment options (Plan 6 Task 5, F39). Each is absent from an older room's message.
+ */
+export type PageMeta = {
+  cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean; backlinks?: BacklinksMode;
+  comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+};
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+const BACKLINK_MODES: ReadonlySet<unknown> = new Set(['expanded', 'popover', 'off']);
+const COMMENTS_TOP: ReadonlySet<unknown> = new Set(['show', 'off']);
+const COMMENTS_INLINE: ReadonlySet<unknown> = new Set(['margin', 'minimal']);
 export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
   | ({ type: 'meta' } & PageMeta)
   | { type: 'sv'; id: number; sv: Map<number, number> };
-/** Why the room ended for good: the access was taken away, or the page was deleted. */
-export type RoomEnd = 'no_access' | 'deleted';
+/** Why the room ended for good: the access was taken away, the page was deleted, or this editor is older than the room's schema. */
+export type RoomEnd = 'no_access' | 'deleted' | 'update';
 
 /** A value that React (useSyncExternalStore) and plain code can read and follow. */
 export type Store<T> = { get(): T; subscribe(listener: () => void): () => void };
@@ -56,7 +71,10 @@ export type ProviderEvents = {
   disconnect(): void;
 };
 
-const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted' };
+const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted', 4426: 'update' };
+
+/** The room URL's query: the editor schema version this bundle was built with (P6-R77). */
+export const ROOM_PARAMS: Record<string, string> = { [EDITOR_SCHEMA_PARAM]: String(EDITOR_SCHEMA_VERSION) };
 
 /**
  * The connection state from the provider's events: `connecting` until the first sync, then
@@ -135,13 +153,23 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
   if (typeof small_text !== 'boolean' || typeof full_width !== 'boolean') return null;
-  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width };
+  const backlinks = BACKLINK_MODES.has(m.backlinks) ? { backlinks: m.backlinks as BacklinksMode } : {};
+  const comments = {
+    ...(COMMENTS_TOP.has(m.comments_top) ? { comments_top: m.comments_top as 'show' | 'off' } : {}),
+    ...(COMMENTS_INLINE.has(m.comments_inline) ? { comments_inline: m.comments_inline as 'margin' | 'minimal' } : {}),
+  };
+  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width, ...backlinks, ...comments };
 }
 
 export type Room = {
   doc: Y.Doc;
   provider: YProvider;
   fragment: Y.XmlFragment;
+  /**
+   * The page's comment threads (Plan 6 Task 4): BlockNote's thread store reads them; only the room
+   * writes them (REST → `threadOp`), and it closes a socket that tries (4400).
+   */
+  threads: Y.Map<unknown>;
   status: Store<RoomStatus>;
   ended: Store<RoomEnd | null>;
   /** This browser's edits the room does not hold yet, which it can still take (not while it refuses them: read-only). */
@@ -152,10 +180,35 @@ export type Room = {
   loaded: Promise<void>;
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
   keepsLocal(): boolean;
+  /**
+   * Reads the IndexedDB copy again into the document (P6-R75): updates another tab of this browser
+   * wrote there since are not in this document. True when the document changed (it is then unsynced
+   * like any edit); false without a copy. Rejects when the copy cannot be read.
+   */
+  rereadLocal(): Promise<boolean>;
   onCustom(cb: (msg: RoomMessage) => void): () => void;
   /** Ends the room and closes its IndexedDB copy (live-rooms.ts decides whether the copy is deleted). */
   destroy(): void;
 };
+
+/**
+ * The updates a y-indexeddb copy holds under keys past `after` (its `updates` store, auto-increment
+ * keys: a newer write, a merge of older ones included, always has a higher key), and the last key.
+ */
+export function readCopyUpdates(db: IDBDatabase, after: number | null): Promise<{ updates: Uint8Array[]; last: number | null }> {
+  return new Promise((resolve, reject) => {
+    const store = db.transaction('updates', 'readonly').objectStore('updates');
+    const range = after === null ? undefined : IDBKeyRange.lowerBound(after, true);
+    const values = store.getAll(range);
+    const keys = store.getAllKeys(range);
+    keys.onsuccess = () => {
+      const k = keys.result as number[];
+      resolve({ updates: values.result as Uint8Array[], last: k.length ? k[k.length - 1]! : after });
+    };
+    values.onerror = () => reject(values.error);
+    keys.onerror = () => reject(keys.error);
+  });
+}
 
 /** Whether state vector `server` holds every update of state vector `local`. */
 export function covers(server: Map<number, number>, local: Map<number, number>): boolean {
@@ -317,6 +370,8 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   const doc = new Y.Doc();
   let local: IndexeddbPersistence | null = null;
   let closed = false;
+  /** The copy's last key read again (`rereadLocal`); null before the first full read. */
+  let reread: number | null = null;
   const persistAs = opts.persistAs;
   const loaded =
     persistAs && typeof indexedDB !== 'undefined'
@@ -338,17 +393,27 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
+        params: ROOM_PARAMS,
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
   window.addEventListener('pagehide', provider._unloadHandler);
   const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
+  const refusals = holdAfterRefusals(provider as unknown as RefusalProvider);
+  // A newer editor is needed (4426): the tab reloads for the current bundle, at most once a minute.
+  const offEnded = ended.subscribe(() => {
+    if (ended.get() === 'update') reloadForUpdate();
+  });
   const listeners = new Set<(msg: RoomMessage) => void>();
   let refusedFull = false;
   const tracker = trackUnsynced(doc, {
     remoteOrigin: provider,
     status,
     ask: (id) => provider.sendMessage(JSON.stringify({ type: 'sv?', id })),
+  });
+  // The room's state vector covers this document's edits: it accepted them, so a 4400 backoff ends.
+  const offAccepted = tracker.unsynced.subscribe(() => {
+    if (!tracker.unsynced.get()) refusals.accepted();
   });
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
@@ -373,18 +438,41 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     (provider.ws as RoomSocket | null)?.drop();
   };
   window.addEventListener('offline', onOffline);
-  const onOnline = () => reconnectNow(provider as unknown as Reconnectable);
+  const onOnline = () => {
+    if (!refusals.held()) reconnectNow(provider as unknown as Reconnectable);
+  };
   window.addEventListener('online', onOnline);
   return {
     doc,
     provider,
     fragment: doc.getXmlFragment(FRAGMENT),
+    threads: doc.getMap(THREADS_MAP),
     status,
     ended,
     pending: tracker.pending,
     unsynced: tracker.unsynced,
     loaded,
     keepsLocal: () => tracker.unsynced.get() && !refusedFull,
+    async rereadLocal() {
+      await loaded;
+      const l = local as IndexeddbPersistence | null;
+      const db = l?.db;
+      if (closed || !l || !db) return false;
+      const { updates, last } = await readCopyUpdates(db, reread);
+      if (closed) return false;
+      reread = last;
+      let changed = false;
+      const seen = () => void (changed = true);
+      doc.on('update', seen);
+      try {
+        // As the copy's own load: its origin is the copy (y-indexeddb does not write it back; the
+        // unsynced tracker counts it as this browser's edit). Updates the document holds change nothing.
+        Y.transact(doc, () => updates.forEach((u) => Y.applyUpdate(doc, u)), l, false);
+      } finally {
+        doc.off('update', seen);
+      }
+      return changed;
+    },
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
@@ -397,6 +485,9 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       provider.off('custom-message', onMessage);
       tracker.stop();
       stop();
+      refusals.stop();
+      offAccepted();
+      offEnded();
       listeners.clear();
       if (local) void (local as IndexeddbPersistence).destroy().catch(() => undefined);
       provider.destroy();

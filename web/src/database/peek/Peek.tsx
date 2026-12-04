@@ -3,11 +3,13 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Ke
 import { createPortal } from 'react-dom';
 import { currentPlatform } from '../../editor/shortcuts';
 import { useT } from '../../i18n';
-import { usePageState } from '../../page/page-state';
+import { useCommentsOpen, usePageState } from '../../page/page-state';
 import { NotFoundView } from '../../page/StateViews';
 import { PageView } from '../../page/PageView';
 import { navigate } from '../../router';
 import { copyLink } from '../../shell/actions';
+import { CommentsButton } from '../../shell/Topbar';
+import { COMMENTS_PANEL_WIDTH } from '../../comments/comment-state';
 import { useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
@@ -18,17 +20,19 @@ import { anyRight, RowActionItems, rowRights } from '../RowActions';
 import {
   closePeek,
   focusAfterArrow,
-  loaded,
   MIN_PEEK,
   movePeek,
   neighbours,
+  nextRow,
   peekKeys,
-  peekStep,
+  peekOnTop,
+  peekStepOver,
   rowControl,
   rowOrder,
   peekWidth,
   savedPeekWidth,
   savePeekWidth,
+  sidePeekBeside,
   usePeekSource,
   type Mode,
 } from './peek-nav';
@@ -41,6 +45,9 @@ import './peek.css';
 // second chord, peek-nav.ts; at the end of the loaded rows the next page loads first), "⋯" and "Kapat". The body is the row page
 // (PageView: properties, then the body editor). Escape closes it through the layers (a menu open
 // in it closes first, F20); Back closes it too (opening pushed the address, peek-nav.ts).
+// Plan 6 Task 5 (F27): "Yorumlar" in the header opens the row's comments panel; the row's editor
+// draws it into the peek's place for it (`data-comments-host`): left of a side peek, over the right
+// of a center one (whose page then moves aside).
 
 /** The store's state, or null without a store. */
 function useMaybeDbState(store: DbStore | null): DbState | null {
@@ -48,8 +55,6 @@ function useMaybeDbState(store: DbStore | null): DbState | null {
   return useSyncExternalStore(subscribe, () => store?.getState() ?? null, () => null);
 }
 
-/** Whether no layer (a menu, a window) opened after the peek (its own frame is one: it covers the page on purpose). */
-const onTop = (el: HTMLElement) => ![...document.querySelectorAll('[data-layer]')].some((l) => l !== el && el.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING);
 
 const editable = (t: EventTarget | null) =>
   t instanceof HTMLElement && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
@@ -78,15 +83,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     async (dir: -1 | 1) => {
       const store = source?.store;
       if (!store) return;
-      const now = neighbours(rowOrder(store), rowId);
-      let to = dir < 0 ? now.prev : now.next;
-      if (!to && dir > 0 && store.getState().hasMore) {
-        // The table under the peek may be loading that page already (its own scroll): loadMore then
-        // returns at once, and the page is waited for.
-        await store.loadMore();
-        await loaded(store);
-        to = neighbours(rowOrder(store), rowId).next;
-      }
+      // At the end of the rows held the next page loads first (nextRow).
+      const to = dir < 0 ? neighbours(rowOrder(store), rowId).prev : await nextRow(store, rowId);
       if (to) movePeek(pageId, view, to);
     },
     [source, rowId, pageId, view],
@@ -95,14 +93,15 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   // The keys while the peek is open: the previous and next row anywhere on the page; Escape when no later layer (a menu) holds it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const s = peekStep(e, platform);
+      const el = ref.current;
+      // Only while no later layer (the quick find, a menu) is over the peek, as Escape and Tab.
+      const s = peekStepOver(e, platform, el);
       if (s !== 0) {
         e.preventDefault();
         void step(s);
         return;
       }
-      const el = ref.current;
-      if (e.key !== 'Escape' || e.defaultPrevented || !el || !onTop(el)) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || !el || !peekOnTop(el)) return;
       // A field closed by this Escape (a cell's editor) is gone already: the Escape was its.
       if (e.target instanceof Node && !e.target.isConnected) return;
       if (!claim(e)) return;
@@ -158,7 +157,28 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+  const commentsOpen = useCommentsOpen(rowId);
   const width = peekWidth(saved, winWidth);
+  // With its comments panel beside it, a side peek gives up the panel's width when both would not
+  // fit in the page area (the panel never starts off the left edge), or takes the panel inside
+  // (review round 1, finding 5). The area is the frame's parent (the page area, `.main`).
+  // Followed with one ResizeObserver on that container (a window resize, the sidebar opening,
+  // closing or being dragged; review round 2), made again only when the peek moves to another container.
+  const [area, setArea] = useState(0);
+  const container = ref.current?.parentElement ?? null;
+  useEffect(() => {
+    const el = ref.current?.parentElement;
+    const read = () => setArea(el?.clientWidth ?? window.innerWidth);
+    read();
+    if (!el || typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', read);
+      return () => window.removeEventListener('resize', read);
+    }
+    const sizes = new ResizeObserver(read);
+    sizes.observe(el);
+    return () => sizes.disconnect();
+  }, [container, mode]);
+  const beside = sidePeekBeside(width, area || winWidth, commentsOpen && mode === 'side', COMMENTS_PANEL_WIDTH);
   const resizeTo = (px: number, keep: boolean) => {
     const w = peekWidth(Math.max(MIN_PEEK, px), winWidth);
     setSaved(w);
@@ -182,12 +202,13 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     const d = e.key === 'ArrowLeft' ? 32 : e.key === 'ArrowRight' ? -32 : 0;
     if (!d) return;
     e.preventDefault();
-    resizeTo(width + d, true);
+    // From the width shown (narrowed beside the comments panel), as the separator says (review round 2).
+    resizeTo(beside.width + d, true);
   };
 
   // The center peek keeps Tab inside it (it is aria-modal, as Modal).
   const onDialogKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (mode !== 'center' || e.key !== 'Tab' || !ref.current || !onTop(ref.current)) return;
+    if (mode !== 'center' || e.key !== 'Tab' || !ref.current || !peekOnTop(ref.current)) return;
     const dialog = e.currentTarget;
     const controls = tabbables(dialog);
     const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
@@ -239,6 +260,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         <ChevronDown size={16} aria-hidden />
       </button>
       <span className="peek-spacer" />
+      {row && row.kind !== 'database' && <CommentsButton pageId={rowId} testId="peek-comments" />}
       <button
         type="button"
         className="icon-button"
@@ -262,13 +284,16 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     <div
       role="dialog"
       aria-modal={mode === 'center' ? 'true' : undefined}
+      // The quick find opens over the peek (shell/shortcuts.ts, searchBlocked).
+      data-search-over=""
       aria-label={mp.label(title)}
       tabIndex={-1}
       className={`peek peek-${mode}`}
       data-testid="peek"
       data-mode={mode}
       data-row={rowId}
-      style={mode === 'side' ? { width } : undefined}
+      data-comments={commentsOpen ? (beside.inside ? 'inside' : 'open') : undefined}
+      style={mode === 'side' ? { width: beside.width } : undefined}
       onKeyDown={onDialogKey}
     >
       {mode === 'side' && (
@@ -279,7 +304,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
           aria-label={mp.resize}
           aria-valuemin={MIN_PEEK}
           aria-valuemax={Math.max(MIN_PEEK, winWidth - 240)}
-          aria-valuenow={width}
+          aria-valuenow={beside.width}
           tabIndex={0}
           data-testid="peek-resize"
           onPointerDown={onResizeDown}
@@ -288,6 +313,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       )}
       {header}
       <div className="peek-body">{body}</div>
+      <div className="peek-comments-host" data-comments-host={rowId} />
       {more && (
         <Popover anchor={more} onClose={() => setMore(null)} role="menu" label={mp.more} placement="bottom-end" width={240}>
           <MenuItem icon={<Link size={16} />} label={mp.copyLink} onSelect={() => (setMore(null), void copyLink(rowId))} />

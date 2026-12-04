@@ -294,6 +294,26 @@ describe('writes reach open rooms and parents', () => {
     expect(await subpages()).toEqual([child]);
   });
 
+  it('restoring with subpage_block: false adds no block: the editor that brought it back writes it (⌘Z racing its own update)', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'Geri alınan' });
+    const child = ((await res.json()) as { page: { id: string } }).page.id;
+    const subpages = () =>
+      runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(parent)), (inst: PageRoom) =>
+        readBlocks(inst.document).filter((b) => b.type === 'subpage').map((b) => b.props.pageId));
+    await until(async () => (await subpages()).includes(child), 3000, 'the subpage block');
+    await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(parent)), async (inst: PageRoom) => {
+      const { removeSubpageBlocks } = await import('@ernation/shared');
+      removeSubpageBlocks(inst.document, child, { uid: ali.id });
+    });
+    expect((await send('DELETE', `/api/pages/${child}`, ali)).status).toBe(200);
+    // The editor's update has not reached the room yet: the room must not append one of its own.
+    expect((await send('POST', `/api/pages/${child}/restore`, ali, { subpage_block: false })).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await subpages()).toEqual([]);
+    expect((await send('POST', `/api/pages/${child}/restore`, ali, { subpage_block: 'no' })).status).toBe(400);
+  });
+
   it('subpage_block must be a boolean', async () => {
     const parent = await pageFor([[ali, 'edit']]);
     const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'X', subpage_block: 'no' });

@@ -16,6 +16,10 @@ export const CRON_D1_CALLS = {
   trash: 2, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
   // The weekly linked-view cleanup (Mondays; counted every day, so a Monday run fits too).
   linkedViews: LINKED_CLEANUP_D1_CALLS,
+  // The search backfill (P6-R63): one Workspace DO call that starts or resumes it (the DO's own D1 calls are not the cron's).
+  backfill: 1,
+  // Notifications archived more than 180 days ago (Plan 6 Task 7, F48): one DELETE.
+  notifications: 1,
 };
 export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 

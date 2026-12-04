@@ -22,7 +22,7 @@ import {
   type Sort,
   type ViewOp,
 } from '@ernation/shared';
-import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
+import { api, ApiError, TIMED_OUT, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
 import { completeFilter, unsavedDraft } from './filter-model';
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
@@ -104,8 +104,8 @@ export type DbDeps = {
   now(): number;
   /** PATCH /api/pages/:id/properties (default: the API). */
   write?(rowId: string, values: Record<string, unknown>, ifUnchangedSince: number | null): Promise<DbRow>;
-  /** POST /api/databases/:id/rows (default: the API). */
-  create?(rows: NewRow[]): Promise<DbRow[]>;
+  /** One new row (default: POST /api/databases/:id/rows/from-template with the view shown, so its default template applies; Plan 6 Task 8). */
+  create?(rows: (NewRow & { template?: string | 'none' })[]): Promise<DbRow[]>;
   /** Shows a failure (default: a toast). */
   report?(text: string): void;
   random?(): number;
@@ -237,8 +237,12 @@ export type DbStore = {
   setCalendarWindow(window: { from: string; to: string }): void;
   /** The next page of a calendar's undated rows. */
   loadMoreNoDate(): Promise<void>;
-  /** A new row right after `after` (null: first), else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
-  addRow(after?: string | null, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
+  /**
+   * A new row right after `after` (null: first), else at the end; `init`: its values, and the group
+   * it is drawn in (a grouped table's "Yeni", Plan 5 Task 5); `template` (Plan 6 Task 8): the
+   * template it starts from, absent for the view's default, 'none' for an empty row.
+   */
+  addRow(after?: string | null, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string; template?: string | 'none' }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
   pendingWrites(): number;
   /** A field is being typed in (a draft); the returned function ends it. */
@@ -618,7 +622,11 @@ function browserStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> |
 
 export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): DbStore {
   const write = deps.write ?? ((id, values, since) => api.writeProperties(id, values, since));
-  const create = deps.create ?? ((rows) => api.createRows(dbId, rows));
+  // A new row starts from the view's default template, else the database's (Plan 6 Task 8): a linked
+  // block's view is none of the database's, so the database's default applies there.
+  const create =
+    deps.create ??
+    (([row]: (NewRow & { template?: string | 'none' })[]) => api.rowsFromTemplate(dbId, { ...row!, view: link ? null : (activeView()?.id ?? null), tz: viewerZone() }));
   const report = deps.report ?? ((text: string) => toast(text));
   const sendViews = deps.views ?? ((ops) => api.updateViews(dbId, ops));
   const readLinked = deps.linked ?? ((id, database) => api.linkedViews.get(id, database));
@@ -1863,7 +1871,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       inFlight++;
       const v0 = countsRead;
       try {
-        const input: NewRow = { ...(after === undefined ? {} : { after }), ...(init?.values ? { values: init.values } : {}) };
+        const input = { ...(after === undefined ? {} : { after }), ...(init?.values ? { values: init.values } : {}), ...(init?.template ? { template: init.template } : {}) };
         const [created] = await create([input]);
         if (!created) return null;
         // In a grouped table it shows in the group it was added to (its count moves with it).
@@ -1880,6 +1888,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         return created;
       } catch (e) {
         report(errorText(e));
+        // Given up waiting: the row may still have been made; the rows are read again so it shows (P6-R71 N2).
+        if (e instanceof ApiError && e.code === TIMED_OUT) void refresh().catch(() => undefined);
         return null;
       } finally {
         inFlight--;

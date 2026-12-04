@@ -278,7 +278,7 @@ test('"+" in a column creates a row with that status', async () => {
   await openBoard(owner, view);
   const count = head(owner, 'eng').getByTestId('board-column-count');
   const before = Number(await count.innerText());
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows` && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/rows/from-template` && r.ok());
   await head(owner, 'eng').getByTestId('board-column-add').click();
   const res = await created;
   const id = ((await res.json()) as { rows: { id: string }[] }).rows[0]!.id;
@@ -290,7 +290,7 @@ test('"+" in a column creates a row with that status', async () => {
   expect(r.rows[0]!.values[props['Durum']!]).toBe('eng');
   // "Yeni sayfa" at the foot adds one too.
   await column(owner, 'sry').getByTestId('board-add-card').scrollIntoViewIfNeeded();
-  const footCreated = owner.waitForResponse((r2) => r2.request().method() === 'POST' && new URL(r2.url()).pathname === `/api/databases/${db}/rows` && r2.ok());
+  const footCreated = owner.waitForResponse((r2) => r2.request().method() === 'POST' && new URL(r2.url()).pathname === `/api/databases/${db}/rows/from-template` && r2.ok());
   await column(owner, 'sry').getByTestId('board-add-card').click();
   const footId = ((await (await footCreated).json()) as { rows: { id: string }[] }).rows[0]!.id;
   const fr = await apiIn<{ rows: { values: Record<string, unknown> }[] }>(owner, 'POST', `/api/databases/${db}/query`, { ids: [footId] });

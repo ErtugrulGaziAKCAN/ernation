@@ -140,6 +140,7 @@
   --peek-center-width: 970px; /* O */
   --peek-center-gutter: 96px; /* the window narrower than this: 48 px each side, O */
   --peek-center-top: 48px; /* O */
+  --comments-panel-width: 400px; /* the comments panel (Plan 6 Task 5), O */
   --peek-header-height: 44px; /* as the topbar */
   --peek-resize-width: 8px; /* the grab strip on the side peek's edge, tahmin */
   --peek-shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), -4px 0 16px rgba(15, 15, 15, 0.08);
@@ -184,6 +185,11 @@
   --menu-bg: #ffffff;
   --input-bg: #ffffff;
   --button-hover: rgba(42, 28, 0, 0.06);
+  --button-bg: #f1f0ee; /* the button block (Düğme): resting and hovered fill under --text */
+  --button-bg-hover: #edecea;
+  --comment-bg: rgba(255, 203, 0, 0.16); /* commented text (Plan 6 Task 4): an open thread's highlight */
+  --comment-bg-active: rgba(255, 203, 0, 0.26); /* the selected thread's text */
+  --comment-underline: #a87a00; /* the 2 px line under commented text (>= 3:1 against the page) */
   --toast-bg: #2c2c2b;
   --toast-text: #ffffff;
   --switch-off: #8a8782; /* off-state track, >= 3:1 against the surface (okunurluk için) */
@@ -300,6 +306,11 @@
   --menu-bg: #252525;
   --input-bg: #202020;
   --button-hover: rgba(255, 255, 255, 0.055);
+  --button-bg: #383836;
+  --button-bg-hover: #444442;
+  --comment-bg: rgba(255, 203, 0, 0.1);
+  --comment-bg-active: rgba(255, 203, 0, 0.16);
+  --comment-underline: rgba(255, 203, 0, 0.6);
   --switch-off: #75726d;
   --toast-bg: #383836;
   --toast-text: #f0efed;

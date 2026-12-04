@@ -206,7 +206,7 @@ test('drag the end of an event to make a 3-day range', async () => {
 test('"+" on Dec 15 creates a row dated Dec 15 and opens it', async () => {
   await openCalendar(owner, small, smallView);
   await cell(owner, day(15)).hover();
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/rows` && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/rows/from-template` && r.ok());
   await cell(owner, day(15)).getByTestId('cal-add').click();
   const row = ((await (await created).json()) as { rows: { id: string }[] }).rows[0]!.id;
   expect(await valueOf(row)).toEqual({ start: day(15), end: null, tz: null });
@@ -300,7 +300,7 @@ test('keyboard: arrows move the focused day, Shift+Enter creates a row there, Ct
   await owner.keyboard.press('ArrowDown');
   await expect(cell(owner, day(16)).getByTestId('cal-day')).toBeFocused();
   await owner.keyboard.press('ArrowUp');
-  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/rows` && r.ok());
+  const created = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/rows/from-template` && r.ok());
   await owner.keyboard.press('Shift+Enter');
   const row = ((await (await created).json()) as { rows: { id: string }[] }).rows[0]!.id;
   expect(await valueOf(row)).toEqual({ start: day(9), end: null, tz: null });

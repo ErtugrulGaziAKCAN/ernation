@@ -51,8 +51,8 @@ function bytes(n: number, seed = 7): Uint8Array<ArrayBuffer> {
 
 type Uploaded = { id: string; url: string; name: string; mime: string; size: number };
 
-function upload(who: Who, pageId: string, body: BodyInit | null, opts: { name?: string; mime?: string; headers?: Record<string, string> } = {}) {
-  const q = new URLSearchParams({ page: pageId, name: opts.name ?? 'rapor.bin' });
+function upload(who: Who, pageId: string, body: BodyInit | null, opts: { name?: string; mime?: string; headers?: Record<string, string>; for?: string } = {}) {
+  const q = new URLSearchParams({ page: pageId, name: opts.name ?? 'rapor.bin', ...(opts.for ? { for: opts.for } : {}) });
   return SELF.fetch(`${ORIGIN}/api/files?${q}`, {
     method: 'POST',
     headers: { cookie: who.cookie, 'content-type': opts.mime ?? 'application/octet-stream', ...opts.headers },
@@ -172,6 +172,18 @@ describe('upload and download', () => {
     expect(res.status).toBe(200);
     expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes(1000));
     expect(await errorOf(await upload(viewer, page, bytes(10)))).toMatchObject({ status: 403, code: 'forbidden' });
+    expect(await fileRows(page)).toHaveLength(1);
+  });
+
+  it('a commenter uploads with for=comment; without it → 403', async () => {
+    const page = await pageFor([[editor, 'edit_content'], [viewer, 'comment'], [stranger, 'view']]);
+    expect(await errorOf(await upload(viewer, page, bytes(10)))).toMatchObject({ status: 403, code: 'forbidden' });
+    const res = await upload(viewer, page, bytes(500), { for: 'comment', name: 'ek.png', mime: 'image/png' });
+    expect(res.status).toBe(201);
+    const { file } = (await res.json()) as { file: Uploaded };
+    expect(new Uint8Array(await (await download(viewer, file.url)).arrayBuffer())).toEqual(bytes(500));
+    // A viewer still cannot attach anything, comment or not.
+    expect(await errorOf(await upload(stranger, page, bytes(10), { for: 'comment' }))).toMatchObject({ status: 403, code: 'forbidden' });
     expect(await fileRows(page)).toHaveLength(1);
   });
 

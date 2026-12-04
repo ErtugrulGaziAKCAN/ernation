@@ -25,6 +25,7 @@ import {
   Heading3,
   Image,
   Lightbulb,
+  MousePointerClick,
   Link2,
   List,
   ListOrdered,
@@ -44,10 +45,12 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
+import { messages } from '../i18n';
 import { en } from '../i18n/en';
 import { tr, type Messages } from '../i18n/tr';
 import { COLORS, currentBlockId, deleteBlock, duplicateBlock, editorHost, insertChildPage, insertInlineDatabase, openSourceOf, setBlockColor, type AnyEditor, type Color } from './actions';
 import { focusBookmarkInput } from './blocks/bookmark';
+import { openButtonSettings } from './blocks/button';
 import { openFilePanel } from './blocks/media';
 
 // The slash menu's items (parity 2.8 "Slash menüsü"): Notion's groups in its order, the title
@@ -176,6 +179,7 @@ const DEFS: Def[] = [
     run: (editor) => openSourceOf(editor, insert(editor, { type: 'mermaid' }).id),
   },
   { key: 'breadcrumb', group: 'advanced', icon: Route, run: block('breadcrumb') },
+  { key: 'button', group: 'advanced', icon: MousePointerClick, run: (editor) => openButtonSettings(editor, insert(editor, { type: 'button', props: { name: messages().editor.button.newName } }).id) },
   { key: 'mentionPerson', group: 'inline', icon: AtSign, run: (editor) => openMenu(editor, '@') },
   { key: 'mentionPage', group: 'inline', icon: FileSymlink, run: (editor) => openMenu(editor, '[[') },
   {
@@ -248,9 +252,18 @@ function colorItems(m: Messages): SlashItem[] {
 
 const GROUP_ORDER: SlashGroupKey[] = ['basic', 'media', 'advanced', 'inline', 'actions', 'colors'];
 
-/** The menu's groups in order; "Önerilenler" (the five most used in `recent`) first when anything was used. */
-export function slashItems(m: Messages, recent: Record<string, number>): SlashGroup[] {
-  const base: SlashItem[] = DEFS.filter((d) => d.group !== 'media' || d.key === 'code' || READY_MEDIA.has(d.key)).map((d) => ({
+/**
+ * The items a button's nested editor leaves out (F13): a sub-page, a database (full page, inline or
+ * linked view), columns and another button cannot be in a template; the page picker, "Taşı" and the
+ * mention menus need the page's own editor (its host), which the nested one has not.
+ */
+export const NESTED_EXCLUDED: ReadonlySet<string> = new Set([
+  'page', 'database', 'databaseInline', 'linkedView', 'pageLink', 'columns2', 'columns3', 'columns4', 'columns5', 'button', 'moveTo', 'mentionPerson', 'mentionPage',
+]);
+
+/** The menu's groups in order; "Önerilenler" (the five most used in `recent`) first when anything was used. `nested`: the items of a button's template editor. */
+export function slashItems(m: Messages, recent: Record<string, number>, nested = false): SlashGroup[] {
+  const base: SlashItem[] = DEFS.filter((d) => (d.group !== 'media' || d.key === 'code' || READY_MEDIA.has(d.key)) && !(nested && NESTED_EXCLUDED.has(d.key))).map((d) => ({
     key: d.key,
     group: d.group,
     title: m.editor.slash.items[d.key].title,

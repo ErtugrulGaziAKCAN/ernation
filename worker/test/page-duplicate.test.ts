@@ -7,7 +7,7 @@ import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
 import { FILES_SHARD_BYTES, FILES_TOTAL_BYTES } from '../src/files/routes';
 import { room } from '../src/rooms/page-room';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, aclInvariantViolations, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { FRAGMENT } from '@ernation/shared';
 import * as Y from 'yjs';
@@ -201,6 +201,26 @@ describe('duplicating a page (P4-R7)', () => {
     // The originals are untouched.
     expect((await download(img.url)).status).toBe(200);
     expect((await download(att.url)).status).toBe(200);
+  });
+
+  it("duplicating a page whose button template holds an image copies the image and points the copy's template at it", async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Şablonlu');
+    const img = await upload(root, new Uint8Array([4, 3, 2, 1]));
+    const button = { type: 'button', props: { name: 'Toplantı notu', icon: '📝', position: 'below', blocks: JSON.stringify([para('Gündem'), image(img.url)]) } };
+    await setBody(root, [button]);
+    const copy = await duplicated(root);
+    const [btn] = await blocksOf(copy.id);
+    const template = JSON.parse(btn!.props.blocks as string) as { type: string; props: Record<string, any> }[];
+    expect(template.map((b) => b.type)).toEqual(['paragraph', 'image']);
+    expect(template[1]!.props.url).toMatch(new RegExp(`^/api/files/${copy.id}/`));
+    expect(template[1]!.props.url).not.toContain(img.id);
+    expect(new Uint8Array(await (await download(template[1]!.props.url)).arrayBuffer())).toEqual(new Uint8Array([4, 3, 2, 1]));
+    // The original's template is untouched and its file still downloads.
+    expect(JSON.parse((await blocksOf(root))[0]!.props.blocks as string)[1].props.url).toBe(img.url);
+    expect((await download(img.url)).status).toBe(200);
+    // The copy's markdown carries the rewritten address too.
+    expect((await pageRow(copy.id)).content_md).toContain(template[1]!.props.url);
   });
 
   it('files on two shards are copied with one call per shard (P4-R12)', async () => {
@@ -637,4 +657,9 @@ describe('duplicate limits (P4-R21)', () => {
     // Rows read stay bounded at the caps (P4-R75: the free plan reads 5 M rows a day).
     expect(read).toBeLessThanOrEqual(50_000);
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

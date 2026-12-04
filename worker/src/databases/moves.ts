@@ -10,7 +10,7 @@ import {
   type RowMove,
 } from '@ernation/shared';
 import { rankOnPageSql, UUID } from '../acl/acl';
-import { parentItemOf, type CachedRow } from './cache';
+import { isRow, parentItemOf, type CachedRow } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import {
   answerAcls,
@@ -27,6 +27,7 @@ import {
   rowRanks,
   reconcileSets,
   refStatements,
+  templateContentRefusal,
   refsOf,
   SchemaDraft,
   schemaLock,
@@ -51,7 +52,7 @@ import type { Caller } from './stub';
 // move can neither name nor test (a hidden one is refused like an unknown page, P5-R49).
 
 /** A moved row as the refusals read it, with the caller's rank on it. */
-type RowAccess = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; acl_id: string; r: number };
+type RowAccess = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; acl_id: string; r: number; template?: number | null };
 /**
  * The moved rows (`?1`, a JSON id list) read once (`AS MATERIALIZED`), and the caller's (?2) rank
  * once per distinct (ACL, space) of them: a rank depends only on those columns of a page
@@ -59,7 +60,7 @@ type RowAccess = { id: string; kind: string; parent_id: string | null; trashed_a
  * the rows (the write guard's per-row rule).
  */
 const movedSql = (where = '1') =>
-  `WITH mr AS MATERIALIZED (SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.acl_id, p.space_kind, p.space_id FROM pages p
+  `WITH mr AS MATERIALIZED (SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.acl_id, p.space_kind, p.space_id, p.template FROM pages p
      WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${where}),
    mt AS (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM mr) t)`;
 
@@ -125,8 +126,8 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // database's rows nearly always share one), not once per row (P5-R49 M3).
     const access = ctx.d1
       .prepare(
-        `${movedSql()} SELECT id, kind, parent_id, trashed_at, locked, acl_id, space_kind, space_id, NULL AS r FROM mr
-         UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, acl_id, space_kind, space_id, r FROM mt`,
+        `${movedSql()} SELECT id, kind, parent_id, trashed_at, locked, acl_id, space_kind, space_id, template, NULL AS r FROM mr
+         UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, acl_id, space_kind, space_id, NULL, r FROM mt`,
       )
       .bind(JSON.stringify(ids), by.id);
     // The ranks the answer needs and those of every row ACL (neighbour positions come only from rows the writer can see, M1).
@@ -143,13 +144,16 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     const rowsAccess = new Map(parts.filter((x) => x.id !== null).map((x): [string, RowAccess] => [x.id!, { ...x, id: x.id!, r: rankOf.get(key(x)) ?? 0 }]));
     // Every row, then the refusal of the first that fails: unseen or elsewhere, then below edit_content, then locked.
     const list = ids.map((id) => rowsAccess.get(id));
-    if (list.some((a) => !a || a.r <= 0 || a.trashed_at !== null || a.kind !== 'row' || a.parent_id !== dbId)) return refuse(404, 'page_not_found');
+    // A template is no row to move (F10): as an unknown id.
+    if (list.some((a) => !a || a.r <= 0 || a.trashed_at !== null || a.kind !== 'row' || a.parent_id !== dbId || a.template)) return refuse(404, 'page_not_found');
     if (list.some((a) => a!.r < EDIT_CONTENT)) return refuse(403, 'forbidden');
     if (list.some((a) => a!.locked)) return refuse(409, 'page_locked');
 
     const full = await complete(ctx, r.ensured, r.comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
+    const inTemplate = templateContentRefusal(db, Math.min(...list.map((a) => a!.r)), by);
+    if (inTemplate) return inTemplate;
     const refs = refsOf(r.others.slice(1));
     // A cold cache did not know the moved rows' relation targets: they are read now (one more call, cold only).
     const unread = new Set<string>();
@@ -170,12 +174,14 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // Every moved row live, unlocked and in this database, and the caller's rank at least
     // edit_content on each distinct (ACL, space) of them: the read's rule, once per triple (M3).
     // `+` keeps the lookup on the ids: an index on parent_id or trashed_at would walk the database.
-    const guard = `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0")}
+    const guard = `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
       SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT EXISTS (SELECT 1 FROM mt WHERE mt.r < ${EDIT_CONTENT}))`;
-    const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map() };
+    // A row moved into a person's column (a board or a group by person) tells that person (F20).
+    const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     // Neighbours only among the rows the writer can see: a move's key never hints at a hidden row (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, r.ranks, { acl: db.page.acl_id, rank: dbAccess.r });
-    const keys = new Map([...db.rows.values()].filter((row) => (seen.get(row.acl_id) ?? 0) > 0).map((row) => [row.id, row.position]));
+    // Templates are no neighbours: an anchor naming one is refused as an unknown row (F10).
+    const keys = new Map([...db.rows.values()].filter((row) => isRow(row) && (seen.get(row.acl_id) ?? 0) > 0).map((row) => [row.id, row.position]));
     for (const m of moves) {
       const row: CachedRow | undefined = txn.staged.get(m.id)?.row ?? db.rows.get(m.id);
       if (!row) return refuse(404, 'page_not_found');

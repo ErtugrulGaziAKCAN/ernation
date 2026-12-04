@@ -1,8 +1,11 @@
+import type { Block, InlineContent } from '@ernation/shared';
 import { Hono } from 'hono';
 import { rankOnPageSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
+import { INACCESSIBLE } from '../export/csv-rows';
+import { VISIBLE_SQL } from '../export/export';
 
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids } → { previews: [{ id, blocks }] }.
 // A board or gallery asks once per window of visible cards for the start of each card's body, not
@@ -14,7 +17,11 @@ import type { AppEnv } from '../env';
 // to FIRST_BLOCK_BYTES (a long first paragraph still previews), else the preview is empty; and the
 // body's own edit time (`edited_at`), which a card's cache compares (a body saved after the row's
 // last property write). SQLite still parses each body it reads (up to 50 × 1.8 MB a call, D1's
-// CPU, not the Worker's). The Worker passes the text on.
+// CPU, not the Worker's). The Worker passes the text on, unless a preview names a page: then the
+// references its reader cannot see are masked (backport of Plan 7's final review F3, P7-R113): a
+// page mention, a link to a page, a sub-page, page link or database block, or a file of a page the
+// reader cannot see (hidden, trashed or missing alike) keeps neither id nor title. One more D1 call
+// (VISIBLE_SQL), only when a preview names a page. Plan 7's version (shared maskBlocks) supersedes this.
 
 /** Ids one call may ask for. */
 export const MAX_PREVIEW_IDS = 50;
@@ -72,5 +79,63 @@ previews.post('/', async (c) => {
   const unique = [...new Set(ids as string[])];
   if (unique.length === 0) return c.json({ previews: [] });
   const row = await c.env.DB.prepare(PREVIEWS_SQL).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
-  return c.body(row?.answer ?? '{"previews":[]}', 200, { 'content-type': 'application/json; charset=UTF-8' });
+  const lang = (c.req.header('accept-language') ?? '').trim().toLowerCase().startsWith('en') ? 'en' : 'tr';
+  const answer = await masked(c.env.DB, me.id, row?.answer ?? '{"previews":[]}', INACCESSIBLE[lang]);
+  return c.body(answer, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
+
+type Preview = { id: string; edited_at: number; blocks: Block[] };
+
+/** A link to a page of this app (`/p/<uuid>`, any origin), or a workspace file (`/api/files/<page>/…`): the page's id. */
+const PAGE_PATH = /^(?:[a-z][a-z0-9+.-]*:\/\/[^/?#]*)?\/(?:p|api\/files)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+const pageOf = (href: unknown): string | null => (typeof href === 'string' ? PAGE_PATH.exec(href.trim())?.[1]?.toLowerCase() ?? null : null);
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+
+/** Every page a list of blocks names, or (with `see`) the blocks with each one the reader cannot see masked. */
+function walk(blocks: unknown, named: Set<string>, see?: { visible: (id: string) => boolean; label: string }): Block[] {
+  if (!Array.isArray(blocks)) return blocks as Block[];
+  const hidden = (id: unknown) => typeof id === 'string' && id !== '' && (see ? !see.visible(id.toLowerCase()) : (named.add(id.toLowerCase()), false));
+  const inline = (items: unknown): unknown =>
+    !Array.isArray(items)
+      ? items
+      : (items as InlineContent[]).flatMap((i): unknown[] => {
+          if (!isObj(i)) return [i];
+          if (i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && hidden(i.props.id)) return [{ type: 'mention', props: { kind: 'page', id: '', date: '', label: see!.label } }];
+          if (i.type === 'link' && hidden(pageOf(i.href))) return Array.isArray(i.content) ? i.content : [];
+          return [i];
+        });
+  return (blocks as Block[]).map((b) => {
+    if (!isObj(b)) return b;
+    const out = { ...b } as Record<string, unknown>;
+    const props = isObj(b.props) ? (b.props as Record<string, unknown>) : null;
+    if (props) {
+      if ((b.type === 'subpage' || b.type === 'pageLink') && hidden(props.pageId)) out.props = { ...props, pageId: '', label: see!.label };
+      else if (b.type === 'database' && hidden(props.databaseId)) out.props = { ...props, databaseId: '', linkId: '' };
+      else if (hidden(pageOf(props.url))) out.props = { ...props, url: '' };
+    }
+    const c = b.content as unknown;
+    if (Array.isArray(c)) out.content = inline(c);
+    else if (isObj(c) && c.type === 'tableContent' && Array.isArray(c.rows)) {
+      out.content = { ...c, rows: c.rows.map((r: unknown) => (isObj(r) && Array.isArray(r.cells) ? { ...r, cells: r.cells.map((cell: unknown) => (isObj(cell) ? { ...cell, content: inline(cell.content) } : cell)) } : r)) };
+    }
+    out.children = walk(b.children, named, see);
+    return out as unknown as Block;
+  });
+}
+
+/** The answer as user `uid` may see it: unchanged when no preview names a page they cannot see. */
+async function masked(db: D1Database, uid: string, answer: string, label: string): Promise<string> {
+  const { previews: list } = JSON.parse(answer) as { previews: Preview[] };
+  const named = new Set<string>();
+  for (const p of list) walk(p.blocks, named);
+  const ask = [...named].filter((id) => UUID.test(id));
+  if (named.size === 0) return answer;
+  const seen = new Set<string>();
+  if (ask.length > 0) {
+    const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), uid).first<{ j: string }>();
+    for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id.toLowerCase());
+  }
+  if ([...named].every((id) => seen.has(id))) return answer;
+  const see = { visible: (id: string) => seen.has(id), label };
+  return JSON.stringify({ previews: list.map((p) => ({ ...p, blocks: walk(p.blocks, named, see) })) });
+}

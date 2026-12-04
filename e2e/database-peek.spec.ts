@@ -232,20 +232,20 @@ test('the layout editor pins Durum to the header and hides empty Metin; every ro
   await expect(editor).toHaveCount(0);
 
   await rowPage(owner, 'Görev 2');
-  await expect(owner.getByTestId('row-pinned').locator(`[data-property="${props['Durum']}"]`)).toBeVisible();
+  await expect(owner.getByTestId('row-pinned').locator(`.row-pinned-prop[data-property="${props['Durum']}"]`)).toBeVisible();
   await expect(owner.getByTestId('row-properties').locator(`[data-property="${props['Durum']}"]`)).toHaveCount(0);
   await expect(owner.getByTestId('row-properties').locator(`[data-property="${props['Metin']}"]`)).toHaveCount(0);
   await expect(owner.getByTestId('row-more')).toHaveText('1 alan daha');
   await owner.getByTestId('row-more').click();
-  await expect(owner.getByTestId('row-hidden').locator(`[data-property="${props['Metin']}"]`)).toBeVisible();
+  await expect(owner.getByTestId('row-hidden').locator(`.row-prop[data-property="${props['Metin']}"]`)).toBeVisible();
   // A row whose Metin holds text shows it; the header is the same.
   await rowPage(owner, 'Görev 1');
-  await expect(owner.getByTestId('row-pinned').locator(`[data-property="${props['Durum']}"]`)).toBeVisible();
-  await expect(owner.getByTestId('row-properties').locator(`[data-property="${props['Metin']}"]`)).toBeVisible();
+  await expect(owner.getByTestId('row-pinned').locator(`.row-pinned-prop[data-property="${props['Durum']}"]`)).toBeVisible();
+  await expect(owner.getByTestId('row-properties').locator(`.row-prop[data-property="${props['Metin']}"]`)).toBeVisible();
   await expect(owner.getByTestId('row-more')).toHaveCount(0);
   // The member's row pages follow it too.
   await rowPage(member, 'Görev 2');
-  await expect(member.getByTestId('row-pinned').locator(`[data-property="${props['Durum']}"]`)).toBeVisible();
+  await expect(member.getByTestId('row-pinned').locator(`.row-pinned-prop[data-property="${props['Durum']}"]`)).toBeVisible();
   await expect(member.getByTestId('row-more')).toHaveText('1 alan daha');
   await setLayout({});
 });

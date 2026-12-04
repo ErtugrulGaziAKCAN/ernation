@@ -3,6 +3,7 @@ import { EMBEDDED_LOAD_LIMIT, type FullView } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type LinkedViews } from '../api';
 import { errorText, messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
+import { startTypeAhead } from '../ui/type-ahead';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import { navigate, useRoute } from '../router';
 import { openPage } from '../shell/actions';
@@ -16,7 +17,7 @@ import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveFor } from './live';
 import { Board } from './board/Board';
-import { addedId, uniqueName } from './AddProperty';
+import { addedId, ensureBoardGroup, uniqueName } from './AddProperty';
 import { CalendarView } from './calendar/Calendar';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
@@ -27,7 +28,10 @@ import { Gallery } from './gallery/Gallery';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
+import { openImport } from '../io/import-ui';
 import { viewLabel } from './views/ViewTabs';
+import { ExportDialog } from '../io/ExportDialog';
+import { currentUser } from '../me';
 import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
@@ -164,6 +168,8 @@ export function DatabaseView({
   const [fresh, setFresh] = useState<string | null>(null);
   const [version, setVersion] = useState<ShownVersion | null>(null);
   const [settings, setSettings] = useState<HTMLElement | null>(null);
+  // "⋯ › Dışa aktar" (Plan 6 Task 9): `view` on the database; a guest only with full access.
+  const [exporting, setExporting] = useState(false);
   const historyOpen = useHistoryOpen(db);
   // The panel belongs to this database's page: leaving it closes the panel.
   useEffect(() => (embedded ? undefined : () => closeHistory(db)), [db, embedded]);
@@ -262,9 +268,25 @@ export function DatabaseView({
 
   const canAddRows = live && CONTENT.has(info.level);
   const historyAllowed = !embedded && live && (info.level === 'edit' || info.level === 'full');
-  const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }) => {
+  const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string; template?: string | 'none' }) => {
+    // A table's new row opens its title cell. Keys typed while the row is being made go there, as in
+    // Notion, never to what still has the focus: in a page's body that is the page's editor, so
+    // they would land in the page around the database (Plan 6 Task 13, ui/type-ahead.ts).
+    // The text goes to this row's title (a second "Yeni" meanwhile owns it for its own row).
+    let made: string | null = null;
+    const typed =
+      state.view?.type === 'table'
+        ? startTypeAhead({
+            target: (el) => made !== null && el.classList.contains('db-cell-input') && !!viewRoot.current?.contains(el) && el.closest<HTMLElement>('tr[data-row]')?.dataset.row === made,
+          })
+        : null;
     const row = await store.addRow(undefined, init);
-    if (row) setFresh(row.id);
+    made = row?.id ?? null;
+    // A refused row says so itself (the store's notice).
+    if (!row) return typed?.stop('failed');
+    setFresh(row.id);
+    // The cell takes the focus (and the kept keys) on its first render; never hold the keys longer.
+    if (typed) setTimeout(() => typed.stop(), 3000);
   };
   /**
    * A row opened ("Aç", Space on its title, a board card or a list line, Task 6; a gallery card, Task
@@ -307,10 +329,21 @@ export function DatabaseView({
           iconPage={link && block ? block.host : db}
           newView={embedded || info.inline ? { load_limit: EMBEDDED_LOAD_LIMIT } : undefined}
           onSelect={selectView}
-          onAddRow={() => void addRow()}
+          onAddRow={(template) => void addRow(template ? { template } : undefined)}
+          canEditTemplates={live && (info.level === 'edit' || info.level === 'full')}
+          onViewsChanged={() => void store.refresh({ schema: true })}
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
+          onBoardGroup={edit ? () => ensureBoardGroup(edit, m) : undefined}
+          onExport={info && info.level !== 'none' && (currentUser()?.role !== 'guest' || info.level === 'full') ? () => setExporting(true) : undefined}
+          onMergeCsv={canAddRows ? () => openImport({ target: null, merge: { id: db, schema: info.schema } }) : undefined}
         />
+        {exporting && (
+          <ExportDialog
+            target={{ database: db, ...(state.view ? { view: state.view.id } : {}), ...(link ? { link } : {}) }}
+            onClose={() => setExporting(false)}
+          />
+        )}
         {settings && (
           <DatabaseSettings
             anchor={settings}

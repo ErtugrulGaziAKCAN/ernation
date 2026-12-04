@@ -32,6 +32,11 @@ describe('bodyEditable', () => {
     expect(bodyEditable(tree('full'), state({ room: { status: 'reconnecting', readonly: false, tooLarge: true, ended: null } }))).toBe(true);
   });
 
+  it("a database template's body takes typing only with edit (P6-R65 I1)", () => {
+    expect(bodyEditable(tree('edit_content'), state({ detail: detail({ level: 'edit_content', template: true }) }))).toBe(false);
+    expect(bodyEditable(tree('edit'), state({ detail: detail({ level: 'edit', template: true }) }))).toBe(true);
+  });
+
   it('a locked page takes typing only after "Bana aç"', () => {
     expect(bodyEditable(tree('full'), state({ detail: detail({ locked: true }) }))).toBe(false);
     expect(bodyEditable(tree('full'), state({ detail: detail({ locked: true }), unlocked: true }))).toBe(true);
@@ -64,5 +69,56 @@ describe('page state', () => {
     applyMeta(id, { locked: false });
     applyMeta(id, { locked: true });
     expect(pageState(id).unlocked).toBe(false);
+  });
+
+  it('backlinks: a loaded list keeps a count past 200; a shorter list is all of them; a mode from off marks the list stale', async () => {
+    const id = 'p-backlinks';
+    const { api } = await import('../src/api');
+    const { loadPage, setBacklinks } = await import('../src/page/page-state');
+    const link = (i: number) => ({ id: `l${i}`, title: `Bağlanan ${i}`, icon: null, kind: 'page' as const });
+    const real = api.getPage;
+    api.getPage = async () => detail({ id, backlinks: { mode: 'popover', count: 250, first: [link(0)] } });
+    try {
+      await loadPage(id);
+    } finally {
+      api.getPage = real;
+    }
+    setBacklinks(id, Array.from({ length: 200 }, (_, i) => link(i)));
+    expect(pageState(id).detail!.backlinks).toMatchObject({ mode: 'popover', count: 250 });
+    expect(pageState(id).detail!.backlinks!.first).toHaveLength(20);
+    setBacklinks(id, [link(1), link(2)]);
+    expect(pageState(id).detail!.backlinks!.count).toBe(2);
+    applyMeta(id, { backlinks: 'off' });
+    applyMeta(id, { backlinks: 'expanded' });
+    expect(pageState(id).detail!.backlinks).toMatchObject({ mode: 'expanded', stale: true });
+  });
+
+  it('backlinks switched on from off: the detail is read again only after the PATCH landed (re-review m-B)', async () => {
+    const id = 'p-backlinks-on';
+    const { api } = await import('../src/api');
+    const { loadPage, savePage } = await import('../src/page/page-state');
+    const real = { get: api.getPage, patch: api.patchPage };
+    const calls: string[] = [];
+    let landed = false;
+    api.getPage = async () => {
+      calls.push(landed ? 'get-after' : 'get-before');
+      return detail({ id, backlinks: landed ? { mode: 'expanded', count: 3, first: [] } : { mode: 'off', count: 0, first: [] } });
+    };
+    try {
+      await loadPage(id);
+      calls.length = 0;
+      api.patchPage = async () => {
+        calls.push('patch');
+        landed = true;
+        return detail({ id, backlinks: { mode: 'expanded' } });
+      };
+      await savePage(id, { backlinks: 'expanded' });
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      api.getPage = real.get;
+      api.patchPage = real.patch;
+    }
+    expect(calls).toEqual(['patch', 'get-after']);
+    expect(pageState(id).detail!.backlinks).toEqual({ mode: 'expanded', count: 3, first: [] });
   });
 });

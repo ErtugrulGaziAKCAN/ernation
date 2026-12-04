@@ -8,7 +8,8 @@ export const IDENTITY_HEADER = 'x-ern-identity';
  * Who a room connection belongs to, set by the Worker route (`x-ern-identity`) and kept as the
  * connection's state: `write` is the content-write right, `credential` the SHA-256 of the
  * session or access token that proved it (rechecked while the socket is open), `checkedAt`
- * when the access was last read from D1.
+ * when the access was last read from D1, `schema` the editor schema version the client sent
+ * (P6-R77; the room refuses a connection without one, or below EDITOR_SCHEMA_VERSION).
  */
 export type RoomIdentity = {
   uid: string;
@@ -16,10 +17,16 @@ export type RoomIdentity = {
   write: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
+  schema?: number;
 };
 
-/** Content writes need `edit_content`; a trashed page is read-only for everyone (spec §9). */
-export function roomWrite(level: Level, trashed: boolean): boolean {
+/**
+ * Content writes need `edit_content`; a trashed page is read-only for everyone (spec §9). A
+ * database template's body or a page under it (`template`, P6-R68) needs `edit` and the web session (P6-R65 I1, F26): an
+ * access token's connection is read-only there.
+ */
+export function roomWrite(level: Level, trashed: boolean, template = false, credential: RoomIdentity['credential']['kind'] = 'session'): boolean {
+  if (template) return atLeast(level, 'edit') && credential === 'session' && !trashed;
   return atLeast(level, 'edit_content') && !trashed;
 }
 
@@ -44,7 +51,8 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   if (typeof o.uid !== 'string' || typeof o.name !== 'string' || typeof o.write !== 'boolean'
     || typeof o.checkedAt !== 'number' || !cred || typeof cred !== 'object'
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
-  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  const schema = typeof o.schema === 'number' && Number.isSafeInteger(o.schema) ? { schema: o.schema } : {};
+  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt, ...schema };
 }
 
 /** The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now. */
@@ -55,19 +63,19 @@ const CREDENTIAL_USER = {
     WHERE t.token_hash = ?2 AND t.revoked_at IS NULL AND u.disabled_at IS NULL AND u.status = 'active'`,
 } as const;
 
-export type RoomAccess = { level: Level; trashed: boolean };
+export type RoomAccess = { level: Level; trashed: boolean; template: boolean };
 
 /** One credential's recheck statement: its user (`me`) joined to page ?1. */
 function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
   const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at FROM pages p, me WHERE p.id = ?1`;
+    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template FROM pages p, me WHERE p.id = ?1`;
   // D1 refuses parameters a statement does not use: only the session form reads ?3.
   return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
 }
 
 function accessOf(res: D1Result | undefined): RoomAccess | null {
-  const row = res?.results[0] as { r: number; trashed_at: number | null } | undefined;
-  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null } : null;
+  const row = res?.results[0] as { r: number; trashed_at: number | null; template?: number } | undefined;
+  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null, template: row.template === 1 } : null;
 }
 
 /**

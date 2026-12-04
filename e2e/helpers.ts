@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page } from '@playwright/test';
+import * as decoding from 'lib0/decoding';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -175,4 +176,40 @@ export async function seedLargeDatabase(who: Page, parent: { kind: string; id: s
     await apiIn(who, 'POST', `/api/databases/${db}/rows`, { rows });
   }
   return db;
+}
+
+export type RawSocket = { opened: boolean; code: number; reason: string; frames: number[][] };
+
+/** A raw WebSocket to page `id`'s room from `page` (its session cookie), with `query`; sends `send` on open and closes after `ms`. */
+export function rawSocket(page: Page, id: string, query: string, send: number[][], ms: number): Promise<RawSocket> {
+  return page.evaluate(
+    ({ url, send, ms }) =>
+      new Promise<RawSocket>((resolve) => {
+        const ws = new WebSocket(url);
+        ws.binaryType = 'arraybuffer';
+        let opened = false;
+        const frames: number[][] = [];
+        ws.onopen = () => {
+          opened = true;
+          for (const m of send) ws.send(new Uint8Array(m));
+        };
+        ws.onmessage = (e) => {
+          if (typeof e.data !== 'string') frames.push([...new Uint8Array(e.data as ArrayBuffer)]);
+        };
+        ws.onclose = (e) => resolve({ opened, code: e.code, reason: e.reason, frames });
+        setTimeout(() => ws.close(), ms);
+      }),
+    { url: `${new URL(page.url()).origin.replace(/^http/, 'ws')}/api/rooms/${id}${query}`, send, ms },
+  );
+}
+
+/** The room's whole state of page `id`, read from `page` (signed in) over a raw socket with `query`: sync step 1 with an empty state vector, the updates of its step 2. */
+export async function roomState(page: Page, id: string, query: string): Promise<Uint8Array[]> {
+  const read = await rawSocket(page, id, query, [[0, 0, 1, 0]], 1_500);
+  const out: Uint8Array[] = [];
+  for (const f of read.frames) {
+    const d = decoding.createDecoder(Uint8Array.from(f));
+    if (decoding.readVarUint(d) === 0 && decoding.readVarUint(d) === 1) out.push(decoding.readVarUint8Array(d));
+  }
+  return out;
 }

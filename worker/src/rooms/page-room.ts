@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  blockRefs, blocksToMarkdown, copyFragment, EDITOR_SCHEMA_VERSION, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -9,10 +9,13 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
+import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
+import { refStateChanged, refStatements, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
@@ -29,6 +32,8 @@ export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
 const LOAD = Symbol('load');
+/** Transaction origin of the room's own comment-thread writes (threadOp): no content edit. */
+const THREAD_OP = Symbol('threads');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
@@ -44,6 +49,8 @@ const MAX_TRIES = 3;
 const TOO_BIG = /TOOBIG|too big/i;
 
 type Due = { flushed: boolean; snapshot: boolean };
+/** `force`: copy whenever the content changed; `snapshot`: snapshot now; `quiet`: the copy notifies no mention (a restore). */
+type RunOpts = { force?: boolean; snapshot?: boolean; quiet?: boolean };
 /**
  * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
  * failure: the alarm retries it with a backoff, `copyBackoff`, until it lands), `refused` (D1 can
@@ -75,6 +82,11 @@ export type WriteContentRequest = {
    * page); such blocks are dropped from what is written, never created.
    */
   foreignRefs?: string[];
+  /**
+   * Template content (a database template applied to a row, Plan 6 Task 6): the forced D1 copy
+   * notifies none of the mentions it brings, as a template used through "Yeni" (copied D1-side) does not.
+   */
+  quiet?: boolean;
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
@@ -119,6 +131,12 @@ function connectionUid(connection: Connection): string | null {
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
+/** Whether the connection's editor knows the room's schema (P6-R77): its kept identity carries a version at least EDITOR_SCHEMA_VERSION. */
+function current(connection: Connection): boolean {
+  const schema = (connection.state as { schema?: unknown } | null)?.schema;
+  return typeof schema === 'number' && schema >= EDITOR_SCHEMA_VERSION;
+}
+
 /** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
   const e = encoding.createEncoder();
@@ -147,6 +165,37 @@ function awarenessMessage(update: Uint8Array): Uint8Array {
 function awarenessIdsOf(c: Connection): number[] {
   const ids = (c.state as Record<string, unknown> | null)?.[AWARENESS_IDS];
   return Array.isArray(ids) ? (ids as number[]) : [];
+}
+
+/** Mention authors a room keeps per D1 copy window at most (one entry per `<block>:<user>` key). */
+const MAX_MENTION_AUTHORS = 500;
+
+/**
+ * Records `uid` as the author of every user mention transaction `tr` inserted (P6-R78), by the
+ * `<block>:<user>` key blockRefs gives it: the mention elements among the items the transaction
+ * added (its clocks past `beforeState`), with their block, the nearest `blockContainer` (its id).
+ */
+function recordMentionAuthors(doc: Y.Doc, tr: Y.Transaction, uid: string, into: Record<string, string>): void {
+  for (const [client, after] of tr.afterState) {
+    const before = tr.beforeState.get(client) ?? 0;
+    if (after <= before) continue;
+    const structs = doc.store.clients.get(client);
+    if (!structs) continue;
+    for (let i = Y.findIndexSS(structs, before); i < structs.length && structs[i]!.id.clock < after; i++) {
+      const s = structs[i];
+      if (!(s instanceof Y.Item) || s.deleted || !(s.content instanceof Y.ContentType)) continue;
+      const el = s.content.type;
+      if (!(el instanceof Y.XmlElement) || el.nodeName !== 'mention') continue;
+      const user = el.getAttribute('id');
+      if ((el.getAttribute('kind') ?? 'user') !== 'user' || typeof user !== 'string' || user === '') continue;
+      let block: Y.AbstractType<unknown> | null = el.parent;
+      while (block && !(block instanceof Y.XmlElement && block.nodeName === 'blockContainer')) block = block.parent;
+      const id = block instanceof Y.XmlElement ? block.getAttribute('id') : undefined;
+      if (typeof id !== 'string') continue;
+      const k = `${id}:${user}`;
+      if (k in into || Object.keys(into).length < MAX_MENTION_AUTHORS) into[k] = uid;
+    }
+  }
 }
 
 /** Sends, ignoring a socket that is closing. */
@@ -233,7 +282,7 @@ function freshIds(added: Block[], existing: Block[]): Block[] {
  * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
  * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
  * (`flushStatements`) at most every 30 s while it changes and when the last client leaves,
- * and writes gzip Yjs version snapshots to D1 `history` 2 min after the last edit, at the
+ * and writes gzip Yjs version snapshots of the body (`bodyState`) to D1 `history` 2 min after the last edit, at the
  * latest 10 min after the first one (`schedule.ts`). Its name is the page id.
  */
 export class PageRoom extends YServer {
@@ -293,6 +342,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
+    // What the last landed D1 copy held of the body's references (rooms/refs.ts); none: unknown (a baseline).
+    sql.exec('CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -305,8 +356,17 @@ export class PageRoom extends YServer {
         at += c.data.byteLength;
       }
       Y.applyUpdate(this.document, state, LOAD);
+      // The body as the fragment it is, once (Plan 6 Task 4, M8): the first `getXmlFragment` makes a
+      // new instance of a loaded share, so every later walk up to the root reaches this one.
+      this.document.getXmlFragment(FRAGMENT);
       this.docBytes = state.byteLength;
       this.grownBytes = 0;
+      // Nothing pending may survive a load: Yjs would send it to every client in the room's state,
+      // and the threads guard would refuse their next updates (the page read-only for writers).
+      if (clearPending(this.document)) {
+        console.warn('ROOM_PENDING_DROPPED', this.name);
+        this.saveLocal();
+      }
       return;
     }
     await this.seed();
@@ -335,6 +395,9 @@ export class PageRoom extends YServer {
       const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
       if (blocks === null) throw new TypeError('not blocks');
       writeBlocks(this.document, blocks, 'replace', SEED);
+      // The seed's mentions were there before this room (a copy, a template): they notify nobody. Its
+      // links are written by the first copy (`pages: []`), as a copy made D1-side may lack them.
+      this.saveRefs({ pages: [], users: blockRefs(blocks, this.name).users.map((u) => `${u.block}:${u.user}`) });
     } catch (e) {
       this.warnOnce('ROOM_SEED_REJECTED', errorKind(e));
       writeBlocks(this.document, [], 'replace', SEED);
@@ -351,6 +414,13 @@ export class PageRoom extends YServer {
     // Registered before the library's broadcast (onStart runs onLoad first): connections whose
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
+    // Who added each user mention (P6-R78): the mention elements a writer's transaction inserted.
+    this.document.on('afterTransaction', (tr: Y.Transaction) => {
+      const origin = tr.origin;
+      if (origin === SEED || origin === LOAD || origin === THREAD_OP) return;
+      const uid = this.editor ?? originUid(origin);
+      if (uid !== null) recordMentionAuthors(this.document, tr, uid, this.clock.mentionBy);
+    });
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
       this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
@@ -358,6 +428,8 @@ export class PageRoom extends YServer {
       this.holdStale();
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
+      // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
+      if (origin === THREAD_OP) return;
       const uid = this.editor ?? originUid(origin);
       const now = Date.now();
       const c = this.clock;
@@ -366,6 +438,7 @@ export class PageRoom extends YServer {
       if (uid !== null) {
         c.lastEditBy = uid;
         if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
+        if (!c.flushActors.includes(uid)) c.flushActors.push(uid);
       }
       c.snapFirstAt ??= now;
     });
@@ -428,6 +501,13 @@ export class PageRoom extends YServer {
       closeQuietly(connection, 1008, 'identity_required');
       return;
     }
+    // An editor older than the room's schema deletes the nodes and marks it does not know, and the
+    // deletion would sync to everyone (P6-R77): closed before anything is sent or read (no state, so
+    // onMessage drops whatever it sent meanwhile). The client reloads for the current bundle.
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
@@ -445,6 +525,14 @@ export class PageRoom extends YServer {
    * arriving meanwhile wait behind it. Other connections are not held up.
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    // A connection onConnect refused (no identity, an old editor schema) is never read. One kept
+    // from before the version rule (open across a deploy, its identity without `schema`) is closed now.
+    const identity = identityOf(connection);
+    if (identity === null) return;
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     const id = connection.id;
     const waiting = this.queues.get(id);
     if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
@@ -467,10 +555,11 @@ export class PageRoom extends YServer {
    */
   getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
     const all = super.getConnections<TState>(tag);
-    if (this.held.size === 0) return all;
     const held = this.held;
+    // A connection kept from before the version rule (P6-R77) never gets content or presence: an old
+    // editor that learned a new node or mark would delete it, in its tab and in its device copy (P6-R79 A).
     return (function* () {
-      for (const c of all) if (!held.has(c.id)) yield c;
+      for (const c of all) if (!held.has(c.id) && current(c)) yield c;
     })();
   }
 
@@ -552,7 +641,7 @@ export class PageRoom extends YServer {
         return;
       }
       const identity = identityOf(c)!;
-      const write = roomWrite(access.level, access.trashed);
+      const write = roomWrite(access.level, access.trashed, access.template, identity.credential.kind);
       c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
       allowed.add(c.id);
       if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));
@@ -620,6 +709,8 @@ export class PageRoom extends YServer {
   }
 
   handleMessage(connection: Connection, message: WSMessage): void {
+    /** A writer's content update: checked again once applied (the backstop below). */
+    let writerUpdate = false;
     if (typeof message !== 'string') {
       const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
       try {
@@ -629,11 +720,33 @@ export class PageRoom extends YServer {
           this.handleAwareness(connection, decoding.readVarUint8Array(d));
           return;
         }
-        // Content from a writer (sync step 2 or an update): within the in-memory cap only.
-        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)
-          && this.wouldOverflow(bytes.byteLength)) {
-          this.refuseFull(connection);
-          return;
+        // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
+        // only writer, F2), and within the in-memory cap.
+        const sub = kind === MESSAGE_SYNC ? decoding.readVarUint(d) : -1;
+        if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
+          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
+          if (verdict === 'threads' || verdict === 'forged') {
+            console.warn('ROOM_THREADS_WRITE_REFUSED', this.name);
+            closeQuietly(connection, 4400, 'threads_write_refused');
+            return;
+          }
+          // Built on what the room does not hold yet (typed right after a reconnect, before the
+          // offline edits' sync step 2): dropped, and the client asked to send what is missing.
+          if (verdict === 'dangling') {
+            // A sync step 2 that still dangles after the room asked for one cannot converge: closed.
+            if (sub === syncProtocol.messageYjsSyncStep2 && this.resyncing.has(connection.id)) {
+              console.warn('ROOM_RESYNC_FAILED', this.name);
+              closeQuietly(connection, 4400, 'threads_write_refused');
+              return;
+            }
+            this.resync(connection);
+            return;
+          }
+          if (this.wouldOverflow(bytes.byteLength)) {
+            this.refuseFull(connection);
+            return;
+          }
+          writerUpdate = true;
         }
       } catch (e) {
         console.error('ROOM_BAD_MESSAGE', this.name, errorKind(e));
@@ -646,6 +759,29 @@ export class PageRoom extends YServer {
     } finally {
       this.editor = null;
     }
+    // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
+    // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
+    // parked now is this update's: dropped at once, before it can land under a later write or reach
+    // a client in the room's state, and the client asked to sync again (like a dangling update).
+    if (!writerUpdate) return;
+    if (clearPending(this.document)) {
+      this.warnOnce('ROOM_PENDING_DROPPED_UPDATE');
+      this.resync(connection);
+    } else this.resyncing.delete(connection.id);
+  }
+
+  /** Connections asked to sync again (a sync step 1) since their last update the room applied. */
+  private resyncing = new Set<string>();
+
+  /**
+   * Asks `connection` for what the room lacks (a sync step 1); its sync step 2, diffed against the
+   * room's state, brings the missing items with the dropped update. Once until it next writes.
+   */
+  private resync(connection: Connection): void {
+    this.warnOnce('ROOM_UPDATE_RESYNC');
+    if (this.resyncing.has(connection.id)) return;
+    this.resyncing.add(connection.id);
+    sendQuietly(connection, syncStep1(this.document));
   }
 
   /**
@@ -695,6 +831,24 @@ export class PageRoom extends YServer {
     this.localDirty = false;
   }
 
+  /**
+   * The page body alone as a Yjs update: what a version snapshot keeps. The comment threads stay
+   * out (P6-R66), so a deleted comment is gone from history too, and versions do not grow with
+   * them: a copy of the state drops its `threads` entries (Yjs garbage-collects their content,
+   * only empty tombstones stay). No recursion, so an over-deep body still snapshots.
+   */
+  private bodyState(): Uint8Array {
+    const copy = new Y.Doc();
+    try {
+      Y.applyUpdate(copy, Y.encodeStateAsUpdate(this.document));
+      const threads = copy.getMap(THREADS_MAP);
+      if (threads.size > 0) copy.transact(() => { for (const k of [...threads.keys()]) threads.delete(k); });
+      return Y.encodeStateAsUpdate(copy);
+    } finally {
+      copy.destroy();
+    }
+  }
+
   private saveClock(): void {
     this.ctx.storage.sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json',
       JSON.stringify(this.clock));
@@ -713,6 +867,7 @@ export class PageRoom extends YServer {
    */
   async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
     super.onClose(connection, code, reason, wasClean);
+    this.resyncing.delete(connection.id);
     let others = 0;
     for (const c of this.everyone()) if (c.id !== connection.id) others++;
     if (others > 0 || this.purged) return;
@@ -744,18 +899,18 @@ export class PageRoom extends YServer {
    * big sets the "too large" state. A failed snapshot is retried one flush interval later and
    * given up after the third failure in a row. Public for tests and later tasks.
    */
-  async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+  async runDue(now: number, opts: RunOpts = {}): Promise<Due> {
     const { flushed, snapshot } = await this.queueRun(now, opts);
     return { flushed, snapshot };
   }
 
-  private queueRun(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private queueRun(now: number, opts: RunOpts): Promise<Run> {
     const run = this.running.then(() => this.runDueNow(now, opts));
     this.running = run.catch(() => {});
     return run;
   }
 
-  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private async runDueNow(now: number, opts: RunOpts): Promise<Run> {
     if (this.purged) return NOTHING;
     if (this.localDirty) this.saveLocal();
     const c = this.clock;
@@ -779,13 +934,20 @@ export class PageRoom extends YServer {
       c.d1Dirty = false;
       c.flushedAt = now;
       const covered = this.updates;
-      const statements = c.seedRejected ? null : this.d1Copy(db);
-      if (statements === null) {
+      // The editors of this window: back into the clock unless the copy lands (F19).
+      const actors = c.flushActors;
+      const authors = c.mentionBy;
+      c.flushActors = [];
+      c.mentionBy = {};
+      const prevRefs = this.refState();
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, authors, now, opts.quiet === true);
+      if (out === null) {
         tooLarge = true;
         copy = 'refused';
       } else {
         try {
-          await db.batch(statements);
+          await db.batch(out.statements);
+          if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -812,6 +974,10 @@ export class PageRoom extends YServer {
           }
         }
       }
+      if (!flushed) {
+        c.flushActors = [...new Set([...actors, ...c.flushActors])];
+        c.mentionBy = { ...authors, ...c.mentionBy };
+      }
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -824,7 +990,7 @@ export class PageRoom extends YServer {
       const actors = c.snapActors;
       c.snapFirstAt = null;
       c.snapActors = [];
-      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      const gz = await gzip(this.bodyState());
       if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
         this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
         c.snapLost = true;
@@ -876,11 +1042,15 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by their `authors`, else `actors`; none
+   * when `quiet`) ride in the same batch; `refs` is what to store once it landed.
    */
-  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], authors: Record<string, string>, now: number, quiet: boolean): { statements: D1PreparedStatement[]; refs: RefState } | null {
     let statements: D1PreparedStatement[];
+    let blocks: Block[];
     try {
-      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+      blocks = readBlocks(this.document);
+      statements = flushStatements(db, this.name, blocks, this.clock);
     } catch (e) {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return null;
@@ -889,7 +1059,19 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    return statements;
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet, authors });
+    return { statements: [...statements, ...refs.statements], refs: refs.next };
+  }
+
+  /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
+  private refState(): RefState {
+    const row = this.ctx.storage.sql.exec<{ json: string }>('SELECT json FROM refs WHERE id = 1').toArray()[0];
+    return row ? (JSON.parse(row.json) as RefState) : null;
+  }
+
+  private saveRefs(refs: RefState): void {
+    if (refs === null) this.ctx.storage.sql.exec('DELETE FROM refs');
+    else this.ctx.storage.sql.exec('INSERT INTO refs (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(refs));
   }
 
   /**
@@ -1006,7 +1188,7 @@ export class PageRoom extends YServer {
       apply();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
-      const { copy } = await this.queueRun(Date.now(), { force: true });
+      const { copy } = await this.queueRun(Date.now(), { force: true, quiet: req.quiet === true });
       if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
       if (copy === 'refused') {
         if (this.updates === mark) undo.undo();
@@ -1019,6 +1201,33 @@ export class PageRoom extends YServer {
     } finally {
       undo.destroy();
     }
+  }
+
+  /**
+   * A comment-thread write (REST /api/pages/:id/threads…, Plan 6 Task 3; comments/thread-ops.ts):
+   * in the room's write queue, D1 first, then one Yjs transaction on `threads` that the normal
+   * update path broadcasts; the room's state is stored at once (D1 already holds the write). The
+   * Worker checked the caller's level on the live page (`by.level`). Like `writeContent`, the
+   * caller uses a plain stub and the room names itself from `pageId`.
+   */
+  async threadOp(op: ThreadOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult> {
+    const own = this.ctx.id.name;
+    if (typeof pageId !== 'string' || (own !== undefined && own !== pageId)) return { ok: false, status: 404, code: 'page_not_found' };
+    await this.setName(pageId);
+    const run = this.running.then(async (): Promise<ThreadOpResult> => {
+      if (this.purged) return { ok: false, status: 404, code: 'page_not_found' };
+      return runThreadOp({
+        doc: this.document,
+        db: this.roomEnv.DB,
+        pageId: this.name,
+        apply: (fn) => {
+          this.document.transact(fn, THREAD_OP);
+          if (this.localDirty) this.saveLocal();
+        },
+      }, op, by);
+    });
+    this.running = run.catch(() => {});
+    return run;
   }
 
   /**
@@ -1087,7 +1296,11 @@ export class PageRoom extends YServer {
     const before = Y.encodeStateAsUpdate(this.document);
     const frozen = c.seedRejected;
     const clockBefore = Y.getState(this.document.store, this.document.clientID);
-    copyFragment(old, this.document, origin);
+    // The restored marks follow the threads as they are now, in the same transaction (N5).
+    this.document.transact(() => {
+      copyFragment(old, this.document, origin);
+      reconcileMarks(this.document);
+    }, origin);
     old.destroy();
     const mark = this.updates;
     const editedAt = c.lastEditAt;
@@ -1096,7 +1309,7 @@ export class PageRoom extends YServer {
     const clockAfter = Y.getState(this.document.store, this.document.clientID);
     const state = clockAfter > clockBefore ? { client: this.document.clientID, clock: clockAfter } : null;
     // 3. The restore row: the restored state's version, after the one kept in step 1.
-    const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+    const gz = await gzip(this.bodyState());
     let written = false;
     if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
       try {
@@ -1116,7 +1329,10 @@ export class PageRoom extends YServer {
       // the version of step 1) and refuse.
       const back = new Y.Doc();
       Y.applyUpdate(back, before);
-      copyFragment(back, this.document, origin);
+      this.document.transact(() => {
+        copyFragment(back, this.document, origin);
+        reconcileMarks(this.document);
+      }, origin);
       back.destroy();
       this.saveLocal();
       refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');
@@ -1133,8 +1349,8 @@ export class PageRoom extends YServer {
       c.seedRejected = false;
       this.thaw();
     }
-    // 4. D1 at once.
-    const { copy } = await this.runDueNow(Date.now(), { force: true });
+    // 4. D1 at once. The restored text's mentions are old: they notify nobody (its links are written).
+    const { copy } = await this.runDueNow(Date.now(), { force: true, quiet: true });
     if (copy === 'retrying') refuse('content_save_retry');
     if (copy === 'refused') refuse('page_content_full');
     return { editedAt, state };
@@ -1159,7 +1375,7 @@ export class PageRoom extends YServer {
       if (tries === RESTORE_SAVE_TRIES) refuse('restore_busy');
       const mark = this.updates;
       const actors = [...c.snapActors];
-      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      const gz = await gzip(this.bodyState());
       if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
         // This state could never be stored in D1 (no version can hold it), and a restore is how
         // such a room gets back under the cap: it goes on without the version before it.
@@ -1218,8 +1434,8 @@ export class PageRoom extends YServer {
   /**
    * The page's cover, lock or view options changed (PATCH /api/pages/:id, MCP update-page):
    * every open editor gets them as one `meta` message and applies them without a reload. Only
-   * the five known fields go out. The room keeps the newest (by `at`, the write's time; one DO
-   * row) and sends it to every client that connects later; an older one arriving late (two
+   * the known fields go out (the comment options too, F39). The room keeps the newest (by `at`,
+   * the write's time; one DO row) and sends it to every client that connects later; an older one arriving late (two
    * PATCHes' waitUntil calls reordered) is dropped. The lock is not enforced here (Notion's
    * lock is no security control); write rights stay those of the identity.
    */
@@ -1234,6 +1450,9 @@ export class PageRoom extends YServer {
       font: meta.font === 'serif' || meta.font === 'mono' ? meta.font : 'default',
       small_text: meta.small_text === true,
       full_width: meta.full_width === true,
+      comments_top: meta.comments_top === 'off' ? 'off' : 'show',
+      comments_inline: meta.comments_inline === 'minimal' ? 'minimal' : 'margin',
+      backlinks: meta.backlinks === 'expanded' || meta.backlinks === 'off' ? meta.backlinks : 'popover',
     });
     this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
     this.broadcastCustomMessage(message);
@@ -1293,7 +1512,13 @@ export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> 
 }
 
 /** What PageRoom.pageMeta broadcasts: the page fields an open editor shows besides its content. */
-export type PageMeta = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+export type PageMeta = {
+  cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
+  /** Page comment options (Plan 6 Task 3, F39): the discussion above the body, inline comments in the margin or minimal. */
+  comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+  /** How the page shows its backlinks (Plan 6 Task 6, F39). */
+  backlinks?: 'expanded' | 'popover' | 'off';
+};
 
 /**
  * Tells the page's open editors its new cover, lock and options (run from `waitUntil` after the

@@ -136,6 +136,21 @@ for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue'
   add(`database tag: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
   if (c !== 'default') add(`database number bar: ${c}-text vs bg`, `${c}-text`, 'bg', LARGE);
 }
+// The button block (Plan 6 Task 11): its text and its gear icon on the resting and hovered fill.
+for (const t of ['button-bg', 'button-bg-hover']) {
+  add(`button block: text on ${t}`, 'text', t, TEXT);
+  add(`button block: icon-secondary on ${t}`, 'icon-secondary', t, LARGE);
+}
+// Comments in the editor (Plan 6 Task 4): commented text and links in it on the open and the
+// selected highlight; the block badge and the reaction chips (text-secondary on bg, text on the
+// highlight when the reader reacted); the underline is a UI part against the page.
+for (const t of ['comment-bg', 'comment-bg-active']) {
+  add(`commented text: text on ${t} over bg`, 'text', ['bg', t], TEXT);
+  add(`commented link: link on ${t} over bg`, 'link', ['bg', t], TEXT);
+}
+add('comment underline vs bg', 'comment-underline', 'bg', LARGE);
+add('block comment badge and reaction chip: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('own reaction chip: text on comment-bg over bg', 'text', ['bg', 'comment-bg'], TEXT);
 add('database empty and restricted values: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('database header and property names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 add('database formula error: danger-text on bg', 'danger-text', 'bg', TEXT);
@@ -206,3 +221,44 @@ add('gallery card property names and empty notes: text-secondary on gallery-card
 add('gallery content preview: text-secondary on gallery-preview-bg', 'text-secondary', 'gallery-preview-bg', TEXT);
 add('gallery preview, unavailable page: text-tertiary on gallery-preview-bg', 'text-tertiary', 'gallery-preview-bg', TEXT);
 add('gallery drop bar: drop-line on bg', 'drop-line', 'bg', LARGE);
+// Database templates (Plan 6 Task 8): a template page's banner and its "Geri dön", an empty row's
+// template list (its heading, its items and a hovered item).
+add('template banner: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
+add('template banner "Geri dön": text on gray-bg', 'text', 'gray-bg', TEXT);
+add('empty row templates heading: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('empty row template: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('empty row template hovered: text on bg-hover', 'text', 'bg-hover', TEXT);
+// The Inbox panel (Plan 6 Task 7): its rows on the menu surface, resting and hovered (the hover
+// is bg-hover over menu-bg); the unread dot (on the resting row only: a hovered or focused row
+// shows its actions there instead) and the "Yalnız okunmamış" switch are UI parts; the reply box
+// is an input.
+for (const [n, l] of [['menu-bg', ['menu-bg']], ['bg-hover over menu-bg', ['menu-bg', 'bg-hover']]] as const) {
+  add(`inbox line: text on ${n}`, 'text', [...l], TEXT);
+  add(`inbox snippet and tabs: text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`inbox time and parent title: text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+}
+add('inbox unread dot: accent on menu-bg', 'accent', 'menu-bg', LARGE);
+add('inbox reply box: text on input-bg', 'text', 'input-bg', TEXT);
+add('inbox reply placeholder: text-tertiary on input-bg', 'text-tertiary', 'input-bg', LARGE);
+add('inbox switch on: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
+add('inbox switch off track: switch-off vs menu-bg', 'switch-off', 'menu-bg', LARGE);
+// Quick find (Plan 6 Task 2): the box and its placeholder, the filter buttons (off, on, hovered),
+// a result's title, path, snippet, "Alan değeri" tag and date on the window and on the selected
+// row, "Daha fazla", the truncation hint and the key hint; the date panel's pressed choice.
+add('search box text: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('search box placeholder: text-tertiary on menu-bg', 'text-tertiary', 'menu-bg', LARGE);
+add('search filter button: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+add('search filter button hovered: text-secondary on button-hover over menu-bg', 'text-secondary', ['menu-bg', 'button-hover'], TEXT);
+add('search filter button on: text on blue-bg', 'text', 'blue-bg', TEXT);
+for (const [n, l] of [['menu-bg', ['menu-bg']], ['the selected row (bg-hover over menu-bg)', ['menu-bg', 'bg-hover']]] as const) {
+  add(`search result title: text on ${n}`, 'text', [...l], TEXT);
+  add(`search result snippet: text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`search result path and date, truncation and key hints: text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+  add(`search result icon: icon-secondary on ${n}`, 'icon-secondary', [...l], LARGE);
+}
+add('search "Alan değeri" tag: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
+add('search date choice pressed: text on blue-bg', 'text', 'blue-bg', TEXT);
+add('search date choice pressed border: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
+// The "İçinde" page chips (fix round 1): the title and the remove button on the chip, hovered too.
+add('search page chip remove: text-secondary on blue-bg', 'text-secondary', 'blue-bg', TEXT);
+add('search page chip remove hovered: text-secondary on button-hover over blue-bg', 'text-secondary', ['blue-bg', 'button-hover'], TEXT);

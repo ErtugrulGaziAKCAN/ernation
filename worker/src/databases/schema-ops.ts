@@ -24,6 +24,11 @@ import {
   type Schema,
   type StatusConfig,
   isObj,
+  SEARCHED_TYPES,
+  searchPropsText,
+  TEMPLATE_ME,
+  TEMPLATE_NOW,
+  TEMPLATE_TODAY,
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
@@ -151,7 +156,7 @@ type Work = {
 type DbRead = { id: string; schema: string; views: string; layout: string | null; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
-type RowRead = PageRowOut;
+type RowRead = PageRowOut & { search_props?: string | null };
 /** A row as the ops change it: its stored values (`props`), and the columns automatic and computed properties read. */
 type RowWork = Omit<RowRead, 'props' | 'computed'> & { props: Record<string, unknown>; computed: Record<string, unknown>; before: string; num?: number };
 
@@ -251,6 +256,12 @@ export async function updateSchema(
     // Removed options leave the rows' cells (I3): an options edit reads the rows.
     if (o.op === 'update' && 'options' in cfg) needRows = true;
     if (o.op === 'delete' || o.op === 'change_type') reshapes = true;
+    // A text value search reads leaves search_props with its property (Plan 6 F11): the rows are read
+    // to rewrite it (an uncached schema cannot tell the type, so they are read then too).
+    if (o.op === 'delete') {
+      const known = cache.get(dbId)?.schema.properties.find((p) => p.id === o.id);
+      if (!known || SEARCHED_TYPES.has(known.type)) needRows = true;
+    }
     // Switching two-way on fills the partner from every row's links; off may clear a partner
     // within this database, and drops one elsewhere (its dependants' rollups are repaired).
     if (o.op === 'update' && o.two_way !== undefined) {
@@ -296,7 +307,7 @@ export async function updateSchema(
   if (needRows) {
     at.rows = extra.length;
     extra.push(
-      d1.prepare(`SELECT ${ROW_COLUMNS} FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
+      d1.prepare(`SELECT ${ROW_COLUMNS}, search_props FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
     );
   }
   if (retyped.length > 0) {
@@ -304,7 +315,7 @@ export async function updateSchema(
     at.titles = extra.length;
     extra.push(
       d1.prepare(
-        `SELECT p.id, p.title FROM pages p WHERE p.kind = 'row' AND p.trashed_at IS NULL AND p.parent_id IN (
+        `SELECT p.id, p.title FROM pages p WHERE p.kind = 'row' AND p.trashed_at IS NULL AND p.template = 0 AND p.parent_id IN (
            SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x
            WHERE y.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.id' IN (SELECT value FROM json_each(?2)))
          AND ${rankOnPageSql('p', '?3')} > 0`,
@@ -480,16 +491,21 @@ export async function updateSchema(
   const layoutText = (w: Work) => (layoutMoved(w) ? JSON.stringify(w.layout) : w.before.layoutText);
 
   // Rows: converted values and unique numbers, written once each.
+  // Templates take no number (F10): only rows are counted.
+  const numbered = [...rows.entries()].filter(([, r]) => !r.template);
   if (plan.numberRows) {
-    const ordered = [...rows.entries()].sort(([ia, a], [ib, b]) => a.created_at - b.created_at || (ia < ib ? -1 : ia > ib ? 1 : 0));
+    const ordered = numbered.sort(([ia, a], [ib, b]) => a.created_at - b.created_at || (ia < ib ? -1 : ia > ib ? 1 : 0));
     ordered.forEach(([, r], i) => (r.num = i + 1));
   }
-  const rowWrites: [string, { p?: Record<string, unknown>; n?: number }][] = [];
+  const rowWrites: [string, { p?: Record<string, unknown>; n?: number; sp?: string | null }][] = [];
   for (const [id, r] of rows) {
-    const out: { p?: Record<string, unknown>; n?: number } = {};
+    const out: { p?: Record<string, unknown>; n?: number; sp?: string | null } = {};
     if (JSON.stringify(r.props) !== r.before) out.p = r.props;
     if (r.num !== undefined) out.n = r.num;
-    if (out.p || out.n !== undefined) rowWrites.push([id, out]);
+    // Search's copy of the text values follows the new values and schema (Plan 6 F11).
+    const sp = searchPropsText(A.schema, r.props) || null;
+    if (sp !== (r.search_props ?? null)) out.sp = sp;
+    if (out.p || out.n !== undefined || out.sp !== undefined) rowWrites.push([id, out]);
   }
 
   const written = [...work.values()].filter(
@@ -539,6 +555,7 @@ export async function updateSchema(
            props = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props ELSE json_extract(j.value, '$.p') END,
            unique_num = CASE WHEN json_type(j.value, '$.n') IS NULL THEN unique_num ELSE j.value ->> '$.n' END,
            props_edited_at = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props_edited_at ELSE ?5 END,
+           search_props = CASE WHEN json_type(j.value, '$.sp') IS NULL THEN search_props ELSE j.value ->> '$.sp' END,
            dbv = (SELECT version FROM databases WHERE page_id = ?1)
          FROM json_each(?4) j WHERE pages.id = j.key AND +pages.parent_id = ?1 AND +pages.kind = 'row' AND ${guard}`,
         chunk, now,
@@ -569,7 +586,7 @@ export async function updateSchema(
     );
   }
   if (plan.numberRows) {
-    stmts.push(stmt(`UPDATE databases SET next_unique_id = ?4 WHERE page_id = ?1 AND ${guard}`, rows.size + 1));
+    stmts.push(stmt(`UPDATE databases SET next_unique_id = ?4 WHERE page_id = ?1 AND ${guard}`, numbered.length + 1));
   }
   stmts.push(
     stmt(
@@ -616,7 +633,7 @@ export async function updateSchema(
     c.views_version = viewsVersions.get(w.id) ?? c.views_version;
     if (w === A) {
       c.uid_prefix = prefix;
-      if (plan.numberRows) c.next_unique_id = rows.size + 1;
+      if (plan.numberRows) c.next_unique_id = numbered.length + 1;
       if (inStep) {
         for (const [id, wr] of rowWrites) {
           const row = c.rows.get(id);
@@ -992,14 +1009,17 @@ const idList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is 
 function partnerValues(A: Work, rows: Map<string, RowWork>, plan: Plan) {
   const sets = new Map<string, Map<string, Record<string, string[]>>>();
   const clears: { db: string; prop: string }[] = [];
-  const ordered = [...rows.values()].sort((x, y) => (x.position < y.position ? -1 : x.position > y.position ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  // A template's relation presets are no links (F10): it fills no partner and is filled by none.
+  const ordered = [...rows.values()]
+    .filter((r) => !r.template)
+    .sort((x, y) => (x.position < y.position ? -1 : x.position > y.position ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   for (const id of plan.fills) {
     const p = find(A.schema, id);
     if (p?.type !== 'relation' || p.config.partner === null) continue;
     if (p.config.target === A.id) {
       const get: RowLookup = (rid) => {
         const r = rows.get(rid);
-        return r ? { db: A.id, schema: A.schema, values: r.props } : null;
+        return r ? { db: A.id, schema: A.schema, values: r.props, ...(r.template ? { template: true } : {}) } : null;
       };
       for (const r of ordered) for (const [rid, values] of mirror(r.id, [], idList(r.props[p.id]), p, get)) rows.get(rid)!.props = values;
       continue;
@@ -1122,7 +1142,14 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles, tz: ctx.tz };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
-    const c = convertValue(from, to, sourceValue(from, r), cctx);
+    // A template's tokens ("Ben", "Bugün", "Şimdi") mean nothing in another type: they are dropped,
+    // never turned into text or a new option (Plan 6 Task 8, review M1).
+    let source = sourceValue(from, r);
+    if (r.template) {
+      if (from.type === 'people' && Array.isArray(source)) source = source.filter((x) => x !== TEMPLATE_ME);
+      else if (from.type === 'date' && isObj(source) && (source.start === TEMPLATE_TODAY || source.start === TEMPLATE_NOW)) source = undefined;
+    }
+    const c = convertValue(from, to, source, cctx);
     if (!c.ok) stop(c.code);
     if (c.newOptions) created.push(...c.newOptions);
     if (c.value === null || c.value === undefined) delete r.props[from.id];

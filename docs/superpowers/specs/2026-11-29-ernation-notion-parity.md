@@ -451,8 +451,8 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Şablonda ilişki ön ayarı | Şablondan açılan her satır aynı sayfalara bağlanır | hayır | 1 | 5 |
 | Şablon düzenleme | Şablonu düzenle, çoğalt, sil | evet | 1 | 5 |
 | Tekrarlayan şablonlar | Günlük/haftalık/aylık/yıllık, aralık, başlangıç ve saat; iç içe şablon sınırları | hayır | 2 | 10+ |
-| Buton bloğu | Ad, emoji ve sıralı eylemler; tam erişim/düzenleme gerekir | hayır | 2 | 10+ |
-| Buton eylemi: blok ekleme | Butonun altına/üstüne ya da sayfa başına/sonuna blok | hayır | 2 | 10+ |
+| Buton bloğu | Ad, emoji ve sıralı eylemler; tam erişim/düzenleme gerekir | hayır | 1 | 6 |
+| Buton eylemi: blok ekleme | Butonun altına/üstüne ya da sayfa başına/sonuna blok | hayır | 1 | 6 |
 | Buton eylemi: sayfa ekle ve sayfaları düzenle | Veritabanına satır ekleme, alan değiştirme; hedefe yetki gerekir | hayır | 2 | 10+ |
 | Buton eylemi: bildirim | En çok 20 üyeye ya da kişi alanına, isteğe bağlı mesaj | hayır | 2 | 10+ |
 | Buton eylemi: onay, sayfa/URL açma, değişken | Çalışmadan önce onay; yeni oluşan sayfayı açma; sonraki adımlar için değişken | hayır | 2 | 10+ |
@@ -528,9 +528,9 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Markdown ve CSV dışa aktarma | Sayfa Markdown, veritabanı CSV + satır başına Markdown; callout HTML olarak; CSV'de ilişkiler metin olur | hayır | 1 | 8 |
 | Alt sayfaları dahil etme | Alt sayfalar ayrı dosya; alt sayfalar için klasör seçeneği | hayır | 1 | 8 |
 | Tüm çalışma alanını dışa aktarma | Yalnız sahip; tüm teamspace'ler, başkalarının özel sayfaları hariç | hayır | 1 | 9 |
-| Markdown ve metin içe aktarma | Dosyalar sayfa olur | hayır | 1 | 8 |
-| CSV içe aktarma | Satırlar sayfa olur; yalnız ekler, var olanı güncellemez | hayır | 1 | 8 |
-| İçe aktarma dosya sınırları | Notion'da ücretsiz 5 MB, ücretli 50 MB (PDF 20 MB); ZIP 5 GB | hayır | 1 | 8 |
+| Markdown ve metin içe aktarma | Dosyalar sayfa olur | hayır | 1 | 6 |
+| CSV içe aktarma | Satırlar sayfa olur; yalnız ekler, var olanı güncellemez | hayır | 1 | 6 |
+| İçe aktarma dosya sınırları | Notion'da ücretsiz 5 MB, ücretli 50 MB (PDF 20 MB); ZIP 5 GB. Bizde (Plan 6 Task 10, ölçülen; spec §12): Markdown/metin dosyası en çok 270 KB (bir sayfanın 1,8 MB'lık D1 kopyasına sığan yoğun dosya), en çok 100 dosya; CSV en çok 1.400 satır (satır başına ~10 yazma, bir saatlik 15.000'lik içe aktarma bütçesi) ve 500 sütun | hayır | 1 | 6 |
 | HTML dışa aktarma | ZIP; çözülmüş ve açık yorumlar dahil edilebilir | hayır | 2 | 10+ |
 | PDF dışa aktarma | İçerik, kağıt boyutu ve ölçek seçenekleri; başarısızsa HTML | hayır | 2 | 10+ |
 | Yazdırma | Normal sayfalar tarayıcıdan; tam sayfa veritabanı önce PDF | hayır | 2 | 10+ |

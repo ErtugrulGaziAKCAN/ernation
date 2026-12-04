@@ -1,4 +1,4 @@
-import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, type PropertyDef, type Schema } from '@ernation/shared';
+import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
@@ -92,9 +92,9 @@ export function markSnapshotted(sql: SqlStorage, dbId: string, version: number |
 
 // --- snapshots --------------------------------------------------------------------------------------
 
-/** The version JSON of a database (its live rows in position order). */
+/** The version JSON of a database (its live rows in position order; templates are in no version, F10). */
 export function snapshotJson(db: { schema: Schema; views: View[]; version: number; rows: Iterable<CachedRow> }): string {
-  const rows = [...db.rows].sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1));
+  const rows = [...db.rows].filter((r) => !r.template).sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1));
   const out: Snapshot = {
     version: db.version,
     schema: db.schema,
@@ -246,12 +246,12 @@ function withoutDead(schema: Schema, values: Record<string, unknown>, dead: Read
 
 // --- preview ----------------------------------------------------------------------------------------
 
-/** Rows of `dbId` (live and trashed) with the caller's rank on each (myAclsSql: one pass over their ACLs). */
+/** Rows of `dbId` (live and trashed) with the caller's rank on each (myAclsSql: one pass over their ACLs); templates are no rows of a version (F10). */
 function rowRanksStatement(d1: D1Database, by: Caller, dbId: string, withProps = false): D1PreparedStatement {
   return d1
     .prepare(
       `SELECT p.id, p.trashed_at, p.acl_id, p.locked, COALESCE(v.r, 0) AS r${withProps ? `, CASE WHEN p.trashed_at IS NOT NULL THEN p.props END AS props` : ''}
-       FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.parent_id = ?1 AND p.kind = 'row'`,
+       FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.parent_id = ?1 AND p.kind = 'row' AND p.template = 0`,
     )
     .bind(dbId, by.id);
 }
@@ -517,13 +517,15 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
       ).bind(JSON.stringify([...restoredFromTrash])),
     );
   }
-  for (const chunk of chunks(recreated.map((r) => [r.id, { t: r.title, s: normalizeForSearch(r.title), i: r.icon, p: JSON.stringify(r.values), o: r.position, n: r.unique_num }]))) {
+  // Search's copy of the text values comes from the restored values and schema (Plan 6 F11).
+  const sp = (values: Record<string, unknown>) => searchPropsText(schema, values) || null;
+  for (const chunk of chunks(recreated.map((r) => [r.id, { t: r.title, s: normalizeForSearch(r.title), sp: sp(r.values), i: r.icon, p: JSON.stringify(r.values), o: r.position, n: r.unique_num }]))) {
     stmts.push(
       d1.prepare(
-        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv)
-         SELECT j.key, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, j.value ->> '$.t', j.value ->> '$.s', '', j.value ->> '$.i', j.value ->> '$.o',
-                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, search_props, icon, position,
+           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv, under_template)
+         SELECT j.key, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, j.value ->> '$.t', j.value ->> '$.s', '', j.value ->> '$.sp', j.value ->> '$.i', j.value ->> '$.o',
+                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}, d.under_template
          FROM json_each(?1) j JOIN pages d ON d.id = ?4 WHERE ${MARK}`,
       ).bind(chunk, by.id, txn.now, dbId),
     );
@@ -536,13 +538,13 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   for (const [id, s] of txn.staged) {
     if (s.insert) continue;
     if (s.db === dbId && inVersion.has(id) && current.get(id) && editable(current.get(id)!)) {
-      own.push([id, { t: s.row.title, s: normalizeForSearch(s.row.title), i: s.row.icon, p: JSON.stringify(s.row.values) }]);
+      own.push([id, { t: s.row.title, s: normalizeForSearch(s.row.title), sp: sp(s.row.values), i: s.row.icon, p: JSON.stringify(s.row.values) }]);
     } else partners.push([id, { p: JSON.stringify(s.row.values) }]);
   }
   for (const chunk of chunks(own)) {
     stmts.push(
       d1.prepare(
-        `UPDATE pages SET props = j.value ->> '$.p', title = j.value ->> '$.t', search_title = j.value ->> '$.s', icon = j.value ->> '$.i', trashed_at = NULL,
+        `UPDATE pages SET props = j.value ->> '$.p', title = j.value ->> '$.t', search_title = j.value ->> '$.s', search_props = j.value ->> '$.sp', icon = j.value ->> '$.i', trashed_at = NULL,
            edited_at = ?2, edited_by = ?3, props_edited_at = ?2, dbv = ${version(dbId)}
          FROM json_each(?1) j WHERE pages.id = j.key AND +pages.parent_id = ?4 AND +pages.kind = 'row' AND ${MARK}`,
       ).bind(chunk, txn.now, by.id, dbId),

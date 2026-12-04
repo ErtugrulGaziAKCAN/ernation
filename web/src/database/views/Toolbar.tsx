@@ -1,11 +1,12 @@
-import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
-import { ArrowUpDown, Database, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { boardGroupProperty, type Filter, type FullView, type PropertyDef, type Schema, type Sort, type ViewOp, type ViewType } from '@ernation/shared';
+import { ArrowUpDown, ChevronDown, Database, Download, Ellipsis, Import, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
 import { toast } from '../../ui/toast';
 import { formulaTypesOf, type DbState, type DbStore } from '../db-store';
 import { addRule, chipsOf, completeFilter, isStaleDraftRefusal, newRule, sameJson } from '../filter-model';
+import { NewMenu } from '../templates/NewMenu';
 import { AddViewMenu } from './AddViewMenu';
 import { FilterChips, type FilterOpen } from './FilterChips';
 import { AdvancedFilter, PropertyMenu } from './FilterMenu';
@@ -25,7 +26,8 @@ import './views.css';
 // (Görünüm ayarları: Düzen, Özellikler and, for a table, board or list, Grupla, with `edit`; the
 // view's link for everyone, the only "copy link" of a view, F32) and "Yeni". Under the bar, the
 // quick filter chips (FilterChips.tsx). Every view change is a view operation through the store;
-// group changes are saved at once, never drafts.
+// group changes are saved at once, never drafts. "Yeni" is a split button (Plan 6 Task 8): its main
+// part makes a row from the view's default template, its arrow opens the templates (NewMenu.tsx).
 
 /** Views the group menu serves here (a chart's axes use it in its own settings, Task 7). */
 const GROUPED_TYPES = new Set(['table', 'board', 'list']);
@@ -51,11 +53,26 @@ export function Toolbar(props: {
   /** Settings a view added here starts with (inline and linked views load 25 rows). */
   newView?: Partial<FullView>;
   onSelect(id: string): void;
-  onAddRow(): void;
+  /** "Yeni": a row from the view's default template; with `template`, from that one ('none': an empty row; Plan 6 Task 8). */
+  onAddRow(template?: string | 'none'): void;
+  /** `edit` on the database: its templates are made and changed from the "Yeni ▾" menu. */
+  canEditTemplates?: boolean;
+  /** A view's default template was set: the view set is read again. */
+  onViewsChanged?(): void;
   /** A calendar's "Tarih alanı ekle" in the Layout menu (Task 13; `edit`). */
   onAddDateProperty?: () => void;
   /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
   onDatabaseSettings?(anchor: HTMLElement): void;
+  /**
+   * A Board on a database with nothing to group by (Plan 6 Task 13): makes the "Durum" status it
+   * groups by (AddProperty `ensureBoardGroup`) and gives its id. Only with the right to change the
+   * schema; without it the board says it is not grouped.
+   */
+  onBoardGroup?(): Promise<string | null>;
+  /** "Dışa aktar" (Plan 6 Task 9): the export window for this view; absent when the reader may not export. */
+  onExport?(): void;
+  /** "CSV ile birleştir" (Plan 6 Task 10, `edit_content`): a CSV's rows added to this database. */
+  onMergeCsv?(): void;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -66,6 +83,7 @@ export function Toolbar(props: {
   const [settings, setSettings] = useState<HTMLElement | null>(null);
   const [panel, setPanel] = useState<{ kind: 'layout' | 'properties' | 'group'; anchor: HTMLElement } | null>(null);
   const [filterOpen, setFilterOpen] = useState<FilterOpen | null>(null);
+  const [newMenu, setNewMenu] = useState<HTMLElement | null>(null);
   // The filter and sorts shown: the reader's draft, else the saved view's.
   const filter: Filter | null = state.draft ? state.draft.filter : (view?.filter ?? null);
   const sorts: Sort[] = state.draft ? state.draft.sorts : (view?.sorts ?? []);
@@ -96,8 +114,38 @@ export function Toolbar(props: {
     const after = await run(ops);
     const made = after?.find((v) => !before.has(v.id));
     if (made) props.onSelect(made.id);
+    return !!made;
   };
   const link = (id: string) => viewLink(id, props.place);
+  /** A board needs a property to group by: on a database without one, Notion adds a Status first. */
+  /** The board's group property, and whether it was just made for it (its name, for a notice when the board then fails). */
+  const boardGroup = async (): Promise<{ patch: Partial<FullView>; made: string | null }> => {
+    if (boardGroupProperty(props.schema) || !props.onBoardGroup) return { patch: {}, made: null };
+    try {
+      const id = await props.onBoardGroup();
+      return id ? { patch: { group_by: { property: id } }, made: id } : { patch: {}, made: null };
+    } catch (e) {
+      toast(errorText(e));
+      return { patch: {}, made: null };
+    }
+  };
+  /** Says so when a status made for a board stays without it (the board could not be added). */
+  const madeAlone = (id: string | null) => {
+    const name = id ? store.getState().info?.schema.properties.find((p) => p.id === id)?.name : null;
+    if (name) toast(m.database.boardView.statusKept(name));
+  };
+  const addView = async (type: ViewType, name: string) => {
+    const group = type === 'board' ? await boardGroup() : { patch: {}, made: null };
+    const added = await runAndShow([{ op: 'add', view: { ...props.newView, type, name, ...group.patch }, after: state.views.at(-1)?.id ?? null }]);
+    if (!added) madeAlone(group.made);
+  };
+  /** A layout change to Board on a view grouped by nothing groups it as a new board would be. */
+  const patchLayout = async (p: Partial<FullView>) => {
+    if (!view) return;
+    if (!(p.type === 'board' && !p.group_by && !view.group_by)) return patch(p);
+    const group = await boardGroup();
+    if (!(await run([{ op: 'update', id: view.id, patch: { ...p, ...group.patch } }]))) madeAlone(group.made);
+  };
 
   return (
     <>
@@ -158,10 +206,35 @@ export function Toolbar(props: {
           </button>
         )}
         {props.canAddRows && !isForm(view) && (
-          <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={props.onAddRow}>
-            <Plus size={16} aria-hidden />
-            {m.database.addRow}
-          </button>
+          <div className="db-new-split">
+            <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={() => props.onAddRow()}>
+              <Plus size={16} aria-hidden />
+              {m.database.addRow}
+            </button>
+            <button
+              type="button"
+              className="primary-button db-new-more"
+              aria-label={m.templates.more}
+              title={m.templates.more}
+              aria-haspopup="menu"
+              aria-expanded={!!newMenu}
+              data-testid="db-new-more"
+              onClick={(e) => setNewMenu(newMenu ? null : e.currentTarget)}
+            >
+              <ChevronDown size={16} aria-hidden />
+            </button>
+          </div>
+        )}
+        {newMenu && (
+          <NewMenu
+            anchor={newMenu}
+            dbId={store.dbId}
+            view={view}
+            canEdit={!!props.canEditTemplates}
+            onUse={(t) => props.onAddRow(t)}
+            onViewsChanged={() => props.onViewsChanged?.()}
+            onClose={() => setNewMenu(null)}
+          />
         )}
       </div>
       {settings && view && (
@@ -208,6 +281,26 @@ export function Toolbar(props: {
               void copyViewLink(link(view.id), mv.linkCopied);
             }}
           />
+          {props.onExport && (
+            <MenuItem
+              icon={<Download size={16} />}
+              label={m.exportDialog.title}
+              onSelect={() => {
+                setSettings(null);
+                props.onExport!();
+              }}
+            />
+          )}
+          {props.onMergeCsv && (
+            <MenuItem
+              icon={<Import size={16} />}
+              label={m.importer.merge}
+              onSelect={() => {
+                setSettings(null);
+                props.onMergeCsv!();
+              }}
+            />
+          )}
           {props.onDatabaseSettings && (
             <MenuItem
               icon={<Database size={16} />}
@@ -221,7 +314,7 @@ export function Toolbar(props: {
         </Popover>
       )}
       {panel?.kind === 'layout' && view && canEdit && (
-        <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} onClose={() => setPanel(null)} onPatch={patch} onAddDateProperty={props.onAddDateProperty} />
+        <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} onClose={() => setPanel(null)} onPatch={(p) => void patchLayout(p)} onAddDateProperty={props.onAddDateProperty} />
       )}
       {panel?.kind === 'group' && view && canEdit && (
         <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
@@ -235,7 +328,7 @@ export function Toolbar(props: {
           onClose={() => setAdding(null)}
           onAdd={(type, name) => {
             setAdding(null);
-            void runAndShow([{ op: 'add', view: { ...props.newView, type, name }, after: state.views.at(-1)?.id ?? null }]);
+            void addView(type, name);
           }}
         />
       )}

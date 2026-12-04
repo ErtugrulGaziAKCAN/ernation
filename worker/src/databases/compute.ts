@@ -16,7 +16,8 @@ import {
   type Schema,
   type TypeEnv,
 } from '@ernation/shared';
-import { emailEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
+import { pageMentions } from '../export/csv-rows';
+import { emailEntry, linkedPage, refEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 
 // Formulas and rollups at write time (spec §4, §5; Plan 4 Task 6), inside the Workspace DO. A
 // write hands `recompute` the rows whose values changed; it evaluates every formula and rollup of
@@ -123,6 +124,16 @@ function sameTouched(a: Map<string, Set<string>>, b: Map<string, Set<string>> | 
 }
 
 /** The page ids a computed value holds (lists flattened). */
+/** The pages a stored rich text value names, as touched entries (backport of P7-R103): what a formula reading it would show of them. */
+function refsIn(prop: PropertyDef, value: unknown, out: Set<string>): void {
+  if (prop.type !== 'rich_text' || !Array.isArray(value)) return;
+  for (const id of pageMentions(value)) out.add(refEntry(id));
+  for (const i of value) {
+    const id = i && typeof i === 'object' && (i as { type?: unknown }).type === 'link' ? linkedPage((i as { href?: unknown }).href) : null;
+    if (id) out.add(refEntry(id));
+  }
+}
+
 function pagesIn(c: Computed | undefined, out: Set<string>): void {
   if (!c) return;
   if (c.t === 'page') out.add(c.v);
@@ -253,7 +264,9 @@ export class Computer {
     for (const id of ids) {
       const db = this.store.get(id);
       if (!db || db.touchedReady) continue;
-      if (this.hasComputed([id]) && db.rows.size > 0) todo.push([id, [...db.rows.values()]]);
+      // Templates are no rows (F10): nothing reads their computed values, so they are never evaluated (review M2).
+      const rows = [...db.rows.values()].filter((r) => !r.template);
+      if (this.hasComputed([id]) && rows.length > 0) todo.push([id, rows]);
       else db.touchedReady = true;
     }
     if (todo.length === 0) return;
@@ -408,22 +421,22 @@ class Run {
     this.index.clear();
   }
 
-  /** A live row of a cached database (the overlay's version first). */
+  /** A live row of a cached database (the overlay's version first); a template is none, so no rollup or formula reads one (F10). */
   row(id: string): { db: string; row: CachedRow } | null {
     const o = this.overlay.get(id);
-    if (o) return o;
+    if (o) return o.row.template ? null : o;
     const f = this.store.findRow(id);
-    return f ? { db: f.db.id, row: f.row } : null;
+    return f && !f.row.template ? { db: f.db.id, row: f.row } : null;
   }
 
   computedOf(row: CachedRow): Record<string, Computed> {
     return this.working.get(row.id) ?? row.computed;
   }
 
-  /** Every row of a database, the overlay's versions and new rows included. */
+  /** Every row of a database, the overlay's versions and new rows included (templates are none: they are never recomputed, review M2). */
   private *rowsOf(db: string): Generator<CachedRow> {
     const d = this.store.get(db);
-    if (d) for (const r of d.rows.values()) yield this.overlay.get(r.id)?.row ?? r;
+    if (d) for (const r of d.rows.values()) if (!r.template) yield this.overlay.get(r.id)?.row ?? r;
     for (const [id, o] of this.overlay) if (o.db === db && !d?.rows.has(id)) yield o.row;
   }
 
@@ -549,6 +562,7 @@ class Run {
         touched.add(id);
         if (target.type === 'formula') readComputed(id, target.id);
         values.push(this.rollupValue(target, at.row, touched));
+        refsIn(target, at.row.values[target.id], touched);
       }
       const v = rollup(prop.config.function, target, values, { tz: this.tz });
       pagesIn(v, touched);
@@ -589,6 +603,7 @@ class Run {
           }
           const def = this.store.get(db)?.schema.properties.find((p) => p.id === pid);
           const v = def ? this.storedValue(def, row) : EMPTY;
+          if (def) refsIn(def, row.values[pid], touched);
           pagesIn(v, touched);
           return v;
         }
@@ -602,7 +617,10 @@ class Run {
           v = this.computedOf(at.row)[pid] ?? EMPTY;
           readComputed(r.id, pid);
           for (const t of this.touchedOf(r.id, pid)) touched.add(t);
-        } else v = this.storedValue(def, at.row);
+        } else {
+          v = this.storedValue(def, at.row);
+          refsIn(def, at.row.values[pid], touched);
+        }
         pagesIn(v, touched);
         return v;
       },

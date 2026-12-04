@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isServerPage, parseRoute, safeNext } from '../src/router';
+import { isServerPage, parseRoute, safeNext, withoutParam } from '../src/router';
 
 describe('router', () => {
   it('safeNext keeps same-origin paths only, by the server rule', () => {
@@ -30,5 +30,21 @@ describe('router', () => {
     expect(parseRoute('/p/123', '?v=v-1&peek=r-9')).toEqual({ name: 'page', pageId: '123', view: 'v-1', peek: 'r-9' });
     expect(parseRoute('/p/123', '?v=v-1')).toEqual({ name: 'page', pageId: '123', view: 'v-1' });
     expect(parseRoute('/p/123', '?v=')).toStrictEqual({ name: 'page', pageId: '123' });
+  });
+
+  it('?thread=<id> parses onto the page route', () => {
+    expect(parseRoute('/p/123', '?thread=t-1')).toEqual({ name: 'page', pageId: '123', thread: 't-1' });
+    expect(parseRoute('/p/123', '?thread=')).toStrictEqual({ name: 'page', pageId: '123' });
+  });
+
+  it('?peek=<row>&thread=<t> parses both (F27)', () => {
+    expect(parseRoute('/p/db-1', '?peek=r-9&thread=t-2')).toEqual({ name: 'page', pageId: 'db-1', peek: 'r-9', thread: 't-2' });
+    expect(parseRoute('/p/db-1', '?v=v-1&peek=r-9&thread=t-2')).toEqual({ name: 'page', pageId: 'db-1', view: 'v-1', peek: 'r-9', thread: 't-2' });
+  });
+
+  it('withoutParam drops one query parameter and keeps the rest and the anchor (?thread= once applied)', () => {
+    expect(withoutParam('/p/1', '?thread=t-1', '', 'thread')).toBe('/p/1');
+    expect(withoutParam('/p/db', '?v=v-1&peek=r-9&thread=t-2', '#b-x', 'thread')).toBe('/p/db?v=v-1&peek=r-9#b-x');
+    expect(withoutParam('/p/1', '?v=a', '', 'thread')).toBe('/p/1?v=a');
   });
 });

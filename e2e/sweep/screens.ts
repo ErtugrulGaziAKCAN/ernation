@@ -2,7 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
-import { LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { COMMENT_TITLES, LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -28,7 +28,12 @@ export type Screen = {
   ellipsis?: string[];
   /** Every control of the screen is disabled on purpose (it then must have no enabled one). */
   allDisabled?: true;
+  /** The window widths the screen exists at (a layout only a wide window has); every width when absent. */
+  widths?: number[];
 };
+
+/** Whether `screen` is visited in a cell `width` px wide. */
+export const sweptAt = (screen: Screen, width: number) => !screen.widths || screen.widths.includes(width);
 
 /** Long names in the shell are cut like Notion's, the full text in a tooltip and on the page. */
 export const SHELL_ELLIPSIS = [
@@ -42,8 +47,10 @@ export const SHELL_ELLIPSIS = [
   '.db-table.nowrap .db-person-name',
   '.db-table.nowrap .db-file-name',
 ];
-/** A page picker cuts a long title like the sidebar does; the option's tooltip holds all of it. */
+/** The quick find cuts a long title, path, snippet or filter choice like the sidebar does; the title's and path's tooltips hold all of it. */
+/** A page picker (Taşı, the import target): its rows' labels may be cut like the sidebar's. */
 const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
+const SEARCH_ELLIPSIS = [...SHELL_ELLIPSIS, '.search-item-title', '.search-item-path', '.search-item-snippet', '.search-chip-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
@@ -63,6 +70,15 @@ async function app(page: Page, path: string) {
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
 }
 
+/** The signed-in app with the Inbox panel open and its first page of items (or its empty state) shown. */
+async function inboxPanel(page: Page, m: Messages) {
+  await app(page, '/');
+  await navButton(page, m.sidebar.inbox).click();
+  const box = page.getByRole('dialog', { name: m.inbox.title });
+  await expect(box.getByTestId('inbox-item').or(box.getByTestId('inbox-empty')).first()).toBeVisible();
+  return box;
+}
+
 /** A seeded page, loaded: its own title shows (a 404 or another page is a failure, not a pass). */
 async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await page.goto(`/p/${seed[key]}`);
@@ -76,6 +92,62 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
   await seededPage(page, seed, key);
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** Selects `word` in the editor's block that shows `line` (a DOM range the editor reads, as a mouse selection would). */
+async function selectInLine(page: Page, line: string, word: string) {
+  const content = page.getByTestId('editor-body').locator('.bn-inline-content', { hasText: line }).first();
+  // Focus goes in at the line's start, away from its words: a screen's next click on `word` (its
+  // thread mark) soon after would otherwise land within ProseMirror's double-click reach (500 ms,
+  // 10 px) and select the word instead of opening the thread.
+  const box = (await content.boundingBox())!;
+  await content.click({ position: { x: 1, y: box.height / 2 } });
+  await content.evaluate((el, w) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf(w);
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + w.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+    throw new Error(`no "${w}"`);
+  }, word);
+  await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe(word);
+}
+
+/**
+ * One of this cell's comment pages (Plan 6 Task 4, Seed.commentsPages / commentsScratches), loaded
+ * like seededPage and with its live body connected (the room synced) and `text` shown.
+ */
+async function cellCommentPage(page: Page, { seed, cell }: Ctx, which: 'page' | 'scratch', text: string) {
+  const id = (which === 'page' ? seed.commentsPages : seed.commentsScratches)[cell];
+  if (!id) throw new Error(`no comment ${which} seeded for ${cell}`);
+  await page.goto(`/p/${id}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(COMMENT_TITLES[which]);
+  await expect(page.getByTestId('page-not-found')).toHaveCount(0);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** This cell's "Yorumlu sayfa" (Plan 6 Task 4) with its body and its comments drawn. */
+async function commentsPage(page: Page, ctx: Ctx) {
+  await cellCommentPage(page, ctx, 'page', 'Yorumlu toplantı');
+  await expect(page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])').first()).toBeVisible();
+  await expect(page.getByTestId('block-comment-badge')).toBeVisible();
+}
+
+/** A seeded page with its comments panel open from the topbar's "Yorumlar" (Plan 6 Task 5). */
+async function commentsPanelOf(page: Page, ctx: Ctx, key: PageKey, text: string) {
+  await editorPage(page, ctx.seed, key, text);
+  await page.getByTestId('topbar').getByTestId('comments-button').click();
+  const panel = page.getByTestId('comments-panel');
+  await expect(panel.getByTestId('comments-panel-thread').first()).toBeVisible();
+  return panel;
 }
 
 /** The history page with its version history open: both seeded versions listed. */
@@ -226,6 +298,21 @@ async function layoutRowPage(page: Page, seed: Seed) {
   await expect(page.getByTestId('row-pinned')).toBeVisible();
   await expect(page.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+/** The export window (Plan 6 Task 9), open: from a page's "⋯" or from Görevler's toolbar "⋯". */
+async function exportDialog(page: Page, ctx: Ctx, from: 'page' | 'database') {
+  if (from === 'page') {
+    await seededPage(page, ctx.seed, 'plan');
+    await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+  } else {
+    await databasePage(page, ctx.seed, 'tasks', 8);
+    await page.getByTestId('db-view-settings').click();
+  }
+  await page.getByRole('menuitem', { name: ctx.m.exportDialog.title }).click();
+  const dialog = page.getByTestId('export-dialog');
+  await expect(dialog).toBeVisible();
+  return dialog;
 }
 
 /** A database's "⋯ › Veritabanı ayarları" menu, open. */
@@ -448,6 +535,15 @@ async function account(page: Page, ctx: Ctx, button: string, dialog: string) {
   await expect(page.getByRole('dialog', { name: dialog })).toBeVisible();
 }
 
+/** The sidebar's "İçe aktar" window (Plan 6 Task 10), on the start page. */
+async function importDialog(page: Page, { m }: Ctx) {
+  await app(page, '/');
+  await navButton(page, m.importer.entry).click();
+  const dialog = page.getByTestId('import-dialog');
+  await expect(dialog.getByTestId('import-target')).toHaveText(m.importer.private);
+  return dialog;
+}
+
 async function hoverButton(page: Page, row: ReturnType<typeof pageRow>, label: string) {
   await row.hover();
   await row.getByRole('button', { name: label, exact: true }).click();
@@ -648,8 +744,85 @@ export const SCREENS: Screen[] = [
       await seededPage(page, seed, 'taskRow');
       await expect(page.getByTestId('row-properties')).toBeVisible();
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
-      // The relation shows its project's title once the related database answered.
-      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+      // The relation shows its project's title once the related database answered. The property's row is
+      // `.row-prop`: once the room has synced, its comment button (inside the row) carries the same data-property.
+      const proje = page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps.Proje}"]`);
+      await expect(proje).toContainText('Web sitesi');
+      await expect(proje.getByTestId('property-comment-button')).toHaveCount(1);
+    },
+  },
+  // ---- backlinks and the people notify setting (Plan 6 Task 6) ----
+  {
+    name: 'backlinks-popover',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByTestId('backlinks-count').click();
+      // An item reads its icon then its title (Tüm Bloklar has the emoji 🧱): the title is checked on its own.
+      await expect(page.getByTestId('backlinks-popover').getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.allBlocks]);
+      await expect(page.getByTestId('backlinks-count')).toContainText(m.backlinks.count(1));
+    },
+  },
+  {
+    name: 'backlinks-expanded',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'backlinkTarget');
+      const list = page.getByTestId('backlinks');
+      await expect(list.getByRole('heading', { name: new RegExp(m.backlinks.title) })).toBeVisible();
+      await expect(list.getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.backlinkSource]);
+    },
+  },
+  {
+    name: 'property-people-notify',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Sorumlu');
+      await expect(menu.getByTestId('people-notify').getByRole('combobox')).toHaveValue('all');
+    },
+  },
+  // ---- database templates (Plan 6 Task 8) ----
+  {
+    name: 'database-new-menu',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      const templates = page.getByTestId('db-new-menu').getByTestId('db-template');
+      await expect(templates).toHaveCount(1);
+      await expect(templates).toContainText(m.templates.default);
+    },
+  },
+  {
+    name: 'template-menu-default',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      await page.getByTestId('db-new-menu').getByTestId('db-template-options').click();
+      await page.getByTestId('db-template-menu').getByRole('menuitem', { name: m.templates.setDefault }).click();
+      await expect(page.getByTestId('db-template-defaults').getByRole('menuitem')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'template-editing',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'taskTemplate');
+      await expect(page.getByTestId('template-banner')).toContainText(m.templates.editing(TITLES.tasks));
+      await expect(page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps.Sorumlu}"]`)).toContainText(m.templates.me);
+      await expect(page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps['Bitiş']}"]`)).toContainText(m.templates.today);
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('editor-body')).toContainText('Gündem');
+    },
+  },
+  {
+    name: 'row-empty-templates',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'emptyTemplateRow');
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('empty-row-templates')).toContainText(m.templates.startWith);
     },
   },
   // ---- the peek, the row page layout, the database settings (Plan 5 Task 9) ----
@@ -1902,6 +2075,232 @@ export const SCREENS: Screen[] = [
       await page.mouse.move(4, 4);
     },
   },
+  // ---- comments in the editor (Plan 6 Task 4) ----
+  {
+    name: 'comment-composer',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await selectInLine(page, 'Yorumlu toplantı', 'notları');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await expect(page.getByTestId('comment-composer').locator('[contenteditable="true"]')).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-thread-open',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread).toContainText('Perşembe uygun mu?');
+      await expect(thread.locator('.bn-comment-reaction')).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'comment-thread-resolved',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // A thread on a line of its own in this cell's "Çözülecek yorumlar", resolved: it stays open, with its menu.
+      await cellCommentPage(page, ctx, 'scratch', 'Çözülecek cümle');
+      const word = ctx.cell.replace(/[^a-z0-9]/gi, '');
+      await page.getByTestId('editor-body').locator('.bn-inline-content').last().click();
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type(`Hücre ${word} satırı`);
+      await selectInLine(page, `Hücre ${word}`, word);
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await page.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+      await page.keyboard.type(ctx.m.comments.resolve);
+      await page.keyboard.press('Enter');
+      // Sent once the composer closes: the mark shows a moment before (the room's copy), and the send's
+      // last step (the caret after the text) would close a thread clicked open meanwhile.
+      await expect(page.getByTestId('comment-composer')).toHaveCount(0);
+      const mark = page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: word });
+      await mark.click();
+      const thread = page.getByTestId('comment-thread');
+      const first = thread.locator('.bn-thread-comment').first();
+      await first.hover();
+      await first.getByRole('button', { name: ctx.m.comments.resolve }).click();
+      await expect(thread).toHaveAttribute('data-resolved', 'true');
+      await expect(thread).toContainText(ctx.m.comments.resolvedBy(OWNER.name));
+      await thread.getByRole('button', { name: ctx.m.comments.threadMenu }).click();
+      await expect(page.getByRole('menuitem', { name: ctx.m.comments.reopen })).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-block-badge',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('block-comment-badge').click();
+      await expect(page.getByTestId('block-comment-popover').getByTestId('comment-thread')).toContainText('Bu görsel kapakta kullanılsın.');
+    },
+  },
+  {
+    name: 'comment-reaction-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await selectInLine(page, 'Son satır', 'satır');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.addReaction, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.comments.addReaction }).locator('.emoji-cell').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-viewer',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread.locator('.bn-thread-composer')).toHaveCount(0);
+      await page.mouse.move(4, 4);
+    },
+  },
+  // ---- the comments panel, discussions, margin and property comments (Plan 6 Task 5) ----
+  { name: 'comments-panel-open', who: 'owner', open: async (page, ctx) => void (await commentsPanelOf(page, ctx, 'commentsPanel', 'Yorum paneli toplantı')) },
+  {
+    name: 'comments-panel-resolved',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await commentsPanelOf(page, ctx, 'commentsPanel', 'Yorum paneli toplantı');
+      await panel.getByTestId('comments-tab-resolved').click();
+      await expect(panel.getByTestId('comments-panel-thread')).toHaveCount(1);
+      await expect(panel.getByTestId('comments-panel-thread')).toContainText(ctx.m.comments.resolvedBy(OWNER.name));
+    },
+  },
+  {
+    name: 'comments-panel-orphan',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await commentsPanelOf(page, ctx, 'commentsOrphan', 'Metin bir ajan');
+      await expect(panel.getByTestId('comments-panel-orphans')).toContainText(ctx.m.commentsPanel.contextDeleted);
+      await expect(panel.getByTestId('comments-panel-quote')).toHaveText('“birazdan”');
+    },
+  },
+  {
+    name: 'page-discussion',
+    who: 'member',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      const discussion = page.getByTestId('page-discussion');
+      await expect(discussion.getByTestId('comment-thread')).toContainText('Gelecek hafta ben yazarım.');
+      await expect(discussion.getByTestId('page-discussion-add')).toBeVisible();
+    },
+  },
+  {
+    // The threads beside the text need a page area of 1,180 px and more.
+    name: 'comments-margin',
+    who: 'owner',
+    widths: [1920],
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      const margin = page.getByTestId('comment-margin');
+      await expect(margin.locator('.ern-margin-thread')).toHaveCount(2);
+      await expect(margin).toContainText('Paylaştım, teşekkürler.');
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'comments-minimal',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await expect(page.getByTestId('comment-bubble')).toHaveCount(1);
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'customize-page',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+      await page.getByRole('menuitem', { name: ctx.m.topbar.customize }).click();
+      const dialog = page.getByRole('dialog', { name: ctx.m.topbar.customize });
+      await expect(dialog.getByTestId('customize-comments-top')).toHaveValue('show');
+      await expect(dialog.getByTestId('customize-comments-inline')).toHaveValue('margin');
+    },
+  },
+  {
+    name: 'row-property-comment',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsRow', '');
+      const button = page.locator(`.row-prop[data-property="${ctx.seed.commentsDurum}"]`).getByTestId('property-comment-button');
+      await expect(button).toHaveText('1');
+      await button.click();
+      await expect(page.getByTestId('property-comment-popover').getByTestId('comment-thread')).toContainText('Durum hâlâ doğru mu?');
+    },
+  },
+  {
+    name: 'peek-comments',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await page.goto(`/p/${ctx.seed.commentsDb}?peek=${ctx.seed.commentsRow}`);
+      const peek = page.getByTestId('peek');
+      await expect(peek.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(peek.getByTestId('peek-comments')).toContainText('2');
+      await peek.getByTestId('peek-comments').click();
+      await expect(peek.getByTestId('comments-panel').getByTestId('comments-panel-thread')).toHaveCount(2);
+      await expect(peek.getByTestId('page-discussion')).toContainText('Bu görevi cuma bitirelim.');
+    },
+  },
+  // ---- the button block (Plan 6 Task 11) ----
+  {
+    name: 'button-block',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const button = page.getByTestId('editor-body').getByTestId('button-block');
+      await expect(button).toContainText('Toplantı notu');
+      await expect(button).not.toHaveAttribute('aria-disabled', 'true');
+      // The gear shows on hover; the pointer then goes off the blocks.
+      await button.hover();
+      await expect(page.getByTestId('editor-body').getByTestId('button-gear')).toBeVisible();
+    },
+  },
+  {
+    name: 'button-settings',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const body = page.getByTestId('editor-body');
+      await body.getByTestId('button-block').hover();
+      await body.getByTestId('button-gear').click();
+      const settings = page.getByTestId('button-settings');
+      await expect(settings).toBeVisible();
+      await expect(settings.getByTestId('button-blocks-editor')).toContainText('Gündem');
+      await expect(settings.getByTestId('button-blocks-editor').locator('img')).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'button-disabled',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'buttonPage', 'Yeni toplantı notu');
+      const body = page.getByTestId('editor-body');
+      await expect(body.getByTestId('button-block')).toHaveAttribute('aria-disabled', 'true');
+      await expect(body.getByTestId('button-block')).toHaveAttribute('title', ctx.m.editor.button.disabled);
+      await expect(body.getByTestId('button-gear')).toHaveCount(0);
+    },
+  },
+  {
+    name: 'slash-button',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type(`/${ctx.m.editor.slash.items.button.title.toLocaleLowerCase(ctx.m === tr ? 'tr' : 'en')}`);
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('option').first()).toContainText(ctx.m.editor.slash.items.button.title);
+      await page.mouse.move(4, 4);
+    },
+  },
   {
     name: 'slash-menu-colors',
     who: 'owner',
@@ -2061,13 +2460,59 @@ export const SCREENS: Screen[] = [
       await expect(page.getByRole('menu', { name: m.sidebar.workspaceMenu })).toBeVisible();
     },
   },
+  // ---- the Inbox (Plan 6 Task 7): the owner's is empty; the member has a mention, a reply, an assignment and a share ----
   {
-    name: 'inbox',
+    name: 'inbox-empty',
     who: 'owner',
     open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-empty')).toContainText(m.inbox.empty);
+    },
+  },
+  {
+    name: 'inbox-items',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-item')).toHaveCount(4);
+      await expect(box.getByTestId('inbox-item').first()).toHaveAttribute('data-kind', 'share');
+    },
+  },
+  {
+    name: 'inbox-reply',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      const reply = box.locator('[data-testid="inbox-item"][data-kind="reply"]');
+      await reply.getByRole('textbox', { name: m.inbox.reply }).fill('Tamam, orada olurum.');
+      await expect(reply.getByRole('button', { name: m.inbox.send })).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-archive',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('tab', { name: m.inbox.archive }).click();
+      await expect(box.getByRole('tab', { name: m.inbox.archive })).toHaveAttribute('aria-selected', 'true');
+      await expect(box.getByTestId('inbox-item').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-menu',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('button', { name: m.inbox.options }).click();
+      await expect(page.getByRole('menu', { name: m.inbox.options }).getByRole('menuitemcheckbox')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'sidebar-inbox-badge',
+    who: 'member',
+    open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.inbox).click();
-      await expect(page.getByRole('dialog', { name: m.inbox.title })).toBeVisible();
+      await expect(navButton(page, m.sidebar.inbox)).toHaveAccessibleName(`${m.sidebar.inbox}, ${m.inbox.unread(4)}`);
     },
   },
   {
@@ -2076,8 +2521,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { m }) => {
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
-      // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
-      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
+      // The two seeded pages, Çöp Özeti's inline database (Plan 5 Task 10) and Çöpteki Not (its sub-page went with it, Plan 6 Task 13).
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(4);
     },
   },
   {
@@ -2093,38 +2538,102 @@ export const SCREENS: Screen[] = [
     },
   },
   {
-    // The tab strip's "+": which page the new tab opens (empty search: the pages, or the recent ones).
-    name: 'tab-picker',
-    ellipsis: PICKER_ELLIPSIS,
+    // A page opened from the trash (Plan 6 Task 13): the banner with "Geri yükle" and "Kalıcı olarak sil".
+    name: 'page-in-trash',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedPage');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.inTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.trash.deleteForever })).toBeVisible();
+    },
+  },
+  {
+    // Its sub-page: only the top page is restored or deleted; the banner opens it.
+    name: 'page-in-trash-child',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedChild');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.parentInTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.page.openParent })).toBeVisible();
+    },
+  },
+  // ---- quick find (Plan 6 Task 2): ⌘K, the sidebar's search row, the tab "+" ----
+  {
+    // Nothing typed: the recent pages (or the tree's first pages), no server call.
+    name: 'search-empty',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.search).click();
+      await expect(page.getByRole('dialog', { name: m.search.title }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    // A body hit: its snippet with the words marked, its path and date.
+    name: 'search-results',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('butce karari');
+      await expect(dialog.getByRole('option').filter({ hasText: TITLES.meetingNotes }).locator('.search-item-snippet')).toBeVisible();
+    },
+  },
+  {
+    // The "created by" filter's people menu, open over the results.
+    name: 'search-filter-people',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('butce karari');
+      await expect(dialog.getByRole('option').first()).toBeVisible();
+      await dialog.getByRole('button', { name: m.search.createdBy }).click();
+      await expect(page.getByRole('menu', { name: m.search.createdBy }).getByRole('menuitemcheckbox').first()).toBeVisible();
+    },
+  },
+  {
+    // The member, a query nothing in the workspace holds (words that are not words: the seeded
+    // bodies hold "gizli" and "ayrıntı" in pages the member may see, e.g. Tüm Bloklar).
+    name: 'search-no-results',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'member',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('qzxwv jkqzp');
+      await expect(dialog.getByText(m.search.none)).toBeVisible();
+    },
+  },
+  {
+    name: 'search-too-short',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('bu');
+      await expect(dialog.getByText(m.search.tooShort)).toBeVisible();
+    },
+  },
+  {
+    // The tab strip's "+": the quick find in its new-tab mode (which page the new tab opens).
+    name: 'search-new-tab',
+    ellipsis: SEARCH_ELLIPSIS,
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
       await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
       await expect(page.getByRole('dialog', { name: m.tabs.pick }).getByRole('option').first()).toBeVisible();
-    },
-  },
-  {
-    name: 'tab-picker-search',
-    ellipsis: PICKER_ELLIPSIS,
-    who: 'owner',
-    open: async (page, { m }) => {
-      await app(page, '/');
-      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
-      const picker = page.getByRole('dialog', { name: m.tabs.pick });
-      await picker.getByRole('combobox').fill('ekip');
-      await expect(picker.getByRole('option', { name: 'Ekip Planı' })).toBeVisible();
-    },
-  },
-  {
-    name: 'tab-picker-no-results',
-    ellipsis: PICKER_ELLIPSIS,
-    who: 'member',
-    open: async (page, { m }) => {
-      await app(page, '/');
-      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
-      const picker = page.getByRole('dialog', { name: m.tabs.pick });
-      await picker.getByRole('combobox').fill('böyle bir sayfa yok');
-      await expect(picker.getByText(m.tabs.none)).toBeVisible();
     },
   },
   {
@@ -2147,6 +2656,21 @@ export const SCREENS: Screen[] = [
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
       await expect(page.locator('.toast')).toBeVisible();
+    },
+  },
+
+  // ---- export (Plan 6 Task 9) ----
+  { name: 'export-dialog-page', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'page')) },
+  { name: 'export-dialog-database', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'database')) },
+  {
+    name: 'export-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // The bodies never answer here: the window stays on its progress.
+      await page.route('**/api/export/pages', () => {});
+      const dialog = await exportDialog(page, ctx, 'page');
+      await dialog.getByTestId('export-start').click();
+      await expect(dialog.getByTestId('export-progress')).toBeVisible();
     },
   },
 
@@ -2300,4 +2824,53 @@ export const SCREENS: Screen[] = [
   },
   { name: 'guest-shell', who: 'guest', open: (page, { seed }) => seededPage(page, seed, 'shared') },
   { name: 'guest-settings', who: 'guest', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
+  // ---- import (Plan 6 Task 10) ----
+  { name: 'import-dialog', who: 'owner', open: async (page, ctx) => void (await importDialog(page, ctx)) },
+  {
+    name: 'import-target',
+    who: 'owner',
+    ellipsis: PICKER_ELLIPSIS,
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      await dialog.getByTestId('import-target').click();
+      await expect(page.getByRole('dialog', { name: ctx.m.importer.where }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'csv-mapping',
+    who: 'owner',
+    ellipsis: [...SHELL_ELLIPSIS, '.csv-mapping-name'],
+    open: async (page, ctx) => {
+      await viewSettings(page, ctx);
+      await page.getByRole('menuitem', { name: ctx.m.importer.merge }).click();
+      // Choosing the file only reads its header: nothing is written until "İçe aktar".
+      await page.getByTestId('import-file').setInputFiles({ name: 'ekler.csv', mimeType: 'text/csv', buffer: Buffer.from('Ad,Durum,Fazla sütun\nYeni,Sürüyor,x\n') });
+      await expect(page.getByTestId('csv-unmatched')).toBeVisible();
+    },
+  },
+  {
+    // The summary of a two-file import with one failure; the writes are answered here, so nothing is made.
+    name: 'import-summary',
+    who: 'owner',
+    expected: [/^413 PUT \/api\/pages\/[0-9a-f-]+\/content$/],
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      let made = 0;
+      await page.route('**/api/pages', (route) =>
+        route.request().method() === 'POST' ? route.fulfill({ status: 201, json: { page: { id: `00000000-0000-4000-8000-00000000000${++made}` } } }) : route.fallback(),
+      );
+      await page.route(/\/api\/pages\/[0-9a-f-]+(\/content)?$/, (route) => {
+        const req = route.request();
+        if (req.method() === 'DELETE') return route.fulfill({ status: 200, json: { ok: true } });
+        if (req.method() !== 'PUT') return route.fallback();
+        return req.url().endsWith('2/content') ? route.fulfill({ status: 413, json: { error: 'x', code: 'page_content_full' } }) : route.fulfill({ status: 200, json: { edited_at: 1 } });
+      });
+      await dialog.getByTestId('import-file').setInputFiles([
+        { name: 'Toplantı notları.md', mimeType: 'text/markdown', buffer: Buffer.from('# Gündem\n- bütçe\n') },
+        { name: 'Çok uzun bir dosya adı ile gelen notlar.md', mimeType: 'text/markdown', buffer: Buffer.from('Uzun içerik\n') },
+      ]);
+      await expect(dialog.getByTestId('import-summary')).toContainText(ctx.m.importer.pages(1));
+      await expect(dialog.getByTestId('import-problems')).toContainText(ctx.m.importer.tooLargeForPage);
+    },
+  },
 ];

@@ -1,8 +1,8 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { axeFindings, domFindings, themeFindings, type Finding, type Note } from './checks';
-import { catalog, ellipsisFor, SCREENS, type Screen } from './screens';
+import { axeFindings, domFindings, openFailureDetail, themeFindings, type Finding, type Note } from './checks';
+import { catalog, ellipsisFor, SCREENS, sweptAt, type Screen } from './screens';
 import { SEED_FILE, stateFile, type Seed } from './seed';
 import { CELLS, OUT, type Cell } from './matrix';
 import { sliceError, sliceScreens as screens, sliceTag, unknownScreens as unknown } from './select';
@@ -90,7 +90,7 @@ async function openScreen(browser: Browser, cell: Cell, screen: Screen, seed: Se
     result.counted = dom.counted;
     findings.push(...(await axeFindings(page)));
   } catch (e) {
-    findings.push({ check: 'open', detail: (e as Error).message.replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0]! });
+    findings.push({ check: 'open', detail: openFailureDetail((e as Error).message) });
     try {
       const shot = `${screen.name}--${cell.id}.png`;
       await page.screenshot({ path: join(shotDir, shot), fullPage: true });
@@ -114,6 +114,21 @@ async function settle(page: Page) {
 
 test.describe.configure({ mode: 'parallel' });
 
+test('an open failure names why a locator failed, not only that it did', () => {
+  const strict = [
+    'expect(locator).toContainText(expected) failed',
+    '',
+    "Locator: getByTestId('row-properties').locator('[data-property=\"p\"]')",
+    'Expected substring: "Web sitesi"',
+    "Error: strict mode violation: getByTestId('row-properties').locator('[data-property=\"p\"]') resolved to 2 elements:",
+    '    1) <div class="row-prop" data-property="p">…</div>',
+  ].join('\n');
+  expect(openFailureDetail(strict)).toBe(
+    "expect(locator).toContainText(expected) failed: strict mode violation: getByTestId('row-properties').locator('[data-property=\"p\"]') resolved to 2 elements:",
+  );
+  expect(openFailureDetail('\u001b[31mTimeout 10000ms exceeded.\u001b[39m\nCall log:')).toBe('Timeout 10000ms exceeded.');
+});
+
 test('SWEEP_SCREENS names known screens', () => {
   expect(unknown, `unknown screens in SWEEP_SCREENS; known: ${SCREENS.map((s) => s.name).join(', ')}`).toEqual([]);
   expect(sliceError).toBeNull();
@@ -130,7 +145,7 @@ for (const cell of CELLS) {
     const results: ScreenResult[] = [];
     expect(screens.length, 'no screen to sweep').toBeGreaterThan(0);
     for (const screen of screens) {
-      results.push(await openScreen(browser, cell, screen, seed, shotDir));
+      if (sweptAt(screen, cell.width)) results.push(await openScreen(browser, cell, screen, seed, shotDir));
     }
     writeFileSync(join(OUT, 'results', `${cell.id}${sliceTag}.json`), JSON.stringify(results, null, 2));
     const failed = results.flatMap((r) => r.findings.map((f) => `${r.screen} [${f.check}] ${f.detail}`));

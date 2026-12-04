@@ -4,6 +4,7 @@ import { levelOn } from '../src/acl/acl';
 import {
   UUID_V4,
   aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, mintToken, newUser, NOT_FOUND, send, share, type Who,
+  aclInvariantViolations,
 } from './helpers';
 
 
@@ -323,4 +324,9 @@ describe('share requests', () => {
     const reset = await send('POST', `/api/pages/${page}/share/reset`, alice, undefined, { 'content-type': 'application/x-www-form-urlencoded' });
     expect(reset.status).toBe(415);
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

@@ -3,14 +3,15 @@ import { checkLevel, pageAccess } from '../acl/acl';
 import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
-import { requireLive } from '../pages/write';
+import { requireLive, requireTemplateWrite } from '../pages/write';
 import { CHUNK_BYTES, filesStub, isStorageFull, type PutResult } from './files-do';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
 // of a page. D1 keeps the `files` row and the quota (meta `files_bytes`, `max_file_mb`); the
 // bytes stream straight into the Files Durable Object, never buffered here (free plan: 128 MB,
 // 10 ms CPU a request). Upload needs the content-write level on a live page (as a content
-// PUT), download `view` (as a content GET; a trashed page stays readable).
+// PUT; a comment's attachment, `for=comment`, the comment level), download `view` (as a content
+// GET; a trashed page stays readable).
 
 /** The workspace's file storage (spec §2: DO storage is 5 GB an account; the rest is rooms'). */
 export const FILES_TOTAL_BYTES = 4 * 1024 ** 3;
@@ -110,7 +111,10 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
   if (!m) fail(400, 'invalid_file');
   const [, fromPage, fromFile] = m as unknown as [string, string, string];
   const db = c.env.DB;
-  const { page } = requireLive((await pageAccess(db, me, typeof body.page === 'string' ? body.page : '')).access, 'edit_content');
+  const checked = requireLive((await pageAccess(db, me, typeof body.page === 'string' ? body.page : '')).access, 'edit_content');
+  // A database template's files are its body's (P6-R65 I1): `edit` and the web session.
+  requireTemplateWrite(me, checked);
+  const { page } = checked;
   const { access: source, extra } = await pageAccess(db, me, fromPage, [
     db.prepare('SELECT name, mime, size, chunks, shard FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
   ]);
@@ -200,7 +204,11 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   const mime = cleanMime(c.req.header('content-type'));
   const db = c.env.DB;
   const { access } = await pageAccess(db, me, c.req.query('page') ?? '');
-  const { page } = requireLive(access, 'edit_content');
+  // A comment's attachment (`for=comment`, Plan 6 Task 3) needs only the comment level.
+  const writable = requireLive(access, c.req.query('for') === 'comment' ? 'comment' : 'edit_content');
+  // A database template's files are its body's (P6-R65 I1, P6-R68): `edit` and the web session, comments too.
+  requireTemplateWrite(me, writable);
+  const { page } = writable;
 
   const id = crypto.randomUUID();
   const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));

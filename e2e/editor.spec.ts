@@ -1,5 +1,9 @@
+import { EDITOR_SCHEMA_VERSION, writeBlocks, type Block } from '@ernation/shared';
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
-import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import * as Y from 'yjs';
+import { apiIn, createWatch, MEMBER, OWNER, rawSocket, signInViaUi } from './helpers';
 
 // Plan 3 Task 5: the live page editor. The owner and the member, each in their own browser,
 // edit one teamspace page together through its room (/api/rooms/:id): live text, cursor
@@ -89,6 +93,47 @@ test('text typed by one person appears for the other within 2 s and survives a r
   await expect
     .poll(async () => (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content, { timeout: 10_000 })
     .toContain('Sahipten merhaba ve üyeden selam');
+});
+
+test('a tab without the current editor schema version can never write to a room (P6-R77)', async () => {
+  const id = await newPage('Eski sekme');
+  await open(owner, id);
+  await typeAtEnd(owner, 'Sahibin metni kalır');
+  await expect
+    .poll(async () => (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content, { timeout: 10_000 })
+    .toContain('Sahibin metni kalır');
+  // The room's state, read over a current socket (sync step 1 with an empty state vector → step 2).
+  const current = `?schema=${EDITOR_SCHEMA_VERSION}`;
+  const read = await rawSocket(owner, id, current, [[0, 0, 1, 0]], 1_500);
+  const doc = new Y.Doc();
+  for (const f of read.frames) {
+    const d = decoding.createDecoder(Uint8Array.from(f));
+    if (decoding.readVarUint(d) === 0 && decoding.readVarUint(d) === 1) Y.applyUpdate(doc, decoding.readVarUint8Array(d));
+  }
+  expect(JSON.stringify(doc.getXmlFragment('blocknote').toJSON())).toContain('Sahibin metni kalır');
+  // What an old tab does to content it cannot show: the body replaced (the text deleted), as one update.
+  const before = Y.encodeStateVector(doc);
+  const para: Block = { id: 'eski', type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Eski sekme sildi', styles: {} }], children: [] } as unknown as Block;
+  writeBlocks(doc, [para], 'replace');
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, 0);
+  encoding.writeVarUint(e, 2);
+  encoding.writeVarUint8Array(e, Y.encodeStateAsUpdate(doc, before));
+  const update = [...encoding.toUint8Array(e)];
+  // No version (the Plan 5 bundle): the upgrade is refused, nothing opens.
+  const none = await rawSocket(owner, id, '', [update], 3_000);
+  expect(none.opened).toBe(false);
+  // An older version: it opens, the room closes it with 4426 before reading what it sent at once.
+  const older = await rawSocket(owner, id, `?schema=${EDITOR_SCHEMA_VERSION - 1}`, [update], 3_000);
+  expect(older).toMatchObject({ opened: true, code: 4426, reason: 'update', frames: [] });
+  await owner.waitForTimeout(1_500);
+  await expect(bodyOf(owner)).toContainText('Sahibin metni kalır');
+  await expect(bodyOf(owner)).not.toContainText('Eski sekme sildi');
+  // The same update over a current socket does land (the probe works).
+  const landed = await rawSocket(owner, id, current, [update], 1_500);
+  expect(landed.opened).toBe(true);
+  await expect(bodyOf(owner)).toContainText('Eski sekme sildi', { timeout: 5_000 });
+  await expect(bodyOf(owner)).not.toContainText('Sahibin metni kalır');
 });
 
 test("the other person's cursor label shows their name", async () => {
@@ -202,6 +247,47 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
     .poll(() => third.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.'))), { timeout: 10_000 })
     .toEqual([]);
   await third.close();
+});
+
+test('two tabs of one browser on a page: one types offline and closes; the other leaving the page sends those edits, never deletes them (P6-R75)', async () => {
+  const id = await newPage('İki sekme');
+  const roomHas = async (text: string) =>
+    (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content.includes(text);
+  // Tab A and tab B share the page's device copy (one IndexedDB database per account and page).
+  const a = await memberCtx.newPage();
+  watch(a, 'member');
+  const b = await memberCtx.newPage();
+  watch(b, 'member');
+  await open(a, id);
+  await open(b, id);
+  await typeAtEnd(a, 'Önce.');
+  await expect.poll(() => roomHas('Önce.')).toBe(true);
+  await expect(bodyOf(b)).toContainText('Önce.');
+  // B types offline and its window closes (the browser asks; the edit stays in the device copy).
+  await memberCtx.setOffline(true);
+  await expect(b.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(b, ' B çevrimdışı yazdı.');
+  await b.waitForTimeout(500);
+  const asked = new Promise<string>((resolve) => b.once('dialog', (d) => (resolve(d.type()), void d.accept())));
+  const closed = b.waitForEvent('close');
+  await b.close({ runBeforeUnload: true });
+  expect(await asked).toBe('beforeunload');
+  await closed;
+  // Back online, A (which never had B's edit in its document) leaves the page inside the app: its
+  // room reads the copy again before it goes, so B's edit reaches the room instead of being deleted.
+  await memberCtx.setOffline(false);
+  await expect(a.getByTestId('room-reconnecting')).toHaveCount(0, { timeout: 15_000 });
+  await a.keyboard.press('Control+KeyT');
+  await expect(editorOf(a)).toHaveCount(0);
+  await expect.poll(() => roomHas('B çevrimdışı yazdı.'), { timeout: 15_000 }).toBe(true);
+  // Delivered: the copy is gone and nothing is marked unsynced.
+  await expect
+    .poll(() => a.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id), { timeout: 10_000 })
+    .toEqual([]);
+  await expect
+    .poll(() => a.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.'))), { timeout: 10_000 })
+    .toEqual([]);
+  await a.close();
 });
 
 test('Style Serif and Small text apply for both people without reload', async () => {

@@ -67,7 +67,7 @@ export const ERRORS = {
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
   connection_session_required: 'Bağlı uygulamaları yönetmek için oturum açın.',
   connection_not_found: 'Bağlı uygulama bulunamadı.',
-  search_too_short: 'Arama için en az 3 harf yazın (birden çok kelimede kelime başına en az 2).',
+  search_too_short: 'Arama için en az 3 harf yazın (birden çok kelimede kelime başına en az 2; Çince, Japonca ya da Korece bir kelimede 2).',
 
   // People and preferences
   people_session_required: 'Kişi ve hesap ayarları için oturum açın; erişim anahtarı yetmez.',
@@ -142,6 +142,7 @@ export const ERRORS = {
 
   // Page rooms (live editing)
   websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
+  client_update_required: 'ErNation güncellendi. Düzenlemeye devam etmek için sayfayı yenileyin.',
   database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
 
   // Page content (REST and MCP)
@@ -206,6 +207,13 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // Database templates (Plan 6 Task 8)
+  template_not_found: 'Şablon bulunamadı.',
+  template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',
+  template_too_large: 'Bir şablonda en çok {max} alt sayfa olabilir.',
+  template_not_shareable: 'Şablonlar veritabanının paylaşımını izler; ayrıca paylaşılamaz.',
+  row_not_empty: 'Şablon yalnız boş bir sayfaya uygulanabilir.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',
@@ -215,6 +223,21 @@ export const ERRORS = {
   invalid_file: 'Dosya yüklenemedi.',
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
+
+  // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
+  thread_not_found: 'Yorum dizisi bulunamadı.',
+  comment_not_found: 'Yorum bulunamadı.',
+  invalid_comment: 'Yorum geçersiz.',
+  comment_too_large: 'Yorum çok uzun (en çok {max} karakter).',
+  comments_full: 'Bu sayfadaki yorumlar sınıra ulaştı; eski dizileri silin ya da çözün.',
+  comment_range_invalid: 'Satır içi yorum tek bir bloğun içindeki metne eklenebilir.',
+  comment_anchor_invalid: 'Buraya yorum eklenemez.',
+  thread_limit: 'Bu sayfada en çok {max} yorum dizisi olabilir.',
+  thread_full: 'Bir yorum dizisinde en çok {max} yorum olabilir.',
+  comment_save_retry: 'Yorum kaydedilemedi; biraz sonra yeniden deneyin.',
+  invalid_reaction: 'Tepki geçersiz.',
+  export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
+  export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

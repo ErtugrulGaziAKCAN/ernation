@@ -17,10 +17,11 @@ import {
   type AnyEditor,
   type TurnIntoKey,
 } from './actions';
+import { selectionInOneBlock } from '../comments/anchors';
 import { fillCells } from './blocks/table-ops';
 import { markPlainPaste } from './paste';
 import { isBlockSelection, selectCurrentBlock, selectedBlocks } from './selection';
-import { currentPlatform, ignoresHeldKey, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
+import { currentPlatform, ignoresHeldKey, linkTakesKey, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
 
 // Runs the editor shortcuts of shortcuts.ts on the live editor. It listens on the editor's
 // element in the capture phase, ahead of BlockNote's own block-type keys (which use other
@@ -139,12 +140,19 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
       return true;
     }
     case 'link': {
-      if (!editor.isEditable || !host || sel.empty || isBlockSelection(sel)) return false;
+      if (!host || !linkTakesKey({ editable: editor.isEditable, empty: sel.empty, blockSelection: isBlockSelection(sel) })) return false;
       const view2 = editor.prosemirrorView;
       const start = view2?.coordsAtPos(sel.from);
       const end = view2?.coordsAtPos(sel.to);
       const anchor = start && end ? new DOMRect(start.left, start.top, Math.max(0, end.right - start.left), end.bottom - start.top) : new DOMRect();
       host.openToolbarMenu({ kind: 'link', anchor });
+      return true;
+    }
+    case 'comment': {
+      // ⌘⇧M: the composer for the selected text; across blocks (or with nothing selected) nothing happens.
+      const comments = host?.comments;
+      if (!comments?.can()) return false;
+      if (selectionInOneBlock(sel)) comments.onSelection();
       return true;
     }
     case 'pastePlain':

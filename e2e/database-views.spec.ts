@@ -223,10 +223,11 @@ test('a member with edit_content sees no tab menu, no "+" and no Properties togg
   await activeTab(member).click({ button: 'right' });
   await activeTab(member).click();
   await expect(member.getByRole('menu')).toHaveCount(0);
-  // "⋯" holds the view's link and the database settings (whose changes are disabled for them, Task 9).
+  // "⋯" holds the view's link, "Dışa aktar" (anyone who can view exports, Plan 6 Task 9) and the
+  // database settings (whose changes are disabled for them, Task 9).
   await member.getByTestId('db-view-settings').click();
   const settings = member.getByRole('menu', { name: 'Görünüm ayarları' });
-  await expect(settings.getByRole('menuitem')).toHaveText(['Görünüm bağlantısını kopyala', 'Veritabanı ayarları']);
+  await expect(settings.getByRole('menuitem')).toHaveText(['Görünüm bağlantısını kopyala', 'Dışa aktar', 'CSV ile birleştir', 'Veritabanı ayarları']);
   await member.keyboard.press('Escape');
   await expect(member.getByTestId('db-props-eye')).toHaveCount(0);
   // Rows stay theirs to write.

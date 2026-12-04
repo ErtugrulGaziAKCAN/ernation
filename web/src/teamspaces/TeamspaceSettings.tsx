@@ -60,7 +60,7 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
       ok = false;
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
     return ok;
   };
 
@@ -76,7 +76,7 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
   };
 
   return (
-    <Modal label={label} onClose={onClose}>
+    <Modal label={label} onClose={onClose} searchOver>
       <div className="ts-tabs" role="tablist" aria-label={label} onKeyDown={onTabKey}>
         {TABS.map((t) => (
           <button
