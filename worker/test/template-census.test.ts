@@ -24,6 +24,8 @@ const tc = { template: '', sub: '', inner: '', row: '' };
 const tcc = { thread: '', comment: '', view: '', file: '' };
 /** An ordinary page the owner may write: moves into template content start here. */
 let plain = '';
+/** The database that holds the template row (visible; its SQL table must not list the template). */
+let census = '';
 /** An ordinary database the owner may write: rows/read and row moves name template content through it. */
 let otherDb = '';
 const place = { owner: null as unknown as Who, teamspace: '' };
@@ -283,12 +285,13 @@ const DO_ROUTES: Record<string, string[] | string> = {
   importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
   // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.
   movePage: ['POST /api/pages/:id/move'],
+  sql: 'MCP query mode sql (the MCP census: query)',
 };
 /** The DO's private helpers (TypeScript `private`, still on the prototype at run time): no caller outside the DO. */
 const DO_PRIVATE = new Set([
   'lock', 'lockFor', 'importRefusal', 'formRefusal', 'noteForm', 'duplicateRefusal', 'noteDuplicate', 'countingCtx', 'recomputeAfter', 'rowsCtx',
   'dependantTypes', 'announce', 'noteWrites', 'schedule', 'markPending', 'rearmPending', 'backfillStep', 'snapshotsDue', 'copyOpts', 'afterWrite',
-  'afterBypass', 'runCleanup', 'scheduleNow', 'learnImport',
+  'afterBypass', 'runCleanup', 'scheduleNow', 'learnImport', 'sqlCall',
 ]);
 
 const MCP: Record<string, Case[]> = {
@@ -313,7 +316,19 @@ const MCP: Record<string, Case[]> = {
   'unshare-page': [{ byId: (id) => tool('unshare-page', { id, principal: owner.id }) }],
   'list-users': [{ lists: () => tool('list-users', {}) }],
   'get-self': [{ lists: () => tool('get-self', {}) }],
-  query: [{ byId: (id) => tool('query', { database: id }) }],
+  query: [
+    { byId: (id) => tool('query', { database: id }) },
+    // Mode sql (Plan 7 Task 8): a template database is no data source, and a table holds no template row.
+    { byId: (id) => tool('query', { mode: 'sql', data_sources: [`collection://${id}`], query: 'SELECT count(*) FROM sqlite_master' }) },
+    { byId: (id) => tool('query', { mode: 'sql', data_sources: [census, id], query: 'SELECT count(*) FROM sqlite_master' }) },
+    {
+      lists: async () => {
+        const r = await tool('query', { mode: 'sql', data_sources: [census], query: `SELECT * FROM "collection://${census}"` });
+        expect(r.status, r.text).toBe('ok');
+        return r;
+      },
+    },
+  ],
   'create-database': [{ byId: (id) => tool('create-database', { parent: { type: 'page', id }, title: 'Ajan' }) }],
   'update-database': [
     { byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) },
@@ -378,6 +393,7 @@ beforeAll(async () => {
   place.teamspace = ts;
   token = await mintToken(owner);
   const db = await newDb(owner, 'Sayım');
+  census = db.id;
   const made = await send('POST', `/api/databases/${db.id}/templates`, owner, { title: 'Şablon sayımı' });
   expect(made.status, await made.clone().text()).toBe(201);
   tc.template = ((await json(made)) as { template: { id: string } }).template.id;

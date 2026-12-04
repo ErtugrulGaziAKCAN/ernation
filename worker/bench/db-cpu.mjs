@@ -31,6 +31,7 @@
 //
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
+import { wasmModules } from './wasm-node.mjs';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -53,7 +54,7 @@ await build({
   loader: { '.md': 'text' },
   logLevel: 'error',
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
-  plugins: [{
+  plugins: [wasmModules, {
     name: 'cloudflare-workers-shim',
     setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));

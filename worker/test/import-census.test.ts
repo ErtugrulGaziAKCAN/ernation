@@ -289,6 +289,8 @@ describe('the route census', () => {
       // Plan 6 / Plan 7.
       kickBackfill: 'the system: search backfill', scheduleNow: 'private', lockFor: 'private (lock with the template rule, P7-R88)',
       notionPage: 'a read (GET /v1/pages/:id)', propertyItems: 'a read (GET /v1/pages/:id/properties/:propId)',
+      // Plan 7 Task 8: MCP query mode sql reads imported content (a read; it never writes, see below).
+      sql: 'a read (MCP query mode sql): snapshots of the rows, tables in the ernation-sql runner', sqlCall: 'private (inside sql)',
     };
     const unknown = Object.getOwnPropertyNames(Workspace.prototype).filter((m) => !(m in writes) && !(m in others));
     expect(unknown, 'Workspace methods the census does not know').toEqual([]);
@@ -462,6 +464,28 @@ describe('descriptions, self pairs and block ids on imported content (Plan 7 Tas
     const r = await runInDurableObject(workspaceStub(), (w: Workspace) => w.describe(caller, fx.D, { description: desc, merge: 'agent', origin: ORIGIN }));
     if (r.ok || r.code !== 'import_locked') notRefused.push(`Workspace.describe → ${r.ok ? 'ok' : r.code}`);
     expect(notRefused).toEqual([]);
+    expect(await state()).toEqual(before);
+  });
+});
+
+// Plan 7 Task 8: MCP query mode sql reads imported content as any read does (the lock caps writes,
+// never reads, P8-R74), and no statement writes: not to the table, not to D1.
+describe('SQL reads of imported content (Plan 7 Task 8)', () => {
+  it('a SELECT over the imported database answers its rows; INSERT, UPDATE, DELETE and DROP are sql_read_only and nothing changes', async () => {
+    const state = () => e.DB.prepare('SELECT p.title, p.props, d.schema, d.version FROM pages p JOIN databases d ON d.page_id = p.parent_id WHERE p.id = ?').bind(fx.R).first();
+    const before = await state();
+    const T = `"collection://${fx.D}"`;
+    const read = await mcpCall(token, 'query', { mode: 'sql', data_sources: [fx.D], query: `SELECT count(*) AS n FROM ${T}` });
+    expect(read.isError, read.text).toBe(false);
+    expect((read.data as { rows: unknown[][] }).rows).toEqual([[1]]);
+    for (const query of [`INSERT INTO ${T} (url) VALUES ('x')`, `UPDATE ${T} SET url = 'x'`, `DELETE FROM ${T}`, `DROP TABLE ${T}`, `WITH x AS (SELECT 1) DELETE FROM ${T}`]) {
+      const r = await mcpCall(token, 'query', { mode: 'sql', data_sources: [fx.D], query });
+      expect(r.isError, query).toBe(true);
+      expect((r.data as { error?: { code?: string } })?.error?.code, query).toBe('sql_read_only');
+    }
+    // The next read still sees the same table, and D1 holds what it held.
+    const again = await mcpCall(token, 'query', { mode: 'sql', data_sources: [fx.D], query: `SELECT count(*) AS n FROM ${T}` });
+    expect((again.data as { rows: unknown[][] }).rows).toEqual([[1]]);
     expect(await state()).toEqual(before);
   });
 });

@@ -8,11 +8,13 @@ import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
 import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows, sqlSnapshot, type SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
+import { runSql, SentKeys, SQL_MAX_IN_FLIGHT, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
+import { SQL_MAX_PARAMS } from '../sql/shared';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
@@ -387,10 +389,18 @@ export class Workspace extends DurableObject {
     return this.lock(fn);
   }
 
+  /** Calls running inside `lock` right now (0 or 1; tests check that SQL tables are built outside it, N7). */
+  locked = 0;
+
   private lock<T>(fn: () => Promise<T>): Promise<T> {
-    const call = () => {
+    const call = async () => {
       this.computer.beginCall(this.callSteps);
-      return fn();
+      this.locked++;
+      try {
+        return await fn();
+      } finally {
+        this.locked--;
+      }
     };
     const run = this.chain.then(call, call);
     this.chain = run.then(
@@ -972,6 +982,62 @@ export class Workspace extends DurableObject {
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       return r;
+    });
+  }
+
+  /** Keys of the SQL tables sent to the callers' runners (sql.ts: the next call sends the key only). */
+  readonly sqlSent = new SentKeys();
+  /** Called as each SQL table is built (tests: never inside `lock`, N7). */
+  onSqlBuild?: () => void;
+
+  /**
+   * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25; review round 1, P7-R96): `query` with
+   * `params` over the tables of `dsIds` (database ids; at most SQL_MAX_SOURCES), each holding
+   * exactly the rows and values a query of it gives `by`. `access.levels[i]`: the caller's level on
+   * `dsIds[i]`, from the Worker's access read (as `query` takes it). Inside `lock` (`lockFor`: a
+   * token caller finds no template content) only the snapshots are taken (query.ts `sqlSnapshot`);
+   * the tables are built, and the caller's SqlRunner runs the statement, after it, so neither a
+   * build nor a slow query holds the database writes up. Answers `{ columns, rows, has_more }` as text.
+   */
+  async sql(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
+    if (!Array.isArray(dsIds) || dsIds.length === 0 || !Array.isArray(access?.levels) || access.levels.length !== dsIds.length) return refuse(400, 'invalid_request');
+    if (dsIds.length > SQL_MAX_SOURCES) return refuse(400, 'sql_too_many_tables', { max: SQL_MAX_SOURCES });
+    if (typeof query !== 'string' || query.length > SQL_MAX_QUERY_CHARS || !Array.isArray(params) || params.length > SQL_MAX_PARAMS) return refuse(400, 'invalid_request');
+    // At most SQL_MAX_IN_FLIGHT calls hold snapshots and tables at once (review round 4 S3): checked
+    // before the snapshot, so a burst of parallel calls cannot pile its tables up in this isolate.
+    if (this.sqlInFlight >= SQL_MAX_IN_FLIGHT) return { ...refuse(429, 'sql_busy', { seconds: 1 }), headers: { 'Retry-After': '1' } };
+    this.sqlInFlight++;
+    try {
+      return await this.sqlCall(by, dsIds, query, params, access);
+    } finally {
+      this.sqlInFlight--;
+    }
+  }
+
+  /** SQL calls between the cap check and their answer (`sql`). */
+  sqlInFlight = 0;
+
+  private async sqlCall(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
+    const ids = [...new Set(dsIds)];
+    const levels = ids.map((id) => access.levels[dsIds.indexOf(id)]!);
+    const snapped = await this.lockFor(by, ids, async () => {
+      const ctx = this.rowsCtx();
+      const out: SqlSnapshot[] = [];
+      for (const [i, id] of ids.entries()) {
+        const r = await sqlSnapshot(ctx, by, id, { level: levels[i]! }, access.origin);
+        if (!r.ok) return r;
+        out.push(r.value);
+      }
+      this.cache.trim(this.cache.component(ids));
+      this.announce(ctx);
+      return ok(out);
+    });
+    if (!snapped.ok) return snapped;
+    const ctx = this.rowsCtx();
+    return runSql(this.env as unknown as Env, by, snapped.value, this.sqlSent, query, params, {
+      origin: access.origin,
+      ...(ctx.signFiles ? { signFiles: ctx.signFiles } : {}),
+      built: () => this.onSqlBuild?.(),
     });
   }
 
