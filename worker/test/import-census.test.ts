@@ -144,6 +144,7 @@ const NOT_CONTENT: Record<string, string> = {
   'PUT /api/favorites/:pageId': 'a person’s own sidebar, allowed on imported pages (P8-R2)',
   'DELETE /api/favorites/:pageId': 'a person’s own sidebar',
   'POST /api/pages/previews': 'a read sent as POST',
+  'POST /api/pages/titles': 'a read sent as POST',
   'POST /api/search': 'a read sent as POST',
   'POST /api/databases/:id/query': 'a read sent as POST',
   'POST /api/databases/:id/rows/read': 'a read sent as POST',

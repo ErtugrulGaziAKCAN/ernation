@@ -1,17 +1,19 @@
 import { FileText } from 'lucide-react';
-import { createContext, useContext, useMemo, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, type MouseEvent, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { pagePath } from '../../router';
 import { openPage } from '../../shell/actions';
 import { useTree } from '../../shell/tree-store';
+import { refTitles, useRefAnswers } from './ref-titles-store';
 import { isNewTabClick, pageRef, type PageRefPage, type PageRefView } from './logic';
 import { PageIcon } from '../../page/PageIcon';
 
 // What the page-aware blocks share: the page the editor shows (the breadcrumb block draws its
 // path), and a reference to another page drawn from the tree (page link, subpage, page
 // mention): its icon and title, opened on click, in a new tab on ⌘/Ctrl-click or the middle
-// button; "Erişilemeyen sayfa" (muted, no link) when this person cannot see it or it is in the
-// trash, since the tree holds exactly the pages they can open.
+// button. Titles come from the tree; the ids it lacks (database rows, pages under rows) from
+// POST /api/pages/titles (ref-titles.ts: "…" while asking). "Erişilemeyen sayfa" (muted, no link)
+// when the route omitted the id: this person cannot see the page, or it is in the trash.
 
 /** The id of the page the editor is showing. */
 export const EditorPageContext = createContext<string | null>(null);
@@ -25,7 +27,12 @@ export function useTreePages(): ReadonlyMap<string, PageRefPage> | null {
 
 export function usePageRef(pageId: string, label: string): PageRefView {
   const pages = useTreePages();
-  return useMemo(() => pageRef(pages, pageId, label), [pages, pageId, label]);
+  const resolved = useRefAnswers();
+  // An id the tree lacks (a database row, a page under one) is asked from the route, in a batch (P5b-R46).
+  useEffect(() => {
+    if (pages && pageId && !pages.has(pageId)) refTitles.want(pageId);
+  }, [pages, pageId]);
+  return useMemo(() => pageRef(pages, pageId, label, resolved), [pages, pageId, label, resolved]);
 }
 
 /** A page icon: its emoji, Lucide icon or image, else the page glyph. */

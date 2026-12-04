@@ -660,6 +660,8 @@ export const api = {
     read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
     archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
   },
+  /** The title and icon of each page this session may see, rows and pages under rows included (≤ 50 ids; a page out of reach, in the trash or unknown is absent): references the tree lacks (P5b-R46). */
+  pageTitles: (ids: string[]) => request<{ pages: { id: string; title: string; icon: string | null }[] }>('POST', '/api/pages/titles', { ids }).then((r) => r.pages),
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
   setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),
