@@ -48,9 +48,9 @@ afterEach(async () => {
 const config = (over: Partial<MigrateConfig> = {}): MigrateConfig => ({ ...structuredClone(DEFAULT_CONFIG), ...over });
 
 /** The fixture extracted into `into` by Task 7's walk over the in-memory Notion, with its inventory. */
-async function extracted(o: { ws?: FakeWorkspace; inv?: Inventory; into?: string; now?: string } = {}): Promise<FakeNotion> {
+async function extracted(o: { ws?: FakeWorkspace; inv?: Inventory; into?: string; now?: string; viewsEndpoint?: boolean } = {}): Promise<FakeNotion> {
   const into = o.into ?? dir;
-  const fake = fakeNotion(o.ws ?? workspace());
+  const fake = fakeNotion(o.ws ?? workspace(), o.viewsEndpoint ? { viewsEndpoint: true } : {});
   const inv = o.inv ?? withFavorite(inventory());
   writeFileSync(join(into, INVENTORY_FILE), JSON.stringify(inv));
   const ledger = await Ledger.open(into);
@@ -774,6 +774,29 @@ describe('review round 1', () => {
     for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
     expect((ern.nodes.get(ARSIV[0]!)!.record as { props: Record<string, unknown> }).props.Nt).toBeTruthy();
     expect([...ern.links.values()].map((l) => l.database)).toEqual([DS2]);
+  });
+
+  it('Task 11: a Notion linked database (another database object over the same data source) loads as a linked view of the data source\'s database', async () => {
+    // The rehearsal extract had 8 of these (27 database objects over 20 data sources): each loaded as
+    // its own database with the same data source id, the server refused it, and the rows filed under it
+    // failed with it.
+    const ws = workspace();
+    const LINKED = id(0x350);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(LINKED, { ...ws.databases.get(IDS.database)!, id: LINKED, title: text('Görevler (bağlı)'), data_sources: [{ id: IDS.dataSource, name: 'Görevler' }] });
+    ws.views.set(LINKED, [{ object: 'view', id: id(0x351), name: 'Bağlı tablo', type: 'table', data_source_id: IDS.dataSource }]);
+    const rootChildren = ws.children.get(IDS.root)!;
+    ws.blocks.set(LINKED, { object: 'block', id: LINKED, type: 'child_database', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, child_database: { title: 'Görevler (bağlı)' }, parent: { type: 'block_id', block_id: IDS.root } });
+    ws.children.set(IDS.root, [...rootChildren, LINKED]);
+    await extracted({ ws, viewsEndpoint: true });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.has(LINKED)).toBe(false);
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
+    const links = [...ern.links.values()].filter((l) => l.host === IDS.root) as { block: string; database: string; views: { name: string }[] }[];
+    expect(links.map((l) => l.database)).toEqual([IDS.database, IDS.database]);
+    expect(links.find((l) => l.block === LINKED)?.views.map((v) => v.name)).toEqual(['Bağlı tablo']);
   });
 
   it('I5: rows keep Notion\'s query order, and a row added in the middle is the only row sent again', async () => {

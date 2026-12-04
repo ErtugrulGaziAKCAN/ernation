@@ -261,11 +261,28 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const reachedRow = (id: string) => reached === null || reached.since !== null || reached.rows.has(id);
   const trashed = extras.gone;
 
+  // A Notion linked database (Task 11 rehearsal): another database object over a data source whose own
+  // database (the data source's parent) is in the extract. It is no database of its own: its block on
+  // the host page becomes a linked view of that database, with the views Notion lists for it.
+  const linkedCopies = new Map<string, string>();
+  const rootIds = new Set(inventory.roots.map((r) => r.id));
+  for (const db of databases.values()) {
+    const refs = db.data_sources ?? [];
+    if (refs.length !== 1 || rootIds.has(db.id)) continue;
+    const ds = dataSources.get(refs[0]!.id) ?? dataSources.get(uuidOf(refs[0]!.id) ?? '');
+    const ownRaw = (ds?.parent as { database_id?: unknown } | undefined)?.database_id;
+    const own = typeof ownRaw === 'string' ? (uuidOf(ownRaw) ?? ownRaw) : null;
+    if (!ds || own === null || own === db.id) continue;
+    const owner = databases.get(own);
+    if (owner && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === ds.id)) linkedCopies.set(db.id, ds.id);
+  }
+
   // Databases: one ErNation database per data source (P8-R88).
   const liveDbs = new Map<string, DbEntry>();
   const dbOfDs = new Map<string, string>();
   const ernOf = new Map<string, string[]>();
   for (const db of databases.values()) {
+    if (linkedCopies.has(db.id)) continue;
     const refs = db.data_sources ?? [];
     const ids = refs.map((ref, i) => (i === 0 ? db.id : uuidOf(ref.id) ?? ref.id));
     ernOf.set(db.id, ids);
@@ -357,7 +374,20 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
     });
   }
   const inlineDatabases = new Set([...liveDbs.values()].filter((x) => x.first && x.db.is_inline).map((x) => x.ern));
-  const viewsOf = (defs: object[] | null, dbId: string): FullView[] => transformViews(defs, 'mcp', full.get(dbId) ?? { properties: [], sub_items: null }, tctx, dbId, full);
+  // A linked database's views as the REST extract read them (the inventory's are MCP's).
+  const restViews = new WeakSet<object[]>();
+  const linkedOverrides: Record<string, { type: 'linked_view'; data_source_id: string }> = {};
+  const linkedViewDefs: Record<string, object[]> = {};
+  for (const [dbId, ds] of linkedCopies) {
+    linkedOverrides[dbId] = { type: 'linked_view', data_source_id: ds };
+    const v = viewFiles.get(dbId);
+    if (v?.views) {
+      linkedViewDefs[dbId] = v.views;
+      if (v.source !== 'mcp') restViews.add(v.views);
+    }
+  }
+  const viewsOf = (defs: object[] | null, dbId: string): FullView[] =>
+    transformViews(defs, defs !== null && restViews.has(defs) ? 'rest' : 'mcp', full.get(dbId) ?? { properties: [], sub_items: null }, tctx, dbId, full);
   const bodies = new Map<string, ReturnType<typeof transformBlocks>>();
   const bodyOf = (pageId: string) => {
     let b = bodies.get(pageId);
@@ -366,8 +396,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
         ...tctx,
         pageId,
         dataSources: tctx.dataSources,
-        overrides: inventory.overrides,
-        ...(inventory.views ? { views: inventory.views } : {}),
+        overrides: { ...linkedOverrides, ...inventory.overrides },
+        views: { ...linkedViewDefs, ...(inventory.views ?? {}) },
         inlineDatabases,
         synced,
         viewsOf,
