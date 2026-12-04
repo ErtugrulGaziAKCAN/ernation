@@ -56,7 +56,7 @@ function parseCapabilities(text: string): Capability[] {
  * revoke other credentials, invite, reset passwords, change roles or manage
  * the workspace (R11/R12): those routes need the web session.
  */
-export const isAgent = (me: AuthUser) => me.via !== 'session';
+export const isAgent = (me: Pick<AuthUser, 'via'>) => me.via !== 'session';
 
 export const SESSION_COOKIE = 'ern_session';
 export const SESSION_MS = 30 * 86_400_000;

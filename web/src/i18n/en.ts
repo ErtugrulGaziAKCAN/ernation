@@ -191,7 +191,7 @@ export const en: Messages = {
     purge_not_whole: 'Some pages inside this page are not in the trash; it can’t be deleted permanently. Move them out or trash them first.',
     purge_too_large: 'Too large to delete permanently: at most {max} pages or rows. The trash deletes it by itself after 30 days.',
     position_full: 'No more pages fit here; add it somewhere else.',
-    rows_not_supported: 'Moving database rows and moving pages into a database aren’t supported yet.',
+    template_not_movable: 'Templates stay in their database and can’t be moved out.',
     invalid_title: 'Invalid title.',
     title_too_long: 'The title can be at most {max} characters.',
     invalid_cover: 'Invalid cover.',
@@ -405,8 +405,11 @@ export const en: Messages = {
   },
   move: {
     title: 'Move to',
-    placeholder: 'Search for a page or teamspace…',
+    placeholder: 'Search for a page, database or teamspace…',
     none: 'No results',
+    intoDatabase: 'Moved into the database as a row.',
+    outOfDatabase: 'The row is a page now; its property values were removed.',
+    rowToDatabase: 'The row moved to the other database; its property values were removed.',
   },
   workspaceMenu: {
     settings: 'Settings',

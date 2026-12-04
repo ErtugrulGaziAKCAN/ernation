@@ -7,7 +7,9 @@ import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
 // have no gaps and no two writers get the same one.
 //
 // Kinds: create, update, move, trash, restore, gone (the page left this ACL),
-// favorite, acl (access changed: refetch the tree). acl_id says who may read a
+// favorite, acl (access changed: refetch the tree), left (a database row moved
+// out of its database, Plan 7 Task 4b: logged under the row's old ACL, so a
+// rows=1 reader drops it from that data source; P7-R97). acl_id says who may read a
 // row: an ACL id (t:, p:, c:) is read by everyone who can see that ACL's pages;
 // a principal (u:, w, tm:, to:) by everyone who holds it, so a person who just
 // lost access to a page still learns to refetch. A reader never gets the id of
@@ -120,6 +122,13 @@ export const CHANGES_PAGE = 1000;
  * `databases` runs only when the log has moved. The default mode (the web's
  * tree sync) is unchanged.
  *
+ * A row that left its database (Plan 7 Task 4b, P7-R97; Atlas Task 10's contract): a `left` entry,
+ * logged under the row's old ACL. In `rows=1` mode it carries `ds`, the data source the row left
+ * (when the reader can see that database), and `to_ds`, the data source the row is in now (when it
+ * is another database's row and the reader can see both). A consumer removes the id from `ds` and,
+ * with `to_ds`, mirrors it there; `page_id` is "" when the reader cannot see the row now (a sweep).
+ * The default poll answers `{ seq, page_id, kind: 'left' }` only.
+ *
  * Template content (P7-R68): the `rows=1` mode, and any poll by a token caller
  * (`noTemplates`), leaves out every entry of a template page or a page under
  * one, as of a page that does not exist. A web session's default poll keeps them.
@@ -132,25 +141,36 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
   const moved = `${top} > ?2`;
   const shown = `p.acl_id IN (SELECT acl_id FROM my_acl)`;
-  // rows=1: a row page's database (dp) and the database row of the entry's database (d).
-  const picked = rows
-    ? `SELECT c.seq, c.kind,
-              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
-              CASE WHEN NOT ${shown} THEN NULL
+  // A row that left its database is logged as `left:<that database's id>` (pages/write.ts movePage,
+  // P7-R97): every poll answers the kind `left`, never the id in it.
+  const left = `substr(c.kind, 1, 5) = 'left:'`;
+  const kind = `CASE WHEN ${left} THEN 'left' ELSE c.kind END`;
+  // The data source of the entry's page as it is now, when the reader sees the page and its database.
+  const dsNow = `CASE WHEN NOT ${shown} THEN NULL
                    WHEN p.kind = 'database' THEN COALESCE(d.data_source_id, p.id)
-                   WHEN p.kind = 'row' AND dp.under_template = 0 AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END AS ds,
+                   WHEN p.kind = 'row' AND dp.under_template = 0 AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END`;
+  // rows=1: a row page's database (dp), the database row of the entry's database (d), and for a
+  // `left` entry the database the row left (lp, ld): `ds` names that one (when the reader sees it),
+  // `to_ds` the one the row is in now (when they see the row and it).
+  const picked = rows
+    ? `SELECT c.seq, ${kind} AS kind,
+              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
+              CASE WHEN ${left} THEN (CASE WHEN lp.acl_id IN (SELECT acl_id FROM my_acl) AND ${templateFreeSql('lp')} THEN COALESCE(ld.data_source_id, lp.id) END)
+                   ELSE ${dsNow} END AS ds,
+              CASE WHEN ${left} THEN ${dsNow} END AS to_ds,
               ${shown} AND p.kind = 'database' AS isdb
        FROM changes c LEFT JOIN pages p ON p.id = c.page_id
          LEFT JOIN pages dp ON p.kind = 'row' AND dp.id = p.parent_id
-         LEFT JOIN databases d ON d.page_id = (CASE WHEN p.kind = 'database' THEN p.id ELSE dp.id END)`
-    : `SELECT c.seq, c.kind,
+         LEFT JOIN databases d ON d.page_id = (CASE WHEN p.kind = 'database' THEN p.id ELSE dp.id END)
+         LEFT JOIN pages lp ON ${left} AND lp.id = substr(c.kind, 6) AND lp.kind = 'database'
+         LEFT JOIN databases ld ON ld.page_id = lp.id`
+    : `SELECT c.seq, ${kind} AS kind,
               CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id
        FROM changes c LEFT JOIN pages p ON p.id = c.page_id`;
-  // A CASE drops the JSON subtype of its branches: json() gives it back, so the array holds objects.
+  // Members with no value are left out (`json_remove` of a path that is not there does nothing).
   const entry = rows
-    ? `json(CASE WHEN ds IS NULL THEN json_object('seq', seq, 'page_id', page_id, 'kind', kind)
-                 WHEN isdb THEN json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds, 'db', json('true'))
-                 ELSE json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds) END)`
+    ? `json_remove(json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds, 'db', json('true'), 'to_ds', to_ds),
+         CASE WHEN ds IS NULL THEN '$.ds' ELSE '$.none' END, CASE WHEN isdb THEN '$.none' ELSE '$.db' END, CASE WHEN to_ds IS NULL THEN '$.to_ds' ELSE '$.none' END)`
     : `json_object('seq', seq, 'page_id', page_id, 'kind', kind)`;
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),

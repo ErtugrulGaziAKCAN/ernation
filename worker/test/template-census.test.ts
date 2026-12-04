@@ -96,6 +96,10 @@ const V1: Record<string, Case[]> = {
     { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { icon: { type: 'emoji', emoji: '🤖' } }) },
     { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { in_trash: true }) },
     { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { properties: { title: { title: [{ type: 'text', text: { content: 'Ajan' } }] } } }) },
+    // Task 4b: a parent moves the page (into or out of a database), as POST /pages/:id/move.
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { parent: { page_id: plain } }) },
+    { byId: (id) => rest('PATCH', `/v1/pages/${plain}`, { parent: { page_id: id } }) },
+    { byId: (id) => rest('PATCH', `/v1/pages/${plain}`, { parent: { data_source_id: id } }) },
   ],
   'POST /pages/:id/move': [
     { byId: (id) => rest('POST', `/v1/pages/${id}/move`, { parent: { page_id: plain } }) },
@@ -156,7 +160,11 @@ const API: Record<string, Case[]> = {
   'DELETE /api/pages/:id': [{ byId: (id) => rest('DELETE', `/api/pages/${id}`) }],
   'POST /api/pages/:id/restore': [{ byId: (id) => rest('POST', `/api/pages/${id}/restore`, {}) }],
   'POST /api/pages/:id/duplicate': [{ byId: (id) => rest('POST', `/api/pages/${id}/duplicate`, {}) }],
-  'POST /api/pages/:id/move': [{ byId: (id) => rest('POST', `/api/pages/${id}/move`, { parent: { kind: 'teamspace', id: ts } }) }],
+  'POST /api/pages/:id/move': [
+    { byId: (id) => rest('POST', `/api/pages/${id}/move`, { parent: { kind: 'teamspace', id: ts } }) },
+    // Task 4b: into template content (under a page of it, or into its database as a row).
+    { byId: (id) => rest('POST', `/api/pages/${plain}/move`, { parent: { kind: 'page', id } }) },
+  ],
   'GET /api/pages/:id/history': [{ byId: (id) => rest('GET', `/api/pages/${id}/history`) }],
   'GET /api/pages/:id/history/:vid': [{ byId: (id) => rest('GET', `/api/pages/${id}/history/${crypto.randomUUID()}`) }],
   'POST /api/pages/:id/history/:vid/restore': [{ byId: (id) => rest('POST', `/api/pages/${id}/history/${crypto.randomUUID()}/restore`, {}) }],
@@ -250,6 +258,8 @@ const DO_ROUTES: Record<string, string[] | string> = {
   // Plan 8: the Notion import. Its key is no token caller (no AuthUser, no Caller): the template rule never applies to it.
   importBatch: 'POST /api/import/batch: the import key’s writer of the run’s records (no Caller, the plain lock)',
   importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
+  // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.
+  movePage: ['POST /api/pages/:id/move'],
 };
 /** The DO's private helpers (TypeScript `private`, still on the prototype at run time): no caller outside the DO. */
 const DO_PRIVATE = new Set([
@@ -269,6 +279,7 @@ const MCP: Record<string, Case[]> = {
   'move-pages': [
     { byId: (id) => tool('move-pages', { ids: [id], parent: { type: 'teamspace', id: ts } }) },
     { byId: (id) => tool('move-pages', { ids: [plain], parent: { type: 'page', id } }) },
+    { byId: (id) => tool('move-pages', { ids: [plain], parent: { type: 'database', id } }) },
   ],
   'trash-page': [{ byId: (id) => tool('trash-page', { id }) }],
   'restore-page': [{ byId: (id) => tool('restore-page', { id }) }],

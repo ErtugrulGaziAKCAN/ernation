@@ -246,6 +246,8 @@ describe('the route census', () => {
       submitForm: (w) => w.submitForm(caller, fx.D, fx.view, {}),
       writeValues: (w) => w.writeValues(caller, fx.R, { [fx.puan]: 1 }),
       moveRows: (w) => w.moveRows(caller, fx.D, [{ id: fx.R, after: null }]),
+      // Plan 7 Task 4b: a row out of its database, a page into one.
+      movePage: (w) => w.movePage({ ...caller, via: 'session' }, fx.R, { parent: { kind: 'teamspace', id: fx.teamspace } }, { into: null, out: fx.D }),
     };
     /** Methods that write nothing a person asked for, with the reason. */
     const others: Record<string, string> = {
@@ -365,5 +367,39 @@ describe('the route census', () => {
     expect(names.filter((m) => !(m in writes) && !(m in others)), 'PageRoom methods the census does not know').toEqual([]);
     const fired = new Set(Object.keys(WRITES));
     for (const [m, entries] of Object.entries(writes)) for (const entry of entries) expect(fired.has(entry), `${m} via ${entry}`).toBe(true);
+  });
+});
+
+// Plan 7 Task 4b moves pages into data sources and rows out of them: while the run is open nothing
+// moves into or out of imported content, on any surface (Plan 8 F6).
+describe('moves into and out of imported content (Plan 7 Task 4b)', () => {
+  it('a page into an imported page or database, and an imported row out of its database, are refused everywhere; nothing moves', async () => {
+    const where = () => e.DB.prepare('SELECT id, parent_id, kind FROM pages WHERE id IN (?, ?) ORDER BY id').bind(fx.Q, fx.R).all();
+    const before = (await where()).results;
+    const v1 = (method: string, path: string, body: unknown) =>
+      SELF.fetch(ORIGIN + path, { method, headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const cases: [string, () => Promise<Response>, { status: number; code: string }][] = [
+      ['/api: Q into P', () => send('POST', `/api/pages/${fx.Q}/move`, owner, { parent: { kind: 'page', id: fx.P } }), LOCKED],
+      ['/api: Q into D (a row)', () => send('POST', `/api/pages/${fx.Q}/move`, owner, { parent: { kind: 'page', id: fx.D } }), LOCKED],
+      ['/api: R out of D', () => send('POST', `/api/pages/${fx.R}/move`, owner, { parent: { kind: 'teamspace', id: fx.teamspace } }), LOCKED],
+      ['/v1 move: Q into D', () => v1('POST', `/v1/pages/${fx.Q}/move`, { parent: { data_source_id: fx.D } }), { status: 403, code: 'import_locked' }],
+      ['/v1 PATCH parent: Q into D', () => v1('PATCH', `/v1/pages/${fx.Q}`, { parent: { data_source_id: fx.D } }), { status: 403, code: 'import_locked' }],
+      ['/v1 PATCH parent: R out of D', () => v1('PATCH', `/v1/pages/${fx.R}`, { parent: { page_id: fx.Q } }), { status: 403, code: 'import_locked' }],
+    ];
+    const notRefused: string[] = [];
+    for (const [name, fire, want] of cases) {
+      const got = await codeOf(await fire());
+      if (got.status !== want.status || got.code !== want.code) notRefused.push(`${name} → ${got.status} ${got.code}`);
+    }
+    for (const [name, args] of [
+      ['MCP: Q into D', { ids: [fx.Q], parent: { type: 'database', id: fx.D } }],
+      ['MCP: R out of D', { ids: [fx.R], parent: { type: 'teamspace', id: fx.teamspace } }],
+    ] as const) {
+      const r = await mcpCall(token, 'move-pages', args);
+      const code = (r.data as { error?: { code?: string } })?.error?.code;
+      if (!r.isError || code !== 'import_locked') notRefused.push(`${name} → ${r.isError ? code : 'ok'}`);
+    }
+    expect(notRefused).toEqual([]);
+    expect((await where()).results).toEqual(before);
   });
 });

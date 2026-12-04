@@ -24,7 +24,9 @@ import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
-import { dropFromRelations } from './purged';
+import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
+import { movePageRows, type MovedRows } from './page-rows';
+import type { Mover } from '../pages/write';
 import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
@@ -128,6 +130,9 @@ export class Workspace extends DurableObject {
     initVersionTables(ctx.storage.sql);
     // Rows deleted for good whose ids still have to leave other rows' relations (purgedRows; the alarm retries).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS purge_cleanup (row_id TEXT PRIMARY KEY, db TEXT NOT NULL)');
+    // Rows moved out of a database (Plan 7 Task 4b) whose id still has to leave the relation values
+    // that named it when it left (`holders`, read before the move: P7-R97); retried with purge_cleanup.
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS move_cleanup (row_id TEXT PRIMARY KEY, db TEXT NOT NULL, holders TEXT NOT NULL)');
     // Duplicates made in the last hour, per person, with the D1 rows each wrote (DUPLICATES_PER_HOUR, P4-R73 I4; DUPLICATE_ROWS_PER_HOUR, P4-R83 I3).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0)');
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
@@ -872,6 +877,35 @@ export class Workspace extends DurableObject {
     });
   }
 
+  /**
+   * POST /api/pages/:id/move into or out of a database (page-rows.ts, Plan 7 Task 4b): a page that
+   * becomes a row of `hint.into`, a row of `hint.out` that becomes a page (or a row of `hint.into`).
+   * After the write: a row that left is dropped from the cache and its id leaves every relation
+   * value that named it (the purge cleanup: `purge_cleanup`, retried by the alarm on failure, written
+   * as the system, PR8-R2); then both databases are recomputed, noted for their versions and announced.
+   */
+  movePage(by: Mover, id: string, body: Record<string, unknown>, hint: { into: string | null; out: string | null }): Promise<DbResult<MovedRows>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      // The rows naming the row that leaves, read before the move inside the lock (nothing can link
+      // it meanwhile): the cleanup and any retry of it touch only them (P7-R97).
+      const holders = hint.out && UUID.test(id) && UUID.test(hint.out) ? await relationHolders(ctx, { id, db: hint.out }) : [];
+      const r = await movePageRows(ctx, by, id, body, hint);
+      if (!r.ok) return r;
+      const caller: Caller = by.connection ? { id: by.id, role: by.role, connection: { id: by.connection.id } } : { id: by.id, role: by.role };
+      if (hint.out) {
+        const left = this.cache.get(hint.out);
+        if (left) this.cache.dropRow(left, id);
+        this.ctx.storage.sql.exec('INSERT OR REPLACE INTO move_cleanup (row_id, db, holders) VALUES (?, ?, ?)', id, hint.out, JSON.stringify(holders));
+        await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+        await this.runCleanup();
+        await this.afterBypass(ctx, caller, hint.out);
+      }
+      if (hint.into) await this.afterBypass(ctx, caller, hint.into);
+      return r;
+    });
+  }
+
   /** After a DO write: its databases' versions are due, their sockets hear of it, the cache keeps its budget. */
   private async afterWrite(ctx: RowsCtx, by: { id: string }, more: string[] = []): Promise<void> {
     await this.noteWrites(ctx, by, more);
@@ -1067,11 +1101,21 @@ export class Workspace extends DurableObject {
   private async runCleanup(): Promise<{ databases: number; pending: boolean }> {
     const sql = this.ctx.storage.sql;
     const pending = sql.exec<{ id: string; db: string }>('SELECT row_id AS id, db FROM purge_cleanup').toArray();
-    if (pending.length === 0) return { databases: 0, pending: false };
+    const moves = sql.exec<{ id: string; db: string; holders: string }>('SELECT row_id AS id, db, holders FROM move_cleanup').toArray();
+    if (pending.length === 0 && moves.length === 0) return { databases: 0, pending: false };
     const ctx = this.rowsCtx();
     let changed: string[];
     try {
-      changed = await dropFromRelations(ctx, pending, SYSTEM);
+      // A row that is a live row of its database again (it came back, or a restore re-created a
+      // purged one) keeps the relations made to it since (P7-R97): its cleanup is dropped.
+      const back = await backAgain(ctx, [...pending, ...moves.map(({ id, db }) => ({ id, db }))]);
+      const set = new Set<string>();
+      for (const m of moves) {
+        if (back.has(m.id)) continue;
+        for (const d of await dropFromHolders(ctx, m.id, JSON.parse(m.holders) as Holder[], SYSTEM)) set.add(d);
+      }
+      for (const d of await dropFromRelations(ctx, pending.filter((p) => !back.has(p.id)), SYSTEM)) set.add(d);
+      changed = [...set];
     } catch (e) {
       const tries = ((await this.ctx.storage.get<number>(CLEANUP_TRIES_KEY)) ?? 0) + 1;
       await this.ctx.storage.put(CLEANUP_TRIES_KEY, tries);
@@ -1086,6 +1130,7 @@ export class Workspace extends DurableObject {
       return { databases: 0, pending: true };
     }
     sql.exec('DELETE FROM purge_cleanup');
+    sql.exec('DELETE FROM move_cleanup');
     await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
     if (changed.length === 0) return { databases: 0, pending: false };
     try {
