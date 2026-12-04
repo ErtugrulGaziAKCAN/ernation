@@ -1875,3 +1875,48 @@ describe('views, files, versions and favorites (Plan 7 Task 7)', () => {
     expect(await ok(memberToken, 'update-favorites', { remove: [c] })).toEqual(await ok(memberToken, 'update-favorites', { remove: [gone] }));
   });
 });
+
+describe('row_access through MCP (Plan 5b Task 5)', () => {
+  /** A page where the owner has full and the member edit (custom ACL, nobody else). */
+  async function page(title: string, members: [Who, string][] = [[member, 'edit']]) {
+    const id = await insertPage({ title, createdBy: owner.id, teamspace: genel });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
+      env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full')`).bind(`c:${id}`, `u:${owner.id}`),
+      ...members.map(([who, level]) => env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, ?3)`).bind(`c:${id}`, `u:${who.id}`, level)),
+    ]);
+    return id;
+  }
+  const withAccess = (parent: string, title: string) => ({
+    parent: { type: 'page', id: parent }, title, properties: [{ name: 'Sorumlu', type: 'people', row_access: 'view' }],
+  });
+
+  it('create-database with row_access needs full on the parent', async () => {
+    const edit = await page('Düzenleme üstü');
+    expect(await refused(memberToken, 'create-database', withAccess(edit, 'Yetkisiz'))).toBe('forbidden');
+    const made = await ok(ownerToken, 'create-database', withAccess(edit, 'Yetkili'));
+    expect(made.properties.find((p: { name: string }) => p.name === 'Sorumlu')).toMatchObject({ type: 'people', row_access: 'view' });
+    // The member may create one that grants nothing under the same page.
+    await ok(memberToken, 'create-database', { parent: { type: 'page', id: edit }, title: 'Düz', properties: [{ name: 'Sorumlu', type: 'people' }] });
+  });
+
+  it('update-database: setting or changing row_access needs full; limit-free changes and a hidden database follow the usual refusals', async () => {
+    const edit = await page('Düzenleme güncelle');
+    const made = await ok(ownerToken, 'create-database', { parent: { type: 'page', id: edit }, title: 'Güncellenecek', properties: [{ name: 'Sorumlu', type: 'people' }, { name: 'Not', type: 'rich_text' }] });
+    const change = (property: string, row_access: string | null) => ({ id: made.page.id, changes: [{ change_type: { property, type: 'people', row_access } }] });
+    expect(await refused(memberToken, 'update-database', change('Sorumlu', 'edit'))).toBe('forbidden');
+    expect(await refused(memberToken, 'update-database', change('Not', 'view'))).toBe('forbidden');
+    expect(await refused(memberToken, 'update-database', { id: made.page.id, changes: [{ add: { name: 'Gözden geçiren', type: 'people', row_access: 'view' } }] })).toBe('forbidden');
+    const set = await ok(ownerToken, 'update-database', change('Sorumlu', 'edit'));
+    expect(set.properties.find((p: { name: string }) => p.name === 'Sorumlu')).toMatchObject({ row_access: 'edit' });
+    // A member keeps what the owner set when changing something else, and may delete the property.
+    const kept = await ok(memberToken, 'update-database', { id: made.page.id, changes: [{ add: { name: 'Ek', type: 'rich_text' } }] });
+    expect(kept.properties.find((p: { name: string }) => p.name === 'Sorumlu')).toMatchObject({ row_access: 'edit' });
+    const gone = await ok(memberToken, 'update-database', { id: made.page.id, changes: [{ delete: 'Sorumlu' }] });
+    expect(gone.properties.map((p: { name: string }) => p.name)).not.toContain('Sorumlu');
+    // A database the caller cannot see is a missing page, whatever the change.
+    const hidden = await page('Gizli güncelle', []);
+    const secret = await ok(ownerToken, 'create-database', { parent: { type: 'page', id: hidden }, title: 'Gizli', properties: [{ name: 'Sorumlu', type: 'people' }] });
+    expect(await refused(memberToken, 'update-database', { id: secret.page.id, changes: [{ change_type: { property: 'Sorumlu', type: 'people', row_access: 'view' } }] })).toBe('page_not_found');
+  });
+});

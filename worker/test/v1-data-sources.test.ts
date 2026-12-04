@@ -204,6 +204,23 @@ describe('data sources', () => {
     expect(other.properties.Değişenler).toMatchObject({ type: 'relation', relation: { database_id: db.id, type: 'dual_property' } });
   });
 
+  it('PATCH data source writing a people property back keeps its row_access, (Plan 5b Task 5: pinned, a v1 client has no row_access field)', async () => {
+    const db = await newDb(owner, 'Erişimli', [{ name: 'Sorumlu', type: 'people' }, { name: 'Not', type: 'rich_text' }]);
+    const sorumlu = pid(db.schema, 'Sorumlu');
+    await ops(owner, db.id, [{ op: 'update', id: sorumlu, config: { row_access: 'edit' } }]);
+    // A read written back (Notion's people config has no row access): the level stays and so do the grants.
+    const [row] = await rows(owner, db.id, [{ title: 'Satır', values: { [sorumlu]: [member.id] } }]);
+    const out = await v1ok('PATCH', `/v1/data_sources/${db.id}`, ownerToken, { properties: { Sorumlu: { people: {} } } });
+    expect(out.properties.Sorumlu.type).toBe('people');
+    const stored = JSON.parse((await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(db.id).first<string>('schema'))!) as Schema;
+    expect(stored.properties.find((p) => p.id === sorumlu)!.config).toMatchObject({ row_access: 'edit' });
+    expect(await env.DB.prepare('SELECT level FROM row_access WHERE page_id = ?1 AND user_id = ?2').bind(row.id, member.id).first('level')).toBe('edit');
+    // A v1 client has no field to set row_access: a new people property comes with none.
+    await v1ok('PATCH', `/v1/data_sources/${db.id}`, ownerToken, { properties: { Gözden: { people: {} } } });
+    const after = JSON.parse((await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(db.id).first<string>('schema'))!) as Schema;
+    expect(after.properties.find((p) => p.name === 'Gözden')!.config).toMatchObject({ row_access: null });
+  });
+
   it('POST /v1/data_sources → single_data_source; POST /v1/databases under a page creates a database whose data source id equals its id', async () => {
     await v1err(await v1('POST', '/v1/data_sources', memberToken, { parent: { database_id: gorevler.id }, properties: {} }), 400, 'validation_error', 'single_data_source');
     const parent = await pageFor([[member, 'full']], 'Veritabanı evi');

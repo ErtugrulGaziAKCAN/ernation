@@ -1,4 +1,5 @@
 import { atLeast, betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
+import { pairsOf, ROW_ACCESS_MAX_GRANTS, rowAccessPairsLeavingTemplateStatement } from '../databases/row-access';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
@@ -193,17 +194,17 @@ export function requireLive(access: PageAccess | null, need: Level): PageAccess 
 }
 
 /** SQL true while the user ?<uid> may add pages at the top of teamspace ?<ts>: a member with `edit` on it. */
-export const teamspaceWriteSql = (ts: string, uid: string) =>
+export const teamspaceWriteSql = (ts: string, uid: string, need = EDIT) =>
   `(EXISTS (SELECT 1 FROM teamspace_members wm WHERE wm.teamspace_id = ${ts} AND wm.user_id = ${uid})
-    AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${EDIT})`;
+    AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${need})`;
 
 type TeamspaceTarget = { access: string; archived_at: number | null; member: number; r: number };
 
 /** 404 / 409 / 403 for a teamspace the caller wants to add a page to. */
-function checkTeamspaceTarget(me: Pick<AuthUser, 'role'>, t: TeamspaceTarget | undefined) {
+function checkTeamspaceTarget(me: Pick<AuthUser, 'role'>, t: TeamspaceTarget | undefined, need = EDIT) {
   if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, 'teamspace_not_found');
   if (t.archived_at !== null) fail(409, 'teamspace_archived');
-  if (!t.member || t.r < EDIT) fail(403, 'forbidden');
+  if (!t.member || t.r < need) fail(403, 'forbidden');
 }
 
 const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
@@ -288,7 +289,11 @@ export async function createPage(env: Env, db: D1Database, me: AuthUser, body: R
  * `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5);
  * `description`: its description's JSON (P7-R78), null for none.
  */
-export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean; description?: string | null };
+export type NewDatabase = {
+  kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean; description?: string | null;
+  /** The schema grants row access (a people property's `row_access`, Plan 5b): creating it needs `full` on the parent (P5b-R3). */
+  grants?: boolean;
+};
 
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
@@ -334,6 +339,8 @@ export async function createPages(
     requireTemplateWrite(me, parentAccess);
     // A row grant never adds children: the child lands under the database's ACL, which the holder is not on (R10, Task 2 ruling).
     requireAclLevel(parentAccess, isDb ? 'edit_content' : 'edit');
+    // A database that hands out row access is made by someone who could share the page it sits under (P5b-R3).
+    if (database?.grants) requireAclLevel(parentAccess, 'full');
     const { page } = parentAccess;
     // A database is a page, never a row of another database.
     if (isDb && database) fail(400, 'invalid_parent');
@@ -354,13 +361,14 @@ export async function createPages(
     checkTemplateRoom(extra[1], fields.length);
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
-      AND ${importCapSql('pp', aclRankSql('pp', '?12'))} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
+      AND ${importCapSql('pp', aclRankSql('pp', '?12'))} >= ${rankOf(isDb ? 'edit_content' : database?.grants ? 'full' : 'edit')})`;
     slotRes = extra[0];
   } else if (parent.kind === 'teamspace') {
     const [t, s] = await db.batch([teamspaceTargetStmt(db, parent.id, me.id), slot]);
-    checkTeamspaceTarget(me, t?.results[0] as TeamspaceTarget | undefined);
+    const need = database?.grants ? rankOf('full') : EDIT;
+    checkTeamspaceTarget(me, t?.results[0] as TeamspaceTarget | undefined, need);
     [parentKind, spaceKind, spaceId, aclId] = ['teamspace', 'teamspace', parent.id, `t:${parent.id}`];
-    guard = teamspaceWriteSql('?2', '?12');
+    guard = teamspaceWriteSql('?2', '?12', need);
     slotRes = s;
   } else {
     if (me.role === 'guest') fail(403, 'forbidden');
@@ -789,6 +797,14 @@ export async function movePage(
     // … nor into one (its rank is capped at view: the lock answers first).
     requireNotImported(t);
     if (t.ar < EDIT) fail(403, 'forbidden');
+  }
+  // Out of a template's tree into ordinary pages: the rows of its inline databases stop being template
+  // content in one walk, and each person they list in a granting property becomes a row grant. The
+  // pairs are counted first and a move past ROW_ACCESS_MAX_GRANTS is refused (P5b-R15/F10, review F1).
+  if (page.under_template && !(parent.kind === 'page' && t!.under_tpl)) {
+    const [counted] = await db.batch([rowAccessPairsLeavingTemplateStatement(db, id)]);
+    const steps = pairsOf(counted);
+    if (steps > ROW_ACCESS_MAX_GRANTS) fail(400, 'too_many_steps', { params: { steps, max: ROW_ACCESS_MAX_GRANTS } });
   }
   const into = parent.kind === 'page' && t!.kind === 'database';
   // A caller that named the parent's kind (MCP move-pages' `type`): a page parent that is a

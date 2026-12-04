@@ -281,6 +281,16 @@ describe('two-phase databases (F3)', () => {
     expect((await schemaOf(b)).properties.map((p: any) => p.id)).toEqual(['title', 'sayi']);
   });
 
+  it('a schemas record that grants row access is refused: an import never grants (Plan 5b Task 5)', async () => {
+    const [a] = [uuid()];
+    const phaseA = await batch([dbRec(a, { kind: 'teamspace', id: TS }, 'Erişimli', [{ id: 'kisi', type: 'people', name: 'Kişi' }], { position: 'b30' })]);
+    expect(phaseA.applied).toBe(1);
+    const grant = { kind: 'schemas', id: `schemas:${a}`, hash: h(), schemas: [{ db: a, schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'kisi', type: 'people', name: 'Kişi', config: { row_access: 'edit' } }] }, views: [table()] }] };
+    const out = await batch([grant]);
+    expect(out.results[0]).toMatchObject({ status: 'refused', code: 'invalid_schema', params: { database: a, reason: 'row_access' } });
+    expect(await e.DB.prepare('SELECT row_access_spec AS s FROM databases WHERE page_id = ?').bind(a).first('s')).toBeNull();
+  });
+
   it('an imported board grouped by status keeps its manual group order and hidden groups for a member, and a status filter matches', async () => {
     const res = await send('GET', `/api/databases/${GOREVLER}`, bora);
     expect(res.status, await res.clone().text()).toBe(200);

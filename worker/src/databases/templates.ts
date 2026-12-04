@@ -39,6 +39,7 @@ import { room, roomStub } from '../rooms/page-room';
 import { isRow, type CachedRow, type DbCache } from './cache';
 import { isZone } from './compute';
 import { ok, refuse, type DbResult } from './result';
+import { GRANT_ROWS_PER_PAIR } from './row-access';
 import {
   applyValues,
   catching,
@@ -166,7 +167,7 @@ type CopyOpts = {
   limits: DuplicateLimits;
   stats?: DuplicateStats;
   /** The duplicate budget's refusal for the person (asked only when the copy counts). */
-  budget(): DbResult<never> | null;
+  budget(extraRows?: number): DbResult<never> | null;
   /** The template's own body is rewritten into `to` after the write (a new page); false when the caller writes it (an applied template). */
   rewriteRoot: boolean;
   /** `to` is a template or under one: the copied sub-pages are template content (P6-R68 `under_template`). */
@@ -239,7 +240,8 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
 
   // A use that copies sub-pages or files counts as a duplicate (F12): refused past the person's budget.
   if (counted) {
-    const limited = opts.budget();
+    // An inline database among the sub-pages that grants row access adds its grants to the hour (Plan 5b Task 5).
+    const limited = opts.budget(below ? GRANT_ROWS_PER_PAIR * below.pairs : 0);
     if (limited) return stop(limited as ReturnType<typeof refuse>);
   }
   if (flags.body_bytes + pages.reduce((n, p) => n + p.body_bytes, 0) + (below?.linkBytes ?? 0) > limits.bodyBytes) return stop(refuse(413, 'duplicate_too_large', { max: limits.maxPages }));

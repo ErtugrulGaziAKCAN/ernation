@@ -37,6 +37,7 @@ import { emailsReadOf, isRow, parentItemOf, scopeOf, type CachedRow, type DbCach
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
+import { newGrantPairs, ROW_ACCESS_MAX_GRANTS, tooManyGrants } from './row-access';
 import { chunks } from './schema-ops';
 import { guardWritable, importCapSql, isImportLocked } from '../import/lock';
 import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
@@ -1431,6 +1432,19 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   // row or option, and no relation mirrors into it (a staged partner row), whoever's op staged it.
   const locked = guardWritable(store, [...[...txn.staged.values()].map((s) => s.db), ...txn.schemas.keys()], txn.staged.keys());
   if (locked) return locked;
+  // The grant cap (Plan 5b Task 5, P5b-R15/F10): every row writer ends here (createRows with its
+  // imports, forms and templates, writeValues, moveRows, duplicateRow, template apply), and a people
+  // property with `row_access` makes a grant per person added. Past ROW_ACCESS_MAX_GRANTS in one
+  // write, nothing is written.
+  let grants = 0;
+  for (const s of txn.staged.values()) {
+    if (s.trashed || s.row.template || !(s.insert || s.values)) continue;
+    const db = store.get(s.db);
+    const schema = txn.schemas.get(s.db) ?? db?.schema;
+    if (!schema) continue;
+    grants += newGrantPairs(schema, s.row.values, s.insert ? undefined : db?.rows.get(s.row.id)?.values);
+  }
+  if (grants > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(grants);
   // Values the run reads from other rows bring those rows' touched sets along: make them known first.
   computer.touchAll(comp);
   // Rows in the trash are written but are no row of any database: formulas never see them.

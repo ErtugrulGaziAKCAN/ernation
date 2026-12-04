@@ -23,6 +23,7 @@ import { room } from '../rooms/page-room';
 import type { RowsCtx } from '../databases/rows';
 import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
+import { grantRefusal, pairsOf, rowAccessPairsOfDatabasesStatement, type GrantBudget } from '../databases/row-access';
 import type { Caller } from '../databases/stub';
 import { pageJson } from './tree';
 import { guardWritable } from '../import/lock';
@@ -741,19 +742,24 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
       : []),
     d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(linkHosts)),
+    // The row grants the copied databases' rows will make under their spec (Plan 5b Task 5): the caller checks them against the hour's budget.
+    ...(dbIds.length ? [rowAccessPairsOfDatabasesStatement(d1, dbIds)] : []),
   ];
   const res = await d1.batch(reads);
   let at = 0;
   const dbRows = dbIds.length ? ((res[at++]?.results ?? []) as { page_id: string; schema: string; default_template: string | null }[]) : [];
   const schemas = new Map(dbRows.map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(external.size ? ((res[at++]?.results ?? []) as { id: string }[]).map((r) => r.id) : []);
-  const links = (res[at]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  const links = (res[at++]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  const pairs = dbIds.length ? pairsOf(res[at]) : 0;
   const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
   const copies = dbIds.map((id) => ({ from: id, id: map.get(id)!, schema: copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!) }));
   // A page under a template copied along (a template of an inline database) is template content too.
   const underOf = underTemplateOf(pages, () => under);
   return {
     linkMap,
+    /** The (row, person) pairs the copied databases' rows will grant (an upper bound; 0 for a schema without row access). */
+    pairs,
     /** The copied databases (their formulas and rollups are computed by the DO after the write). */
     databases: copies.map((c) => ({ id: c.id, schema: c.schema })),
     /** Bytes the linked views' settings add (they count with the bodies, F16). */
@@ -803,7 +809,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
 }
 export type SubtreeCopy = Awaited<ReturnType<typeof planSubtreeCopy>>;
 /** A copy with nothing under it (no sub-pages, no body naming a page, database or file): nothing read, nothing written. */
-export const NO_SUBTREE: SubtreeCopy = { linkMap: new Map(), databases: [], linkBytes: 0, statements: () => [] };
+export const NO_SUBTREE: SubtreeCopy = { linkMap: new Map(), pairs: 0, databases: [], linkBytes: 0, statements: () => [] };
 
 /** Rows' body flags (as SubRow's): whether a copy must rewrite them, and their size. */
 export function bodyFlagsStatement(d1: D1Database, ids: string[]): D1PreparedStatement {
@@ -914,7 +920,7 @@ export async function duplicatePages(
   env: Env,
   by: Caller,
   rootId: string,
-  opts: { title?: string; after?: string | null; database?: boolean; limits: DuplicateLimits; stats?: DuplicateStats },
+  opts: { title?: string; after?: string | null; database?: boolean; limits: DuplicateLimits; stats?: DuplicateStats; budget?: GrantBudget },
 ): Promise<DbResult<DuplicateOut> | { row: true }> {
   const { d1, store } = ctx;
   if (!UUID.test(rootId) || (opts.after != null && !UUID.test(opts.after))) return refuse(404, 'page_not_found');
@@ -972,7 +978,11 @@ export async function duplicatePages(
     // The linked views of the copied bodies (F16): each copy gets its own, with a new id.
     d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(sub.filter((p) => p.kind !== 'database').map((p) => p.id))),
+    ...(dbIds.length ? [rowAccessPairsOfDatabasesStatement(d1, dbIds)] : []),
   ]);
+  // The row grants the copied databases make count against the person's hour (Plan 5b Task 5).
+  const grantLimited = grantRefusal(opts.budget, dbIds.length ? pairsOf(second[4]) : 0);
+  if (grantLimited) return grantLimited;
   const links = (second[3]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
   // Their settings count with the bodies (DUPLICATE_BODY_BYTES).
   if (sub.reduce((n, p) => n + p.body_bytes, 0) + links.reduce((n, l) => n + l.bytes, 0) > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });

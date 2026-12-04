@@ -320,3 +320,30 @@ export function validateSchema(input: unknown, targets: ReadonlyMap<string, Sche
     throw e;
   }
 }
+
+/**
+ * The people properties of `schema` that grant row access (Plan 5b), in schema order, as
+ * `[propertyId, level]`; null when none does. The TypeScript twin of migration 0036's
+ * `databases.row_access_spec` expression (a test pins that they agree).
+ */
+export function rowAccessSpec(schema: Schema): [string, GrantLevel][] | null {
+  const out: [string, GrantLevel][] = [];
+  for (const p of schema.properties) if (p.type === 'people' && p.config.row_access != null && isGrantLevel(p.config.row_access)) out.push([p.id, p.config.row_access]);
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * Whether `after` sets or changes a people property's `row_access` against `before` (setting it
+ * needs `full`, P5b-R3). True for a surviving people property whose level differs, or a granting
+ * people property that is new in `after` (added, or retyped to people). A property deleted or
+ * retyped away from people is ignored: that only removes access, and `edit` may do it.
+ */
+export function rowAccessChanged(before: Schema, after: Schema): boolean {
+  const was = new Map<string, GrantLevel | null>();
+  for (const p of before.properties) was.set(p.id, p.type === 'people' ? p.config.row_access ?? null : null);
+  for (const p of after.properties) {
+    if (p.type !== 'people') continue;
+    if ((p.config.row_access ?? null) !== (was.get(p.id) ?? null)) return true;
+  }
+  return false;
+}

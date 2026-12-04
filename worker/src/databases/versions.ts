@@ -1,4 +1,4 @@
-import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
+import { hiddenPageIds, maskHiddenIds, normalizeForSearch, rowAccessSpec, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
 import { aclRankSql, myAclsSql, pageRankInSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
@@ -8,6 +8,7 @@ import { ROOM_RESET } from '../rooms/page-room';
 import type { RoomTiming } from '../rooms/timing';
 import { parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
+import { newGrantPairs, ROW_ACCESS_MAX_GRANTS, tooManyGrants } from './row-access';
 import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
@@ -516,6 +517,22 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   });
   const known = await prefetchMirrors(ctx, txn, work.flatMap((w) => w.changes.flatMap((c) => [...c.before, ...c.after])));
   for (const w of work) if (w.changes.length) await stageMirrors(ctx, txn, w.id, w.changes, known);
+
+  // 4b. The grants the restore makes (P5b-R4: an `edit` restore applies the version's `row_access`, as a
+  //     copy does; P5b-R15/F10: a restore has no hourly row budget, so the schema op's cap holds). The
+  //     version's spec over the rows it writes: the people they add; when the spec itself changes, every
+  //     pair of every other row too (the trigger derives them all).
+  const specThen = rowAccessSpec(schema);
+  if (specThen) {
+    const same = JSON.stringify(specThen) === JSON.stringify(rowAccessSpec(db.schema));
+    let grants = 0;
+    for (const w of mirrorWork) grants += newGrantPairs(schema, txn.staged.get(w.id)!.row.values, same ? w.before : undefined);
+    if (!same) {
+      for (const row of db.rows.values()) if (!txn.staged.has(row.id) && !row.template) grants += newGrantPairs(schema, row.values);
+      for (const cur of current.values()) if (cur.trashed_at !== null && !txn.staged.has(cur.id)) grants += newGrantPairs(schema, parseProps(cur.props));
+    }
+    if (grants > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(grants);
+  }
 
   // 5. Nothing refused: the state before the restore becomes a version first, when it changed
   //    since the last one. A purged row's room and files are emptied before it comes back (P4-R18), so the next

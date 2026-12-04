@@ -25,6 +25,7 @@ import {
 } from '../pages/duplicate';
 import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Scope } from './cache';
 import { ok, refuse, type DbResult } from './result';
+import { grantRefusal, type GrantBudget } from './row-access';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
 import { guardWritable, importCapSql } from '../import/lock';
 import type { Caller } from './stub';
@@ -93,7 +94,7 @@ export async function duplicateRow(
   env: Env,
   by: Caller,
   rowId: string,
-  opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats },
+  opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats; budget?: GrantBudget },
 ): Promise<DbResult<{ page: string; db: string; incomplete: boolean; databases: string[] }>> {
   const { d1, store } = ctx;
   if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
@@ -171,6 +172,9 @@ export async function duplicateRow(
       ? await planSubtreeCopy(d1, by, pages, map, files, rows, !!db.page.under_template)
       : NO_SUBTREE;
   if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
+  // Inline databases among the sub-pages that grant row access: their grants count against the person's hour (Plan 5b Task 5).
+  const grantLimited = grantRefusal(opts.budget, below.pairs);
+  if (grantLimited) return grantLimited;
   const rewrite = [
     ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),

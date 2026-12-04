@@ -514,6 +514,8 @@ function agentProperties(d: Described): Record<string, unknown>[] {
         if (p.config.limit === 1) out.limit = 1;
         // Who an added person is told by (F44): all, users or none; a schema without it reads all.
         out.notify = peopleNotify(p.config);
+        // Who gets what on the row through this property (Plan 5b): null grants nothing.
+        if (p.config.row_access) out.row_access = p.config.row_access;
         break;
       case 'formula':
         out.expression = p.config.expression;
@@ -1008,7 +1010,14 @@ const OPTION_IN = z.union([
     group: z.enum(STATUS_GROUPS).optional().describe('status only (default to_do). / yalnız durum.'),
   }),
 ]);
+/** The levels a people property's `row_access` may give (Plan 5b); `none` gives nothing, as null does. */
+const GRANT_LEVELS = ['view', 'comment', 'edit_content', 'edit', 'full'] as const;
 const PROPERTY_FIELDS = {
+  row_access: z
+    .enum(GRANT_LEVELS)
+    .nullable()
+    .optional()
+    .describe('people only: the level every person listed in this property gets on that row\'s page (view, comment, edit_content, edit, full), or null for none. Setting or changing it needs full on the database; at most 5,000 (row, person) grants at once. / Yalnız kişi: bu alanda adı geçen herkesin o satırda alacağı düzey (null: yok); ayarlamak veritabanında full ister; tek seferde en çok 5.000 (satır, kişi) izni.'),
   options: z.array(OPTION_IN).max(200).optional().describe('select, multi_select, status: option names (or {name, color, group}). / Seçenekler.'),
   format: z.string().max(40).optional().describe('number: number, number_with_commas, percent, lira, euro, dollar… / Sayı biçimi.'),
   date_format: z.string().max(20).optional().describe('date: full, short, mdy, dmy, ymd, relative. / Tarih biçimi.'),
@@ -1097,6 +1106,7 @@ function propertyInput(st: SchemaState, p: Omit<PropertyIn, 'name'>, ids: Ids): 
   if (p.date_format !== undefined) config.date_format = p.date_format;
   if (p.expression !== undefined) config.expression = p.expression;
   if (p.prefix !== undefined) config.prefix = p.prefix;
+  if (p.row_access !== undefined) config.row_access = p.row_access;
   if (p.relation) {
     config.target = ids(p.relation.database);
     if (p.relation.limit !== undefined) config.limit = p.relation.limit;

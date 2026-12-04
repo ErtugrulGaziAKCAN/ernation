@@ -1,4 +1,4 @@
-import { defaultView, embeddedView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
+import { defaultView, embeddedView, maskHiddenIds, rowAccessSpec, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -94,6 +94,7 @@ export async function createDatabase(
         uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
         inline,
         description,
+        grants: rowAccessSpec(schema) !== null,
       },
     })) as [string];
   } catch (e) {
