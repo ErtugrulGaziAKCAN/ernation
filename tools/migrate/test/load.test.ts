@@ -431,11 +431,11 @@ describe('load', () => {
     const night = await runLoad(ern, { clock: { t: NIGHT } });
     expect(night.settle).toBe('done');
     const calls = ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`);
-    expect(calls).toHaveLength(2); // three rows, two a call
+    expect(calls).toHaveLength(4); // three rows, two a call, two passes (Task 11)
     expect([...ern.settled.keys()].sort()).toEqual([IDS.row1, IDS.row2, IDS.row3].sort());
     // Settled for these rows: the next run does not settle again; --settle-now runs by day.
     await runLoad(ern, { clock: { t: NIGHT } });
-    expect(ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`)).toHaveLength(2);
+    expect(ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`)).toHaveLength(4);
     const ern2 = fake();
     const dir2 = runDir('now', base);
     await extracted({ into: dir2 });
@@ -886,6 +886,29 @@ describe('review round 1', () => {
     expect((ern.nodes.get(ALT_ROW)!.record as { props: Record<string, unknown> }).props.Ust).toEqual([IDS.row2]);
     expect(ern.nodes.get(ALT_DB)!.record.parent).toEqual({ kind: 'page', id: IDS.row1 });
     expect(ern.log.filter((e) => e.status === 'refused')).toEqual([]);
+  });
+
+  it('Task 11: once every database of a relation component is settled, each is settled once more (a rollup reads the others\' settled values)', async () => {
+    // The rehearsal: 50 rollups over another database's formulas stayed stale after one pass and
+    // agreed with Notion after a second one.
+    const ws = workspace();
+    const { ALT_DB } = relatedInRow(ws);
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    const settles = ern.requests.filter((q) => q.path.startsWith('/api/import/settle/')).map((q, i) => ({ db: q.path.slice('/api/import/settle/'.length), cursor: ern.settleBodies[i] }));
+    const starts = settles.filter((s) => s.cursor === null).map((s) => s.db);
+    expect(starts).toHaveLength(4);
+    expect(starts.filter((d) => d === IDS.database)).toHaveLength(2);
+    expect(starts.filter((d) => d === ALT_DB)).toHaveLength(2);
+    // The second pass starts after the first finished for both.
+    const firstOfSecond = settles.findIndex((s, i) => s.cursor === null && settles.slice(0, i).some((x) => x.db === s.db));
+    expect(settles.slice(firstOfSecond).some((s) => s.cursor === null && !settles.slice(0, firstOfSecond).some((x) => x.db === s.db))).toBe(false);
+    // A load run again settles nothing (the component's digest is unchanged).
+    const before = settles.length;
+    await runLoad(ern, { clock: { t: NIGHT } });
+    expect(ern.requests.filter((q) => q.path.startsWith('/api/import/settle/')).length).toBe(before);
   });
 
   it('M2: a change in one database settles every database of its relation component again', async () => {
