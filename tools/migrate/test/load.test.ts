@@ -621,6 +621,53 @@ describe('review round 1', () => {
     for (const gone of [IDS.database, IDS.nested, IDS.child]) expect(ern.nodes.get(gone)!.trashedAt, gone).not.toBeNull();
     expect(ern.nodes.get(IDS.root)!.trashedAt).toBeNull();
     expect(readJson('report', 'delta-gone.json')).toEqual({ trashed: [IDS.database], deleted: [IDS.nested], out_of_roots: [IDS.child] });
+    // The next delta: the trashed database's data source answers 404, as Notion's does; nothing fails
+    // and nothing more is sent.
+    const sent = ern.log.length;
+    const again = await runDelta(notion, ern, '2026-11-26T14:00:00.000Z');
+    expect(again.failures).toEqual([]);
+    expect(again.exitCode).toBe(0);
+    expect(ern.log.length).toBe(sent);
+  });
+
+  it('O2: a data source Notion answers 404 for is gone with its rows, never a failure', async () => {
+    const ws = workspace();
+    multiSource(ws);
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    // Notion drops the second data source of the database.
+    ws.databases.get(IDS.database)!.data_sources = ws.databases.get(IDS.database)!.data_sources.filter((x) => x.id !== DS2);
+    ws.dataSources.delete(DS2);
+    ws.databases.get(IDS.database)!.last_edited_time = '2026-11-26T12:00:00.000Z';
+    const r = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(r.failures).toEqual([]);
+    expect(notion.log.some((q) => q.method === 'POST' && q.path === `/v1/data_sources/${DS2}/query`)).toBe(true);
+    for (const gone of [DS2, ...ARSIV]) expect(ern.nodes.get(gone)!.trashedAt, gone).not.toBeNull();
+    expect(ern.nodes.get(IDS.database)!.trashedAt).toBeNull();
+    // A deleted database's data source is not asked at all.
+    ws.databases.delete(IDS.database);
+    unlink(ws, IDS.root, IDS.database);
+    const before = notion.log.length;
+    const again = await runDelta(notion, ern, '2026-11-26T14:00:00.000Z');
+    expect(again.failures).toEqual([]);
+    expect(notion.log.slice(before).some((q) => q.path === `/v1/data_sources/${IDS.dataSource}/query`)).toBe(false);
+    expect(ern.nodes.get(IDS.database)!.trashedAt).not.toBeNull();
+  });
+
+  it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
+    await extracted();
+    const inv = withFavorite(inventory());
+    const missing = id(0x1f0);
+    inv.roots.push({ id: missing, kind: 'page', owner: IDS.ayse, space: { kind: 'private', owner: IDS.ayse } });
+    writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(inv));
+    const ern = fake();
+    const err = await runLoad(ern).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'root_missing', object: missing });
+    expect(ern.requests.some((q) => q.path === '/api/import/batch')).toBe(false);
+    expect(() =>
+      buildRecords(dir, inv, { people: new Map([[IDS.ayse, ERN.ayse], [IDS.bora, ERN.bora]]), origin: FAKE_ORIGIN, report: new ReportSink() }),
+    ).toThrow(/root_missing/);
   });
 
   it('I3: a page moved inside the roots moves although only its parents were edited', async () => {
@@ -823,6 +870,8 @@ describe('review round 1', () => {
     const r = await runLoad(ern);
     expect(r.skipped).toBe(1);
     expect(readJson('report', 'load-pending.json')).toEqual([{ id: key, code: 'skipped' }]);
+    // Listed as not loaded: the run says so with its exit code (P8-R90).
+    expect(r.exitCode).toBe(2);
   });
 
   it('M7: a row moved to another data source moves to its database', async () => {

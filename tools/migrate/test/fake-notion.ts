@@ -62,6 +62,9 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
     }
     if (method === 'POST' && (m = path.match(/^\/v1\/data_sources\/([^/]+)\/query$/))) {
       if (!ws.dataSources.has(m[1]!)) return notFound();
+      // A data source of a database in the trash or deleted is not served (as Notion answers).
+      const owner = [...ws.databases.values()].find((d) => d.data_sources.some((x) => x.id === m![1]));
+      if (!owner || owner.in_trash) return notFound();
       const since = (body?.filter as { last_edited_time?: { on_or_after?: string } } | undefined)?.last_edited_time?.on_or_after;
       const rows = [...ws.pages.values()].filter(
         (p) => p.parent.type === 'data_source_id' && p.parent.data_source_id === m![1] && !p.in_trash && (!since || p.last_edited_time >= since),

@@ -735,7 +735,8 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
   await writePrivate(join(ctx.dir, 'report', 'load-failures.json'), `${JSON.stringify(sent.failures, null, 2)}\n`);
   await writePrivate(join(ctx.dir, 'report', 'load-pending.json'), `${JSON.stringify(sent.pending, null, 2)}\n`);
   const differences = report.items().some((i) => i.what === 'item:restored' || i.what === 'thread:gone');
-  const failedExit = sent.failures.length > 0 || differences ? EXIT_RECORDS_FAILED : 0;
+  // Anything not loaded keeps the exit code non-zero (P8-R90): failures, skipped favorites, pending files.
+  const failedExit = sent.failures.length > 0 || sent.pending.length > 0 || differences ? EXIT_RECORDS_FAILED : 0;
   if (sent.stoppedForBudget) return { ...sent, exitCode: EXIT_BUDGET, message: budgetMessage(writeBudget(ctx.config)), settle: 'skipped', settleProblems: [] };
   const settle = await settleAll(records, ctx, client, now);
   if (settle.problems.length > 0) await writePrivate(join(ctx.dir, 'report', 'settle-problems.json'), `${JSON.stringify(settle.problems, null, 2)}\n`);

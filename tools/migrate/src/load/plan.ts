@@ -281,6 +281,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       dbOfDs.set(ds.id, ern);
     });
   }
+  // A data source no live database lists any more (Notion dropped it): its ErNation database is gone (review round 2).
+  for (const ds of dataSources.keys()) if (!dbOfDs.has(ds) && ![...ernOf.values()].some((ids) => ids.includes(ds)) && ctx.loaded?.(ds)) trashed.add(ds);
   const plain = new Map<string, ExtractPage>();
   const rows = new Map<string, { page: ExtractPage; db: string }>();
   for (const p of pages.values()) {
@@ -297,6 +299,10 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       const byDb = notionDb !== undefined && (ernOf.get(notionDb)?.length ?? 0) === 1 ? notionDb : undefined;
       const db = (ds !== undefined ? dbOfDs.get(ds) : undefined) ?? (ds === undefined ? byDb : undefined);
       // A row is never filed under another data source's database (review I4).
+      if (!db && ds !== undefined && trashed.has(ds)) {
+        trashed.add(p.id);
+        continue;
+      }
       if (!db) throw new TransformError('row_without_database', p.id, ds ?? notionDb ?? 'unknown');
       rows.set(p.id, { page: p, db });
     } else if (p.in_trash || gone.has(p.id) || !reachedPage(p.id)) trashed.add(p.id);

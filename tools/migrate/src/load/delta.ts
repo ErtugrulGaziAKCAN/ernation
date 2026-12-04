@@ -123,24 +123,43 @@ async function changedOutside(client: NotionClient, dir: string, since: string):
  */
 async function goneRows(client: NotionClient, dir: string, loaded: (id: string) => boolean): Promise<Set<string>> {
   const rows = extracted<NotionPage>(dir, 'pages').filter((p) => p.parent.type === 'data_source_id' && !p.in_trash);
+  // Data sources of databases Notion trashed or deleted are not asked (their rows go with the database).
+  const unreached = unreachedNodes(dir);
+  const skip = new Set<string>();
+  for (const db of extracted<{ id: string; in_trash?: boolean; data_sources?: { id: string }[] }>(dir, 'databases')) {
+    if (db.in_trash || unreached.has(db.id)) for (const ref of db.data_sources ?? []) skip.add(uuidOf(ref.id) ?? ref.id);
+  }
   const listed = new Set<string>();
+  const answered = new Set<string>();
   for (const ds of extracted<{ id: string }>(dir, 'data_sources')) {
+    if (skip.has(ds.id)) continue;
     const order: string[] = [];
     const pages = client.paginate<{ object?: string; id?: unknown }>((cursor) =>
       client.request('POST', `/v1/data_sources/${ds.id}/query?filter_properties=title`, { page_size: QUERY_PAGE, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
     );
-    for await (const p of pages) {
-      const id = uuidOf(p.id);
-      if (p.object === 'page' && id) {
-        listed.add(id);
-        order.push(id);
+    try {
+      for await (const p of pages) {
+        const id = uuidOf(p.id);
+        if (p.object === 'page' && id) {
+          listed.add(id);
+          order.push(id);
+        }
       }
+    } catch (e) {
+      // Notion no longer serves the data source: it is gone, and every row of it with it (review round 2).
+      if (e instanceof MigrateError && (e.status === 404 || e.notionCode === 'object_not_found')) continue;
+      throw e;
     }
+    answered.add(ds.id);
     await mkdir(join(dir, 'extract', 'row_order'), { recursive: true, mode: 0o700 });
     await writePrivate(join(dir, 'extract', 'row_order', `${ds.id}.json`), JSON.stringify(order));
   }
   const gone = new Set<string>();
-  for (const r of rows) if (!listed.has(r.id) && loaded(r.id)) gone.add(r.id);
+  for (const r of rows) {
+    const ds = uuidOf((r.parent as { data_source_id: string }).data_source_id) ?? '';
+    if (skip.has(ds)) continue;
+    if (!listed.has(r.id) && loaded(r.id)) gone.add(r.id);
+  }
   return gone;
 }
 
