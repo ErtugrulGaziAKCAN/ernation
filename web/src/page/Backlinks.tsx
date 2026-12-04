@@ -11,7 +11,7 @@ import './backlinks.css';
 
 // Backlinks under a page's title (Plan 6 Task 6, parity §2.5 "Geri bağlantılar"): the pages whose
 // body links to this one that the reader can see. GET /api/pages/:id brings the count and the newest
-// 20 (F35); the full list (≤ 200) is read when it is opened. "Sayfayı özelleştir" picks the mode:
+// 20 (F35); the full list (≤ 200) is read when it is opened. The count stops at 100 (P6-R78): "99+". "Sayfayı özelleştir" picks the mode:
 // - 'popover': "{n} geri bağlantı" opening the list;
 // - 'expanded': the first 20 under the title, "Tümünü göster" reads the rest;
 // - 'off': nothing.
@@ -107,7 +107,7 @@ export function Backlinks({ pageId, backlinks }: { pageId: string; backlinks: Pa
   return (
     <section className="backlinks expanded" aria-label={m.backlinks.title} data-testid="backlinks">
       <h2 className="backlinks-heading">
-        {m.backlinks.title} <span className="backlinks-n">{count}</span>
+        {m.backlinks.title} <span className="backlinks-n">{count > 99 ? '99+' : count}</span>
       </h2>
       <ul className="backlinks-list" data-testid="backlinks-expanded">
         {shown.map((p) => (

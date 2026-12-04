@@ -1796,7 +1796,7 @@ export const en: Messages = {
   },
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {
-    count: (n: number) => (n === 1 ? '1 backlink' : `${n} backlinks`),
+    count: (n: number) => (n === 1 ? '1 backlink' : `${n > 99 ? '99+' : n} backlinks`),
     title: 'Backlinks',
     modes: { expanded: 'Expanded', popover: 'Show in popover', off: 'Off' },
     showAll: 'Show all',

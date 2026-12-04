@@ -1673,7 +1673,8 @@ export const tr = {
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {
-    count: (n: number) => `${n} geri bağlantı`,
+    /** The server counts up to 100 (P6-R78): from 100 on, "99+". */
+    count: (n: number) => `${n > 99 ? '99+' : n} geri bağlantı`,
     title: 'Geri bağlantılar',
     modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
     showAll: 'Tümünü göster',
