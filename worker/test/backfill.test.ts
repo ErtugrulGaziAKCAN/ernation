@@ -1,4 +1,4 @@
-import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -6,7 +6,7 @@ import { BACKFILL_AT_KEY, BACKFILL_KICK, BACKFILL_KICK_KEY, BLOCK_INDEX_DAY_CONT
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, ORIGIN, send, type Who } from './helpers';
 
 // The search backfill (Plan 6 Task 1, F17, F18): one resumable Workspace DO job that brings pages
 // written before migration 0022 to what the write paths now keep: content_text and search_body
@@ -492,5 +492,83 @@ describe('the block_index pass (Plan 7 Task 5, P7-R25/F18)', () => {
     expect(r.done).toBe(true);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id IN (?, ?)').bind(page, empty).first('n')).toBe(0);
     expect(await blockProgress()).toBe('done');
+  });
+});
+
+describe('the block_index pass writes databases.parent_block too (Plan 7 Task 9c round 1, P7-R111)', () => {
+  const blockProgress = () => e.DB.prepare(`SELECT value FROM meta WHERE key = 'block_index_backfill'`).first<string>('value');
+  const blk = (type: string, props: Record<string, unknown>, children: Block[] = [], id: string = crypto.randomUUID()): Block =>
+    ({ id, type, props, ...(type === 'paragraph' || type === 'toggleListItem' ? { content: [t('x')] } : {}), children }) as unknown as Block;
+  const placed = async (id: string) => (await e.DB.prepare('SELECT parent_block FROM databases WHERE page_id = ?').bind(id).first<{ parent_block: string | null }>())!.parent_block;
+
+  it('migration 0038 starts the pass again (BACKFILL_KICK 0038); a page nobody opened gets its nested databases\' holding blocks, within the same budget and cursor', async () => {
+    const migration = (e as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS.find((m) => m.name.startsWith('0038'))!;
+    expect(migration.queries.map((x) => x.replace(/\s+/g, ' ').trim())).toContain(`UPDATE meta SET value = '0' WHERE key = 'block_index_backfill'`);
+    expect(BACKFILL_KICK).toBe('0038');
+
+    const holder = await insertPage({ title: 'Eski tutucu', createdBy: owner.id, teamspace: genel });
+    const inline = (await newDb(owner, 'Eski satır içi', [], [], { parent: holder, subpageBlock: false })).id;
+    const full = (await newDb(owner, 'Eski tam sayfa', [], [], { parent: holder, subpageBlock: false })).id;
+    const top = (await newDb(owner, 'Eski üstte', [], [], { parent: holder, subpageBlock: false })).id;
+    const c1 = crypto.randomUUID();
+    const c2 = crypto.randomUUID();
+    // A body written before 0038 (no room opened since): D1 only.
+    const body = [
+      blk('database', { databaseId: top, linkId: '' }),
+      blk('columnList', {}, [blk('column', {}, [blk('database', { databaseId: inline, linkId: '' })], c1), blk('column', {}, [blk('subpage', { pageId: full, label: 'Eski tam sayfa' })], c2)]),
+    ];
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1').bind(holder, JSON.stringify(body)).run();
+    // Another page naming `top` in a column is not its parent: it writes nothing for it.
+    const stray = await insertPage({ title: 'Başka sayfa', createdBy: owner.id, teamspace: genel });
+    const sc = crypto.randomUUID();
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1')
+      .bind(stray, JSON.stringify([blk('columnList', {}, [blk('column', {}, [blk('subpage', { pageId: top, label: 'x' })], sc), blk('column', {}, [blk('paragraph', {})])])])).run();
+    expect([await placed(inline), await placed(full), await placed(top)]).toEqual([null, null, null]);
+
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(holder)) - 1)).run();
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    await setProgress('done');
+    for (let i = 0; i < 10 && (await blockProgress()) !== 'done'; i++) {
+      await runInDurableObject(ws(), (inst: Workspace) => {
+        inst.backfillStepMs = 3_600_000;
+        return inst.backfill();
+      });
+    }
+    expect(await blockProgress()).toBe('done');
+    expect([await placed(inline), await placed(full), await placed(top)]).toEqual([c1, c2, null]);
+    // The pairs spent the same day's budget as the containers: 3 here (the holder's two nested databases,
+    // and the stray page's one, counted though its parent guard writes nothing).
+    const day = (await e.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(BLOCK_INDEX_DAY_KEY).first<string>('value'))!;
+    const containers = Number(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id IN (?, ?)').bind(holder, stray).first('n'));
+    expect(Number(day.split(' ')[1])).toBe(containers + 3);
+    // GET /v1/data_sources now names the column (the index holds it too).
+    const token = ((await (await send('POST', '/api/tokens', owner, { label: 'Geri doldurma' })).json()) as { token: string }).token;
+    const ds = (await (await SELF.fetch(`${ORIGIN}/v1/data_sources/${inline}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } })).json()) as { database_parent: unknown };
+    expect(ds.database_parent).toEqual({ type: 'block_id', block_id: c1 });
+  });
+
+  it('a body a room copied after the read keeps the room\'s placement (the pass writes only while the body is the one it read)', async () => {
+    const holder = await insertPage({ title: 'Yarışan tutucu', createdBy: owner.id, teamspace: genel });
+    const db = (await newDb(owner, 'Yarışan kaynak', [], [], { parent: holder, subpageBlock: false })).id;
+    const col = crypto.randomUUID();
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1')
+      .bind(holder, JSON.stringify([blk('columnList', {}, [blk('column', {}, [blk('database', { databaseId: db, linkId: '' })], col), blk('column', {}, [blk('paragraph', {})])])])).run();
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(holder)) - 1)).run();
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    await setProgress('done');
+    const { blockIndexStep } = await import('../src/databases/backfill');
+    // Between the step's read and its write, a room copies a newer body.
+    let n = 0;
+    const racing = new Proxy(e.DB, {
+      get(target, prop) {
+        if (prop !== 'batch') return Reflect.get(target, prop).bind(target);
+        return async (stmts: D1PreparedStatement[]) => {
+          if (n++ === 1) await e.DB.prepare('UPDATE pages SET content_edited_at = 9 WHERE id = ?').bind(holder).run();
+          return target.batch(stmts);
+        };
+      },
+    });
+    await blockIndexStep(racing as D1Database);
+    expect(await placed(db)).toBeNull();
   });
 });

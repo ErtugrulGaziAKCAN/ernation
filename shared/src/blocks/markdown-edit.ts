@@ -48,7 +48,11 @@ export type ContentEdit = MarkdownEdit | { mode: 'replace'; markdown: string };
  * inline content (a character or an inline node each count 1, as in the block's Y.XmlText run)
  * with `inline`. Offsets of a splice count after the ops before it.
  */
-export type BlockEditOp = { op: 'insert'; after: string | null; blocks: Block[] } | { op: 'splice'; id: string; from: number; to: number; inline: InlineContent[] };
+export type BlockEditOp =
+  | { op: 'insert'; after: string | null; blocks: Block[] }
+  | { op: 'splice'; id: string; from: number; to: number; inline: InlineContent[] }
+  /** A diagram's whole new source (a `mermaid` block keeps its text in a prop, not inline content; Task 9c round 1). */
+  | { op: 'source'; id: string; source: string };
 
 export type EditRefusal =
   | 'anchor_not_found' | 'anchor_ambiguous' | 'match_not_found' | 'match_spans_blocks' | 'content_reference_changed' | 'hidden_placeholder_in_body' | 'too_many_edits' | 'invalid_request';
@@ -373,6 +377,10 @@ export function applyEditOps(blocks: Block[], ops: BlockEditOp[]): Block[] {
     if (op.op === 'insert') {
       const at = op.after === null ? 0 : out.findIndex((b) => b.id === op.after) + 1;
       out = [...out.slice(0, at), ...op.blocks, ...out.slice(at)];
+    } else if (op.op === 'source') {
+      const edit = (list: Block[]): Block[] =>
+        list.map((b) => (b.id === op.id && b.type === 'mermaid' ? { ...b, props: { ...b.props, source: op.source } } : b.children?.length ? { ...b, children: edit(b.children) } : b));
+      out = edit(out);
     } else {
       const edit = (list: Block[]): Block[] =>
         list.map((b) => (b.id === op.id && Array.isArray(b.content) ? { ...b, content: spliceInline(b.content, op.from, op.to, op.inline) } : b.children?.length ? { ...b, children: edit(b.children) } : b));
@@ -577,11 +585,14 @@ function topLevelMarkdown(blocks: Block[], view: RefView): string[] {
 }
 
 /** Every block with inline text (any depth, in reading order). */
+/** A `mermaid` diagram: its text is its `source` prop (code-like: matched and replaced as plain text). */
+const isDiagram = (b: Block) => b.type === 'mermaid' && typeof (b.props as { source?: unknown }).source === 'string';
+
 function textBlocks(blocks: Block[]): Block[] {
   const out: Block[] = [];
   const walk = (list: Block[]) => {
     for (const b of list) {
-      if (Array.isArray(b.content)) out.push(b);
+      if (Array.isArray(b.content) || isDiagram(b)) out.push(b);
       walk(b.children ?? []);
     }
   };
@@ -619,6 +630,7 @@ const cloneTree = (blocks: Block[]): Block[] => blocks.map((b) => ({ ...b, child
 
 /** A text block's inline markdown as its reader sees it (what `mapInline` maps). */
 function blockMarkdown(b: Block, view: RefView): string {
+  if (isDiagram(b)) return (b.props as { source: string }).source;
   const items = b.content as InlineContent[];
   if (PLAIN_TEXT_BLOCKS.has(b.type)) {
     const text = items.map((i) => (i.type === 'text' ? i.text : '')).join('');
@@ -672,6 +684,23 @@ function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update
     }
     matched++;
     for (const { b, at } of found) {
+      if (isDiagram(b)) {
+        // A diagram's source is plain text: each match replaced as written, the whole source one op.
+        if (ops.length + at.length > MAX_EDIT_SPLICES) return { ok: false, code: 'too_many_edits', params: { max: String(MAX_EDIT_SPLICES) } };
+        const text = md(b);
+        let source = '';
+        let from = 0;
+        for (const i of at) {
+          source += text.slice(from, i) + u.new_str;
+          from = i + old.length;
+        }
+        source += text.slice(from);
+        ops.push({ op: 'source', id: b.id, source });
+        b.props = { ...b.props, source };
+        mdOf.delete(b);
+        whole = null;
+        continue;
+      }
       const plain = PLAIN_TEXT_BLOCKS.has(b.type);
       const map = mapped(b);
       // The ranges, widened where an edge falls in markup; later ones first, so earlier offsets hold.

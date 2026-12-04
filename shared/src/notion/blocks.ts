@@ -3,7 +3,8 @@
 // Read: every block is `{ object: 'block', id, parent, created_time, last_edited_time, created_by,
 // last_edited_by, has_children, archived: false, in_trash: false, type, [type] }`; a block's times
 // and authors are its page's (BlockNote keeps none of its own). A sub-page block is the page itself
-// (`child_page`, its id the page's id), an inline database block the database (`child_database`);
+// (`child_page`, its id the page's id; a full-page database's sub-page block `child_database`, Task 9c
+// round 1), an inline database block the database (`child_database`);
 // a table's rows are its children (`table_row`, ids derived from the table's). A linked database
 // view and a button have no Notion shape (`unsupported`), nor has any other block type.
 //
@@ -67,6 +68,12 @@ export type BlockCtx = NotionCtx & {
   parentId?: string | null;
   times: BlockTimes;
   ref?(id: string): { title: string; kind: string; has_body?: boolean } | null | undefined;
+  /**
+   * How deep these blocks are nested (`childrenDepth`): the blocks around them, a column list and a
+   * column not counted (the editor's own nesting); 0 or absent at the top. A numbered item's
+   * `list_format` follows it (Task 9c round 1).
+   */
+  depth?: number;
 };
 
 export type FromNotionBlocksResult =
@@ -195,6 +202,7 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
   if (text) {
     const value: Record<string, unknown> = { rich_text: rich(b.content, ctx) };
     if (b.type === 'checkListItem') value.checked = b.props.checked === true;
+    if (b.type === 'numberedListItem') value.list_format = listFormat(ctx.depth ?? 0);
     if (b.type === 'codeBlock') {
       const lang = str(b.props.language);
       return own('code', { caption: textOf(b.props.caption, ctx), rich_text: value.rich_text, language: lang === 'text' || lang === '' ? 'plain text' : lang });
@@ -225,8 +233,10 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
     case 'subpage': {
       const page = str(b.props.pageId);
       if (blockHidden(b, ctx)) return own('child_page', { title: label(ctx) }, false);
-      // The page itself: its id, its current title, its body as children.
+      // The page itself: its id, its current title, its body as children. A full-page database's
+      // block is Notion's child_database (no children: its rows are read through its data source).
       const ref = ctx.ref?.(page);
+      if (ref?.kind === 'database') return { id: page, type: 'child_database', value: { title: ref.title }, children: false };
       return { id: page, type: 'child_page', value: { title: ref?.title ?? str(b.props.label) }, children: ref?.has_body ?? true };
     }
     case 'database': {
@@ -275,6 +285,32 @@ function envelope(id: string, parentId: string | null | undefined, ctx: BlockCtx
   };
 }
 
+/** Blocks that lay out others without nesting them (the editor's column list and column: no blockContainer). */
+const LAYOUT: ReadonlySet<string> = new Set(['columnList', 'column']);
+const LIST_FORMATS = ['numbers', 'letters', 'roman'] as const;
+/** A numbered item's marker style at `depth`, as the editor draws it (web list-markers.ts: 1., a., i., then again). */
+const listFormat = (depth: number) => LIST_FORMATS[((depth % 3) + 3) % 3]!;
+
+/**
+ * The nesting depth of `parentId`'s children in `blocks` (BlockCtx `depth`): 0 at the top (null), else
+ * the parent's own depth plus one, a column list or column adding none. An id not found is 0.
+ */
+export function childrenDepth(blocks: Block[], parentId: string | null): number {
+  if (parentId === null) return 0;
+  const stack: [Block[], number][] = [[blocks, 0]];
+  let guard = 0;
+  while (stack.length > 0 && guard++ < 1_000_000) {
+    const [list, depth] = stack.pop()!;
+    for (const b of list) {
+      if (!b || typeof b !== 'object') continue;
+      const inner = depth + (LAYOUT.has(b.type) ? 0 : 1);
+      if (b.id === parentId) return inner;
+      if (Array.isArray(b.children) && b.children.length > 0) stack.push([b.children, inner]);
+    }
+  }
+  return 0;
+}
+
 /** Block `b` (in `ctx.parentId`, or at the top of page `ctx.pageId`) as Notion's block object. */
 export function toNotionBlock(b: Block, ctx: BlockCtx): NotionBlock {
   const { id, type, value, children } = body(b, ctx);
@@ -288,7 +324,7 @@ export function toNotionBlock(b: Block, ctx: BlockCtx): NotionBlock {
 export function notionChildren(b: Block, ctx: BlockCtx): NotionBlock[] {
   const own = body(b, ctx);
   if (!own.children || own.id !== b.id) return [];
-  const inner = { ...ctx, parentId: b.id };
+  const inner = { ...ctx, parentId: b.id, depth: (ctx.depth ?? 0) + (LAYOUT.has(b.type) ? 0 : 1) };
   if (b.type === 'table') {
     const grid = tableGrid(b.content as TableContent | undefined);
     return grid.rows.map((cells, i) => envelope(tableRowId(b.id, i), b.id, inner, false, 'table_row', { cells: cells.map((c) => (c ? rich(c.content, ctx) : [])) }));
@@ -603,7 +639,8 @@ const UPDATABLE: Record<string, readonly string[]> = {
   heading_2: ['rich_text', 'color', 'is_toggleable'],
   heading_3: ['rich_text', 'color', 'is_toggleable'],
   bulleted_list_item: ['rich_text', 'color'],
-  numbered_list_item: ['rich_text', 'color'],
+  // `list_format` is taken and ignored: ErNation draws it by nesting depth (a read written back stays valid).
+  numbered_list_item: ['rich_text', 'color', 'list_format'],
   to_do: ['rich_text', 'color', 'checked'],
   toggle: ['rich_text', 'color'],
   quote: ['rich_text', 'color'],

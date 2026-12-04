@@ -542,7 +542,7 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
 | REST API: sayfa, blok, veri kaynağı, kullanıcı | Nesne modeli; sürüm başlığı zorunlu; çöp alanı `in_trash` | evet | 1 | 7 |
-| Yanıt alanları (2025-09-03) | Sayfada `is_archived`; veri kaynağında `is_inline`, `database_type`, `database_parent` (sayfa, kap bloğu ya da çalışma alanı); durumda `default_option`; `users/me`'de `bot.workspace_id`, `bot.workspace_limits` | evet: ErNation'da karşılığı olmayanlar Notion'un belgelenmiş varsayılanı (`is_archived: false`, `database_type: null`); `bot.owner` kişidir (anahtar kişi olarak davranır), göremediği üst sayfa `workspace` okunur (Plan 7 Task 9c, tasarım §8) | 1 | 7 |
+| Yanıt alanları (2025-09-03) | Sayfada `is_archived`; veri kaynağında `is_inline`, `database_type`, `database_parent` (sayfa, kap bloğu ya da çalışma alanı); durumda `default_option`; `users/me`'de `bot.workspace_id`, `bot.workspace_limits` | evet: ErNation'da karşılığı olmayanlar Notion'un belgelenmiş varsayılanı (`is_archived: false`, `database_type: null`); `bot.owner` kişidir (anahtar kişi olarak davranır; belgelenmiş fark, P7-R111), göremediği üst sayfa `workspace` okunur; numaralı listenin `list_format`'ı iç içelik derinliğinden; sütundaki düz sayfanın `parent`'ı sayfadır (Plan 7 Task 9c, tasarım §8) | 1 | 7 |
 | Veri kaynağı sorgusu | Filtre, sıralama, imleçli sayfalama | evet | 1 | 7 |
 | Markdown uçları | Sayfayı Markdown olarak oku, oluştur, eşleşmeyle değiştir | evet | 1 | 7 |
 | Arama API'si | Başlığa göre sayfa ve veri kaynağı | evet | 1 | 7 |

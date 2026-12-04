@@ -1,5 +1,5 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -1620,12 +1620,14 @@ export class PageRoom extends YServer {
     } else {
       const p = parent;
       const slice = p.type === 'table' ? [] : p.children.slice(from, from + n);
-      const ctx = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
-      if ('ok' in ctx) return ctx;
+      const found = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
+      if ('ok' in found) return found;
+      // The parent's own nesting depth (a numbered item's list_format, Task 9c round 1).
+      const ctx = { ...found, depth: childrenDepth(blocks, grand) };
       const shown = toNotionBlock(p, ctx);
       // A block that shows no children of its own (a sub-page or database block is its page).
       if (!shown.has_children || shown.id !== p.id) return { ok: false, status: 404, code: 'block_not_found' };
-      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: p.id }));
+      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: p.id, depth: childrenDepth(blocks, p.id) }));
     }
     const next = from + n < ids.length ? ids[from + n]! : null;
     if (next !== null) {
@@ -1653,7 +1655,7 @@ export class PageRoom extends YServer {
     if (!place) return { ok: false, status: 404, code: 'block_not_found' };
     const ctx = await this.blockContext([place.block], view, place.parent?.id ?? null);
     if ('ok' in ctx) return ctx;
-    const block = toNotionBlock(place.block, ctx);
+    const block = toNotionBlock(place.block, { ...ctx, depth: childrenDepth(blocks, place.parent?.id ?? null) });
     if (block.id !== id) return { ok: false, status: 404, code: 'block_not_found' };
     return { ok: true, text: JSON.stringify(block) };
   }
@@ -1769,8 +1771,9 @@ export class PageRoom extends YServer {
         pageId: view.pageId, times: { ...view.times, edited_at: Math.max(view.times.edited_at, editedAt), edited_by: by.id },
         ...(files.signedFile ? { signedFile: files.signedFile } : {}),
       };
+      // The touched blocks' nesting depth (list_format, Task 9c round 1), in the body as the plan wrote it.
       const objects = plan.touched.flatMap((t) => t.blocks.map((b) => {
-        const o = toNotionBlock(b, { ...ctx, parentId: t.parent });
+        const o = toNotionBlock(b, { ...ctx, parentId: t.parent, depth: childrenDepth(plan.result, t.parent ?? null) });
         return t.op === 'delete' ? { ...o, archived: true, in_trash: true } : o;
       }));
       if (ops.length === 1 && ops[0]!.op !== 'append') return { ok: true, text: JSON.stringify(objects[0]) };

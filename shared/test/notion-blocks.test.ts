@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 import { applyBlockOps, readBlocks, writeBlocks } from '../src/blocks/yjs';
 import type { Block, InlineContent } from '../src/blocks/types';
 import {
-  colorUpdate, containerIds, nestedOwnBlocks, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
+  colorUpdate, containerIds, nestedOwnBlocks, childrenDepth, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
   tableRowId, toNotionBlock, type BlockCtx,
 } from '../src/notion';
 
@@ -180,6 +180,15 @@ describe('toNotionBlock and fromNotionBlocks', () => {
     expect(toNotionBlock(blk('subpage', { pageId: SEEN, label: 'Eski ad' }), CTX)).toMatchObject({ id: SEEN, type: 'child_page', child_page: { title: 'Görünen sayfa' }, has_children: true });
   });
 
+  it('a full-page database\'s subpage block → child_database with its title (Task 9c round 1); a hidden database reads exactly as a missing one', () => {
+    expect(toNotionBlock(blk('subpage', { pageId: DB, label: 'Eski ad' }), CTX)).toMatchObject({ id: DB, type: 'child_database', child_database: { title: 'Görevler' }, has_children: false });
+    expect(notionBlockType(blk('subpage', { pageId: DB }))).toBe('child_page');
+    const hidden = toNotionBlock({ ...blk('subpage', { pageId: HIDDEN_DB, label: 'Gizli tablo' }), id: 'h' }, CTX);
+    const missing = toNotionBlock({ ...blk('subpage', { pageId: '99999999-9999-4999-8999-999999999999', label: 'Yok' }), id: 'h' }, CTX);
+    expect(hidden).toEqual(missing);
+    expect(JSON.stringify(hidden)).not.toMatch(/Gizli tablo|child_database/);
+  });
+
   it('child_page, link_to_page and child_database of hidden pages carry no id or title; a hidden page and a missing one read alike', () => {
     const missing = '99999999-9999-4999-8999-999999999999';
     const label = 'Erişilemeyen sayfa';
@@ -257,6 +266,35 @@ describe('toNotionBlock and fromNotionBlocks', () => {
     for (const type of ['mermaid', 'toc', 'breadcrumb', 'gelecekteki_tur']) {
       expect(toNotionBlock(blk(type as Block['type']), CTX)).toMatchObject({ type: 'unsupported', unsupported: {}, has_children: false });
     }
+  });
+});
+
+describe('numbered list format by nesting depth (Task 9c round 1, P7-R111)', () => {
+  it('list_format follows the web editor: numbers at the top, letters one block in, roman two in, then again; columns add no depth', () => {
+    const fmt = (depth: number) => (toNotionBlock(blk('numberedListItem', {}, [t('x')]), { ...CTX, depth }) as any).numbered_list_item.list_format;
+    expect([0, 1, 2, 3, 4, 5].map(fmt)).toEqual(['numbers', 'letters', 'roman', 'numbers', 'letters', 'roman']);
+    expect((toNotionBlock(blk('numberedListItem', {}, [t('x')]), CTX) as any).numbered_list_item.list_format).toBe('numbers');
+    // Children one level down: a numbered item in a numbered item, in a toggle; inside a column, the column's own depth.
+    const deep = blk('numberedListItem', {}, [t('c')]);
+    const mid = blk('numberedListItem', {}, [t('b')], [deep]);
+    const top = blk('numberedListItem', {}, [t('a')], [mid]);
+    const inCol = blk('numberedListItem', {}, [t('sütun')]);
+    const col = blk('column', {}, undefined, [inCol]);
+    const list = blk('columnList', {}, undefined, [col, blk('column', {}, undefined, [blk('paragraph', {}, [t('p')])])]);
+    const toggle = blk('toggleListItem', {}, [t('aç')], [list]);
+    const page = [top, toggle];
+    expect((notionChildren(top, CTX)[0] as any).numbered_list_item.list_format).toBe('letters');
+    expect((notionChildren(mid, { ...CTX, depth: 1 })[0] as any).numbered_list_item.list_format).toBe('roman');
+    expect(childrenDepth(page, null)).toBe(0);
+    expect(childrenDepth(page, top.id)).toBe(1);
+    expect(childrenDepth(page, mid.id)).toBe(2);
+    expect(childrenDepth(page, toggle.id)).toBe(1);
+    expect(childrenDepth(page, list.id)).toBe(1);
+    expect(childrenDepth(page, col.id)).toBe(1);
+    expect((notionChildren(col, { ...CTX, depth: childrenDepth(page, list.id) })[0] as any).numbered_list_item.list_format).toBe('letters');
+    expect(childrenDepth(page, 'yok')).toBe(0);
+    // A read written back (PATCH) keeps working: list_format is taken and ignored.
+    expect(fromNotionBlockUpdate('numbered_list_item', { rich_text: [{ type: 'text', text: { content: 'y' } }], list_format: 'letters' })).toMatchObject({ ok: true });
   });
 });
 

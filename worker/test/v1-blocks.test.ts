@@ -736,3 +736,69 @@ describe('copies never hold their source’s block ids (P7-R93 follow-up)', () =
     for (const c of copies) expect(c.content_json).not.toContain(tx.id);
   });
 });
+
+describe('numbered list format (Task 9c round 1, P7-R111)', () => {
+  it('list_format by nesting depth as the editor draws it (1., a., i., 1.; a column adds none) in children lists, a block read and a write answer', async () => {
+    const n = (text: string, kids: Block[] = []) => b('numberedListItem', [t(text)], kids);
+    const d = n('dört');
+    const c = n('üç', [d]);
+    const bb = n('iki', [c]);
+    const a = n('bir', [bb]);
+    const x = n('açılırda');
+    const toggle = b('toggleListItem', [t('aç')], [x]);
+    const y = n('sütunda');
+    const col = b('column', undefined, [y]);
+    const page = await bodyPage([a, toggle, b('columnList', undefined, [col, b('column', undefined, [p('sağ')])])]);
+    const fmt = (list: any[], id: string) => list.find((r) => r.id === id).numbered_list_item.list_format;
+    const top = await children(readToken, page);
+    expect(fmt(top, a.id)).toBe('numbers');
+    expect(fmt(await children(readToken, a.id), bb.id)).toBe('letters');
+    expect(fmt(await children(readToken, bb.id), c.id)).toBe('roman');
+    expect(fmt(await children(readToken, c.id), d.id)).toBe('numbers');
+    expect(fmt(await children(readToken, toggle.id), x.id)).toBe('letters');
+    expect(fmt(await children(readToken, col.id), y.id)).toBe('numbers');
+    expect((await ok(await v1('GET', `/v1/blocks/${bb.id}`, readToken))).numbered_list_item.list_format).toBe('letters');
+    const added = await ok(await v1('PATCH', `/v1/blocks/${bb.id}/children`, beaToken, { children: [{ type: 'numbered_list_item', numbered_list_item: { rich_text: [{ type: 'text', text: { content: 'yeni' } }] } }] }));
+    expect(added.results[0].numbered_list_item.list_format).toBe('roman');
+  });
+});
+
+describe('full-page database blocks (Task 9c round 1)', () => {
+  it('a full-page database in a page body is a child_database with its title (not a child_page); `after` takes its id; a write cannot create one, as a child_page', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const sub = await insertPage({ title: 'Düz alt sayfa', createdBy: ali.id, parent });
+    const put = await send('PUT', `/api/pages/${parent}/content`, ali, { mode: 'replace', blocks: [p('giriş'), b('subpage', undefined, [], { pageId: sub, label: 'Düz alt sayfa' })] });
+    expect(put.status, await put.clone().text()).toBe(200);
+    // POST /api/databases puts the database's own subpage block in its parent's body.
+    const db = await newDb(ali, 'Tam sayfa görevler', [], [[bea, 'edit']], { parent });
+    const kids = await children(readToken, parent);
+    const dbBlock = kids.find((k) => k.id === db.id);
+    expect(dbBlock).toMatchObject({ type: 'child_database', child_database: { title: 'Tam sayfa görevler' }, has_children: false });
+    expect(dbBlock).not.toHaveProperty('child_page');
+    expect(kids.find((k) => k.id === sub)).toMatchObject({ type: 'child_page', child_page: { title: 'Düz alt sayfa' } });
+    // The block's id is the database's: GET /v1/blocks/<it> is the same child_database, and `after` names it.
+    expect(await ok(await v1('GET', `/v1/blocks/${db.id}`, readToken))).toMatchObject({ type: 'child_database', child_database: { title: 'Tam sayfa görevler' } });
+    const added = await ok(await v1('PATCH', `/v1/blocks/${parent}/children`, beaToken, { after: db.id, children: [{ type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'sonra' } }] } }] }));
+    expect(added.results).toHaveLength(1);
+    const order = (await children(readToken, parent)).map((k) => k.id);
+    expect(order.indexOf(added.results[0].id)).toBe(order.indexOf(db.id) + 1);
+    for (const type of ['child_page', 'child_database']) {
+      expect(await refused(await v1('PATCH', `/v1/blocks/${parent}/children`, beaToken, { children: [{ type, [type]: { title: 'Yeni' } }] }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
+    }
+  });
+
+  it('a full-page database the reader cannot see reads exactly as a missing page (no id, no title, no type of its own)', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const secret = await pageFor([[ali, 'full']]);
+    const db = await newDb(ali, 'Gizli tam sayfa', [], [], { parent: secret, subpageBlock: false });
+    const gone = crypto.randomUUID();
+    const put = await send('PUT', `/api/pages/${parent}/content`, ali, { mode: 'replace', blocks: [b('subpage', undefined, [], { pageId: db.id, label: 'Gizli tam sayfa' }), b('subpage', undefined, [], { pageId: gone, label: 'Yok olan' })] });
+    expect(put.status, await put.clone().text()).toBe(200);
+    const [hidden, missing] = await children(readToken, parent);
+    const strip = (x: any) => ({ ...x, id: '-' });
+    expect(strip(hidden)).toEqual(strip(missing));
+    expect(hidden.type).toBe('child_page');
+    expect(JSON.stringify(hidden)).not.toContain(db.id);
+    expect(JSON.stringify(hidden)).not.toContain('Gizli tam sayfa');
+  });
+});

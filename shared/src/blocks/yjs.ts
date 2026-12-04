@@ -357,6 +357,10 @@ export function applyBlockEdits(doc: Y.Doc, ops: BlockEditOp[], origin?: unknown
       return { op, items: op.blocks.length ? (blocksToPmDoc(op.blocks).content![0]!.content ?? []).map(pmToY) : [] };
     }
     const content = byId.get(op.id)?.toArray()[0];
+    if (op.op === 'source') {
+      if (!(content instanceof Y.XmlElement) || content.nodeName !== 'mermaid') throw new Error('applyBlockEdits: no diagram');
+      return { op, content };
+    }
     if (!(content instanceof Y.XmlElement) || BLOCK_SPECS[content.nodeName as keyof typeof BLOCK_SPECS]?.content !== 'inline') throw new Error('applyBlockEdits: no inline block');
     return { op, content, nodes: inlineToNodes(op.inline, PLAIN_TEXT_BLOCKS.has(content.nodeName as never)) };
   });
@@ -370,6 +374,11 @@ export function applyBlockEdits(doc: Y.Doc, ops: BlockEditOp[], origin?: unknown
         continue;
       }
       const el = w.content!;
+      if (w.op.op === 'source') {
+        // A diagram's source is one attribute (BlockNote's `mermaid` prop): set whole.
+        if (el.getAttribute('source') !== w.op.source) el.setAttribute('source', w.op.source);
+        continue;
+      }
       const { from, to } = w.op;
       deleteRange(el, from, to);
       let pos = from;

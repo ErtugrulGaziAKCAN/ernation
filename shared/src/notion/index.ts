@@ -56,6 +56,7 @@ export {
 } from './filters';
 export {
   colorUpdate,
+  childrenDepth,
   containerIds,
   nestedOwnBlocks,
   findBlock,
