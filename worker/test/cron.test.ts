@@ -249,6 +249,7 @@ it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D
     env.DB.prepare('DELETE FROM file_shards WHERE shard > 0'),
     env.DB.prepare('DELETE FROM backup_runs'),
     env.DB.prepare(`DELETE FROM notifications WHERE kind = 'system'`),
+    env.DB.prepare(`DELETE FROM meta WHERE key = 'backup_drill_due_at'`),
   ]);
 });
 

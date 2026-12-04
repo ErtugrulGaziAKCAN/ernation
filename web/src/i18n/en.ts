@@ -472,14 +472,14 @@ export const en: Messages = {
     },
     backups: {
       lastNightly: 'Last nightly backup',
-      lastNightlyValue: '{when} ago · {size} · {files} files',
+      lastNightlyValue: (when: string, size: string, files: number, filesText: string) => `${when} ago · ${size} · ${filesText} ${files === 1 ? 'file' : 'files'}`,
       lastFailure: 'Last failure: {code}',
       lastDrill: 'Last restore drill',
       lastDrillValue: '{when} ago',
       lastDrillFailed: '{when} ago · failed',
       none: 'None yet',
       notSetUp: 'Backups are not set up. Steps: docs/KURULUM.md §10',
-      timeTravel: 'Time travel: any minute of the last 7 days can be restored. Steps: docs/YEDEK.md §1',
+      timeTravel: (days: number) => `Time travel: any minute of the last ${days === 1 ? 'day' : `${days} days`} can be restored. Steps: docs/YEDEK.md §1`,
     },
     // My account
     profile: 'Profile',

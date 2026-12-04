@@ -40,6 +40,7 @@ export function BackupsPanel() {
   }, []);
 
   const now = Date.now();
+  const tag = locale === 'tr' ? 'tr-TR' : 'en-US';
   const ago = (at: number) => elapsed(at, now, locale);
   const ok = status?.last_ok ?? null;
   const failure = status?.last_failure ?? null;
@@ -74,11 +75,7 @@ export function BackupsPanel() {
           >
             <span className="settings-backups-value" data-testid="backups-last-ok">
               {ok
-                ? fillParams(t.lastNightlyValue, {
-                    when: ago(ok.at),
-                    size: formatBytes(ok.bytes ?? 0, locale === 'tr' ? 'tr-TR' : 'en-US'),
-                    files: (ok.files ?? 0).toLocaleString(locale === 'tr' ? 'tr-TR' : 'en-US'),
-                  })
+                ? t.lastNightlyValue(ago(ok.at), formatBytes(ok.bytes ?? 0, tag), ok.files ?? 0, (ok.files ?? 0).toLocaleString(tag))
                 : t.none}
             </span>
           </SettingRow>
@@ -91,7 +88,7 @@ export function BackupsPanel() {
       )}
       {status && (
         <p className="settings-row-hint" data-testid="backups-time-travel">
-          {t.timeTravel}
+          {t.timeTravel(status.time_travel_days)}
         </p>
       )}
     </div>

@@ -64,7 +64,11 @@ const run = (kind: 'nightly' | 'drill', ok: 0 | 1, finishedAt: number, extra: { 
     .bind(kind, ok, finishedAt - 600_000, finishedAt, extra.manifest ?? null, extra.bytes ?? null, extra.files ?? null, extra.code ?? null).run();
 
 beforeEach(async () => {
-  await e.DB.batch([e.DB.prepare('DELETE FROM backup_runs'), e.DB.prepare(`DELETE FROM notifications WHERE kind = 'system'`)]);
+  await e.DB.batch([
+    e.DB.prepare('DELETE FROM backup_runs'),
+    e.DB.prepare(`DELETE FROM notifications WHERE kind = 'system'`),
+    e.DB.prepare(`DELETE FROM meta WHERE key = 'backup_drill_due_at'`),
+  ]);
 });
 
 describe('migration 0040', () => {
@@ -99,6 +103,8 @@ describe('migration 0040', () => {
     const table = (await e.DB.prepare(`SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'notifications'`).first<string>('sql'))!;
     expect(table).toContain(`CHECK (kind IN ('mention', 'comment', 'reply', 'assigned', 'share', 'system'))`);
     expect(table).toContain('REFERENCES users (id) ON DELETE CASCADE');
+    // Stored unquoted (review round 1, finding 4): the next rebuild copies this text as it is.
+    expect(table.startsWith('CREATE TABLE notifications (')).toBe(true);
     // Every kind of 0023 and `system` are accepted; anything else is still refused.
     for (const kind of [...INBOX_KINDS, 'system']) {
       const id = crypto.randomUUID();
@@ -111,6 +117,8 @@ describe('migration 0040', () => {
     ).rejects.toThrow(/CHECK/);
     const backupIndex = await e.DB.prepare(`SELECT sql FROM sqlite_schema WHERE name = 'backup_runs_kind'`).first<string>('sql');
     expect(backupIndex).toBe('CREATE INDEX backup_runs_kind ON backup_runs (kind, ok, finished_at)');
+    // A run's id is its kind and the tool's start time: a retried report is the same run (finding 6).
+    expect(await e.DB.prepare(`SELECT sql FROM sqlite_schema WHERE name = 'backup_runs_run'`).first('sql')).toBe('CREATE UNIQUE INDEX backup_runs_run ON backup_runs (kind, started_at)');
   });
 });
 
@@ -123,7 +131,7 @@ describe('POST /api/backup/report', () => {
     expect(await res.json()).toEqual({ ok: true });
     expect(await runRows()).toEqual([{ kind: 'nightly', ok: 1, started_at: now - 900_000, finished_at: now, manifest: 'gece-2026-12-04', bytes: 123_456_789, files: 42, code: null }]);
     // A second set the same night and a drill are fine too.
-    expect((await report({ ...ok, manifest: 'gece-2026-12-04-2' })).status).toBe(201);
+    expect((await report({ ...ok, started_at: now - 800_000, manifest: 'gece-2026-12-04-2' })).status).toBe(201);
     expect((await report({ kind: 'drill', ok: true, started_at: now - 1000, finished_at: now })).status).toBe(201);
     expect(await runRows()).toHaveLength(3);
 
@@ -140,6 +148,10 @@ describe('POST /api/backup/report', () => {
       { ...ok, code: 'Bad-Code' },
       { ...ok, code: 'a'.repeat(41) },
       { ...ok, title: 'a page title' },
+      // Times that would silence the watch (finding 7): a finish before the start, or in the future.
+      { ...ok, finished_at: ok.started_at - 1 },
+      { ...ok, started_at: now + 3_600_000, finished_at: now + 3_600_000 },
+      { ...ok, finished_at: now * 1000 },
       { kind: 'nightly', ok: true, started_at: now },
       [ok],
     ];
@@ -156,10 +168,11 @@ describe('POST /api/backup/report', () => {
     const now = Date.now();
     // A failed drill and an ok nightly notify nobody.
     expect((await report({ kind: 'drill', ok: false, started_at: now - 1000, finished_at: now, code: 'restore_schema_mismatch' })).status).toBe(201);
-    expect((await report({ kind: 'nightly', ok: true, started_at: now - 1000, finished_at: now, manifest: 'gece-2026-12-03' })).status).toBe(201);
+    expect((await report({ kind: 'nightly', ok: true, started_at: now - 3000, finished_at: now, manifest: 'gece-2026-12-03' })).status).toBe(201);
     expect(await systemNotices()).toEqual([]);
 
-    expect((await report({ kind: 'nightly', ok: false, started_at: now - 1000, finished_at: now, code: 'store_upload_failed' })).status).toBe(201);
+    const failed = { kind: 'nightly', ok: false, started_at: now - 2000, finished_at: now, code: 'store_upload_failed' };
+    expect((await report(failed)).status).toBe(201);
     const notices = await systemNotices();
     expect(notices.map((n) => n.user_id).sort()).toEqual([owner.id, owner2.id].sort());
     for (const n of notices) {
@@ -170,6 +183,15 @@ describe('POST /api/backup/report', () => {
     expect(await seqOf(goneOwner)).toBe(before.gone);
     expect(await seqOf(admin)).toBe(before.admin);
     expect(await seqOf(bea)).toBe(before.bea);
+    // The tool retries a report whose answer it lost (finding 6): the same run (kind + start time) is
+    // recorded once and told once; the answer is still a success.
+    const again = await report(failed);
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ ok: true, duplicate: true });
+    expect(await report({ ...failed, code: 'other_code' }).then((r) => r.status)).toBe(200);
+    expect(await systemNotices()).toHaveLength(2);
+    expect(await seqOf(owner)).toBe(before.owner + 1);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM backup_runs WHERE kind = 'nightly' AND ok = 0`).first('n')).toBe(1);
     // A failure without a code is still told.
     expect((await report({ kind: 'nightly', ok: false, started_at: now - 1000, finished_at: now })).status).toBe(201);
     expect((await systemNotices()).filter((n) => n.snippet === 'backup_failed:backup_failed')).toHaveLength(2);
@@ -221,13 +243,20 @@ describe('the backup watch', () => {
     expect(first.notified.sort()).toEqual([owner.id, owner2.id].sort());
     const notices = await systemNotices();
     expect(notices.map((n) => n.snippet)).toEqual(['drill_due:36', 'drill_due:36']);
-    // At most one a week, read or not (the nightlies stay fresh meanwhile).
+    // At most one a week, whether the item was read, archived or deleted (review round 1, finding 1;
+    // the nightlies stay fresh meanwhile).
     await e.DB.prepare(`UPDATE notifications SET read_at = ?1 WHERE kind = 'system'`).bind(now).run();
+    await run('nightly', 1, now + DAY - HOUR);
+    expect(await backupWatch(e, now + DAY)).toEqual({ notified: [] });
+    await e.DB.prepare(`UPDATE notifications SET archived_at = ?1 WHERE kind = 'system'`).bind(now + DAY).run();
+    await run('nightly', 1, now + 2 * DAY - HOUR);
+    expect(await backupWatch(e, now + 2 * DAY)).toEqual({ notified: [] });
+    await e.DB.prepare(`DELETE FROM notifications WHERE kind = 'system'`).run();
     await run('nightly', 1, now + 6 * DAY - HOUR);
     expect(await backupWatch(e, now + 6 * DAY)).toEqual({ notified: [] });
     await run('nightly', 1, now + 7 * DAY - HOUR);
     expect((await backupWatch(e, now + 7 * DAY)).notified).toHaveLength(2);
-    expect((await systemNotices()).map((n) => n.snippet).filter((s) => s === 'drill_due:43')).toHaveLength(2);
+    expect((await systemNotices()).map((n) => n.snippet)).toEqual(['drill_due:43', 'drill_due:43']);
   });
 
   it('no drill yet: drill_due only once the first nightly is older than 35 days', async () => {
@@ -311,6 +340,26 @@ describe('the Inbox and system items', () => {
     // Bea cannot touch it by id.
     expect((await send('POST', '/api/inbox/read', bea, { ids: [mine!.id], read: false })).status).toBe(200);
     expect((await list(owner)).items[0]!.read).toBe(true);
+  });
+
+  it('an owner who is demoted no longer sees system items; promoted again, they are back (review round 1, finding 5)', async () => {
+    const now = Date.now();
+    expect((await report({ kind: 'nightly', ok: false, started_at: now - 5000, finished_at: now, code: 'door_unreachable' })).status).toBe(201);
+    const mine = async () => (await list(owner2)).items.filter((i) => i.kind === 'system');
+    expect(await mine()).toHaveLength(1);
+    expect(await count(owner2)).toBeGreaterThanOrEqual(1);
+    const unreadBefore = await count(owner2);
+    expect((await send('PATCH', `/api/users/${owner2.id}`, owner, { role: 'member' })).status).toBe(200);
+    expect(await mine()).toEqual([]);
+    expect((await list(owner2, '?unread=1')).items.filter((i) => i.kind === 'system')).toEqual([]);
+    expect((await list(owner2, '?view=inbox&unread=1&peek=1')).items.filter((i) => i.kind === 'system')).toEqual([]);
+    expect(await count(owner2)).toBe(unreadBefore - 1);
+    // "Tümünü okundu say" leaves a hidden item as it was.
+    expect((await send('POST', '/api/inbox/read', owner2, { all: true, read: true })).status).toBe(200);
+    expect((await send('PATCH', `/api/users/${owner2.id}`, owner, { role: 'owner' })).status).toBe(200);
+    const back = await mine();
+    expect(back).toHaveLength(1);
+    expect(back[0]!.read).toBe(false);
   });
 
   it('the kinds pref "system" → invalid_prefs; INBOX_KINDS has no system', async () => {

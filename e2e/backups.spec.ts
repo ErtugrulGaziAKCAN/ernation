@@ -130,10 +130,26 @@ test('a backup_stale Inbox item opens Settings › Yedekler', async () => {
 });
 
 test('a member does not see the section, even when it is opened by its tab name', async () => {
-  // An alert left from when they were an owner opens Ayarlar by the tab's name: a member gets Hesabım.
+  // An alert left from when they were an owner: the server no longer lists or counts it (review round 1, finding 5).
   systemItem(memberId, 'drill_due:36', Date.now());
   await member.reload();
-  await expect(inboxRow(member)).toHaveAccessibleName('Gelen Kutusu, 1 okunmamış', { timeout: 15_000 });
+  await expect(sidebar(member)).toBeVisible();
+  await expect(inboxRow(member)).toHaveAccessibleName('Gelen Kutusu');
+  const listed = await apiIn<{ items: { kind: string }[] }>(member, 'GET', '/api/inbox');
+  expect(listed.items.filter((i) => i.kind === 'system')).toEqual([]);
+  // A list that still carries it (one loaded before the demotion; staged here) opens Ayarlar by the
+  // tab's name: a member gets Hesabım, and no status is asked for.
+  const now = Date.now();
+  const staged = {
+    id: '00000000-0000-4000-8000-0000000000aa', kind: 'system', page: null, thread_id: null, comment_id: null, block_id: null, property_id: null,
+    property_name: null, actor: null, snippet: 'drill_due:36', created_at: now, read: false, archived: false, resolved: false, can_reply: false,
+  };
+  await member.route(/\/api\/inbox(\?.*)?$/, (route) => route.fulfill({ json: { items: [staged], unread: 1, next_cursor: null } }));
+  await member.route('**/api/inbox/read', (route) => route.fulfill({ json: { ok: true } }));
+  let asked = false;
+  member.on('request', (r) => {
+    if (new URL(r.url()).pathname === '/api/backup/status') asked = true;
+  });
   await inboxRow(member).click();
   const item = inboxPanel(member).locator('[data-testid="inbox-item"][data-kind="system"]');
   await expect(item.getByTestId('inbox-open')).toHaveText('Yedekten geri yükleme provası 36 gündür yapılmadı.');
@@ -146,6 +162,9 @@ test('a member does not see the section, even when it is opened by its tab name'
   await expect(nav.getByRole('tab', { name: 'Hesabım' })).toHaveAttribute('aria-selected', 'true');
   await expect(win.getByTestId('settings-account')).toBeVisible();
   await expect(win.getByTestId('settings-backups')).toHaveCount(0);
+  expect(asked).toBe(false);
+  await member.unroute(/\/api\/inbox(\?.*)?$/);
+  await member.unroute('**/api/inbox/read');
   await member.keyboard.press('Escape');
   // The server agrees: the status is the owner's.
   const status = await member.evaluate(async () => {

@@ -204,7 +204,8 @@ export const tr = {
     /** Ayarlar › Çalışma alanı › Yedekler (Plan 9 Task 3; the owner only). */
     backups: {
       lastNightly: 'Son gece yedeği',
-      lastNightlyValue: '{when} önce · {size} · {files} dosya',
+      /** "{when} önce · {size} · {files} dosya" (`files` already in the reader's digits). */
+      lastNightlyValue: (when: string, size: string, files: number, filesText: string) => `${when} önce · ${size} · ${filesText} dosya`,
       lastFailure: 'Son hata: {code}',
       lastDrill: 'Son geri yükleme provası',
       /** The last drill's age (ours), and the same when it failed. */
@@ -212,7 +213,8 @@ export const tr = {
       lastDrillFailed: '{when} önce · başarısız',
       none: 'Henüz yok',
       notSetUp: 'Yedek kurulmadı. Adımlar: docs/KURULUM.md §10',
-      timeTravel: 'Zaman yolculuğu: son 7 günün herhangi bir dakikasına dönülebilir. Adımlar: docs/YEDEK.md §1',
+      /** D1 Time Travel's window from the status (`time_travel_days`, 7 on the Free plan). */
+      timeTravel: (days: number) => `Zaman yolculuğu: son ${days} günün herhangi bir dakikasına dönülebilir. Adımlar: docs/YEDEK.md §1`,
     },
     // Hesabım
     profile: 'Profil',

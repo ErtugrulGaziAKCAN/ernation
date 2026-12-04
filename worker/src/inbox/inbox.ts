@@ -26,19 +26,19 @@ export const ARCHIVE_KEEP_MS = 180 * 86_400_000;
  */
 export const INBOX_KINDS = ['mention', 'comment', 'reply', 'assigned', 'share'] as const;
 export type InboxKind = (typeof INBOX_KINDS)[number];
-/** The kinds the Inbox lists and counts: INBOX_KINDS and the owners' page-less backup alerts. */
-export type ListedKind = InboxKind | 'system';
 
 export type InboxView = 'inbox' | 'archive';
 
 /**
  * SQL true while notification `n` on page `p` (LEFT JOINed: no row for a page-less item) may show
- * to its owner ?1 (`my_acl` in scope). A `system` item (Plan 9 Task 3: `page_id ''`) needs no page:
- * it is listed and counted for its `user_id` only, which every query here already requires. Every
- * other kind needs its page, alive and visible. The `+` keeps SQLite on the reader's notification
+ * to its owner ?1 (`my_acl` in scope). A `system` item (Plan 9 Task 3: `page_id ''`, the owners'
+ * backup alerts) needs no page: it is listed and counted for its `user_id` only, which every query
+ * here already requires, and only while that person is an owner (one primary-key read; review round 1,
+ * finding 5): a demoted owner's alerts are hidden, as kept as a hidden page item is, and come back if
+ * they are made owner again. Every other kind needs its page, alive and visible. The `+` keeps SQLite on the reader's notification
  * index (newest first, stopping at the limit) instead of driving the join from the ACL set.
  */
-const VISIBLE = `((n.kind = 'system' AND n.page_id = '') OR (p.id IS NOT NULL AND p.trashed_at IS NULL
+const VISIBLE = `((n.kind = 'system' AND n.page_id = '' AND (SELECT su.role FROM users su WHERE su.id = ?1) = 'owner') OR (p.id IS NOT NULL AND p.trashed_at IS NULL
   AND (n.thread_id IS NOT NULL OR (p.template = 0 AND p.under_template = 0))
   AND instr(',' || (SELECT COALESCE(hu.prefs ->> '$.inbox_hidden', '') FROM users hu WHERE hu.id = ?1) || ',', ',' || n.kind || ',') = 0
   AND +p.acl_id IN (SELECT acl_id FROM my_acl)))`;
