@@ -40,6 +40,8 @@ type PageRow = {
   id: string; is_page: number; kind: string; title: string; parent_kind: string; parent_id: string | null; trashed_at: number | null; locked: number;
   template: number; under_template: number; space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; grants: string; members: string; parent_seen: number; has_body: number;
+  /** The caller's stored row grant on the page (`row_access`), null without one. */
+  row_grant: Level | null;
   /** Plan 8's import lock: set while the page belongs to the open Notion import run. */
   import_run: string | null;
 };
@@ -63,6 +65,7 @@ function locateStmt(db: D1Database, me: AuthUser, id: string, parent: boolean): 
               p.created_at, p.created_by, p.edited_at, p.edited_by, p.import_run,
               (SELECT json_group_array(json_array(g.principal, g.level)) FROM acl_grants g WHERE g.acl_id = p.acl_id) AS grants,
               (SELECT json_group_array(json_array(m.teamspace_id, m.role)) FROM teamspace_members m WHERE m.user_id = ?2) AS members,
+              (SELECT level FROM row_access WHERE page_id = p.id AND user_id = ?2) AS row_grant,
               ${seen} AS parent_seen, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
        FROM pages p LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
        WHERE p.id = (SELECT id FROM pages WHERE id = ?1 UNION ALL SELECT page_id FROM block_index WHERE block_id = ?1 LIMIT 1)`,
@@ -84,7 +87,7 @@ async function located(c: Context<AppEnv>, me: AuthUser, id: string, opts: { wri
   if (!row) return fail(404, 'block_not_found');
   const grants = (JSON.parse(row.grants) as [string, Level][]).map(([principal, level]) => ({ principal, level }));
   const members = (JSON.parse(row.members) as [string, string][]).map(([teamspace_id, role]) => ({ teamspace_id, role }));
-  const { level } = levelFrom(row, me, grants, principalsOfMemberships(me, members));
+  const { level } = levelFrom(row, me, grants, principalsOfMemberships(me, members), row.row_grant);
   const template = row.template === 1 || row.under_template === 1;
   if (level === 'none' || (template && hidesTemplates(me))) return fail(404, 'block_not_found');
   if (opts.write) {
