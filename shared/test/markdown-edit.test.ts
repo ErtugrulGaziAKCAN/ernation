@@ -149,6 +149,19 @@ describe('update', () => {
     expect((back.find((b) => b.id === 'm')!.props as { source: string }).source).toContain('C --> D[Web Atlas]');
   });
 
+  it('review round 2: a diagram match stays inside its own source: one that crosses its fence or into the next block is match_spans_blocks; a diagram in a toggle is found; the splice cap holds', () => {
+    const diagram = { id: 'm', type: 'mermaid', props: { source: 'graph TD\n  A --> B' }, children: [] } as unknown as Block;
+    const body = [para('p', t('Önce')), diagram, para('q', t('Sonra'))];
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: 'A --> B\n```', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: 'A --> B\n```\nSonra', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: '```mermaid\ngraph', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    const nested = block('tg', 'toggleListItem', [t('Aç')], {}, [{ id: 'm2', type: 'mermaid', props: { source: 'graph LR\n  X --> Y' }, children: [] } as unknown as Block]);
+    const r = okPlan(planMarkdownEdit([nested], { mode: 'update', updates: [{ old_str: 'X --> Y', new_str: 'X --> Z' }] }));
+    expect(r.ops).toEqual([{ op: 'source', id: 'm2', source: 'graph LR\n  X --> Z' }]);
+    const many = { id: 'm3', type: 'mermaid', props: { source: Array.from({ length: 1001 }, () => 'A').join('\n') }, children: [] } as unknown as Block;
+    expect(planMarkdownEdit([many], { mode: 'update', updates: [{ old_str: 'A', new_str: 'B', replace_all: true }] })).toMatchObject({ ok: false, code: 'too_many_edits' });
+  });
+
   it('a code block is matched and written as plain text', () => {
     const code: Block = { id: 'k', type: 'codeBlock', props: { language: 'ts', wrap: false, caption: '' }, content: [t('let a = *b*;\nreturn a;')], children: [] };
     const r = okPlan(planMarkdownEdit([code], { mode: 'update', updates: [{ old_str: '*b*;\nreturn', new_str: '**c**;\nyield' }] }));

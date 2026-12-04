@@ -1,6 +1,6 @@
 import { blockRefs, blocksToSearchText, containerIds, MAX_CONTENT_JSON_BYTES, nestedOwnBlocks, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
 import { CHUNK_JSON, chunks } from './schema-ops';
-import { claimHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheckStmt, budgetClaimStmt, budgetLeft, claimHeldSql, newClaim } from '../rooms/block-index';
+import { claimHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheckStmt, budgetClaimStmt, budgetLeft, budgetRefundStmt, claimHeldSql, newClaim } from '../rooms/block-index';
 
 // The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
 // page written before migration 0022 to what the write paths now keep. Per page it rewrites
@@ -21,7 +21,7 @@ import { claimHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheck
 export const BACKFILL_AT_KEY = 'backfill_at';
 /**
  * The last migration that started the backfill again (0024: baseline `page_links`; 0030: the block_index
- * pass, Plan 7 Task 5; 0038: that pass again, now also writing nested databases' `parent_block`, Task 9c). The Workspace DO
+ * pass, Plan 7 Task 5; 0038: the parent_block pass, Task 9c). The Workspace DO
  * keeps the one it already kicked under BACKFILL_KICK_KEY, so after the deploy that brings a new one
  * its first wake starts the job (`kickBackfill`) instead of waiting for the daily cron (Task 6 review m7).
  */
@@ -48,7 +48,7 @@ function fits(json: string, mdChars: number, text: string, search: string): bool
 }
 
 /** What one step did: the pages it read, whether the job is done, and (the block_index pass) the container rows it wrote at most. */
-export type BackfillStep = { done: boolean; pages: number; containers?: number; placements?: number };
+export type BackfillStep = { done: boolean; pages: number; containers?: number };
 
 const parse = (text: string | null): unknown => {
   if (text === null) return null;
@@ -166,18 +166,14 @@ export { BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY } from '../rooms/block-
 
 type IndexRead = { rid: number; id: string; json: string | null; ce: number | null };
 
-/**
- * A page's container ids and its nested databases' holding blocks (`nestedOwnBlocks`, Task 9c round 1:
- * `databases.parent_block` for bodies no room copied since 0038) from its D1 body; null for a body that
- * is not block JSON (P7-R98 F6: skipped, logged, the pass goes on).
- */
-function bodyContainers(p: IndexRead): { ids: string[]; placed: [string, string][] } | null {
-  // Only bodies with blocks that hold others (most pages have none, rows rarely a body); a nested database's block is in one.
-  if (p.json === null || !/"children"\s*:\s*\[\s*\{|"tableContent"|"columnList"/.test(p.json)) return { ids: [], placed: [] };
+/** A page's container ids from its D1 body; null for a body that is not block JSON (P7-R98 F6: skipped, logged, the pass goes on). */
+function bodyContainers(p: IndexRead): string[] | null {
+  // Only bodies with blocks that hold others (most pages have none, rows rarely a body).
+  if (p.json === null || !/"children"\s*:\s*\[\s*\{|"tableContent"|"columnList"/.test(p.json)) return [];
   try {
     const blocks = JSON.parse(p.json) as unknown;
     if (!Array.isArray(blocks)) throw new TypeError('not blocks');
-    return { ids: containerIds(blocks as Block[]), placed: nestedOwnBlocks(blocks as Block[]) };
+    return containerIds(blocks as Block[]);
   } catch (e) {
     console.warn(JSON.stringify({ event: 'BLOCK_INDEX_BODY_SKIPPED', page: p.id, reason: e instanceof Error ? e.name : typeof e }));
     return null;
@@ -215,26 +211,22 @@ export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH
   const left = budgetLeft((budget?.results[0] as { value?: string } | undefined)?.value, cap);
   const fresh = left === cap;
   const rows: { b: string; p: string; ce: number | null }[] = [];
-  const placed: { d: string; b: string; p: string; ce: number | null }[] = [];
   let taken = 0;
   let stopped = false;
   for (const p of read) {
-    const { ids, placed: pairs } = bodyContainers(p) ?? { ids: [], placed: [] };
+    const ids = bodyContainers(p) ?? [];
     // Whole pages only; a page larger than a whole day's budget still goes in alone, on a fresh day.
-    // A nested database's placement is one more row of the same budget.
-    if (rows.length + placed.length + ids.length + pairs.length > left && !(fresh && rows.length + placed.length === 0)) {
+    if (rows.length + ids.length > left && !(fresh && rows.length === 0)) {
       stopped = true;
       break;
     }
     for (const b of ids) rows.push({ b, p: p.id, ce: p.ce });
-    for (const [d, b] of pairs) placed.push({ d, b, p: p.id, ce: p.ce });
     taken++;
   }
   const last = taken ? read[taken - 1]!.rid : null;
   if (stopped && last === null) return { done: false, pages: 0, containers: 0, paused: true };
   const done = !stopped && (last === null || last >= highest);
-  const spent = rows.length + placed.length;
-  const claim = spent ? newClaim(spent, cap) : null;
+  const claim = rows.length ? newClaim(rows.length, cap) : null;
   const held = claim ? ` AND ${claimHeldSql('?2')}` : '';
   const stmts: D1PreparedStatement[] = claim ? [budgetClaimStmt(d1, claim)] : [];
   for (const chunk of chunks(rows.map((r) => [r.b, r] as [string, unknown]))) {
@@ -246,25 +238,102 @@ export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH
       ).bind(chunk, ...(claim ? [claim.nonce] : [])),
     );
   }
-  // Nested databases (rooms/db-parent.ts): only a database whose parent is the page read, only while
-  // that body is still the one read (a room copy since wrote its own), only a value that changes.
-  for (const chunk of chunks(placed.map((x) => [`${x.d}:${x.p}`, x] as [string, unknown]))) {
-    const block = `(SELECT j.value ->> '$.b' FROM json_each(?1) j WHERE j.value ->> '$.d' = databases.page_id
-        AND j.value ->> '$.p' = (SELECT parent_id FROM pages WHERE id = databases.page_id) LIMIT 1)`;
-    stmts.push(
-      d1.prepare(
-        `UPDATE databases SET parent_block = ${block}
-         WHERE page_id IN (SELECT j.value ->> '$.d' FROM json_each(?1) j
-                           JOIN pages dp ON dp.id = j.value ->> '$.d' AND dp.parent_kind = 'page' AND dp.parent_id = j.value ->> '$.p'
-                           WHERE (SELECT content_edited_at FROM pages WHERE id = j.value ->> '$.p') IS (j.value ->> '$.ce'))${held}
-           AND parent_block IS NOT ${block}`,
-      ).bind(chunk, ...(claim ? [claim.nonce] : [])),
-    );
-  }
   stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'block_index_backfill' AND value <> 'done'${held}`).bind(done ? 'done' : String(last), ...(claim ? [claim.nonce] : [])));
   if (claim) stmts.push(budgetCheckStmt(d1, claim));
   const results = await d1.batch(stmts);
   // Rooms spent the budget between the read and the write: nothing was written, the next cron goes on.
   if (claim && !claimHeld(results)) return { done: false, pages: 0, containers: 0, paused: true };
-  return { done, pages: taken, containers: rows.length, ...(placed.length ? { placements: placed.length } : {}), ...(stopped ? { paused: true } : {}) };
+  return { done, pages: taken, containers: rows.length, ...(stopped ? { paused: true } : {}) };
+}
+
+// ---------- the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2) ----------
+//
+// Migration 0038 adds `databases.parent_block` with NULL ("not known") everywhere; a move clears it
+// to NULL again (pages/write.ts). This third pass gives every database still NULL its place from its
+// parent page's D1 body (`nestedOwnBlocks`): the holding block's id, or '' (at the top of the body,
+// not in it, or a parent that is no page). It is driven by those rows (the partial index
+// `databases_unplaced`), not by a cursor, so it also revisits databases moved or copied after a
+// first run; the daily cron starts it while any is left. It shares the block_index pass's daily
+// budget (P7-R98 F7) and charges it only for the rows it writes (a refund in the same batch for the
+// ones a room wrote meanwhile). A row is written only while still NULL, its parent unchanged and that
+// parent's body still the one read (`content_edited_at`): a room copy landing between the read and
+// the write keeps its own value.
+
+/** Databases one parent_block step looks at at most. */
+export const PARENT_BLOCK_DATABASES = 200;
+
+type Unplaced = { id: string; pk: string; parent: string | null; has_body: number };
+type ParentBody = { id: string; json: string | null; ce: number | null };
+
+/** SQL: whether a database waits for its place (one index probe). */
+export const UNPLACED_SQL = `EXISTS (SELECT 1 FROM databases INDEXED BY databases_unplaced WHERE parent_block IS NULL)`;
+
+/**
+ * One parent_block step: one read batch (the day's budget, the next unplaced databases, their parent
+ * pages' bodies in a window of `batchBytes`) and one write batch (the claim, the rows, the refund of
+ * rows not written, the check). `placed`: rows written; `done` once none is left.
+ */
+export async function parentBlockStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES, cap = BLOCK_INDEX_DAY_CONTAINERS): Promise<{ done: boolean; placed: number; paused?: boolean }> {
+  const cand = `SELECT d.page_id AS id, p.parent_kind AS pk, p.parent_id AS parent,
+      EXISTS (SELECT 1 FROM pages q WHERE q.id = p.parent_id AND p.parent_kind = 'page') AS has_body
+    FROM databases d INDEXED BY databases_unplaced JOIN pages p ON p.id = d.page_id
+    WHERE d.parent_block IS NULL ORDER BY d.page_id LIMIT ${PARENT_BLOCK_DATABASES}`;
+  const [budget, unplaced, bodies] = await d1.batch([
+    d1.prepare(`SELECT value FROM meta WHERE key = ?1`).bind(BLOCK_INDEX_DAY_KEY),
+    d1.prepare(cand),
+    d1.prepare(
+      `WITH c AS (${cand}), par AS (SELECT DISTINCT parent AS id FROM c WHERE has_body = 1),
+            w AS (SELECT pp.id, SUM(COALESCE(length(CAST(pp.content_json AS BLOB)), 0)) OVER (ORDER BY pp.id ROWS UNBOUNDED PRECEDING) AS run,
+                         row_number() OVER (ORDER BY pp.id) AS k FROM par JOIN pages pp ON pp.id = par.id)
+       SELECT pp.id, pp.content_json AS json, pp.content_edited_at AS ce FROM w JOIN pages pp ON pp.id = w.id WHERE w.k = 1 OR w.run <= ?1`,
+    ).bind(batchBytes),
+  ]);
+  const list = (unplaced?.results ?? []) as Unplaced[];
+  if (list.length === 0) return { done: true, placed: 0 };
+  const read = new Map(((bodies?.results ?? []) as ParentBody[]).map((b) => [b.id, b]));
+  const placeOf = new Map<string, { block: string; ce: number | null } | null>();
+  for (const b of read.values()) {
+    let pairs: [string, string][] = [];
+    try {
+      const blocks = b.json === null ? [] : (JSON.parse(b.json) as unknown);
+      if (!Array.isArray(blocks)) throw new TypeError('not blocks');
+      pairs = nestedOwnBlocks(blocks as Block[]);
+    } catch (e) {
+      // An unreadable body: its databases are at no known block ('').
+      console.warn(JSON.stringify({ event: 'PARENT_BLOCK_BODY_SKIPPED', page: b.id, reason: e instanceof Error ? e.name : typeof e }));
+    }
+    for (const [db, block] of pairs) placeOf.set(`${b.id}:${db}`, { block, ce: b.ce });
+  }
+  const left = budgetLeft((budget?.results[0] as { value?: string } | undefined)?.value, cap);
+  const rows: Record<string, { v: string; p: string | null; ce: number | null; body: number }> = {};
+  let n = 0;
+  let stopped = false;
+  for (const d of list) {
+    // A parent page's body outside this step's window waits for a later step (the window always takes one).
+    if (d.has_body === 1 && !read.has(d.parent!)) continue;
+    if (n >= left) {
+      stopped = true;
+      break;
+    }
+    const at = d.has_body === 1 ? placeOf.get(`${d.parent}:${d.id}`) : undefined;
+    rows[d.id] = { v: at?.block ?? '', p: d.parent, ce: d.has_body === 1 ? read.get(d.parent!)!.ce : null, body: d.has_body };
+    n++;
+  }
+  if (n === 0) return { done: false, placed: 0, ...(stopped ? { paused: true } : {}) };
+  const claim = newClaim(n, cap);
+  const [, written, , check] = await d1.batch([
+    budgetClaimStmt(d1, claim),
+    d1.prepare(
+      `UPDATE databases SET parent_block = j.value ->> '$.v' FROM json_each(?1) j
+       WHERE databases.page_id = j.key AND databases.parent_block IS NULL
+         AND (SELECT parent_id FROM pages WHERE id = j.key) IS (j.value ->> '$.p')
+         AND (j.value ->> '$.body' = 0 OR (SELECT content_edited_at FROM pages WHERE id = j.value ->> '$.p') IS (j.value ->> '$.ce'))
+         AND ${claimHeldSql('?2')}`,
+    ).bind(JSON.stringify(rows), claim.nonce),
+    budgetRefundStmt(d1, claim),
+    budgetCheckStmt(d1, claim),
+  ]);
+  if (!claimHeld([check!])) return { done: false, placed: 0, paused: true };
+  const placed = written?.meta.changes ?? 0;
+  return { done: false, placed, ...(stopped ? { paused: true } : {}) };
 }

@@ -386,8 +386,9 @@ export async function createPages(
   if (database) {
     stmts.push(
       db.prepare(
-        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, description)
-         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
+        // A new database's own block, if any, is appended at the top of its parent's body: its place is known ('', Task 9c).
+        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, description, parent_block)
+         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0, ?6, '' WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
       ).bind(ids[0], database.schema, database.views, database.uid_prefix, database.inline ? 1 : 0, database.description ?? null),
     );
   }
@@ -943,6 +944,12 @@ export async function movePage(
   // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
   // subpage block, not an inline database's.
   if (page.kind === 'database' && parentKind !== 'page') stmts.push(prep(db, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
+  // A moved database's holding block belongs to its old place (Task 9c review round 2): unknown (NULL)
+  // until its new parent page's room or the backfill's parent_block pass names it (rooms/db-parent.ts).
+  // A reorder under the same parent keeps it.
+  if (page.kind === 'database' && ((wrap ?? parent.id) !== page.parent_id || parentKind !== page.parent_kind)) {
+    stmts.push(prep(db, `UPDATE databases SET parent_block = NULL WHERE page_id = ?1 AND parent_block IS NOT NULL AND ${MARK}`, p));
+  }
   if (enteringPrivate) {
     stmts.push(
       prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at

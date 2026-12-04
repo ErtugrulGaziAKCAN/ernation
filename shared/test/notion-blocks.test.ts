@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 import { applyBlockOps, readBlocks, writeBlocks } from '../src/blocks/yjs';
 import type { Block, InlineContent } from '../src/blocks/types';
 import {
-  colorUpdate, containerIds, nestedOwnBlocks, childrenDepth, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
+  colorUpdate, containerIds, nestedOwnBlocks, childrenDepth, childrenDepths, listFormatRefused, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
   tableRowId, toNotionBlock, type BlockCtx,
 } from '../src/notion';
 
@@ -295,6 +295,40 @@ describe('numbered list format by nesting depth (Task 9c round 1, P7-R111)', () 
     expect(childrenDepth(page, 'yok')).toBe(0);
     // A read written back (PATCH) keeps working: list_format is taken and ignored.
     expect(fromNotionBlockUpdate('numbered_list_item', { rich_text: [{ type: 'text', text: { content: 'y' } }], list_format: 'letters' })).toMatchObject({ ok: true });
+  });
+});
+
+describe('review round 2 (Task 9c)', () => {
+  it('finding 4: childrenDepths answers every parent asked in one walk of the body', () => {
+    const deep = blk('numberedListItem', {}, [t('c')]);
+    const mid = blk('numberedListItem', {}, [t('b')], [deep]);
+    const top = blk('numberedListItem', {}, [t('a')], [mid]);
+    const col = blk('column', {}, undefined, [blk('paragraph', {}, [t('p')])]);
+    const list = blk('columnList', {}, undefined, [col, blk('column', {}, undefined, [blk('paragraph', {}, [t('q')])])]);
+    const body = [top, list, ...Array.from({ length: 50 }, () => blk('paragraph', {}, [t('x')]))];
+    let walks = 0;
+    const counted = new Proxy(body, { get(target, k, r) { if (k === Symbol.iterator) walks++; return Reflect.get(target, k, r); } });
+    const depths = childrenDepths(counted, [null, top.id, mid.id, col.id, 'yok']);
+    expect(walks).toBe(1);
+    expect([null, top.id, mid.id, col.id, 'yok'].map((k) => depths.get(k))).toEqual([0, 1, 2, 0, 0]);
+    expect(childrenDepths(counted, [null]).get(null)).toBe(0);
+    expect(walks).toBe(1);
+  });
+
+  it('finding 7: notionBlockType names a full-page database\'s sub-page block child_database when the reader\'s refs say so; list_format reads back as a field an update carries', () => {
+    const ref = CTX.ref!;
+    expect(notionBlockType(blk('subpage', { pageId: DB }), ref)).toBe('child_database');
+    expect(notionBlockType(blk('subpage', { pageId: SEEN }), ref)).toBe('child_page');
+    expect(notionBlockType(blk('subpage', { pageId: HIDDEN_DB }), ref)).toBe('child_page');
+    expect(fromNotionBlockUpdate('numbered_list_item', { list_format: 'letters' })).toMatchObject({ ok: true, listFormat: 'letters' });
+    expect(fromNotionBlockUpdate('numbered_list_item', { list_format: 'kare' })).toEqual({ ok: false, code: 'invalid_block' });
+    const parsed = fromNotionBlocks([{ type: 'numbered_list_item', numbered_list_item: { rich_text: [], list_format: 'numbers', children: [{ type: 'numbered_list_item', numbered_list_item: { rich_text: [], list_format: 'roman' } }] } }], id);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(Object.values(parsed.listFormats ?? {}).sort()).toEqual(['numbers', 'roman']);
+    expect(listFormatRefused(parsed.blocks, 0, parsed.listFormats ?? {})).toBe(true);
+    expect(listFormatRefused(parsed.blocks, 2, { [parsed.blocks[0]!.id]: 'roman', [parsed.blocks[0]!.children[0]!.id]: 'numbers' })).toBe(false);
+    expect(listFormatRefused(parsed.blocks, 0, {})).toBe(false);
   });
 });
 

@@ -276,3 +276,75 @@ describe('users/me: bot.workspace_id and bot.workspace_limits', () => {
     expect((await send('PATCH', '/api/workspace', owner, { max_file_mb: 20 })).status).toBe(200);
   });
 });
+
+describe('parent_block upkeep (review round 2)', () => {
+  const d1Body = async (page: string) => JSON.parse((await e.DB.prepare('SELECT content_json FROM pages WHERE id = ?').bind(page).first<string>('content_json')) ?? '[]') as Block[];
+  /** The id of the block holding page or database `id`'s own block in `blocks` (null at the top, undefined when absent). */
+  function holderOf(blocks: Block[], id: string, parent: string | null = null): string | null | undefined {
+    for (const b of blocks) {
+      const p = b.props as Record<string, unknown>;
+      if ((b.type === 'subpage' && p.pageId === id) || (b.type === 'database' && p.databaseId === id && !p.linkId)) return parent;
+      const inner = holderOf(b.children ?? [], id, b.id);
+      if (inner !== undefined) return inner;
+    }
+    return undefined;
+  }
+
+  it('finding 1: a database moved away (into a page whose room already copied) and back to the top of its old page reads that page, not its old column', async () => {
+    const p = await pageFor([[owner, 'full'], [member, 'edit']], 'Gidip dönülen sayfa');
+    const q = await pageFor([[owner, 'full'], [member, 'edit']], 'Uğranan sayfa');
+    const db = await newDb(owner, 'Gidip dönen kaynak', [], [], { parent: p, subpageBlock: false });
+    const column = crypto.randomUUID();
+    await setBody(p, [block('columnList', {}, [block('column', {}, [block('paragraph'), block('subpage', { pageId: db.id, label: 'Gidip dönen kaynak' })], column), block('column', {}, [block('paragraph')])])]);
+    await setBody(q, [block('paragraph')]);
+    expect((await v1ok('GET', `/v1/data_sources/${db.id}`, memberRead)).database_parent).toEqual({ type: 'block_id', block_id: column });
+    const move = async (to: string) => expect((await send('POST', `/api/pages/${db.id}/move`, owner, { parent: { kind: 'page', id: to } })).status).toBe(200);
+    await move(q);
+    const { until } = await import('./room-client');
+    await until(async () => holderOf(await d1Body(q), db.id) === null && holderOf(await d1Body(p), db.id) === undefined, 5000, 'the move relinks');
+    await move(p);
+    await until(async () => holderOf(await d1Body(p), db.id) === null, 5000, 'the move back relinks at the top');
+    // The column is still in P (it holds a paragraph) and in P's index; the database is at the top.
+    expect((await v1ok('GET', `/v1/data_sources/${db.id}`, memberRead)).database_parent).toEqual({ type: 'page_id', page_id: p });
+    expect(resultOf(await searchSources(memberRead, 'Gidip dönen kaynak'), db.id).database_parent).toEqual({ type: 'page_id', page_id: p });
+    expect((await v1ok('GET', `/v1/databases/${db.id}`, memberRead)).parent).toEqual({ type: 'page_id', page_id: p });
+  });
+
+  it('finding 2: a duplicated page\'s nested database names the copy\'s column at once (no edit, no blocks read)', async () => {
+    const p = await pageFor([[owner, 'full'], [member, 'edit']], 'Çoğaltılan sayfa');
+    const db = await newDb(owner, 'Çoğaltılan kaynak', [], [], { parent: p, subpageBlock: false });
+    await setBody(p, [block('columnList', {}, [block('column', {}, [block('subpage', { pageId: db.id, label: 'Çoğaltılan kaynak' })]), block('column', {}, [block('paragraph')])])]);
+    const res = await send('POST', `/api/pages/${p}/duplicate`, owner, {});
+    expect(res.status, await res.clone().text()).toBe(201);
+    const copy = ((await res.json()) as { page: { id: string } }).page.id;
+    const dbCopy = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'database'`).bind(copy).first<{ id: string }>())!.id;
+    const holder = holderOf(await d1Body(copy), dbCopy);
+    expect(typeof holder).toBe('string');
+    // Written with the copy itself (the copy's room may wake later, or never): stored and indexed when the duplicate answers.
+    const stored = await e.DB.prepare('SELECT d.parent_block AS b, (SELECT page_id FROM block_index WHERE block_id = d.parent_block) AS ix FROM databases d WHERE d.page_id = ?').bind(dbCopy).first<{ b: string | null; ix: string | null }>();
+    expect(stored).toEqual({ b: holder, ix: copy });
+    expect((await v1ok('GET', `/v1/data_sources/${dbCopy}`, memberRead)).database_parent).toEqual({ type: 'block_id', block_id: holder });
+    // The original keeps its own.
+    expect((await v1ok('GET', `/v1/data_sources/${db.id}`, memberRead)).database_parent.type).toBe('block_id');
+  });
+
+  it('finding 2: a template applied to a row gives the row\'s inline database copy its column at once', async () => {
+    const host = await newDb(owner, 'Şablonlu ana tablo', [], [[member, 'edit']]);
+    const made = await send('POST', `/api/databases/${host.id}/templates`, owner, { title: 'Sütunlu şablon' });
+    expect(made.status).toBe(201);
+    const tpl = ((await made.json()) as { template: { id: string } }).template.id;
+    const inner = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: tpl }, title: 'Şablondaki kaynak', inline: true, properties: [], subpage_block: false });
+    expect(inner.status).toBe(201);
+    const innerId = ((await inner.json()) as { page: { id: string } }).page.id;
+    await setBody(tpl, [block('columnList', {}, [block('column', {}, [block('database', { databaseId: innerId, linkId: '' })]), block('column', {}, [block('paragraph')])])]);
+    const [row] = await rows(owner, host.id, [{ title: '' }]);
+    const applied = await send('POST', `/api/pages/${row.id}/apply-template`, owner, { template: tpl, tz: 'UTC' });
+    expect(applied.status, await applied.clone().text()).toBe(200);
+    const dbCopy = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'database'`).bind(row.id).first<{ id: string }>())!.id;
+    const holder = holderOf(await d1Body(row.id), dbCopy);
+    expect(typeof holder).toBe('string');
+    const stored = await e.DB.prepare('SELECT d.parent_block AS b, (SELECT page_id FROM block_index WHERE block_id = d.parent_block) AS ix FROM databases d WHERE d.page_id = ?').bind(dbCopy).first<{ b: string | null; ix: string | null }>();
+    expect(stored).toEqual({ b: holder, ix: row.id });
+    expect((await v1ok('GET', `/v1/data_sources/${dbCopy}`, memberRead)).database_parent).toEqual({ type: 'block_id', block_id: holder });
+  });
+});

@@ -1,5 +1,5 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -1622,12 +1622,14 @@ export class PageRoom extends YServer {
       const slice = p.type === 'table' ? [] : p.children.slice(from, from + n);
       const found = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
       if ('ok' in found) return found;
-      // The parent's own nesting depth (a numbered item's list_format, Task 9c round 1).
-      const ctx = { ...found, depth: childrenDepth(blocks, grand) };
+      // The parent's own nesting depth and its children's (a numbered item's list_format), in one walk of the body.
+      const depths = childrenDepths(blocks, [grand, p.id]);
+      const ctx = { ...found, depth: depths.get(grand) ?? 0 };
       const shown = toNotionBlock(p, ctx);
       // A block that shows no children of its own (a sub-page or database block is its page).
       if (!shown.has_children || shown.id !== p.id) return { ok: false, status: 404, code: 'block_not_found' };
-      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: p.id, depth: childrenDepth(blocks, p.id) }));
+      const inner = { ...ctx, parentId: p.id, depth: depths.get(p.id) ?? 0 };
+      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, inner));
     }
     const next = from + n < ids.length ? ids[from + n]! : null;
     if (next !== null) {
@@ -1716,6 +1718,8 @@ export class PageRoom extends YServer {
       }
     }
     const ids = refIdsOf(named, view.origin).filter((id) => id !== view.pageId);
+    // An `after` naming a sub-page or database by its page's id counts only when the writer sees that page (Task 9c review round 2).
+    for (const op of ops) if (op.op === 'append' && op.after && op.after !== view.pageId && !ids.includes(op.after)) ids.push(op.after);
     const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     lap();
     if (ids.length > 0) {
@@ -1771,9 +1775,10 @@ export class PageRoom extends YServer {
         pageId: view.pageId, times: { ...view.times, edited_at: Math.max(view.times.edited_at, editedAt), edited_by: by.id },
         ...(files.signedFile ? { signedFile: files.signedFile } : {}),
       };
-      // The touched blocks' nesting depth (list_format, Task 9c round 1), in the body as the plan wrote it.
+      // The touched blocks' nesting depth (list_format), in the body as the plan wrote it: one walk for every parent touched.
+      const depths = childrenDepths(plan.result, plan.touched.map((t) => t.parent ?? null));
       const objects = plan.touched.flatMap((t) => t.blocks.map((b) => {
-        const o = toNotionBlock(b, { ...ctx, parentId: t.parent, depth: childrenDepth(plan.result, t.parent ?? null) });
+        const o = toNotionBlock(b, { ...ctx, parentId: t.parent, depth: depths.get(t.parent ?? null) ?? 0 });
         return t.op === 'delete' ? { ...o, archived: true, in_trash: true } : o;
       }));
       if (ops.length === 1 && ops[0]!.op !== 'append') return { ok: true, text: JSON.stringify(objects[0]) };

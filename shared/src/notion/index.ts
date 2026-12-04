@@ -58,6 +58,11 @@ export {
 export {
   colorUpdate,
   childrenDepth,
+  childrenDepths,
+  listFormat,
+  listFormatRefused,
+  LIST_FORMATS,
+  type ListFormat,
   containerIds,
   nestedOwnBlocks,
   findBlock,

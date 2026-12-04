@@ -802,3 +802,48 @@ describe('full-page database blocks (Task 9c round 1)', () => {
     expect(JSON.stringify(hidden)).not.toContain('Gizli tam sayfa');
   });
 });
+
+describe('review round 2 (Task 9c)', () => {
+  it('finding 5: `after` naming a hidden page or database is refused exactly as a missing id', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const secret = await pageFor([[ali, 'full']]);
+    const hiddenPage = await insertPage({ title: 'Gizli alt', createdBy: ali.id, parent: secret });
+    const hiddenDb = await newDb(ali, 'Gizli tablo', [], [], { parent: secret, subpageBlock: false });
+    const put = await send('PUT', `/api/pages/${parent}/content`, ali, { mode: 'replace', blocks: [
+      p('bir'), b('subpage', undefined, [], { pageId: hiddenPage, label: 'Gizli alt' }), b('subpage', undefined, [], { pageId: hiddenDb.id, label: 'Gizli tablo' }), p('iki'),
+    ] });
+    expect(put.status, await put.clone().text()).toBe(200);
+    const write = (after: string) => v1('PATCH', `/v1/blocks/${parent}/children`, beaToken, { after, children: [{ type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'x' } }] } }] });
+    const missing = await refused(await write(crypto.randomUUID()));
+    expect(missing).toEqual({ status: 400, code: 'validation_error', ernation_code: 'invalid_request' });
+    expect(await refused(await write(hiddenPage))).toEqual(missing);
+    expect(await refused(await write(hiddenDb.id))).toEqual(missing);
+    // The block id the list shows for a hidden one still works.
+    const shown = (await children(beaToken, parent)).map((k) => k.id);
+    expect(shown).not.toContain(hiddenPage);
+    expect((await v1('PATCH', `/v1/blocks/${parent}/children`, beaToken, { after: shown[1], children: [{ type: 'paragraph', paragraph: { rich_text: [] } }] })).status).toBe(200);
+  });
+
+  it('finding 7: list_format is applied only as it reads (its depth\'s); any other is refused with list_format_by_depth, on update, append and POST /v1/pages', async () => {
+    const n = (text: string, kids: Block[] = []) => b('numberedListItem', [t(text)], kids);
+    const inner = n('iki');
+    const top = n('bir', [inner]);
+    const page = await bodyPage([top]);
+    const rt = (s: string) => [{ type: 'text', text: { content: s } }];
+    const upd = (id: string, list_format: string) => v1('PATCH', `/v1/blocks/${id}`, beaToken, { numbered_list_item: { rich_text: rt('yeni'), list_format } });
+    // `top` is a container (it holds `inner`): an update reaches it.
+    expect((await upd(top.id, 'numbers')).status).toBe(200);
+    expect(await refused(await upd(top.id, 'roman'))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'list_format_by_depth' });
+    expect(await refused(await upd(top.id, 'kare'))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'invalid_block' });
+    const add = (id: string, list_format: string, kids?: unknown[]) =>
+      v1('PATCH', `/v1/blocks/${id}/children`, beaToken, { children: [{ type: 'numbered_list_item', numbered_list_item: { rich_text: rt('ek'), list_format, ...(kids ? { children: kids } : {}) } }] });
+    expect((await add(top.id, 'letters')).status).toBe(200);
+    expect(await refused(await add(top.id, 'numbers'))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'list_format_by_depth' });
+    // Nested in the request: one level further in.
+    expect((await add(page, 'numbers', [{ type: 'numbered_list_item', numbered_list_item: { rich_text: rt('iç'), list_format: 'letters' } }])).status).toBe(200);
+    expect(await refused(await add(page, 'numbers', [{ type: 'numbered_list_item', numbered_list_item: { rich_text: rt('iç'), list_format: 'numbers' } }]))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'list_format_by_depth' });
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const made = await v1('POST', '/v1/pages', beaToken, { parent: { page_id: parent }, properties: { title: { title: rt('Listeli') } }, children: [{ type: 'numbered_list_item', numbered_list_item: { rich_text: rt('a'), list_format: 'roman' } }] });
+    expect(await refused(made)).toEqual({ status: 400, code: 'validation_error', ernation_code: 'list_format_by_depth' });
+  });
+});

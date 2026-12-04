@@ -1,5 +1,5 @@
 import {
-  BLOCK_SPECS, colorUpdate, hasHiddenRefs, inlineSplice, mergeHiddenRefs, notionBlockType, refIdsOf, structureProblem, tableHasMergedCells,
+  BLOCK_SPECS, childrenDepth, colorUpdate, hasHiddenRefs, inlineSplice, listFormat, listFormatRefused, mergeHiddenRefs, notionBlockType, refIdsOf, structureProblem, tableHasMergedCells,
   type Block, type InlineContent, type RefView, type RichInline, type TableContent, type YBlockOp,
 } from '@ernation/shared';
 import { freshIds } from './edit-plan';
@@ -21,8 +21,8 @@ import { copyFits } from './flush';
  * block `id` and everything in it. Blocks and rich text may hold placeholders (`HiddenRef` items).
  */
 export type BlockOp =
-  | { op: 'append'; parent: string | null; after?: string; blocks: Block[] }
-  | { op: 'update'; id: string; type: string; block: { props?: Block['props']; content?: InlineContent[] }; color?: string; table?: { headerRows: number; headerCols: number } }
+  | { op: 'append'; parent: string | null; after?: string; blocks: Block[]; listFormats?: Record<string, string> }
+  | { op: 'update'; id: string; type: string; block: { props?: Block['props']; content?: InlineContent[] }; color?: string; table?: { headerRows: number; headerCols: number }; listFormat?: string }
   | { op: 'delete'; id: string };
 
 export type BlockRefusal = { ok: false; status: number; code: string; params?: Record<string, string | number> };
@@ -129,9 +129,13 @@ export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, ti
         if (parent.type === 'table' || parent.type === 'columnList' || parent.type === 'subpage' || parent.type === 'database' || parent.type === 'button') return refuse(400, 'invalid_block');
       }
       const siblings = path ? blockAt(path).children : blocks;
-      // `after` names a sibling as the list shows it: a sub-page or inline database block by its page's id (P7-R98 F10).
-      const afterBlock = op.after === undefined ? undefined : siblings.find((b) => b.id === op.after || listedId(b) === op.after);
+      // `after` names a sibling as the list shows it: a sub-page or inline database block by its page's id (P7-R98 F10),
+      // only when the writer sees that page; a hidden one is listed under its own block id, so its page's id
+      // is refused exactly as a missing one (hidden == missing, Task 9c review round 2).
+      const afterBlock = op.after === undefined ? undefined : siblings.find((b) => b.id === op.after || (listedId(b) === op.after && listedId(b) !== b.id && view.visible(op.after)));
       if (op.after !== undefined && !afterBlock) return refuse(400, 'invalid_request');
+      // A numbered item's list_format must be the one its place draws (Task 9c review round 2).
+      if (op.listFormats && listFormatRefused(op.blocks, childrenDepth(blocks, op.parent), op.listFormats)) return refuse(400, 'list_format_by_depth');
       const bad = newBlocksRefused(op.blocks, view);
       if (bad) return hiddenChanged(bad);
       const added = labelled(freshIds(op.blocks, blocks), titleOf);
@@ -159,6 +163,8 @@ export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, ti
     }
     // An update names the block's own type (Notion refuses another), and only a block that reads as itself.
     if (notionBlockType(target) !== op.type || hasHiddenRefs([{ ...target, content: undefined, children: [] } as Block], view)) return refuse(400, 'invalid_block');
+    // list_format: only the one the block's depth draws (ErNation stores none; Task 9c review round 2).
+    if (op.listFormat !== undefined && (target.type !== 'numberedListItem' || op.listFormat !== listFormat(childrenDepth(blocks, parentId)))) return refuse(400, 'list_format_by_depth');
     // A merged table has no Notion shape to write through (its cells read at their real columns): refused (P7-R98 F4).
     if (target.type === 'table' && tableHasMergedCells(target)) return refuse(400, 'table_has_merged_cells');
     let content = target.content;
