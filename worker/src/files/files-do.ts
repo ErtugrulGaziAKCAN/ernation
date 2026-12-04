@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../env';
+import { partStream, type PartBody } from './multipart';
 
 /** The chunk size: one SQLite row per MB (a DO row holds at most 2 MB). */
 export const CHUNK_BYTES = 1024 * 1024;
@@ -38,11 +39,19 @@ export class Files extends DurableObject {
    * caller rolls back the same way and the runtime logs no rejected call. A full object
    * (SQLITE_FULL) deletes it too (`storage_full`). `upTo`: `size` is only the most the body may
    * hold (a multipart part whose envelope's last line break is optional: /v1/file_uploads); a shorter
-   * body is kept and `bytes` says how long it was.
+   * body is kept and `bytes` says how long it was. `part`: `body` is a whole multipart request body
+   * whose file starts after `part.skip` bytes (`filePart`); the end of the part is found here, in
+   * the object's CPU budget, never in the Worker's (P8-R112). A malformed end is a `stream_error`.
    */
-  async put(fileId: string, pageId: string, body: ReadableStream<Uint8Array>, size: number, opts: { upTo?: boolean } = {}): Promise<PutResult> {
+  async put(
+    fileId: string,
+    pageId: string,
+    body: ReadableStream<Uint8Array>,
+    size: number,
+    opts: { upTo?: boolean; part?: Omit<PartBody, 'stream'> } = {},
+  ): Promise<PutResult> {
     const lengthOf = (i: number) => Math.max(0, Math.min(CHUNK_BYTES, size - i * CHUNK_BYTES));
-    const reader = body.getReader();
+    const reader = (opts.part ? partStream({ ...opts.part, stream: body }) : body).getReader();
     let i = 0;
     let buf = new Uint8Array(lengthOf(0));
     let fill = 0;

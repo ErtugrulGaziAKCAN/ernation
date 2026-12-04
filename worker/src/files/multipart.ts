@@ -6,18 +6,39 @@ import { Buffer } from 'node:buffer';
 // part must be the last one and the body must end with the closing delimiter (`\r\n--<boundary>--`,
 // with or without the line break encoders differ on), so the file holds the Content-Length less the
 // envelope, or 2 bytes less: `size` is the most it can be and the store takes a shorter body
-// (Files.put `upTo`). The stream errors when the body ends otherwise, or when another part follows
-// the file (the delimiter is searched with Buffer's native indexOf, not a byte loop).
+// (Files.put `upTo`).
+//
+// The Worker never reads the file itself (P8-R112: searching every chunk for the delimiter cost the
+// Worker ~14 ms CPU a MB, 132 ms for a 9.3 MB import file, on a 10 ms plan): `filePart` reads the
+// part headers from one branch of a `tee()` of the request body and cancels that branch; the other
+// branch, never read here, goes to the Files Durable Object through RPC (an RPC call refuses a
+// stream already read from). The runtime tees and pumps a request body natively, so the Worker's
+// JavaScript touches no chunk of the file. The object, which has its own CPU budget, skips the
+// headers and finds the end of the part (`partStream`, Files.put `part`): the stream errors when the
+// body ends otherwise, or when another part follows the file (the delimiter is searched with
+// Buffer's native indexOf, not a byte loop).
 
 /** Part headers read before the file part, at most. */
 const HEAD_BYTES = 65_536;
+
+/**
+ * A file part's bytes as the Worker hands them on unread: the whole request body (an unread branch)
+ * and where the file starts in it. Plain data, so an RPC call carries it.
+ */
+export type PartBody = {
+  boundary: string;
+  /** The bytes before the file: the fields and part headers the Worker read (at most HEAD_BYTES). */
+  skip: number;
+  /** The whole request body, unread. */
+  stream: ReadableStream<Uint8Array>;
+};
 
 export type FilePart = {
   /** The part's own Content-Type (lower case, no parameters), or null. */
   type: string | null;
   /** The most bytes the file can hold: Content-Length less the envelope (it is 2 bytes shorter when the body ends with a line break). */
   size: number;
-  body: ReadableStream<Uint8Array>;
+  body: PartBody;
   /** The text fields before the file part (`name="…"` → its value as UTF-8), within the HEAD_BYTES read. */
   fields: Record<string, string>;
 };
@@ -60,17 +81,20 @@ function partHeaders(text: string): { name: string | null; type: string | null }
 /**
  * The `file` part of `request` (its body is a multipart form of `contentLength` bytes), or null
  * when it is no such form, the part is not found within the first HEAD_BYTES, or the sizes cannot
- * add up. The returned stream gives exactly `size` bytes or errors.
+ * add up. Reads only up to the end of the part headers; the file's bytes are handed on unread
+ * (`body`, for Files.put `part`, whose `partStream` gives at most `size` bytes or errors).
  */
 export async function filePart(request: Request, contentLength: number): Promise<FilePart | null> {
   const boundary = boundaryOf(request.headers.get('content-type') ?? undefined);
   if (boundary === null || !request.body) return null;
-  const reader = request.body.getReader();
+  // The headers are read from one branch; the other goes on unread.
+  const [headBranch, stream] = request.body.tee();
+  const reader = headBranch.getReader();
   const delimiter = enc.encode(`\r\n--${boundary}`);
   const trailer = enc.encode(`\r\n--${boundary}--\r\n`);
   const short = trailer.subarray(0, trailer.byteLength - 2);
   const fail = async () => {
-    await reader.cancel().catch(() => {});
+    await Promise.all([reader.cancel().catch(() => {}), stream.cancel().catch(() => {})]);
     return null;
   };
 
@@ -106,14 +130,36 @@ export async function filePart(request: Request, contentLength: number): Promise
   // `head` holds 2 bytes the body never had.
   const size = contentLength - (found.start - 2) - short.byteLength;
   if (size < 0) return fail();
+  // The branch read here is done with; the file goes on in the unread one. Not awaited: a tee
+  // branch's cancel settles only once the other branch is cancelled or read to its end.
+  void reader.cancel().catch(() => {});
+  return { type: found.type, size, body: { boundary, skip: found.start - 2, stream }, fields };
+}
 
+/**
+ * The file's bytes of a part body (run by the Files Durable Object, never by the Worker): the body
+ * after its first `skip` bytes, up to the closing delimiter, which is cut off. Errors
+ * (`multipart_end`) when the body does not end with the closing delimiter (and maybe a line
+ * break), or (`multipart_more_parts`) when another part follows the file.
+ */
+export function partStream(part: PartBody): ReadableStream<Uint8Array> {
+  const delimiter = enc.encode(`\r\n--${part.boundary}`);
+  const trailer = enc.encode(`\r\n--${part.boundary}--\r\n`);
+  const short = trailer.subarray(0, trailer.byteLength - 2);
   const K = trailer.byteLength;
-  let held = head.subarray(found.start);
-  const body = new ReadableStream<Uint8Array>({
+  const reader = part.stream.getReader();
+  let held: Uint8Array = new Uint8Array(0);
+  /** Header bytes still to drop. */
+  let skip = part.skip;
+  return new ReadableStream<Uint8Array>({
     async pull(ctrl) {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) {
+          if (skip > 0) {
+            ctrl.error(new Error('multipart_end'));
+            return;
+          }
           // The body ends with the closing delimiter (and maybe a line break); no delimiter comes before it.
           const endsWith = (t: Uint8Array) => held.byteLength >= t.byteLength && find(held, t, held.byteLength - t.byteLength) === held.byteLength - t.byteLength;
           const n = endsWith(trailer) ? held.byteLength - K : endsWith(short) ? held.byteLength - short.byteLength : -1;
@@ -126,7 +172,14 @@ export async function filePart(request: Request, contentLength: number): Promise
           ctrl.close();
           return;
         }
-        const all = concat(held, value);
+        let chunk = value;
+        if (skip > 0) {
+          const n = Math.min(skip, chunk.byteLength);
+          skip -= n;
+          chunk = chunk.subarray(n);
+          if (chunk.byteLength === 0) continue;
+        }
+        const all = concat(held, chunk);
         if (all.byteLength <= K) {
           held = all;
           continue;
@@ -147,6 +200,4 @@ export async function filePart(request: Request, contentLength: number): Promise
       await reader.cancel().catch(() => {});
     },
   });
-  // The bytes already read past the headers are checked like the rest (the first pull sees them with the next chunk, or at the end).
-  return { type: found.type, size, body, fields };
 }
