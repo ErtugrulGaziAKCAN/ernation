@@ -118,11 +118,12 @@ test('a part of the whole-workspace export gets "Parça n/total" as its Save dia
   for (const other of ['Proje.zip', 'ErNation-2026-12-04-parca-2.zip', 'ErNation-2026-12-04-parca-0-3.zip', 'x-ErNation-2026-12-04-parca-1-1.zip']) {
     assert.equal(saveDialog(other, DOWNLOADS, 'tr').title, undefined, other);
   }
-  // The window's download carries it through setSaveDialogOptions.
-  const downloads = [];
-  const handle = createDownloadHandler({ downloads: () => DOWNLOADS, locale: () => 'tr', fromWebContents: () => ({ id: 'main' }), showSaveDialog: () => Promise.resolve({ canceled: true }) });
+  // The window's download carries it through setSaveDialogOptions, with no dialog of ours.
+  const asked = [];
+  const handle = createDownloadHandler({ downloads: () => DOWNLOADS, locale: () => 'tr', fromWebContents: () => ({ id: 'main' }), showSaveDialog: (w, o) => (asked.push([w, o]), Promise.resolve({ canceled: true })) });
   const part = item(name);
   handle(event(), part, { id: 'page' });
   assert.deepEqual(part.calls, [['options', saveDialog(name, DOWNLOADS, 'tr')]]);
-  assert.deepEqual(downloads, []);
+  assert.equal(part.calls[0][1].title, 'Parça 2/3');
+  assert.deepEqual(asked, []);
 });

@@ -67,7 +67,7 @@ function WorkspaceExportDialog({ onClose }: { onClose(): void }) {
         if (c.signal.aborted) return;
         if (r.done) {
           finished = true;
-          toast(r.value.problems.length ? `${t.finished(r.value.parts)}. ${x.failedFiles(r.value.problems.length)}` : t.finished(r.value.parts));
+          toast(r.value.problems.length ? `${t.finished(r.value.parts)}. ${t.problems(r.value.problems.length)}` : t.finished(r.value.parts));
           onClose();
           return;
         }
@@ -96,6 +96,7 @@ function WorkspaceExportDialog({ onClose }: { onClose(): void }) {
   };
 
   const running = progress !== null;
+  const label = progress === null ? '' : progress.total > 0 ? t.progress(progress.done, progress.total, progress.part) : t.planning;
   const toggle = (id: string, label: string, checked: boolean, onChange: (on: boolean) => void) => (
     <label className="io-row" htmlFor={id}>
       <span className="io-row-label">{label}</span>
@@ -115,10 +116,13 @@ function WorkspaceExportDialog({ onClose }: { onClose(): void }) {
         {toggle('workspace-export-files', x.files, opts.files, (on) => setOpts((o) => ({ ...o, files: on })))}
         {toggle('workspace-export-folders', x.folders, opts.folders, (on) => setOpts((o) => ({ ...o, folders: on })))}
         <p className="io-note">{t.note}</p>
+        <p className="io-note">{t.archivedNote}</p>
+        <p className="io-note">{t.snapshotNote}</p>
         {running && (
           <div className="io-progress" role="status" data-testid="workspace-export-progress">
-            <progress max={Math.max(progress.total, 1)} value={progress.done} aria-label={t.progress(progress.done, progress.total, progress.part)} />
-            <span>{t.progress(progress.done, progress.total, progress.part)}</span>
+            {/* While the plan is read the total is not known: an indeterminate bar (review F13). */}
+            {progress.total > 0 ? <progress max={progress.total} value={progress.done} aria-label={label} /> : <progress aria-label={label} />}
+            <span>{label}</span>
           </div>
         )}
         {error && (

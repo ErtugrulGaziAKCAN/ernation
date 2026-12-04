@@ -1940,13 +1940,26 @@ export const en: Messages = {
   workspaceExport: {
     entry: 'Export all workspace content',
     note: 'Only pages you can open are included; the nightly backup holds the full copy.',
+    archivedNote: 'Archived teamspaces are not included; the nightly backup holds them too.',
+    snapshotNote: 'The export is not a snapshot: changes made while it runs may or may not be included.',
+    planning: 'Preparing…',
     progress: (done: number, total: number, part: number) => `Preparing… ${done}/${total} · part ${part}`,
-    archived: (name: string) => `${name} (archived)`,
     readmeName: 'README.txt',
     readme: (parts: number) =>
-      `ErNation workspace export (${parts} parts).\r\n\r\nExtract every part into the same folder: each part has the same root folder, and together they rebuild the whole tree.\r\nOnly pages you can open are included; the nightly backup holds the full copy.\r\n`,
+      `ErNation workspace export (${parts} parts).\r\n\r\nExtract every part into the same folder: each part has the same root folder, and together they rebuild the whole tree.\r\nOnly pages you can open are included; the nightly backup holds the full copy. Archived teamspaces are not included; the nightly backup holds them too.\r\nThe export is not a snapshot: changes made while it ran may or may not be included.\r\nAnything that could not be exported is listed in ERRORS.txt in the last part.\r\n`,
+    errorsName: 'ERRORS.txt',
+    errorsHeader: 'These items could not be exported:',
+    failedFile: (path: string) => `File could not be read: ${path}`,
+    skippedFile: (path: string) => `File did not fit in its part: ${path}`,
+    failedPage: (path: string) => `Page body could not be read (title only): ${path}`,
+    failedCsv: (path: string) => `Database CSV could not be read: ${path}`,
+    failedProps: (path: string) => `Row properties could not be read: ${path}`,
+    failedVisible: (n: number) => `${n} links could not be checked; written as "Inaccessible page"`,
+    zipTooLarge: 'A part grew too large for the ZIP format.',
     finished: (parts: number) => `Export finished: ${parts} parts`,
+    problems: (n: number) => `${n} items could not be exported; see ERRORS.txt`,
   },
+
   templates: {
     newRow: 'New',
     more: 'Templates and empty page',

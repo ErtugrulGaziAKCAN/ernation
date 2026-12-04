@@ -111,6 +111,8 @@ test("the owner exports the workspace and the ZIP holds the teamspaces the owner
   await expect(dialog.getByRole('switch', { name: 'Dosyaları ve görselleri dahil et' })).toBeChecked();
   await expect(dialog.getByRole('switch', { name: 'Alt sayfalar için klasör oluştur' })).toBeChecked();
   await expect(dialog.getByText('Yalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.')).toBeVisible();
+  await expect(dialog.getByText("Arşivlenmiş teamspace'ler dahil edilmez; onlar da gece yedeğindedir.")).toBeVisible();
+  await expect(dialog.getByText('Dışa aktarma anlık bir kopya değildir: sürerken yapılan değişiklikler dahil olabilir ya da olmayabilir.')).toBeVisible();
 
   const download = owner.waitForEvent('download', { timeout: 150_000 });
   await dialog.getByTestId('workspace-export-start').click();

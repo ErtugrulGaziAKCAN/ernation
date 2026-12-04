@@ -1,6 +1,7 @@
 import { myAclsSql, teamspaceVisibleSql } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
+import { hasBodySql } from './csv-rows';
 import { exportRankSql, notTemplateSql, requireSession } from './export';
 
 // The whole-workspace export (Plan 9 Task 7, P9-R76/F21): its one route, the plan. Everything else
@@ -13,6 +14,12 @@ import { exportRankSql, notTemplateSql, requireSession } from './export';
 
 /** Pages one plan call lists at most (keyset paging by id), and the pages one export holds at most. */
 export const WORKSPACE_PLAN_PAGES = 2000;
+/**
+ * The estimated JSON bytes one plan call lists at most (review F11): the answer is one D1 value,
+ * which may not pass 2,000,000 bytes. A page is estimated at twice its title and icon in bytes (JSON
+ * escaping) plus 300 for its ids, keys and numbers; the first page always comes.
+ */
+export const WORKSPACE_PLAN_BYTES = 1_500_000;
 export const WORKSPACE_EXPORT_MAX = 50_000;
 
 /** The owner's web session only: an agent first (Plan 6's `account_session_required`), then anyone else. */
@@ -50,33 +57,44 @@ function headSql(role: string): string {
 }
 
 /**
- * One call's pages after id ?2 ('' for the first), in id order, at most ?3 (WORKSPACE_PLAN_PAGES):
- * `{ pages, next }` as JSON text D1 builds, in one pass over the pages (a CTE scanned again counts
- * its rows as reads again). A page's parent is named when it is a page in scope (a live page under
- * one of the ACLs; a parent under the child's own ACL needs no probe of `vis`), its space when the
- * user may know it; `bytes` is its body as Markdown in bytes plus its files' sizes (what a ZIP part
- * is packed by). `next`: the last id listed when a page in scope is left after it.
+ * One call's pages after id ?2 ('' for the first), in id order, at most ?3 (WORKSPACE_PLAN_PAGES)
+ * and at most ?4 estimated bytes (WORKSPACE_PLAN_BYTES): `{ pages, next }` as JSON text D1 builds,
+ * in one pass over the pages (a CTE scanned again counts its rows as reads again). A page's parent is
+ * named when it is a page in scope (a live page under one of the ACLs; a parent under the child's
+ * own ACL needs no probe of `vis`), its space when the user may know it. `bytes`: its body as
+ * Markdown in bytes plus its files' sizes; `file_bytes` and `files`: its files' part of that and
+ * their number (a part is packed by these; without files, by the body alone: review F1, F6);
+ * `has_body`: for a row, Plan 6's rule (`hasBodySql`; null for other kinds), whether it gets a file
+ * of its own (review F7). `next`: the last id listed when a page in scope is left after it.
  */
 function pagesSql(role: string): string {
   return `WITH ${visSql(role)}, ${knownSql},
+    fetched AS (SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.space_kind, p.space_id, p.acl_id,
+        COALESCE(length(CAST(p.content_md AS BLOB)), 0) AS md_bytes,
+        CASE WHEN p.kind = 'row' THEN COALESCE(${hasBodySql('p')}, 0) END AS has_body,
+        2 * (length(CAST(p.title AS BLOB)) + COALESCE(length(CAST(p.icon AS BLOB)), 0)) + 300 AS est
+      FROM pages p WHERE p.id > ?2 AND ${inScopeSql('p')} ORDER BY p.id LIMIT ?3),
+    windowed AS (SELECT f.*, SUM(f.est) OVER (ORDER BY f.id) AS upto FROM fetched f),
+    listed AS (SELECT w.*, (SELECT json_array(COUNT(*), COALESCE(SUM(fl.size), 0)) FROM files fl WHERE fl.page_id = w.id) AS fs
+      FROM windowed w WHERE w.upto <= ?4 OR w.upto = w.est),
     agg AS (SELECT json_group_array(json_object(
         'id', k.id,
         'parent_id', CASE WHEN k.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = k.parent_id AND pp.trashed_at IS NULL
           AND (pp.acl_id = k.acl_id OR pp.acl_id IN (SELECT acl_id FROM vis))) THEN k.parent_id END,
         'kind', k.kind, 'title', k.title, 'icon', k.icon,
         'space_id', CASE WHEN (k.space_kind = 'private' AND k.space_id = ?1) OR (k.space_kind = 'teamspace' AND k.space_id IN (SELECT id FROM known)) THEN k.space_id END,
-        'bytes', COALESCE(length(CAST(k.content_md AS BLOB)), 0) + COALESCE((SELECT SUM(f.size) FROM files f WHERE f.page_id = k.id), 0))) AS pages,
-      MAX(k.id) AS last, COUNT(*) AS n
-      FROM (SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.space_kind, p.space_id, p.acl_id, p.content_md
-        FROM pages p WHERE p.id > ?2 AND ${inScopeSql('p')} ORDER BY p.id LIMIT ?3) k)
+        'bytes', k.md_bytes + (k.fs ->> '$[1]'), 'file_bytes', k.fs ->> '$[1]', 'files', k.fs ->> '$[0]',
+        'has_body', json(CASE k.has_body WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END))) AS pages,
+      MAX(k.id) AS last
+      FROM listed k)
     SELECT json_object('pages', json(agg.pages),
-      'next', CASE WHEN agg.n = ?3 AND EXISTS (SELECT 1 FROM pages p WHERE p.id > agg.last AND ${inScopeSql('p')}) THEN agg.last END) AS j
+      'next', CASE WHEN EXISTS (SELECT 1 FROM pages p WHERE p.id > agg.last AND ${inScopeSql('p')}) THEN agg.last END) AS j
     FROM agg`;
 }
 
 /** The plan call's statements for user `uid`: the head (first call only) and the pages after `cursor`. */
 export function workspacePlanSql(db: D1Database, uid: string, role: string, cursor: string | null): D1PreparedStatement[] {
-  const pages = db.prepare(pagesSql(role)).bind(uid, cursor ?? '', WORKSPACE_PLAN_PAGES);
+  const pages = db.prepare(pagesSql(role)).bind(uid, cursor ?? '', WORKSPACE_PLAN_PAGES, WORKSPACE_PLAN_BYTES);
   return cursor === null ? [db.prepare(headSql(role)).bind(uid), pages] : [pages];
 }
 

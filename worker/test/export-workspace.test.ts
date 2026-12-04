@@ -1,9 +1,9 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
-import { WORKSPACE_PLAN_PAGES, workspacePlanSql } from '../src/export/workspace';
+import { WORKSPACE_PLAN_BYTES, WORKSPACE_PLAN_PAGES, workspacePlanSql } from '../src/export/workspace';
 import { apiCapabilityRow } from '../src/v1/api-capability';
-import { dbHelpers, json, refusal, rows } from './db-helpers';
+import { dbHelpers, json, pid, refusal, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
 
 // The whole-workspace export's plan (Plan 9 Task 7, P9-R76/F21): POST /api/export/workspace/plan,
@@ -31,7 +31,7 @@ beforeAll(async () => {
 
 const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 
-type PlanPage = { id: string; parent_id: string | null; kind: string; title: string; icon: string | null; space_id: string | null; bytes: number };
+type PlanPage = { id: string; parent_id: string | null; kind: string; title: string; icon: string | null; space_id: string | null; bytes: number; file_bytes: number; files: number; has_body: boolean | null };
 type Space = { id: string; kind: 'teamspace' | 'private'; name: string; archived: boolean };
 type Plan = { spaces?: Space[]; pages: PlanPage[]; next: string | null };
 
@@ -91,9 +91,22 @@ describe('workspace export plan: scope', () => {
       e.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at) VALUES (?1, ?2, 'a.png', 'image/png', 1000, 1, ?3, 1)`).bind(crypto.randomUUID(), ids.open, owner.id),
       e.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at) VALUES (?1, ?2, 'b.pdf', 'application/pdf', 234, 1, ?3, 1)`).bind(crypto.randomUUID(), ids.open, owner.id),
     ]);
-    // A private teamspace the owner is not in.
+    // A private teamspace the owner is not in, and a page of it shared with the owner.
     const closed = await createTeamspace(ali, 'Ali’nin gizli alanı', 'private');
+    ids.closedTs = closed;
     ids.privateTs = await insertPage({ title: 'Gizli alan sayfası', createdBy: ali.id, teamspace: closed });
+    ids.privateTsShared = await insertPage({ title: 'Kapalı alandan paylaşılan', createdBy: ali.id, teamspace: closed });
+    await ownAcl(ids.privateTsShared, [[ali, 'full'], [owner, 'view']]);
+    // An archived teamspace with a page (archived: `none` for everyone, P9-R76).
+    ids.archivedTs = await createTeamspace(owner, 'Eski alan', 'open');
+    ids.archivedPage = await insertPage({ title: 'Arşivdeki sayfa', createdBy: owner.id, teamspace: ids.archivedTs });
+    await e.DB.prepare('UPDATE teamspaces SET archived_at = 1 WHERE id = ?').bind(ids.archivedTs).run();
+    // A database the owner cannot open, with one row shared with them (review F4).
+    const ik = await newDb(ali, 'İK', [{ name: 'Puan', type: 'number' }]);
+    ids.ik = ik.id;
+    const [shared] = await rows(ali, ik.id, [{ title: 'Paylaşılan satır', values: { [pid(ik.schema, 'Puan')]: 7 } }]);
+    ids.sharedRow = shared.id;
+    await ownAcl(shared.id, [[ali, 'full'], [owner, 'view']]);
     // A custom ACL without the owner, and a page under it.
     ids.custom = await insertPage({ title: 'Özel izinli', createdBy: ali.id, teamspace: ts });
     await ownAcl(ids.custom, [[ali, 'full']]);
@@ -117,6 +130,14 @@ describe('workspace export plan: scope', () => {
     ids.row = made[0].id;
     ids.hiddenRow = made[1].id;
     await ownAcl(made[1].id, [[ali, 'full']]);
+    // Plan 6's has_body: text is a body; one empty paragraph is none, whatever the Markdown copy says.
+    const [withBody, emptyPara] = await rows(owner, db.id, [{ title: 'Gövdeli görev' }, { title: 'Boş paragraflı' }]);
+    ids.bodyRow = withBody.id;
+    ids.emptyRow = emptyPara.id;
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET content_text = 'Not', content_json = ?2, content_md = 'Not' WHERE id = ?1`).bind(withBody.id, JSON.stringify([{ id: 'b', type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Not', styles: {} }], children: [] }])),
+      e.DB.prepare(`UPDATE pages SET content_text = '', content_json = ?2, content_md = ' ' WHERE id = ?1`).bind(emptyPara.id, JSON.stringify([{ id: 'b', type: 'paragraph', props: {}, content: [], children: [] }])),
+    ]);
     const res = await send('POST', `/api/databases/${db.id}/templates`, owner, { title: 'Toplantı şablonu' });
     expect(res.status, await res.clone().text()).toBe(201);
     ids.template = ((await res.json()) as { template: { id: string } }).template.id;
@@ -186,7 +207,10 @@ describe('workspace export plan: scope', () => {
 
   it('the plan lists parents, spaces and bytes (the body as Markdown bytes plus the page’s files)', async () => {
     const { pages } = await wholePlan(owner);
-    expect(pages.find((p) => p.id === ids.open)).toEqual({ id: ids.open, parent_id: null, kind: 'page', title: 'Ortak sayfa', icon: null, space_id: ts, bytes: new TextEncoder().encode('Çalışma ğüş').length + 1234 });
+    expect(pages.find((p) => p.id === ids.open)).toEqual({
+      id: ids.open, parent_id: null, kind: 'page', title: 'Ortak sayfa', icon: null, space_id: ts,
+      bytes: new TextEncoder().encode('Çalışma ğüş').length + 1234, file_bytes: 1234, files: 2, has_body: null,
+    });
     expect(pages.find((p) => p.id === ids.child)).toMatchObject({ parent_id: ids.open, space_id: ts, bytes: 0 });
     // Keyset order: by id.
     const order = pages.map((p) => p.id);
@@ -208,13 +232,79 @@ describe('workspace export plan: scope', () => {
     const text = await res.text();
     expect(res.status, text).toBe(200);
     const answer = JSON.parse(text) as { rows: { id: string; title: string }[] };
-    expect(answer.rows.map((r) => r.id)).toEqual([ids.row]);
+    expect(answer.rows.map((r) => r.id).sort()).toEqual([ids.row, ids.bodyRow, ids.emptyRow].sort());
     expect(text).not.toContain('Gizli görev');
-    // Ali, who can open both rows, gets both.
-    expect(((await json(await send('POST', `/api/databases/${ids.db}/export`, ali, { tz: 'Europe/Istanbul', locale: 'tr' }))) as { rows: unknown[] }).rows).toHaveLength(2);
+    // Ali, who can open every row, gets the hidden one too.
+    expect(((await json(await send('POST', `/api/databases/${ids.db}/export`, ali, { tz: 'Europe/Istanbul', locale: 'tr' }))) as { rows: unknown[] }).rows).toHaveLength(4);
   });
 
-  it('the backup routes have capability rows and census entries (the plan route: a read sent as POST)', () => {
+  it('a page of a private teamspace the owner is not in, shared with them, is in it; the teamspace is not named', async () => {
+    const { pages, text, spaces } = await wholePlan(owner);
+    expect(pages.find((p) => p.id === ids.privateTsShared)).toMatchObject({ parent_id: null, space_id: null, title: 'Kapalı alandan paylaşılan' });
+    expect(text).not.toContain(ids.closedTs);
+    expect(text).not.toContain('Ali’nin gizli alanı');
+    expect(spaces.map((s) => s.id)).not.toContain(ids.closedTs);
+  });
+
+  it('archived teamspaces are not in the export, nor in its spaces (P9-R76: they are in the nightly backup)', async () => {
+    const { text, spaces } = await wholePlan(owner);
+    expect(text).not.toContain(ids.archivedPage);
+    expect(text).not.toContain(ids.archivedTs);
+    expect(titleIn(text, 'Arşivdeki sayfa')).toBe(false);
+    expect(spaces.every((s) => s.archived === false)).toBe(true);
+  });
+
+  it('a row the owner can open in a database they cannot open: listed with its parent masked; its properties come through GET /api/pages/:id/properties (review F4)', async () => {
+    const { pages, text } = await wholePlan(owner);
+    expect(pages.find((p) => p.id === ids.sharedRow)).toMatchObject({ kind: 'row', parent_id: null, title: 'Paylaşılan satır', has_body: false });
+    expect(text).not.toContain(ids.ik);
+    const res = await send('GET', `/api/pages/${ids.sharedRow}/properties?tz=Europe/Istanbul&locale=tr`, owner);
+    const body = await res.text();
+    expect(res.status, body).toBe(200);
+    const props = JSON.parse(body) as { database: { title: string | null; schema: { properties: { id: string; name: string }[] } }; row: { values: Record<string, unknown> } };
+    expect(props.database.title).toBeNull();
+    const puan = props.database.schema.properties.find((p) => p.name === 'Puan')!;
+    expect(props.row.values[puan.id]).toBe(7);
+  });
+
+  it('has_body follows Plan 6’s rule for rows: text is a body, one empty paragraph is none; other kinds carry null (review F7)', async () => {
+    const { pages } = await wholePlan(owner);
+    const byId = new Map(pages.map((p) => [p.id, p]));
+    expect(byId.get(ids.bodyRow!)!.has_body).toBe(true);
+    expect(byId.get(ids.emptyRow!)!.has_body).toBe(false);
+    expect(byId.get(ids.emptyRow!)!.bytes).toBe(1);
+    expect(byId.get(ids.row!)!.has_body).toBe(false);
+    expect(byId.get(ids.db!)!.has_body).toBeNull();
+  });
+
+  it('a plan page is bounded by bytes too: 800 pages with 2,000-character titles come in several calls under the budget, with no repeats (review F11)', async () => {
+    const before = (await wholePlan(owner)).pages.length;
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 800)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Uzun ' || i || ' ' || replace(hex(zeroblob(1000)), '00', '"ş'), '', '', ?2, 1, ?2, 1 FROM n`,
+    ).bind(ts, owner.id).run();
+    const sizes: number[] = [];
+    let cursor: string | null = null;
+    const seen: string[] = [];
+    do {
+      const res = await planCall(owner, cursor ? { cursor } : {});
+      const text = await res.text();
+      expect(res.status, text.slice(0, 200)).toBe(200);
+      sizes.push(new TextEncoder().encode(text).length);
+      const plan = JSON.parse(text) as Plan;
+      seen.push(...plan.pages.map((p) => p.id));
+      cursor = plan.next;
+    } while (cursor);
+    expect(seen).toHaveLength(before + 800);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(sizes.length).toBeGreaterThanOrEqual(3);
+    for (const n of sizes) expect(n).toBeLessThanOrEqual(WORKSPACE_PLAN_BYTES + 20_000);
+    // Out of the way of the paging tests below.
+    await e.DB.prepare(`UPDATE pages SET trashed_at = 1 WHERE title LIKE 'Uzun %' AND space_id = ?`).bind(ts).run();
+  });
+
+  it('the plan route has its capability row (a read; the census line is import-census.test.ts’s)', () => {
     expect(apiCapabilityRow('POST', '/api/export/workspace/plan')).toEqual({ route: '/api/export/workspace/plan', caps: ['read_content'] });
   });
 });
@@ -248,10 +338,11 @@ describe('workspace export plan: paging and the cap', () => {
     } while (cursor);
     console.log(`workspace export plan rows read per call (6,000 pages, first with the count): ${reads.join(', ')}`);
     expect(reads).toHaveLength(3);
-    // About one read per page listed (measured 8,124, 2,058, 2,056); the first call also counts the
-    // scope (one read per page in it, up to the 50,001st).
-    expect(reads[0]!).toBeLessThanOrEqual(6000 + 2000 * 1.25);
-    for (const r of reads.slice(1)) expect(r).toBeLessThanOrEqual(2000 * 1.25);
+    // About three reads per page listed (the page, the byte window over the call's pages, its files;
+    // measured 13,226, 6,350, 6,388 with 800 trashed pages in the table); the first call also counts
+    // the scope (one read per page of the table, up to the 50,001st in scope).
+    expect(reads[0]!).toBeLessThanOrEqual(6800 * 1.1 + 2000 * 3.5);
+    for (const r of reads.slice(1)) expect(r).toBeLessThanOrEqual(2000 * 3.5);
   });
 
   it('50,001 pages → export_too_large', async () => {

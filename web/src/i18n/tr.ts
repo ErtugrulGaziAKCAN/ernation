@@ -1735,15 +1735,29 @@ export const tr = {
   workspaceExport: {
     entry: 'Çalışma alanını dışa aktar',
     note: 'Yalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.',
+    archivedNote: "Arşivlenmiş teamspace'ler dahil edilmez; onlar da gece yedeğindedir.",
+    snapshotNote: 'Dışa aktarma anlık bir kopya değildir: sürerken yapılan değişiklikler dahil olabilir ya da olmayabilir.',
+    /** While the plan is read (the total is not known yet). */
+    planning: 'Hazırlanıyor…',
     progress: (done: number, total: number, part: number) => `Hazırlanıyor… ${done}/${total} · parça ${part}`,
-    /** A teamspace that is archived, as its folder's name. */
-    archived: (name: string) => `${name} (arşiv)`,
     /** The note in the first part's root folder. */
     readmeName: 'OKUBENI.txt',
     readme: (parts: number) =>
-      `ErNation çalışma alanı dışa aktarması (${parts} parça).\r\n\r\nHer parçayı aynı klasöre çıkarın: her parçanın kök klasörü aynıdır, birlikte bütün ağacı yeniden kurarlar.\r\nYalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.\r\n`,
+      `ErNation çalışma alanı dışa aktarması (${parts} parça).\r\n\r\nHer parçayı aynı klasöre çıkarın: her parçanın kök klasörü aynıdır, birlikte bütün ağacı yeniden kurarlar.\r\nYalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir. Arşivlenmiş teamspace'ler dahil edilmez; onlar da gece yedeğindedir.\r\nDışa aktarma anlık bir kopya değildir: sürerken yapılan değişiklikler dahil olabilir ya da olmayabilir.\r\nDışa aktarılamayan öğeler varsa son parçadaki HATALAR.txt dosyasında listelenir.\r\n`,
+    /** What could not be exported, in the last part's root folder. */
+    errorsName: 'HATALAR.txt',
+    errorsHeader: 'Bu öğeler dışa aktarılamadı:',
+    failedFile: (path: string) => `Dosya alınamadı: ${path}`,
+    skippedFile: (path: string) => `Dosya parçaya sığmadı: ${path}`,
+    failedPage: (path: string) => `Sayfa gövdesi alınamadı (yalnız başlığı yazıldı): ${path}`,
+    failedCsv: (path: string) => `Veritabanının CSV’si alınamadı: ${path}`,
+    failedProps: (path: string) => `Satırın özellikleri alınamadı: ${path}`,
+    failedVisible: (n: number) => `${n} bağlantının hedefi denetlenemedi; "Erişilemeyen sayfa" olarak yazıldı`,
+    zipTooLarge: 'Bir parça ZIP biçimi için çok büyük oldu.',
     finished: (parts: number) => `Dışa aktarma bitti: ${parts} parça`,
+    problems: (n: number) => `${n} öğe dışa aktarılamadı; ayrıntılar HATALAR.txt dosyasında`,
   },
+
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {

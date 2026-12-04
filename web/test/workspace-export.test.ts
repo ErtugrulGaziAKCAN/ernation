@@ -22,6 +22,7 @@ const DB = '10000000-0000-4000-8000-000000000005';
 const R1 = '10000000-0000-4000-8000-000000000006';
 const R2 = '10000000-0000-4000-8000-000000000007';
 const SHARED = '10000000-0000-4000-8000-000000000008';
+const R3 = '10000000-0000-4000-8000-00000000000c';
 const HIDDEN = '90000000-0000-4000-8000-000000000009';
 const FILE_A = `/api/files/${A}/f0000000-0000-4000-8000-00000000000a`;
 const BROKEN = `/api/files/${A}/f0000000-0000-4000-8000-00000000000b`;
@@ -35,7 +36,20 @@ const image = (url: string, name: string): Block => ({
 });
 const mention = (id: string, label: string) => [{ type: 'mention', props: { kind: 'page', id, date: '', label }, content: undefined }] as Block['content'];
 
-type FakePage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; space_id: string | null; bytes: number; body?: Block[] };
+type FakePage = {
+  id: string;
+  parent_id: string | null;
+  kind: 'page' | 'database' | 'row';
+  title: string;
+  space_id: string | null;
+  bytes: number;
+  file_bytes?: number;
+  files?: number;
+  has_body?: boolean;
+  body?: Block[];
+  /** A row's GET /api/pages/:id/properties answer (a row whose database the owner cannot open). */
+  props?: { schema: { properties: unknown[] }; values: Record<string, unknown>; titles?: Record<string, string>; people?: Record<string, string> };
+};
 type Space = { id: string; kind: 'teamspace' | 'private'; name: string; archived: boolean };
 
 const SPACES: Space[] = [
@@ -44,17 +58,32 @@ const SPACES: Space[] = [
   { id: PAZ, kind: 'teamspace', name: 'Pazarlama', archived: false },
 ];
 
+type ServerOpts = {
+  files?: Record<string, Uint8Array>;
+  visible?: string[];
+  planPage?: number;
+  /** A status to answer instead, by call ("METHOD path") and its attempt number (1, 2, …). */
+  fail?: (call: string, attempt: number, body: Record<string, unknown>) => number | null;
+};
+
 /** A fetch stub answering the export routes from `pages`; `calls` records "METHOD path". */
-function server(pages: FakePage[], opts: { files?: Record<string, Uint8Array>; visible?: string[]; planPage?: number } = {}) {
+function server(pages: FakePage[], opts: ServerOpts = {}) {
   const calls: string[] = [];
   const bodies: Record<string, unknown>[] = [];
-  const json = (v: unknown) => new Response(JSON.stringify(v), { status: 200, headers: { 'content-type': 'application/json' } });
+  const attempts = new Map<string, number>();
+  const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'content-type': 'application/json' } });
   const sorted = [...pages].sort((a, b) => (a.id < b.id ? -1 : 1));
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
-    calls.push(`${method} ${url}`);
+    const call = `${method} ${url.split('?')[0]}`;
+    calls.push(call);
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
     bodies.push(body);
+    const key = `${call} ${JSON.stringify(body)}`;
+    const attempt = (attempts.get(key) ?? 0) + 1;
+    attempts.set(key, attempt);
+    const failed = opts.fail?.(call, attempt, body);
+    if (failed) return json({ error: 'x', code: 'unexpected' }, failed);
     if (url === '/api/export/workspace/plan') {
       const cursor = (body.cursor as string | undefined) ?? '';
       const size = opts.planPage ?? 2000;
@@ -62,7 +91,9 @@ function server(pages: FakePage[], opts: { files?: Record<string, Uint8Array>; v
       const listed = rest.slice(0, size);
       return json({
         ...(cursor ? {} : { spaces: SPACES }),
-        pages: listed.map(({ id, parent_id, kind, title, space_id, bytes }) => ({ id, parent_id, kind, title, icon: null, space_id, bytes })),
+        pages: listed.map(({ id, parent_id, kind, title, space_id, bytes, file_bytes, files, has_body }) => ({
+          id, parent_id, kind, title, icon: null, space_id, bytes, file_bytes: file_bytes ?? 0, files: files ?? 0, has_body: kind === 'row' ? (has_body ?? false) : null,
+        })),
         next: rest.length > size ? listed[listed.length - 1]!.id : null,
       });
     }
@@ -77,8 +108,21 @@ function server(pages: FakePage[], opts: { files?: Record<string, Uint8Array>; v
     const db = /^\/api\/databases\/([^/]+)\/export$/.exec(url);
     if (db) {
       const rows = pages.filter((p) => p.parent_id === db[1] && p.kind === 'row');
-      return json({ header: ['Ad'], csv: rows.map((r) => `${r.title}\r\n`).join(''), rows: rows.map((r) => ({ id: r.id, title: r.title, has_body: !!r.body?.length, has_pages: false })), next_cursor: null });
+      return json({ header: ['Ad'], csv: rows.map((r) => `${r.title}\r\n`).join(''), rows: rows.map((r) => ({ id: r.id, title: r.title, has_body: !!r.has_body, has_pages: false })), next_cursor: null });
     }
+    const props = /^\/api\/pages\/([^/?]+)\/properties\?/.exec(url);
+    if (props) {
+      const row = pages.find((p) => p.id === props[1]);
+      if (!row?.props) return json({ error: 'x', code: 'page_not_found' }, 404);
+      const { schema, values, titles, people } = row.props;
+      return json({
+        database: { id: 'hidden', title: null, schema },
+        row: { id: row.id, title: row.title, icon: null, level: 'view', position: 'a', parent_item: null, unique_id: null, created_at: 0, created_by: OWNER, edited_at: 0, edited_by: OWNER, props_edited_at: null, locked: false, values },
+        ...(titles ? { titles } : {}),
+        ...(people ? { people } : {}),
+      });
+    }
+    if (url === '/api/users') return json({ users: [{ id: OWNER, name: 'Sahip', email: 'sahip@ernation.test', role: 'owner' }] });
     if (url.startsWith('/api/files/')) {
       const data = opts.files?.[url];
       return data ? new Response(data as BlobPart, { status: 200 }) : new Response('{}', { status: 404 });
@@ -117,7 +161,7 @@ async function drain(gen: AsyncGenerator<{ done: number; total: number; part: nu
 /** Deps that collect the downloads. */
 function downloads(extra: Partial<WorkspaceExportDeps> = {}) {
   const saved: { name: string; blob: Blob }[] = [];
-  const deps: WorkspaceExportDeps = { download: (blob, name) => saved.push({ blob, name }), workspace: 'Ekip', now: NOW, ...extra };
+  const deps: WorkspaceExportDeps = { download: (blob, name) => saved.push({ blob, name }), workspace: 'Ekip', now: NOW, retryDelayMs: 0, ...extra };
   return { deps, saved };
 }
 
@@ -127,8 +171,21 @@ const WORKSPACE: FakePage[] = [
   { id: B, parent_id: null, kind: 'page', title: 'Kampanya', space_id: PAZ, bytes: 10, body: [para('Pazarlama')] },
   { id: P, parent_id: null, kind: 'page', title: 'Notlarım', space_id: OWNER, bytes: 10, body: [para('Özel not')] },
   { id: DB, parent_id: A, kind: 'database', title: 'Görevler', space_id: URUN, bytes: 0 },
-  { id: R1, parent_id: DB, kind: 'row', title: 'Satır 1', space_id: URUN, bytes: 20, body: [para('Satırın gövdesi')] },
-  { id: R2, parent_id: DB, kind: 'row', title: 'Satır 2', space_id: URUN, bytes: 0 },
+  { id: R1, parent_id: DB, kind: 'row', title: 'Satır 1', space_id: URUN, bytes: 20, has_body: true, body: [para('Satırın gövdesi')] },
+  // Bytes (a Markdown copy of an empty paragraph, a Files property's file) but no body by Plan 6's rule: no file of its own (review F7).
+  { id: R2, parent_id: DB, kind: 'row', title: 'Satır 2', space_id: URUN, bytes: 900, file_bytes: 899, files: 1, has_body: false },
+  // A row the owner can open in a database they cannot open: its parent is masked; it comes with its properties (review F4).
+  { id: R3, parent_id: null, kind: 'row', title: 'Paylaşılan satır', space_id: URUN, bytes: 0, has_body: false, props: {
+    schema: { properties: [
+      { id: 'ad', name: 'Ad', type: 'title', config: {} },
+      { id: 'puan', name: 'Puan', type: 'number', config: { format: 'number', decimals: null } },
+      { id: 'kisi', name: 'Sorumlu', type: 'people', config: {} },
+      { id: 'iliski', name: 'Proje', type: 'relation', config: { target: 'x' } },
+      { id: 'bos', name: 'Boş alan', type: 'rich_text', config: {} },
+    ] },
+    values: { puan: 7, kisi: [OWNER], iliski: [A] },
+    titles: { [A]: 'Yol haritası' },
+  } },
   { id: SHARED, parent_id: null, kind: 'page', title: 'Bana paylaşılan', space_id: null, bytes: 10, body: [para('Paylaşılan')] },
 ];
 const PNG = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
@@ -149,11 +206,12 @@ describe('runWorkspaceExport', () => {
   it('two teamspaces and a private page give the expected paths', async () => {
     const { deps, saved } = downloads();
     const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, deps));
-    expect(result).toEqual({ parts: 1, problems: ['bozuk.png'] });
+    expect(result).toEqual({ parts: 1, problems: ['Dosya alınamadı: Ekip/Ürün/Yol haritası/bozuk.png'] });
     expect(saved.map((s) => s.name)).toEqual(['ErNation-2026-12-04-parca-1-1.zip']);
     const files = await unzip(saved[0]!.blob);
     expect(new Set(files.keys())).toEqual(new Set([
       'Ekip/OKUBENI.txt',
+      'Ekip/HATALAR.txt',
       'Ekip/Pazarlama/Kampanya.md',
       'Ekip/Paylaşılanlar/Bana paylaşılan.md',
       'Ekip/Ürün/Yol haritası.md',
@@ -161,8 +219,18 @@ describe('runWorkspaceExport', () => {
       'Ekip/Ürün/Yol haritası/Görevler/Satır 1.md',
       'Ekip/Ürün/Yol haritası/plan.png',
       'Ekip/Ürün/Yol haritası/Çeyrek 1.md',
+      'Ekip/Ürün/Paylaşılan satır.md',
       'Ekip/Özel/Notlarım.md',
     ]));
+    // The row of a database the owner cannot open: its properties as the app shows them, names never emails.
+    const row = files.get('Ekip/Ürün/Paylaşılan satır.md')!;
+    expect(row).toContain('# Paylaşılan satır');
+    expect(row).toContain('- Puan: 7');
+    expect(row).toContain('- Sorumlu: Sahip');
+    expect(row).toContain('- Proje: Yol haritası');
+    expect(row).not.toContain('Boş alan');
+    expect(row).not.toContain('@');
+    expect(files.get('Ekip/HATALAR.txt')).toContain('Dosya alınamadı: Ekip/Ürün/Yol haritası/bozuk.png');
     const md = files.get('Ekip/Ürün/Yol haritası.md')!;
     expect(md).toContain('# Yol haritası');
     // A page the owner cannot open is never named (P6 F1); one the export holds is linked across folders.
@@ -171,7 +239,10 @@ describe('runWorkspaceExport', () => {
     expect(md).toContain('../Pazarlama/Kampanya.md');
     expect(md).toContain('Yol%20haritası/plan.png');
     expect(files.get('Ekip/Ürün/Yol haritası/Görevler.csv')).toContain('Satır 1');
-    expect(files.get('Ekip/OKUBENI.txt')).toMatch(/yalnız.*açabildiğiniz/i);
+    const readme = files.get('Ekip/OKUBENI.txt')!;
+    expect(readme).toMatch(/yalnız.*açabildiğiniz/i);
+    expect(readme).toContain('Arşivlenmiş teamspace');
+    expect(readme).toContain('anlık bir kopya değildir');
     // Without folders the sub-page sits beside its parent; a database still holds its rows.
     use(server(WORKSPACE, { files: { [FILE_A]: PNG } }));
     const flat = downloads();
@@ -192,7 +263,7 @@ describe('runWorkspaceExport', () => {
     expect(stub.calls.filter((c) => c === 'POST /api/export/workspace/plan')).toHaveLength(3);
     expect(stub.bodies[1]).toEqual({ cursor: B });
     for (const call of ['POST /api/export/pages', 'POST /api/export/visible', `POST /api/databases/${DB}/export`, `GET ${FILE_A}`, `GET ${BROKEN}`]) expect(paths).toContain(call);
-    expect([...paths].every((c) => /^(POST \/api\/export\/(workspace\/plan|pages|visible)|POST \/api\/databases\/[^/]+\/export|GET \/api\/files\/)/.test(c))).toBe(true);
+    expect([...paths].every((c) => /^(POST \/api\/export\/(workspace\/plan|pages|visible)|POST \/api\/databases\/[^/]+\/export|GET \/api\/files\/|GET \/api\/pages\/[^/]+\/properties|GET \/api\/users)$/.test(c.replace(/\/api\/files\/.*/, '/api/files/')))).toBe(true);
     // Only references outside the plan are asked about; the CSV has every row (db_scope all: no view).
     const visibleBody = stub.bodies[stub.calls.indexOf('POST /api/export/visible')]!;
     expect(visibleBody).toEqual({ ids: [HIDDEN] });
@@ -201,7 +272,10 @@ describe('runWorkspaceExport', () => {
     expect(csvBody).toMatchObject({ locale: 'tr' });
     // Rows with a body are read; a row with none and a database have no body to read.
     const asked = stub.bodies.filter((_, i) => stub.calls[i] === 'POST /api/export/pages').flatMap((b) => b.ids as string[]);
-    expect(asked.sort()).toEqual([A, A1, B, P, R1, SHARED].sort());
+    expect(asked.sort()).toEqual([A, A1, B, P, R1, R3, SHARED].sort());
+    // The masked row's properties come through the app's row route; a 404 file is not retried.
+    expect(paths).toContain(`GET /api/pages/${R3}/properties`);
+    expect(stub.calls.filter((c) => c === `GET ${BROKEN}`)).toHaveLength(1);
   });
 
   it('1.2 GB of planned bytes gives parts 1/3, 2/3 and 3/3 before the first part is written', async () => {
@@ -220,8 +294,8 @@ describe('runWorkspaceExport', () => {
     const F1 = `/api/files/${A}/f1000000-0000-4000-8000-000000000001`;
     const F2 = `/api/files/${B}/f2000000-0000-4000-8000-000000000002`;
     use(server([
-      { id: A, parent_id: null, kind: 'page', title: 'Videolar', space_id: URUN, bytes: 300 * MB, body: [image(F1, 'tanitim.png')] },
-      { id: B, parent_id: null, kind: 'page', title: 'Fotoğraflar', space_id: URUN, bytes: 300 * MB, body: [image(F2, 'ekip.png')] },
+      { id: A, parent_id: null, kind: 'page', title: 'Videolar', space_id: URUN, bytes: 300 * MB, file_bytes: 300 * MB - 10, files: 1, body: [image(F1, 'tanitim.png')] },
+      { id: B, parent_id: null, kind: 'page', title: 'Fotoğraflar', space_id: URUN, bytes: 300 * MB, file_bytes: 300 * MB - 10, files: 1, body: [image(F2, 'ekip.png')] },
     ], { files: { [F1]: PNG, [F2]: PNG } }));
     const { deps, saved } = downloads();
     const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, deps));
@@ -245,11 +319,11 @@ describe('runWorkspaceExport', () => {
       },
     } as unknown as FileSystemDirectoryHandle;
     const download = vi.fn();
-    const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, { pickDirectory: async () => dir, download, workspace: 'Ekip', now: NOW }));
+    const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, { pickDirectory: async () => dir, download, workspace: 'Ekip', now: NOW, retryDelayMs: 0 }));
     expect(result.parts).toBe(1);
     expect(download).not.toHaveBeenCalled();
     expect([...written.keys()]).toEqual(['ErNation-2026-12-04-parca-1-1.zip']);
-    expect(await unzip(written.get('ErNation-2026-12-04-parca-1-1.zip')!)).toHaveProperty('size', 9);
+    expect(await unzip(written.get('ErNation-2026-12-04-parca-1-1.zip')!)).toHaveProperty('size', 11);
   });
 
   it('without one the parts are downloaded as ErNation-YYYY-MM-DD-parca-<n>-<total>.zip', async () => {
@@ -273,5 +347,121 @@ describe('runWorkspaceExport', () => {
     await expect(drain(gen)).rejects.toThrow();
     expect(saved).toEqual([]);
     expect(ioJobRunning()).toBe(false);
+  });
+
+  it('with files off the parts are planned by the bodies alone (review F6)', async () => {
+    const pages: FakePage[] = [1, 2, 3].map((i) => ({ id: `3000000${i}-0000-4000-8000-000000000000`, parent_id: null, kind: 'page', title: `Ekli ${i}`, space_id: URUN, bytes: 400 * MB + 100, file_bytes: 400 * MB, files: 3, body: [para(`Gövde ${i}`)] }));
+    use(server(pages));
+    const on = downloads();
+    expect((await drain(runWorkspaceExport({ files: true, folders: true }, on.deps))).result.parts).toBe(3);
+    use(server(pages));
+    const off = downloads();
+    expect((await drain(runWorkspaceExport({ files: false, folders: true }, off.deps))).result.parts).toBe(1);
+  });
+
+  it('parts are split by ZIP entries too: 2 pages with 40,000 files each give 2 parts; with files off, 1 (review F1)', async () => {
+    const pages: FakePage[] = [1, 2].map((i) => ({ id: `4000000${i}-0000-4000-8000-000000000000`, parent_id: null, kind: 'page', title: `Galeri ${i}`, space_id: URUN, bytes: 10 * MB, file_bytes: 10 * MB - 10, files: 40_000, body: [para('Görseller')] }));
+    use(server(pages));
+    const on = downloads();
+    expect((await drain(runWorkspaceExport({ files: true, folders: true }, on.deps))).result.parts).toBe(2);
+    use(server(pages));
+    const off = downloads();
+    expect((await drain(runWorkspaceExport({ files: false, folders: true }, off.deps))).result.parts).toBe(1);
+  });
+
+  it('a part never passes its entry or byte limit: files that do not fit are skipped and listed in HATALAR.txt, the export completes (review F1)', async () => {
+    const urls = [1, 2, 3, 4, 5].map((i) => `/api/files/${A}/f500000${i}-0000-4000-8000-000000000000`);
+    // The plan does not know these files (another page's, say): only the runtime limit holds them back.
+    use(server([{ id: A, parent_id: null, kind: 'page', title: 'Çok dosyalı', space_id: URUN, bytes: 10, body: urls.map((u, i) => image(u, `resim-${i + 1}.png`)) }], { files: Object.fromEntries(urls.map((u) => [u, PNG])) }));
+    // 6 entries: OKUBENI.txt, the page, HATALAR.txt and 3 files.
+    const { deps, saved } = downloads({ limits: { entries: 6 } });
+    const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, deps));
+    expect(result.parts).toBe(1);
+    const files = await unzip(saved[0]!.blob);
+    expect([...files.keys()].filter((k) => k.endsWith('.png'))).toHaveLength(3);
+    expect(files.size).toBe(6);
+    expect(result.problems).toEqual(['Dosya parçaya sığmadı: Ekip/Ürün/Çok dosyalı/resim-4.png', 'Dosya parçaya sığmadı: Ekip/Ürün/Çok dosyalı/resim-5.png']);
+    expect(files.get('Ekip/HATALAR.txt')).toContain('resim-5.png');
+    // And by bytes: a 7-byte file in a part of at most 10 bytes of files.
+    use(server([{ id: A, parent_id: null, kind: 'page', title: 'Çok dosyalı', space_id: URUN, bytes: 10, body: urls.slice(0, 2).map((u, i) => image(u, `resim-${i + 1}.png`)) }], { files: Object.fromEntries(urls.map((u) => [u, PNG])) }));
+    const small = downloads({ limits: { bytes: 10 } });
+    expect((await drain(runWorkspaceExport({ files: true, folders: true }, small.deps))).result.problems).toEqual(['Dosya parçaya sığmadı: Ekip/Ürün/Çok dosyalı/resim-2.png']);
+  });
+
+  it('a page’s .md and a database’s .csv never share a name with a file in their folder, under the Turkish case fold too (review F2, F14)', async () => {
+    const TOP = '60000000-0000-4000-8000-000000000001';
+    const NOTES = '60000000-0000-4000-8000-000000000002';
+    const GIDER = '60000000-0000-4000-8000-000000000003';
+    const ISIK1 = '60000000-0000-4000-8000-000000000004';
+    const ISIK2 = '60000000-0000-4000-8000-000000000005';
+    const NOTES_FILE = `/api/files/${TOP}/f6000000-0000-4000-8000-000000000001`;
+    const CSV_FILE = `/api/files/${TOP}/f6000000-0000-4000-8000-000000000002`;
+    use(server([
+      { id: TOP, parent_id: null, kind: 'page', title: 'Toplantı', space_id: URUN, bytes: 10, body: [image(NOTES_FILE, 'notlar.MD'), image(CSV_FILE, 'Gider.csv')] },
+      { id: NOTES, parent_id: TOP, kind: 'page', title: 'Notlar', space_id: URUN, bytes: 10, body: [para('Alt')] },
+      { id: GIDER, parent_id: TOP, kind: 'database', title: 'GİDER', space_id: URUN, bytes: 0 },
+      { id: ISIK1, parent_id: TOP, kind: 'page', title: 'Işık', space_id: URUN, bytes: 10, body: [para('1')] },
+      { id: ISIK2, parent_id: TOP, kind: 'page', title: 'ışık', space_id: URUN, bytes: 10, body: [para('2')] },
+    ], { files: { [NOTES_FILE]: PNG, [CSV_FILE]: PNG } }));
+    const { deps, saved } = downloads();
+    await drain(runWorkspaceExport({ files: true, folders: true }, deps));
+    const names = [...(await unzip(saved[0]!.blob)).keys()].filter((n) => n.startsWith('Ekip/Ürün/Toplantı/'));
+    expect(new Set(names)).toEqual(new Set([
+      'Ekip/Ürün/Toplantı/Notlar.md',
+      'Ekip/Ürün/Toplantı/notlar 2.MD',
+      'Ekip/Ürün/Toplantı/GİDER.csv',
+      'Ekip/Ürün/Toplantı/Gider 2.csv',
+      'Ekip/Ürün/Toplantı/Işık.md',
+      'Ekip/Ürün/Toplantı/ışık 2.md',
+    ]));
+  });
+
+  it('a failed body or CSV call is retried 3 times; one that still fails is listed in HATALAR.txt in the last part and the export goes on (review F8)', async () => {
+    // The first two body calls fail (503), then answer; the CSV never answers; one page's body never comes.
+    let pagesFailures = 0;
+    use(server(WORKSPACE, {
+      files: { [FILE_A]: PNG },
+      fail: (call, attempt, body) => {
+        if (call === 'POST /api/export/pages' && (body.ids as string[]).includes(B)) return 503;
+        if (call === 'POST /api/export/pages' && pagesFailures < 2) return (pagesFailures++, 503);
+        if (call === `POST /api/databases/${DB}/export`) return 500;
+        return null;
+      },
+    }));
+    const { deps, saved } = downloads();
+    const { result } = await drain(runWorkspaceExport({ files: true, folders: true }, deps));
+    expect(result.parts).toBe(1);
+    expect(stub.calls.filter((c) => c === `POST /api/databases/${DB}/export`)).toHaveLength(4);
+    expect(result.problems).toEqual(expect.arrayContaining([
+      'Sayfa gövdesi alınamadı (yalnız başlığı yazıldı): Ekip/Pazarlama/Kampanya.md',
+      'Veritabanının CSV’si alınamadı: Ekip/Ürün/Yol haritası/Görevler.csv',
+    ]));
+    const files = await unzip(saved[0]!.blob);
+    expect(files.get('Ekip/Pazarlama/Kampanya.md')).toBe('# Kampanya\n\n');
+    expect(files.has('Ekip/Ürün/Yol haritası/Görevler.csv')).toBe(false);
+    // Every other page came, after the retries.
+    expect(files.get('Ekip/Ürün/Yol haritası/Çeyrek 1.md')).toContain('Alt içerik');
+    const errors = files.get('Ekip/HATALAR.txt')!;
+    for (const line of result.problems) expect(errors).toContain(line);
+    // HATALAR.txt goes into the last part only.
+    const big = [1, 2].map((i) => ({ id: `7000000${i}-0000-4000-8000-000000000000`, parent_id: null, kind: 'page' as const, title: `Büyük ${i}`, space_id: URUN, bytes: 400 * MB, body: [para('x')] }));
+    use(server(big, { fail: (call, _a, body) => (call === 'POST /api/export/pages' && (body.ids as string[]).includes(big[0]!.id) ? 503 : null) }));
+    const two = downloads();
+    await drain(runWorkspaceExport({ files: true, folders: true }, two.deps));
+    const [p1, p2] = await Promise.all(two.saved.map((x) => unzip(x.blob)));
+    expect(p1!.has('Ekip/HATALAR.txt')).toBe(false);
+    expect(p2!.get('Ekip/HATALAR.txt')).toContain('Ekip/Ürün/Büyük 1.md');
+  });
+
+  it('the progress total is fixed once the plan is in and done reaches it (review F13)', async () => {
+    use(server(WORKSPACE, { files: { [FILE_A]: PNG }, planPage: 2 }));
+    const { deps } = downloads();
+    const { steps } = await drain(runWorkspaceExport({ files: true, folders: true }, deps));
+    // While planning: total 0 ("Hazırlanıyor…"); then one total, the files the export writes (7 pages and rows, 1 database).
+    const totals = [...new Set(steps.map((s) => s.total))];
+    expect(totals).toEqual([0, 8]);
+    expect(steps.filter((s) => s.total === 0).length).toBeGreaterThan(1);
+    expect(steps.every((s, i) => i === 0 || s.done >= steps[i - 1]!.done)).toBe(true);
+    expect(steps.at(-1)).toEqual({ done: 8, total: 8, part: 1 });
   });
 });

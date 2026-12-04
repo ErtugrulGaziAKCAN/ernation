@@ -17,6 +17,7 @@ const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTa
 const { menuTemplate } = require('./menu');
 const { onWillPreventUnload, updateAfterStay } = require('./unload');
 const { createDownloadHandler } = require('./downloads');
+const { permissionAllowed } = require('./permissions');
 const { bringToFront } = require('./focus');
 const { handoffUrlIn } = require('./handoff');
 const { createSignIn } = require('./signin');
@@ -330,17 +331,38 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(isMac)));
 }
 
-// `fileSystem`: the whole-workspace export writes its ZIP parts into a folder the owner picks
-// (showDirectoryPicker, Plan 9 Task 7); refused, the page falls back to one Save dialog per part.
-const PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'fileSystem']);
+/** The folders no page may be granted (permissions.js `sensitivePath`), for this platform. */
+function sensitiveRoots() {
+  const home = app.getPath('home');
+  if (process.platform === 'win32') {
+    const env = process.env;
+    return {
+      path: path.win32,
+      exact: [home, path.win32.dirname(home)],
+      under: [app.getPath('appData'), app.getPath('userData'), path.win32.join(home, 'AppData'), env.SystemRoot || env.windir || 'C:\\Windows', env.ProgramFiles, env['ProgramFiles(x86)'], env.ProgramData].filter(Boolean),
+    };
+  }
+  return {
+    path: path.posix,
+    exact: [home, path.posix.dirname(home), '/Volumes', '/media', '/mnt'],
+    under: [app.getPath('appData'), app.getPath('userData'), path.posix.join(home, 'Library'), path.posix.join(home, '.config'), '/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/etc', '/private', '/var', '/opt', '/proc', '/sys', '/dev', '/boot', '/root'],
+  };
+}
 
 function lockDownSession() {
   const ses = session.defaultSession;
-  const allowed = (origin, permission) => PERMISSIONS.has(permission) && classify(origin || '', ORIGIN) === 'app';
+  const roots = sensitiveRoots();
+  const asContents = (c) => (c && !c.isDestroyed() ? { id: c.id, url: c.getURL() } : null);
+  const mainContents = () => (win && !win.isDestroyed() ? asContents(win.webContents) : null);
+  // The plain permissions for the app's origin; `fileSystem` only for the main window and a writable
+  // folder the owner picked that is not a sensitive one (permissions.js; Plan 9 Task 7, review F3).
   ses.setPermissionRequestHandler((contents, permission, callback, details) => {
-    callback(allowed(details.requestingUrl || contents.getURL(), permission));
+    callback(permissionAllowed({ permission, origin: ORIGIN, contents: asContents(contents), mainContents: mainContents(), details: details || {}, roots }));
   });
-  ses.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowed(requestingOrigin, permission));
+  ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    const d = { ...(details || {}), requestingUrl: (details && details.requestingUrl) || (permission === 'fileSystem' ? '' : requestingOrigin) };
+    return permissionAllowed({ permission, origin: ORIGIN, contents: asContents(contents), mainContents: mainContents(), details: d, roots });
+  });
   // A file a page saves (a chart's PNG or SVG, the PDF viewer's Save): a Save dialog over its window.
   ses.on('will-download', createDownloadHandler({
     downloads: () => app.getPath('downloads'),

@@ -332,10 +332,23 @@ export type TemplateUse = { template?: string | null; view?: string | null; valu
 export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
 /**
  * POST /api/export/workspace/plan (Plan 9 Task 7, the owner only): one call's pages in id order
- * (≤ 2,000), the spaces with the first call. A parent or space the owner may not know is null;
+ * (≤ 2,000 and ≤ about 1.5 MB), the spaces with the first call. A parent or space the owner may not know is null;
  * `bytes`: the body as Markdown plus the page's files, what a ZIP part is packed by.
  */
-export type WorkspacePlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null; space_id: string | null; bytes: number };
+export type WorkspacePlanPage = {
+  id: string;
+  parent_id: string | null;
+  kind: 'page' | 'database' | 'row';
+  title: string;
+  icon: string | null;
+  space_id: string | null;
+  bytes: number;
+  /** The files' part of `bytes` and their number (packing without files and by ZIP entries). */
+  file_bytes: number;
+  files: number;
+  /** A row: whether its body holds something (Plan 6's `has_body`); null for other kinds. */
+  has_body: boolean | null;
+};
 export type WorkspacePlanSpace = { id: string; kind: 'teamspace' | 'private'; name: string; archived: boolean };
 export type WorkspacePlan = { spaces?: WorkspacePlanSpace[]; pages: WorkspacePlanPage[]; next: string | null };
 /** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
