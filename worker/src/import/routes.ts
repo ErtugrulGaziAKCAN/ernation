@@ -138,7 +138,8 @@ importRoutes.post('/runs/:id/keys', async (c) => {
 /**
  * GET /api/import/status (the owner's web session, or the import key: its own run): the run (null
  * before one is opened), the run's items by kind, the bytes of its files and the pages it holds
- * read-only now. One D1 call; rows read grow with the run's items, never with the rest.
+ * read-only now, and after close the relation ids it dropped (`relations_dropped`, kept on the run;
+ * null before). One D1 call; rows read grow with the run's items, never with the rest.
  */
 importRoutes.get('/status', async (c) => {
   let run: string | null = null;
@@ -151,7 +152,7 @@ importRoutes.get('/status', async (c) => {
   const pick = run === null ? `(SELECT id FROM import_runs ORDER BY created_at DESC LIMIT 1)` : '?1';
   const binds = run === null ? [] : [run];
   const [runRes, kinds, totals] = await db.batch([
-    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id = ${pick}`).bind(...binds),
+    db.prepare(`SELECT id, state, created_at, closed_at, relations_dropped FROM import_runs WHERE id = ${pick}`).bind(...binds),
     db.prepare(`SELECT kind, COUNT(*) AS n FROM import_items WHERE run_id = ${pick} GROUP BY kind`).bind(...binds),
     db.prepare(
       `SELECT (SELECT COUNT(*) FROM pages WHERE import_run = ${pick}) AS locked,
@@ -159,14 +160,17 @@ importRoutes.get('/status', async (c) => {
                 WHERE EXISTS (SELECT 1 FROM import_items i WHERE i.target_id = f.page_id AND +i.run_id = ${pick})) AS bytes`,
     ).bind(...binds),
   ]);
-  const found = (runRes?.results[0] as RunRow | undefined) ?? null;
+  const row = (runRes?.results[0] as (RunRow & { relations_dropped: string | null }) | undefined) ?? null;
+  const { relations_dropped: droppedText = null, ...found } = row ?? ({} as Partial<RunRow & { relations_dropped: string | null }>);
   const counts: Record<string, number> = Object.fromEntries(Object.values(KINDS).map((k) => [k, 0]));
   for (const r of (kinds?.results ?? []) as { kind: string; n: number }[]) {
     const k = KINDS[r.kind as keyof typeof KINDS];
     if (k) counts[k] = (counts[k] ?? 0) + r.n;
   }
   const t = totals?.results[0] as { locked: number; bytes: number } | undefined;
-  return c.json({ run: found, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0 });
+  // What the close dropped (relation ids that never arrived, P8-R92 F3), kept on the run (review round 2): Settings shows it.
+  const relationsDropped = droppedText ? (JSON.parse(droppedText) as unknown) : null;
+  return c.json({ run: row ? found : null, counts, files_bytes: t?.bytes ?? 0, locked_pages: t?.locked ?? 0, relations_dropped: relationsDropped });
 });
 
 /**

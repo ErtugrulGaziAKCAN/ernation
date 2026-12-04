@@ -458,8 +458,13 @@ describe('files (POST /api/import/file)', () => {
       const res = await upload(page, hex(32), 'video.mp4', new Uint8Array(1024 * 1024 + 10), 'video/mp4');
       expect(res.status).toBe(413);
       expect((await json(res)).code).toBe('file_too_large');
-      // A body over the limit by its declared size is refused unread, naming the workspace's limit (P8-R92 F10).
-      const big = await upload(page, hex(32), 'video.mp4', new Uint8Array(1024 * 1024 + 200_000), 'video/mp4');
+      // A body over the limit by its declared size is refused unread, naming the workspace's limit (P8-R92 F10):
+      // its stream fails at the first read, so a route that reads it answers 400 invalid_file, never this.
+      const unreadable = new ReadableStream<Uint8Array>({ pull: (ctrl) => ctrl.error(new Error('read')) });
+      const big = await SELF.fetch(`${ORIGIN}/api/import/file?page=${page}&source_key=${hex(32)}`, {
+        method: 'POST', body: unreadable, duplex: 'half',
+        headers: { ...auth(), 'content-type': 'multipart/form-data; boundary=sinir', 'content-length': String(3 * 1024 * 1024) },
+      } as RequestInit);
       expect(big.status).toBe(413);
       expect(await json(big)).toMatchObject({ code: 'file_too_large', params: { max: 1 } });
       expect(await count('SELECT COUNT(*) AS n FROM files WHERE page_id = ?', page)).toBe(0);
@@ -721,6 +726,28 @@ describe('read-back', () => {
     expect(everything.length).toBeGreaterThan(200);
     expect(everything.some((x) => x.source_id === ordinary || x.target_id === ordinary)).toBe(false);
     expect(items.some((x) => x.kind === 'thread')).toBe(true);
+  });
+});
+
+describe('a close racing a batch (review round 2)', () => {
+  it('a write batch that the close made a no-op answers import_closed, never applied', async () => {
+    const page = uuid();
+    // Between the plan and the write batch the run stops being open (the close's first step).
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      w.importBeforeWrite = async () => {
+        await e.DB.prepare(`UPDATE import_runs SET state = 'closing' WHERE id = ?1`).bind(run).run();
+      };
+    });
+    try {
+      const a = await batch([pageRec(page, { title: 'Yarışan' })]);
+      expect(statusOf(a, page)).toMatchObject({ status: 'refused', code: 'import_closed' });
+      expect(a.applied).toBe(0);
+      expect(await count('SELECT COUNT(*) AS n FROM pages WHERE id = ?', page)).toBe(0);
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => void (w.importBeforeWrite = null));
+      await e.DB.prepare(`UPDATE import_runs SET state = 'open' WHERE id = ?1`).bind(run).run();
+    }
+    expect((await batch([pageRec(page, { title: 'Yarışan' })])).applied).toBe(1);
   });
 });
 

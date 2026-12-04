@@ -15,3 +15,6 @@ CREATE TABLE import_files (
 -- `content` as sent, before any block id was renamed at import). A delta decides whether the body
 -- changed by it, never by D1's body (which may hold renamed block ids). NULL for other kinds.
 ALTER TABLE import_items ADD COLUMN body TEXT;
+-- Review round 2: the close's report of the relation ids it dropped (they never arrived, P8-R92 F3), kept
+-- on the run so a retried close answers it again and the owner's status shows it (JSON { count, items }).
+ALTER TABLE import_runs ADD COLUMN relations_dropped TEXT;

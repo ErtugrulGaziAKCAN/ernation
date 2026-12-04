@@ -7,7 +7,7 @@ import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
 import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
 import { roomStub } from '../rooms/page-room';
-import { SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
+import { parts, SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
 import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
@@ -69,40 +69,53 @@ const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 export const RETRY_MAX_TRIES = 8;
 /** Relation ids a close drops that its answer names (the count is whole). */
 const CLOSE_DROPPED_LISTED = 200;
+/** Relation ids one round of the close's drop reads at most (its read and write stay bounded: review round 2). */
+const CLOSE_DROP_ROUND = 2_000;
+
+/** What a close dropped (P8-R92 F3): kept on the run row (`import_runs.relations_dropped`). */
+export type DroppedRelations = { count: number; items: { row: string; property: string; id: string }[] };
 
 /**
  * The close's drop of relation ids that name no page at all, in the rows (live or in the trash) of
- * databases `dbs` (P8-R92: settle keeps them while the run is open, as their targets may still load).
- * One D1 read; when any is found, one batch moves each affected database's version once and writes
- * the cleaned values with that version as `dbv` (the rows-version trigger stays off). Safe to run
- * again: a retry finds nothing left. Returns what it dropped.
+ * databases `dbs` (P8-R92: settle keeps them while the run is open, as their targets may still load),
+ * added to `report`. In rounds of at most CLOSE_DROP_ROUND ids: one D1 read, then one batch that moves
+ * each affected database's version once, writes the cleaned values with that version as `dbv` (the
+ * rows-version trigger stays off) in parameters of at most ~900 KB (`parts`), and stores the report on
+ * the run row (review round 2). Safe to run again: a retry finds nothing left and the report stands.
  */
-async function dropMissingRelations(d1: D1Database, dbs: string[]): Promise<{ row: string; property: string; id: string }[]> {
-  const found = await d1.prepare(
-    `SELECT p.id AS row, p.parent_id AS db, p.props AS props, x.key AS property, v.value AS id
-     FROM pages p, json_each(p.props) x, json_each(x.value) v
-     WHERE p.parent_id IN (SELECT value FROM json_each(?1)) AND p.kind = 'row' AND x.type = 'array'
-       AND x.key IN (SELECT r.value ->> '$.id' FROM databases d, json_each(d.schema, '$.properties') r WHERE d.page_id = p.parent_id AND r.value ->> '$.type' = 'relation')
-       AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = v.value)`,
-  ).bind(JSON.stringify(dbs)).all<{ row: string; db: string; props: string; property: string; id: string }>();
-  if (found.results.length === 0) return [];
-  const rows = new Map<string, { db: string; props: Record<string, unknown> }>();
-  for (const f of found.results) {
-    let r = rows.get(f.row);
-    if (!r) rows.set(f.row, (r = { db: f.db, props: JSON.parse(f.props) as Record<string, unknown> }));
-    const cur = r.props[f.property];
-    if (!Array.isArray(cur)) continue;
-    const list = cur.filter((x) => x !== f.id);
-    if (list.length > 0) r.props[f.property] = list;
-    else delete r.props[f.property];
+async function dropMissingRelations(d1: D1Database, runId: string, dbs: string[], report: DroppedRelations): Promise<number> {
+  let dropped = 0;
+  for (;;) {
+    const found = await d1.prepare(
+      `SELECT p.id AS row, p.parent_id AS db, p.props AS props, x.key AS property, v.value AS id
+       FROM pages p, json_each(p.props) x, json_each(x.value) v
+       WHERE p.parent_id IN (SELECT value FROM json_each(?1)) AND p.kind = 'row' AND x.type = 'array'
+         AND x.key IN (SELECT r.value ->> '$.id' FROM databases d, json_each(d.schema, '$.properties') r WHERE d.page_id = p.parent_id AND r.value ->> '$.type' = 'relation')
+         AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = v.value)
+       ORDER BY p.id LIMIT ?2`,
+    ).bind(JSON.stringify(dbs), CLOSE_DROP_ROUND).all<{ row: string; db: string; props: string; property: string; id: string }>();
+    if (found.results.length === 0) return dropped;
+    const rows = new Map<string, { db: string; props: Record<string, unknown> }>();
+    for (const f of found.results) {
+      let r = rows.get(f.row);
+      if (!r) rows.set(f.row, (r = { db: f.db, props: JSON.parse(f.props) as Record<string, unknown> }));
+      const cur = r.props[f.property];
+      if (!Array.isArray(cur)) continue;
+      const list = cur.filter((x) => x !== f.id);
+      if (list.length > 0) r.props[f.property] = list;
+      else delete r.props[f.property];
+    }
+    report.count += found.results.length;
+    for (const f of found.results) if (report.items.length < CLOSE_DROPPED_LISTED) report.items.push({ row: f.row, property: f.property, id: f.id });
+    await d1.batch([
+      d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify([...new Set([...rows.values()].map((r) => r.db))])),
+      ...parts([...rows].map(([id, r]) => ({ id, p: r.props }))).map((part) =>
+        d1.prepare(`UPDATE pages SET props = json(j.value -> '$.p'), dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id)
+          FROM json_each(?1) j WHERE pages.id = (j.value ->> '$.id') AND +pages.kind = 'row'`).bind(part)),
+      d1.prepare(`UPDATE import_runs SET relations_dropped = ?2 WHERE id = ?1`).bind(runId, JSON.stringify(report)),
+    ]);
+    dropped += found.results.length;
   }
-  const changed = [...rows].map(([id, r]) => ({ id, p: r.props }));
-  await d1.batch([
-    d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify([...new Set([...rows.values()].map((r) => r.db))])),
-    d1.prepare(`UPDATE pages SET props = json(j.value -> '$.p'), dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id)
-      FROM json_each(?1) j WHERE pages.id = (j.value ->> '$.id') AND +pages.kind = 'row'`).bind(JSON.stringify(changed)),
-  ]);
-  return found.results.map((f) => ({ row: f.row, property: f.property, id: f.id }));
 }
 
 /** Imported databases a close reads and snapshots at a time (the cache is trimmed between, P8-R73). */
@@ -167,6 +180,8 @@ export class Workspace extends DurableObject {
   importTakeBytes = IMPORT_TAKE_BYTES;
   /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
   importFault: string | null = null;
+  /** Tests only: runs between an import batch's plan and its write batch (a close racing the batch). */
+  importBeforeWrite: (() => Promise<void>) | null = null;
   /** Formula steps and rows one settle step may take (SETTLE_STEPS, SETTLE_ROWS: F16; tests lower them). */
   settleSteps = SETTLE_STEPS;
   settleRows = SETTLE_ROWS;
@@ -1237,7 +1252,7 @@ export class Workspace extends DurableObject {
    * Safe to run again (the close's retry, P8-R73): a database whose last version is its current one
    * gets none, and the databases are read and snapshotted a few at a time, the cache trimmed between.
    */
-  async importClose(runId: string): Promise<{ databases: number; versions: number; relations_dropped: { count: number; items: { row: string; property: string; id: string }[] } }> {
+  async importClose(runId: string): Promise<{ databases: number; versions: number; relations_dropped: DroppedRelations }> {
     if (this.importCloseFailures > 0) {
       this.importCloseFailures--;
       throw new Error('importClose failed (test)');
@@ -1252,7 +1267,9 @@ export class Workspace extends DurableObject {
         .bind(runId)
         .all<{ id: string; owner: string }>();
       const ids = found.results.map((r) => r.id);
-      const dropped = { count: 0, items: [] as { row: string; property: string; id: string }[] };
+      // What an earlier try of this close dropped stands (a retry answers it again: review round 2).
+      const stored = await this.d1.prepare('SELECT relations_dropped AS r FROM import_runs WHERE id = ?1').bind(runId).first<{ r: string | null }>();
+      const dropped: DroppedRelations = stored?.r ? (JSON.parse(stored.r) as DroppedRelations) : { count: 0, items: [] };
       if (ids.length === 0) return { databases: 0, versions: 0, relations_dropped: dropped };
       const ctx = this.rowsCtx();
       const owner = found.results[0]!.owner;
@@ -1261,10 +1278,8 @@ export class Workspace extends DurableObject {
       for (let i = 0; i < ids.length; i += IMPORT_CLOSE_CHUNK) {
         const chunk = ids.slice(i, i + IMPORT_CLOSE_CHUNK);
         // Relation ids that never arrived (P8-R92): settle kept them while the run was open; now they go, reported.
-        const gone = await dropMissingRelations(this.d1, chunk);
-        dropped.count += gone.length;
-        for (const g of gone) if (dropped.items.length < CLOSE_DROPPED_LISTED) dropped.items.push(g);
-        if (gone.length > 0) for (const id of chunk) this.cache.evict(id);
+        const gone = await dropMissingRelations(this.d1, runId, chunk, dropped);
+        if (gone > 0) for (const id of chunk) this.cache.evict(id);
         const before = new Map(chunk.map((id) => [id, lastSnapshotVersion(sql, id)]));
         const done = await writeSnapshots(ctx, sql, chunk.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
         for (const [id, v] of done) {
@@ -1301,7 +1316,7 @@ export class Workspace extends DurableObject {
     const tooLarge = batchRefusal(lines);
     if (tooLarge) return tooLarge;
     return this.lock(async () => {
-      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault, rooms: this.importRooms(runId) });
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault, rooms: this.importRooms(runId), beforeWrite: this.importBeforeWrite });
       if (!r.ok) return r;
       this.learnImport(runId, r.news);
       return ok(JSON.stringify(r.answer));

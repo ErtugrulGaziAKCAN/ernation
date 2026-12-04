@@ -62,7 +62,7 @@ function parseCursor(text: string | null): Cursor | null | 'bad' {
 }
 
 /** Parameters of at most ~900 KB (D1: 2 MB a bound value). */
-function parts(list: unknown[]): string[] {
+export function parts(list: unknown[]): string[] {
   const out: string[] = [];
   let part: string[] = [];
   let size = 2;

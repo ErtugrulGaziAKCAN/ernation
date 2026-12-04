@@ -1929,7 +1929,7 @@ export async function applyImport(
   d1: D1Database,
   run: string,
   lines: ImportLine[],
-  opts: { started: number; takeBytes: number; now?: number; fault?: string | null; rooms?: ImportRooms },
+  opts: { started: number; takeBytes: number; now?: number; fault?: string | null; rooms?: ImportRooms; beforeWrite?: (() => Promise<void>) | null },
 ): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
   const now = opts.now ?? Date.now();
   let subrequests = 1;
@@ -2050,11 +2050,27 @@ export async function applyImport(
   }
   const { state, results } = planned;
   let rowsWritten = roomRows;
+  // Tests: a close racing the batch, between its plan and its write.
+  if (opts.beforeWrite) await opts.beforeWrite();
   const { stmts, versionsAt, favoritesAt } = writeStatements(d1, run, now, { id: state.owner }, state.plan);
+  /** Records the close made a no-op of: their writes were guarded by the open run (review round 2). */
+  const closedNow = () => {
+    for (const r of results) {
+      if (r.status !== 'applied' && r.status !== 'skipped') continue;
+      Object.assign(r, { status: 'refused', code: 'import_closed' as ErrorCode });
+    }
+    state.plan.news.rows.clear();
+    state.plan.news.schemas.clear();
+    state.plan.news.versions.clear();
+  };
+  let open = true;
   if (stmts.length > 0) {
     subrequests++;
+    // The run's state as the batch saw it (a batch is atomic): every write above held only while it was open.
+    stmts.push(d1.prepare(`SELECT state FROM import_runs WHERE id = ?1`).bind(run));
     const res = await d1.batch(stmts);
     for (const r of res) rowsWritten += r.meta.rows_written ?? 0;
+    open = (res.at(-1)?.results[0] as { state?: string } | undefined)?.state === 'open';
     for (const v of (res[versionsAt]?.results ?? []) as { id: string; version: number; next: number }[]) {
       const known = state.plan.news.versions.get(v.id);
       state.plan.news.versions.set(v.id, { before: known?.before ?? null, after: v.version, next: v.next });
@@ -2067,10 +2083,11 @@ export async function applyImport(
         if (r) r.status = 'skipped';
       }
     }
+    if (!open) closedNow();
   }
   // Task 4: the comment threads through their rooms (after the write batch: a page and its threads may
   // share one), then the items of what the rooms wrote, bodies included.
-  if (state.plan.threads.length > 0) {
+  if (state.plan.threads.length > 0 && open) {
     if (opts.rooms) {
       const threads = await roomThreads(opts.rooms, run, state.plan, results, failedPages);
       subrequests += threads.calls;
@@ -2083,11 +2100,19 @@ export async function applyImport(
       }
     }
   }
-  if (roomItems.length > 0) {
+  if (roomItems.length > 0 && open) {
     subrequests++;
     const { stmts: itemStmts } = writeStatements(d1, run, now, { id: state.owner }, { ...emptyPlan(), items: roomItems });
+    itemStmts.push(d1.prepare(`SELECT state FROM import_runs WHERE id = ?1`).bind(run));
     try {
-      for (const r of await d1.batch(itemStmts)) rowsWritten += r.meta.rows_written ?? 0;
+      const res = await d1.batch(itemStmts);
+      for (const r of res) rowsWritten += r.meta.rows_written ?? 0;
+      if ((res.at(-1)?.results[0] as { state?: string } | undefined)?.state !== 'open') {
+        for (const [key] of roomItems) {
+          const r = results.find((x) => x.id === key);
+          if (r) Object.assign(r, { status: 'refused', code: 'import_closed' as ErrorCode });
+        }
+      }
     } catch (e) {
       // The rooms wrote; without their items the CLI sends them again, and a resend is idempotent (never a 500, P8-R82).
       console.error(JSON.stringify({ event: 'IMPORT_ROOM_ITEMS_FAILED', error: String(e) }));
