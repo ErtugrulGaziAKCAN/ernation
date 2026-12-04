@@ -183,11 +183,23 @@ class Walk {
 
   private media(type: BlockType, b: NotionBlockTree, id: string): Block[] {
     const p = payloadOf(b);
-    const source = str(p.type) === 'file' ? str(obj(p.file).url) : str(p.type) === 'external' ? str(obj(p.external).url).trim() : '';
-    const url = str(p.type) === 'file' ? (source ? `ernfile:${fileSourceKey(source)}` : '') : isWebUrl(source) ? source : '';
-    if (url === '') {
+    const kind = str(p.type);
+    if (kind !== 'file' && kind !== 'external') {
+      // A payload type the import does not know (review 6): its file is not carried, never "empty".
+      report(this.ctx, 'block:unsupported', b.id, `${b.type}:${kind || '?'}`);
+      return [this.warning(id, b.type, [])];
+    }
+    const source = kind === 'file' ? str(obj(p.file).url) : str(obj(p.external).url).trim();
+    if (source === '') {
+      // An empty placeholder: no file and no address, nothing to lose (P8-R95 e).
       report(this.ctx, 'block:empty_media', b.id, b.type);
       return [];
+    }
+    const url = kind === 'file' ? `ernfile:${fileSourceKey(source)}` : isWebUrl(source) ? source : '';
+    if (url === '') {
+      // An address the import refuses: lost, so loud (review 6).
+      report(this.ctx, 'link:unsafe', b.id);
+      return [this.warning(id, b.type, [])];
     }
     return [mk(type, id, { url, name: str(p.name) || fileName(source), caption: plainText(p.caption as NotionRichTextItem[]) })];
   }
