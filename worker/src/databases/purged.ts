@@ -83,7 +83,7 @@ async function scan(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<F
   for (const p of props) byDb.set(p.db, [...(byDb.get(p.db) ?? []), p.prop]);
   const found: Found[] = [];
   if (byDb.size === 0) return found;
-  // The holders come from the reverse index (relation_refs, migration 0039): the rows that name a
+  // The holders come from the reverse index (relation_refs, migration 0042): the rows that name a
   // gone id, by `to_id`, so the cost follows the rows that name it, never the size of their databases
   // (F23: a scan of every row's props read 9,093 rows for a subtree of 2). Each holder is then read
   // by id and kept only if it lives in a related database; writeDrops checks its real values, so a

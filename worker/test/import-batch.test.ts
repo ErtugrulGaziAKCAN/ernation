@@ -799,11 +799,11 @@ describe('cost (spec §12)', () => {
     expect(r.statements + p.statements).toBeLessThanOrEqual(2 * IMPORT_MAX_STATEMENTS);
     expect(again.written).toBe(0);
     // D1 counts json_each elements as rows read: about 2 rows per id named, in each read and write statement.
-    // Migration 0039's triggers read the old and new values of each written row (456 measured).
+    // Migration 0042's triggers read the old and new values of each written row (456 measured).
     expect(r.read).toBeLessThan(480);
     expect(again.read).toBeLessThan(250);
     // About 12–13 rows written a record: the page row, its index entries and FTS rows, its import_items row and index entry.
-    // Migration 0039: each relation value of the batch is one relation_refs entry more (14.4 measured).
+    // Migration 0042: each relation value of the batch is one relation_refs entry more (14.4 measured).
     expect(r.written / 13).toBeLessThan(15);
     // A page also writes Plan 7's `pages_recent` index entry (P7-R80, P7-R84: one more row per page write;
     // rows are not in it): about 15 a page since the Plan 7 merge.

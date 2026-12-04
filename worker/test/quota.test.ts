@@ -623,7 +623,7 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(one.calls).toBe(2);
     expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
     expect(one.written).toBeLessThanOrEqual(9);
-    // Migration 0039's relation_refs triggers: ~2 more reads a moved row (1,262 measured).
+    // Migration 0042's relation_refs triggers: ~2 more reads a moved row (1,262 measured).
     expect(inside.read).toBeLessThanOrEqual(1300);
     expect(one.read).toBeLessThanOrEqual(90);
   });
