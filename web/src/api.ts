@@ -688,7 +688,7 @@ export const api = {
     pages: (ids: string[], signal?: AbortSignal) =>
       request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
     /** Which of ≤ 1,000 ids the caller can see. */
-    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids }, signal).then((r) => r.visible),
+    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', { ids }, signal),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
     csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),

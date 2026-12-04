@@ -9,7 +9,7 @@
 import './jsdom-editor-env';
 import { BlockNoteView } from '@blocknote/mantine';
 import { useCreateBlockNote } from '@blocknote/react';
-import { FRAGMENT, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { stripRefTitles, FRAGMENT, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { NodeSelection } from 'prosemirror-state';
@@ -17,7 +17,10 @@ import type { EditorView } from 'prosemirror-view';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
-import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+import { ALL_BLOCKS as ALL_BLOCKS_WITH_TITLES, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+
+// A page body names pages by id only (P5b-R45): what a room's document holds is the fixture without page titles.
+const ALL_BLOCKS = stripRefTitles(ALL_BLOCKS_WITH_TITLES);
 import { drawMermaid } from '../src/editor/blocks/mermaid';
 import { messages } from '../src/i18n';
 import { EditorPageContext } from '../src/editor/blocks/page-ref';

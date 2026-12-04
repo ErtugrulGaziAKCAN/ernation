@@ -66,13 +66,13 @@ export function PageRefLink(props: { pageId: string; label: string; className: s
     );
   }
   if (view.kind === 'loading') {
-    // The stored label until the tree arrives; no link yet (the stored id is unchecked).
+    // Until the tree arrives: no title yet (a body names pages by id only, P5b-R45) and no link (the id is unchecked).
     return (
       <span className={props.className} data-testid={props.testId} data-state="loading">
         <span className="ern-page-icon">
           <PageGlyph icon={null} size={props.iconSize} />
         </span>
-        <span className="ern-page-title">{view.label || m.untitled}</span>
+        <span className="ern-page-title">{view.label || '…'}</span>
       </span>
     );
   }

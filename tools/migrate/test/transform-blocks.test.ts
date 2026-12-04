@@ -173,8 +173,9 @@ describe('transformBlocks', () => {
     expect(String(at(20).props.url)).toMatch(/^ernfile:[0-9a-f]{64}$/);
     expect(at(21).type).toBe('pdf');
     expect(at(22)).toMatchObject({ type: 'bookmark', props: { url: 'https://example.test/makale' } });
-    expect(at(25)).toMatchObject({ type: 'subpage', props: { pageId: OTHER_PAGE, label: 'Alt sayfa' } });
-    expect(at(26)).toMatchObject({ type: 'subpage', props: { pageId: DB_FULL, label: 'Tam sayfa veritabanı' } });
+    // By id only (P5b-R45): ErNation draws each reader's title.
+    expect(at(25)).toMatchObject({ type: 'subpage', props: { pageId: OTHER_PAGE, label: '' } });
+    expect(at(26)).toMatchObject({ type: 'subpage', props: { pageId: DB_FULL, label: '' } });
     expect(at(28)).toMatchObject({ type: 'pageLink', props: { pageId: OTHER_PAGE } });
     // A link to a page outside the migration keeps its address as text and is reported.
     expect(at(29).type).toBe('paragraph');

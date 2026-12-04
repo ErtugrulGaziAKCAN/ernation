@@ -65,7 +65,8 @@ function pageEntry(editor: AnyEditor, m: Messages, p: TreePage, heading?: string
     title: p.title || m.untitled,
     heading,
     icon: <PageIcon icon={p.icon} size={20} emojiClass="ern-menu-emoji" fallback={<FileText size={20} strokeWidth={1.6} aria-hidden />} />,
-    run: () => insertMention(editor, { kind: 'page', id: p.id, label: p.title }),
+    // A page mention keeps the page's id only (P5b-R45).
+    run: () => insertMention(editor, { kind: 'page', id: p.id, label: '' }),
   };
 }
 
