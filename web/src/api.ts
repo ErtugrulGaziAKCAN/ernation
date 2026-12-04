@@ -330,6 +330,14 @@ export type TemplateUse = { template?: string | null; view?: string | null; valu
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
 /** POST /api/export/plan rows (Plan 6 Task 9). */
 export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
+/**
+ * POST /api/export/workspace/plan (Plan 9 Task 7, the owner only): one call's pages in id order
+ * (≤ 2,000), the spaces with the first call. A parent or space the owner may not know is null;
+ * `bytes`: the body as Markdown plus the page's files, what a ZIP part is packed by.
+ */
+export type WorkspacePlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null; space_id: string | null; bytes: number };
+export type WorkspacePlanSpace = { id: string; kind: 'teamspace' | 'private'; name: string; archived: boolean };
+export type WorkspacePlan = { spaces?: WorkspacePlanSpace[]; pages: WorkspacePlanPage[]; next: string | null };
 /** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
 export type ExportCsvAnswer = {
   header: string[] | null;
@@ -678,6 +686,8 @@ export const api = {
     /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
     planRows: (roots: string[], signal?: AbortSignal) =>
       request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
+    /** The whole workspace's plan (the owner only), ≤ 2,000 pages a call after `cursor` (≤ 50,000 in all: 413 export_too_large). */
+    workspacePlan: (cursor: string | null, signal?: AbortSignal) => request<WorkspacePlan>('POST', '/api/export/workspace/plan', cursor ? { cursor } : {}, signal),
     /** Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
     pages: (ids: string[], signal?: AbortSignal) =>
       request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),

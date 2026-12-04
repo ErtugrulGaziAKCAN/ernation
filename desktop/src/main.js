@@ -330,7 +330,9 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(isMac)));
 }
 
-const PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen']);
+// `fileSystem`: the whole-workspace export writes its ZIP parts into a folder the owner picks
+// (showDirectoryPicker, Plan 9 Task 7); refused, the page falls back to one Save dialog per part.
+const PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'fileSystem']);
 
 function lockDownSession() {
   const ses = session.defaultSession;
@@ -342,6 +344,7 @@ function lockDownSession() {
   // A file a page saves (a chart's PNG or SVG, the PDF viewer's Save): a Save dialog over its window.
   ses.on('will-download', createDownloadHandler({
     downloads: () => app.getPath('downloads'),
+    locale: () => app.getLocale(),
     fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
     showSaveDialog: (w, o) => dialog.showSaveDialog(w, o),
   }));

@@ -1731,6 +1731,19 @@ export const tr = {
     tooLarge: (pages: number, mb: number) => `Çok büyük: en çok ${pages} sayfa ve ${mb} MB dosya.`,
     inaccessible: 'Erişilemeyen sayfa',
   },
+  /** The whole-workspace export (Plan 9 Task 7): Ayarlar › Çalışma alanı › Genel, the owner only. */
+  workspaceExport: {
+    entry: 'Çalışma alanını dışa aktar',
+    note: 'Yalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.',
+    progress: (done: number, total: number, part: number) => `Hazırlanıyor… ${done}/${total} · parça ${part}`,
+    /** A teamspace that is archived, as its folder's name. */
+    archived: (name: string) => `${name} (arşiv)`,
+    /** The note in the first part's root folder. */
+    readmeName: 'OKUBENI.txt',
+    readme: (parts: number) =>
+      `ErNation çalışma alanı dışa aktarması (${parts} parça).\r\n\r\nHer parçayı aynı klasöre çıkarın: her parçanın kök klasörü aynıdır, birlikte bütün ağacı yeniden kurarlar.\r\nYalnız açabildiğiniz sayfalar dahil edilir; tam kopya gece yedeğindedir.\r\n`,
+    finished: (parts: number) => `Dışa aktarma bitti: ${parts} parça`,
+  },
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
   /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
   backlinks: {

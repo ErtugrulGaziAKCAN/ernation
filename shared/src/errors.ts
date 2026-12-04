@@ -299,6 +299,7 @@ export const ERRORS = {
   invalid_reaction: 'Tepki geçersiz.',
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
+  export_owner_only: 'Tüm çalışma alanını yalnız sahip dışa aktarabilir.',
 
   // Notion import (Plan 8: worker/src/import)
   invalid_import_record: 'İçe aktarma kaydı geçersiz: {reason}.',

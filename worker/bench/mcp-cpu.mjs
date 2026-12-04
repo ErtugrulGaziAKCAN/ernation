@@ -479,6 +479,8 @@ const scenarios = [
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
+  // Plan 9 Task 7: the whole-workspace export's plan (the owner's session): D1 builds the 2,000 pages' JSON, the Worker joins strings.
+  ['POST /api/export/workspace/plan (2,000 pages, first call with the count and spaces)', () => call('/api/export/workspace/plan', json('POST', {}, { cookie }))],
   // Plan 7 Task 3: Atlas's query through /v1 (token, pageAccess with the data source lookup, one DO
   // call whose 100 page objects pass through), and a data source read (its schema parsed and masked here).
   ['POST /v1/data_sources/:id/query (100 rows, DO stubbed with recorded text)', () => {

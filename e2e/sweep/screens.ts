@@ -2754,6 +2754,33 @@ export const SCREENS: Screen[] = [
       await expect(win.getByTestId('storage-warning')).toBeVisible();
     },
   },
+  {
+    // Plan 9 Task 7: "Çalışma alanını dışa aktar"'s window (Genel, the owner only).
+    name: 'settings-export-workspace',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await win.getByTestId('workspace-export-open').click();
+      await expect(page.getByTestId('workspace-export-dialog')).toBeVisible();
+    },
+  },
+  {
+    name: 'export-workspace-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // No folder picker (its window is the system's, not the page's), and a plan that never
+      // answers: the window stays on its progress.
+      await page.addInitScript(() => {
+        delete (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker;
+      });
+      await page.route('**/api/export/workspace/plan', () => {});
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await win.getByTestId('workspace-export-open').click();
+      const dialog = page.getByTestId('workspace-export-dialog');
+      await dialog.getByTestId('workspace-export-start').click();
+      await expect(dialog.getByTestId('workspace-export-progress')).toBeVisible();
+    },
+  },
   { name: 'settings-people-members', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'members')) },
   { name: 'settings-people-guests', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'guests')) },
   { name: 'settings-people-invites', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'invites')) },

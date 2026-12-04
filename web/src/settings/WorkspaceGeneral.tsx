@@ -5,13 +5,15 @@ import { useLocale, useT } from '../i18n';
 import { refreshTree, useTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { SettingRow, SettingsHeading, Switch } from './SettingsParts';
+import { WorkspaceExport } from './WorkspaceExport';
 import { workspaceLabel } from './settings-model';
 
 // Çalışma alanı > Genel (the owner only, R20): the workspace's name and icon
 // (meta, PATCH /api/workspace), shown in the sidebar's workspace menu, and the
 // size limit of one uploaded file (`max_file_mb`, 1–100 MB; the server checks it), and the
 // storage (GET /api/workspace/usage): the D1 database against its 500 MB limit and the files
-// against theirs, with a warning above 70 %, where version history starts to be thinned (F3).
+// against theirs, with a warning above 70 %, where version history starts to be thinned (F3); and
+// "Çalışma alanını dışa aktar" (Plan 9 Task 7): every page the owner can open, in ZIP parts.
 
 /** Bytes as decimal MB / GB in the UI's locale ("12,3 MB", "4,29 GB"). */
 export function formatBytes(bytes: number, locale: string): string {
@@ -137,6 +139,7 @@ export function WorkspaceGeneral() {
         <Switch id={signupId} checked={signupOpen} onChange={(on) => void setSignupOpen(on)} />
       </SettingRow>
       <StorageUsage />
+      <WorkspaceExport />
     </form>
   );
 }

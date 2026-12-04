@@ -151,6 +151,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/export/pages': 'a read (export) sent as POST',
   'POST /api/export/plan': 'a read (export) sent as POST',
   'POST /api/export/visible': 'a read (export) sent as POST',
+  'POST /api/export/workspace/plan': 'a read (export) sent as POST',
   'POST /api/tokens': 'credentials',
   'DELETE /api/tokens/:id': 'credentials',
   'DELETE /api/connections/:id': 'credentials',

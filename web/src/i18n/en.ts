@@ -265,6 +265,7 @@ export const en: Messages = {
     invalid_reaction: 'The reaction is not valid.',
     export_too_large: 'Too large to export: at most {max} pages.',
     export_not_allowed: 'Guests can export only pages they have full access to.',
+    export_owner_only: 'Only the owner can export the whole workspace.',
 
     // Notion import
     import_key_invalid: 'The import key is invalid or has expired.',
@@ -1935,6 +1936,16 @@ export const en: Messages = {
     failedFiles: (n: number) => `${n} files could not be read`,
     tooLarge: (pages: number, mb: number) => `Too large: at most ${pages} pages and ${mb} MB of files.`,
     inaccessible: 'Inaccessible page',
+  },
+  workspaceExport: {
+    entry: 'Export all workspace content',
+    note: 'Only pages you can open are included; the nightly backup holds the full copy.',
+    progress: (done: number, total: number, part: number) => `Preparing… ${done}/${total} · part ${part}`,
+    archived: (name: string) => `${name} (archived)`,
+    readmeName: 'README.txt',
+    readme: (parts: number) =>
+      `ErNation workspace export (${parts} parts).\r\n\r\nExtract every part into the same folder: each part has the same root folder, and together they rebuild the whole tree.\r\nOnly pages you can open are included; the nightly backup holds the full copy.\r\n`,
+    finished: (parts: number) => `Export finished: ${parts} parts`,
   },
   templates: {
     newRow: 'New',

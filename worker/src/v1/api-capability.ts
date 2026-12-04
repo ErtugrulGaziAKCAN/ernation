@@ -127,6 +127,8 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/export/pages', WRITE],
   ['POST', '/api/export/plan', WRITE],
   ['POST', '/api/export/visible', WRITE],
+  // The whole-workspace export's plan (Plan 9 Task 7): the owner's web session only.
+  ['POST', '/api/export/workspace/plan', READ],
   // The Inbox (Plan 6 Task 7; the web session, F26). Its items include comments: reading it needs
   // read_comments too, so it never opens comment text to a token without it.
   ['GET', '/api/inbox', READ_COMMENTS],
