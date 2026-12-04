@@ -627,7 +627,8 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     // the database's row_access_spec). This fixture's rows were inserted with props NULL and the move
     // writes '{}', so all 50 pay it (measured 1,112–1,115 → 1,160–1,166); a row with props pays 0.
     expect(inside.read).toBeLessThanOrEqual(1200);
-    expect(one.read).toBeLessThanOrEqual(90);
+    // P5b-R34: noise from the random fixture data spans 81–92 (the 1-row move itself reads +0 in 0036).
+    expect(one.read).toBeLessThanOrEqual(95);
   });
 
   it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {

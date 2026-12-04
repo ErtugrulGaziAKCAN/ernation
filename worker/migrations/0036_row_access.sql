@@ -49,9 +49,15 @@ ALTER TABLE pages ADD COLUMN row_granted INTEGER NOT NULL DEFAULT 0; -- 1 while 
 -- "Sync rows X" is three statements: delete the grants of X no longer derived (a page of X that no
 -- longer grants, being no row, a template or under one, derives none, so all its grants go); upsert
 -- the derived ones, writing only a changed level or database; flip `row_granted` where it differs.
+-- `row_access_au` and `row_access_spec_au` run all three. The insert triggers (`row_access_ai`,
+-- `row_access_spec_ai`) only add: they upsert and turn `row_granted` from 0 to 1, with no delete and
+-- no 1 → 0 flip. That is enough because a fresh page id holds no grant (`row_access_ad` removes a
+-- deleted row's) and every insert in worker/src leaves `row_granted` at its default 0. A copy or
+-- restore that writes `pages` directly must not copy `row_granted` (Plan 9 carry).
 
 -- A row insert into a database whose schema grants (an insert anywhere else pays one `databases`
--- primary-key read; a non-row page pays nothing: the CASE probes rows only).
+-- primary-key read; a non-row page pays nothing: the CASE probes rows only). Upsert and the 0 → 1
+-- flip only (see above).
 CREATE TRIGGER row_access_ai AFTER INSERT ON pages
 WHEN CASE WHEN new.kind = 'row' AND new.template = 0 AND new.under_template = 0
   THEN EXISTS (SELECT 1 FROM databases d WHERE d.page_id = new.parent_id AND d.row_access_spec IS NOT NULL) ELSE 0 END
@@ -117,7 +123,7 @@ END;
 
 -- A new `databases` row: its spec, then every row already under it (a copy inserts its rows before
 -- its `databases` row, whose insert gate found no spec then). Nothing runs for a schema that grants
--- nothing (every new database but a granting copy).
+-- nothing (every new database but a granting copy). Upsert and the 0 → 1 flip only (see above).
 CREATE TRIGGER row_access_spec_ai AFTER INSERT ON databases
 WHEN (SELECT json_group_array(json_array(s.value ->> '$.id', s.value ->> '$.config.row_access'))
       FROM json_each(new.schema, '$.properties') s
@@ -199,4 +205,14 @@ CREATE TRIGGER row_access_users_ad AFTER DELETE ON users BEGIN
   WHERE id IN (SELECT page_id FROM row_access WHERE user_id = old.id) AND row_granted = 1
     AND NOT EXISTS (SELECT 1 FROM row_access o WHERE o.page_id = pages.id AND o.user_id <> old.id);
   DELETE FROM row_access WHERE user_id = old.id;
+END;
+
+-- A `databases` row deleted while rows are left under it (review F4; unreachable today:
+-- purgeStatements deletes the rows in the same batch): their grants and `row_granted` go, since no
+-- spec is left to derive from and no later row write would heal them. Only a database that had a
+-- spec can have granted rows (`row_access_spec_au` clears them when it goes to NULL), so every other
+-- delete pays nothing.
+CREATE TRIGGER row_access_databases_ad AFTER DELETE ON databases WHEN old.row_access_spec IS NOT NULL BEGIN
+  DELETE FROM row_access WHERE page_id IN (SELECT id FROM pages WHERE parent_id = old.page_id AND kind = 'row');
+  UPDATE pages SET row_granted = 0 WHERE parent_id = old.page_id AND kind = 'row' AND row_granted = 1;
 END;

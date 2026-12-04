@@ -353,6 +353,70 @@ describe('row_access storage (Plan 5b Task 1, 0036)', () => {
     expect([await grantedFlag(c.id), await grantedFlag(d.id), await grantedFlag(b.id)]).toEqual([0, 1, 1]);
   });
 
+  it('the insert triggers only add: they upsert and turn row_granted on, never delete a grant or turn it off (0036 header)', async () => {
+    // Every insert in worker/src leaves row_granted at its default 0 and a fresh page id holds no
+    // grant, so row_access_ai and row_access_spec_ai need neither a delete nor the 1 → 0 flip.
+    const t = await gorevler();
+    await setAccess(t.db, t.sorumlu, 'edit');
+    const insertRow = (id: string, db: string, props: Record<string, unknown>, granted: number) =>
+      e.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, props, row_granted, created_by, created_at, edited_by, edited_at)
+         SELECT ?1, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Satır', 'satir', '', ?2, ?3, ?4, ?5, ?4, ?5 FROM pages d WHERE d.id = ?6`,
+      ).bind(id, JSON.stringify(props), granted, owner.id, Date.now(), db).run();
+    // Inserted listing u1: its grant and row_granted 0 → 1.
+    const a = crypto.randomUUID();
+    await insertRow(a, t.db, { [t.sorumlu]: [u1.id] }, 0);
+    expect(await grantsOn([a])).toEqual([g(a, u1, t.db, 'edit')]);
+    expect(await grantedFlag(a)).toBe(1);
+    // Inserted listing no one but stamped row_granted = 1: the insert trigger leaves the flag as given.
+    const b = crypto.randomUUID();
+    await insertRow(b, t.db, {}, 1);
+    expect(await grantsOn([b])).toEqual([]);
+    expect(await grantedFlag(b)).toBe(1);
+    // A grant already stored under the new page's id stays: the insert trigger upserts only.
+    const c = crypto.randomUUID();
+    await e.DB.prepare(`INSERT INTO row_access (page_id, user_id, database_id, level) VALUES (?1, ?2, ?3, 'view')`).bind(c, u2.id, t.db).run();
+    await insertRow(c, t.db, { [t.sorumlu]: [u1.id] }, 0);
+    expect(await grantsOn([c])).toEqual(sorted([g(c, u1, t.db, 'edit'), g(c, u2, t.db, 'view')]));
+    // The same for a new databases row over rows already under it (a copy): it upserts and turns flags on only.
+    const copy = crypto.randomUUID();
+    await e.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ?1, parent_id, parent_kind, 'database', space_kind, space_id, acl_id, 'Kopya', 'kopya', '', created_by, created_at, edited_by, edited_at FROM pages WHERE id = ?2`,
+    ).bind(copy, t.db).run();
+    const [x, y] = [crypto.randomUUID(), crypto.randomUUID()];
+    await insertRow(x, copy, { [t.sorumlu]: [u1.id] }, 0);
+    await insertRow(y, copy, {}, 1);
+    await e.DB.prepare(`INSERT INTO row_access (page_id, user_id, database_id, level) VALUES (?1, ?2, ?3, 'view')`).bind(y, u2.id, copy).run();
+    await e.DB.prepare('INSERT INTO databases (page_id, schema) SELECT ?1, schema FROM databases WHERE page_id = ?2').bind(copy, t.db).run();
+    expect(await grantsOn([x, y])).toEqual(sorted([g(x, u1, copy, 'edit'), g(y, u2, copy, 'view')]));
+    expect([await grantedFlag(x), await grantedFlag(y)]).toEqual([1, 1]);
+    // A later write of a row's values runs the full sync (delete, upsert, two-way flip).
+    await e.DB.prepare(`UPDATE pages SET props = ?2 WHERE id = ?1`).bind(y, JSON.stringify({ [t.sorumlu]: [] })).run();
+    expect(await grantsOn([y])).toEqual([]);
+    expect(await grantedFlag(y)).toBe(0);
+  });
+
+  it('deleting a databases row clears the grants of the rows left under it (review F4)', async () => {
+    const t = await gorevler();
+    await setAccess(t.db, t.sorumlu, 'edit');
+    const [a, b] = await rows(owner, t.db, [{ title: 'A', values: { [t.sorumlu]: [u1.id] } }, { title: 'B', values: { [t.sorumlu]: [u1.id, u2.id] } }]);
+    const other = await gorevler();
+    await setAccess(other.db, other.sorumlu, 'view');
+    const [k] = await rows(owner, other.db, [{ title: 'K', values: { [other.sorumlu]: [u1.id] } }]);
+    expect(await grantsOn([a.id, b.id])).toHaveLength(3);
+    // Unreachable through the routes today (purgeStatements deletes the rows in the same batch); a guard.
+    await e.DB.prepare('DELETE FROM databases WHERE page_id = ?').bind(t.db).run();
+    expect(await grantsOn([a.id, b.id])).toEqual([]);
+    expect([await grantedFlag(a.id), await grantedFlag(b.id)]).toEqual([0, 0]);
+    // Another database's grants stay.
+    expect(await grantsOn([k.id])).toEqual([g(k.id, u1, other.db, 'view')]);
+    expect(await grantedFlag(k.id)).toBe(1);
+    // A later write on a left row grants nothing (no spec to derive from).
+    await e.DB.prepare(`UPDATE pages SET props = ?2 WHERE id = ?1`).bind(a.id, JSON.stringify({ [t.sorumlu]: [u2.id] })).run();
+    expect(await grantsOn([a.id])).toEqual([]);
+  });
+
   it('a restore rewrites grants from the restored values', async () => {
     const t = await gorevler();
     await setAccess(t.db, t.sorumlu, 'edit');
