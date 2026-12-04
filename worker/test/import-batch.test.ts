@@ -5,7 +5,7 @@ import { app } from '../src/app';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { json, query } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, mintToken, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 import { workspaceStub } from './import-helpers';
 
 // Import records applied by the Workspace DO (Plan 8 Task 3, spec §11; F3, F7, F9–F11, F17–F19,
@@ -236,7 +236,7 @@ describe('Notion ids, authors, times and numbers (F11)', () => {
     const r = await pageRow(ROWS[4]!);
     expect(r).toMatchObject({ id: ROWS[4], kind: 'row', parent_id: GOREVLER, title: 'Görev 5', created_at: T0 + 4, edited_by: ayse.id, edited_at: T0 + 1004, acl_id: `t:${TS}` });
     expect(r?.computed).toBeNull();
-    // The Notion data source id is kept (F19/P7): in import_items until Plan 7's column is on this branch.
+    // The Notion data source id is kept (F19/P7): in import_items (its key, F8) and Plan 7's databases.data_source_id (Task 3b).
     const ds = await e.DB.prepare(`SELECT source_id FROM import_items WHERE kind = 'data_source' AND target_id = ?`).bind(GOREVLER).first<{ source_id: string }>();
     expect(ds?.source_id).toBe(fixture.gorevler.data_source_id);
     // A version-1 Notion page id is kept as it is.
@@ -1151,5 +1151,65 @@ describe('the import key is no token caller (Plan 7 + Plan 8 merge)', () => {
     } finally {
       await mark(0);
     }
+  });
+});
+
+// Task 3b (P8-R79): Plan 8 sits on Plans 6 and 7. The import writes what their page writers write:
+// Plan 7's `databases.data_source_id` (the Notion data source id), Plan 6's `page_links` (the
+// backlinks of the pages an imported body links to) and its search index (`search_acl` is the page's
+// ACL, generated; the import writes the title, body and value text it indexes).
+describe('Task 3b: Plan 6 and Plan 7 columns (P8-R79)', () => {
+  const mention = (page: string) => ({ id: uuid(), type: 'paragraph', props: {}, content: [{ type: 'mention', props: { kind: 'page', id: page } }], children: [] });
+
+  it('a database keeps Notion’s data source id in databases.data_source_id, and /v1 finds the database by it', async () => {
+    const d = await e.DB.prepare('SELECT data_source_id FROM databases WHERE page_id = ?').bind(GOREVLER).first<{ data_source_id: string | null }>();
+    expect(d?.data_source_id).toBe(fixture.gorevler.data_source_id);
+    // A data source id equal to the database id is stored as NULL (Plan 7: NULL = the database's own id).
+    const same = uuid();
+    expect((await batch([dbRec(same, { kind: 'teamspace', id: TS }, 'Aynı kimlik', [], { data_source_id: same, position: 'bC0' })])).applied).toBe(1);
+    expect(await e.DB.prepare('SELECT data_source_id FROM databases WHERE page_id = ?').bind(same).first('data_source_id')).toBeNull();
+    const token = await mintToken(owner);
+    const res = await SELF.fetch(`${ORIGIN}/v1/data_sources/${fixture.gorevler.data_source_id}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(((await res.json()) as { id: string; parent: { database_id: string } }).parent.database_id).toBe(GOREVLER);
+  });
+
+  it('an imported body’s page mentions are its backlinks, a target loaded in a later batch included', async () => {
+    const [target, early, row, later] = [uuid(), uuid(), uuid(), uuid()];
+    await batch([pageRec(target, { kind: 'teamspace', id: TS }, { title: 'Hedef sayfa', position: 'bC1' })]);
+    // A page and a row that link to the target, and a page linking to one that arrives later.
+    const a = await batch([
+      pageRec(early, { kind: 'teamspace', id: TS }, { title: 'Bağlayan', position: 'bC2', content: [mention(target)] }),
+      rowRec(row, NOTLAR, 'Bağlayan satır', {}, { content: [mention(target)] }),
+      pageRec(uuid(), { kind: 'teamspace', id: TS }, { title: 'İleri bağ', position: 'bC3', content: [mention(later)] }),
+    ]);
+    expect(a.applied, JSON.stringify(a.results)).toBe(3);
+    const links = await e.DB.prepare('SELECT from_id FROM page_links WHERE to_id = ? ORDER BY from_id').bind(target).all<{ from_id: string }>();
+    expect(links.results.map((l) => l.from_id)).toEqual([early, row].sort());
+    const res = await send('GET', `/api/pages/${target}/backlinks`, owner);
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(JSON.stringify(await json(res))).toContain(early);
+    expect(((await json(await send('GET', `/api/pages/${target}`, owner))).page.backlinks as { mode: string; count: number })).toMatchObject({ mode: 'popover', count: 2 });
+    // The page linked before it existed shows its backlink once it is loaded.
+    await batch([pageRec(later, { kind: 'teamspace', id: TS }, { title: 'Sonra gelen', position: 'bC4' })]);
+    expect(((await json(await send('GET', `/api/pages/${later}`, owner))).page.backlinks as { count: number }).count).toBe(1);
+  });
+
+  it('imported titles, bodies and row values are searchable by people who can see them, and only by them', async () => {
+    const word = `kelime${hex(4)}`;
+    const [pub, priv, row] = [uuid(), uuid(), uuid()];
+    const a = await batch([
+      pageRec(pub, { kind: 'teamspace', id: TS }, { title: `Açık ${word}`, position: 'bC5' }),
+      pageRec(priv, { kind: 'private', owner: ayse.id }, { title: 'Ayşe’nin gizlisi', content: [paragraph(`gizli ${word}`)], position: 'bC6' }),
+      rowRec(row, GOREVLER, 'Arama satırı', { puan: 7 }),
+    ]);
+    expect(a.applied, JSON.stringify(a.results)).toBe(3);
+    const found = async (who: Who, q: string) => JSON.stringify(await json(await send('POST', '/api/search', who, { q })));
+    expect(await found(owner, word)).toContain(pub);
+    expect(await found(owner, word)).not.toContain(priv);
+    expect(await found(ayse, word)).toContain(priv);
+    expect(await found(bora, word)).not.toContain(priv);
+    expect(await found(bora, 'Arama satırı')).toContain(row);
+    expect(await e.DB.prepare('SELECT search_acl FROM pages WHERE id = ?').bind(priv).first('search_acl')).toBe(`p${ayse.id.replace(/-/g, '')}`);
   });
 });

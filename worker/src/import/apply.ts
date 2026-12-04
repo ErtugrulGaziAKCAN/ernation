@@ -1,4 +1,5 @@
 import {
+  blockRefs,
   blocksToMarkdown,
   blocksToSearchText,
   cleanName,
@@ -86,8 +87,10 @@ import { rowFits } from '../rooms/flush';
 //   never to a disabled or pending account. Only a delta `share` record runs the share statements.
 // - Pages and rows are written as Plan 6's page writers write them (F17): `content_json`, its
 //   markdown, `blocksToSearchText` text and folded search body (made once per line before the
-//   Workspace lock: `parseLines`), `search_title`, rows' `search_props`; only when the page row is
-//   new. A changed body of an existing page goes through its room (`PageRoom.importContent`, Task 4):
+//   Workspace lock: `parseLines`), `search_title`, rows' `search_props` (the search index: `search_acl`
+//   is generated from the ACL), the body's baseline `page_links` (no notification; Task 3b, P8-R79);
+//   only when the page row is new. A database keeps Notion's data source id in Plan 7's
+//   `databases.data_source_id` (NULL when it is the database's own id). A changed body of an existing page goes through its room (`PageRoom.importContent`, Task 4):
 //   until that exists, such a record is refused with `import_step_pending` and nothing of it is written.
 // - Rows: values are checked as a normal write checks them (`normalizeValue`): an option given by
 //   name resolves to its id, an unknown option name refuses the whole batch (400, naming the record
@@ -127,7 +130,11 @@ export type BodyColumns = { cj: string | null; cm: string | null; ct: string | n
  * and a page's or row's body columns, made here so the Workspace lock never waits on them (P8-R82;
  * null when they do not fit one D1 row: `content_too_large`).
  */
-export type ImportLine = { key: string; record: ImportRecord | null; refusal?: { reason: string }; bytes: number; body?: BodyColumns | null };
+export type ImportLine = {
+  key: string; record: ImportRecord | null; refusal?: { reason: string }; bytes: number; body?: BodyColumns | null;
+  /** The pages a page's or row's body links to (Plan 6 `blockRefs`: page mentions, page links, /p/ links), made before the lock. */
+  links?: string[];
+};
 
 /** What the DO's cache learns from a batch (it is updated in place, never reconciled; F9). */
 export type CacheNews = {
@@ -257,7 +264,10 @@ export function parseLines(lines: Uint8Array[]): ImportLine[] {
     if (checked.ok) {
       const r = checked.record;
       const line: ImportLine = { key: importRecordKey(r), record: r, bytes: bytes.byteLength };
-      if (r.kind === 'page' || r.kind === 'row') line.body = bodyColumns(r.content);
+      if (r.kind === 'page' || r.kind === 'row') {
+        line.body = bodyColumns(r.content);
+        line.links = r.content ? [...blockRefs(r.content, r.id).pages].sort() : [];
+      }
       return line;
     }
     const raw = input as Record<string, unknown> | null;
@@ -330,6 +340,7 @@ function referenced(lines: ImportLine[]) {
   const prefixes = new Set<string>();
   const keys = new Set<string>();
   const numbers: [string, number][] = [];
+  const sources = new Set<string>();
   const parentOf = (p: ImportParent) => {
     if (p.kind === 'teamspace') teamspaces.add(p.id);
     else if (p.kind === 'private') users.add(p.owner);
@@ -357,6 +368,7 @@ function referenced(lines: ImportLine[]) {
           if (r.uid_prefix) prefixes.add(r.uid_prefix);
           keys.add(r.data_source_id);
           pages.add(r.data_source_id);
+          sources.add(r.data_source_id);
         }
         break;
       case 'row':
@@ -390,7 +402,7 @@ function referenced(lines: ImportLine[]) {
         break;
     }
   }
-  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers };
+  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers, sources };
 }
 
 const USER_COLUMNS = 'id, role, disabled_at, placeholder, source, status';
@@ -428,6 +440,8 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
       `SELECT p.parent_id AS db, p.unique_num AS n, p.id FROM json_each(?1) j
        JOIN pages p ON p.parent_id = (j.value ->> '$[0]') AND p.unique_num = (j.value ->> '$[1]') AND p.kind = 'row'`,
     ).bind(JSON.stringify(ref.numbers)),
+    // Databases already holding the data source ids the batch names (Plan 7's databases_data_source index is unique).
+    d1.prepare(`SELECT page_id, data_source_id FROM databases WHERE data_source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.sources)),
   ]);
 }
 
@@ -450,14 +464,17 @@ type Plan = {
   replaced: { p: string; g: [string, Level][] }[];
   customize: { page: string; acl: string }[];
   moves: Move[];
-  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number }[];
-  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number }[];
+  /** `ds`: Notion's data source id (Plan 7's `databases.data_source_id`), null when it is the database's own id. */
+  dbsNew: { id: string; schema: string; views: string; prefix: string | null; inline: number; next: number; ds: string | null }[];
+  dbsChanged: { id: string; schema?: string; views?: string; prefix?: string | null; inline?: number; next?: number; ds?: string | null }[];
   /** Databases whose version moves once in this batch (their rows' `dbv` is that version). */
   bump: Set<string>;
   pagesNew: PageColumns[];
   pagesChanged: PageColumns[];
   counters: Map<string, number>;
   links: { id: string; host: string; block: string; db: string; views: string }[];
+  /** Plan 6's `page_links` of new pages' and rows' bodies: [from, to]. */
+  pageLinks: [string, string][];
   favorites: { u: string; p: string; o: string; key: string }[];
   trash: string[];
   items: [string, string, string, string][];
@@ -470,7 +487,7 @@ type Plan = {
 
 const emptyPlan = (): Plan => ({
   teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], moves: [], dbsNew: [], dbsChanged: [], bump: new Set(),
-  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
   shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
 });
 
@@ -492,6 +509,8 @@ class Batch {
   private readonly members = new Set<string>();
   private readonly users = new Map<string, UserRead>();
   private readonly prefixes = new Map<string, string>();
+  /** Data source id → the database holding it in D1 (`databases.data_source_id`). */
+  private readonly sources = new Map<string, string>();
   private readonly links = new Map<string, LinkRead>();
   private readonly hostLinks = new Map<string, Set<string>>();
   /** `db:n` → the row holding unique number n in database db (D1 and this batch). */
@@ -508,7 +527,7 @@ class Batch {
     readonly now: number,
     res: D1Result[],
   ) {
-    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers] = res;
+    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers, sources] = res;
     const runRow = runRes?.results[0] as { created_by: string; state: string } | undefined;
     this.owner = runRow?.created_by ?? '';
     this.closed = runRow?.state !== 'open';
@@ -540,6 +559,7 @@ class Batch {
       if (l.deleted_at === null) this.hostSet(l.host_id).add(l.id);
     }
     for (const n of (numbers?.results ?? []) as { db: string; n: number; id: string }[]) this.numbers.set(`${n.db}:${n.n}`, n.id);
+    for (const s of (sources?.results ?? []) as { page_id: string; data_source_id: string }[]) this.sources.set(s.data_source_id, s.page_id);
   }
 
   /**
@@ -560,7 +580,7 @@ class Batch {
       [this.madeTeamspaces, [...this.madeTeamspaces]], [this.nodes, [...this.nodes].map(([k, n]) => [k, { ...n }])],
       [this.dbs, [...this.dbs].map(([k, d]) => [k, { ...d }])], [this.teamspaces, [...this.teamspaces]], [this.members, [...this.members]],
       [this.prefixes, [...this.prefixes]], [this.links, [...this.links]], [this.hostLinks, [...this.hostLinks].map(([k, x]) => [k, new Set(x)])],
-      [this.numbers, [...this.numbers]],
+      [this.numbers, [...this.numbers]], [this.sources, [...this.sources]],
     ];
     return () => {
       for (const [k, n] of lists) (p[k as keyof Plan] as unknown[]).length = n;
@@ -802,15 +822,15 @@ class Batch {
 
   // --- kinds ----------------------------------------------------------------------------------------
 
-  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined): Outcome {
+  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined, links: string[] = []): Outcome {
     switch (r.kind) {
       case 'teamspace':
         return this.teamspace(r);
       case 'page':
       case 'database':
-        return this.page(key, r, body);
+        return this.page(key, r, body, links);
       case 'row':
-        return this.row(key, r, body);
+        return this.row(key, r, body, links);
       case 'schemas':
         return this.schemas(key, r);
       case 'linked_view':
@@ -879,10 +899,12 @@ class Batch {
     const item = this.items.get(r.data_source_id);
     if (item && (item.kind !== 'data_source' || item.target_id !== r.id)) return invalid('data_source_id');
     if (this.nodes.has(r.data_source_id)) return invalid('data_source_id');
+    const holder = this.sources.get(r.data_source_id);
+    if (holder !== undefined && holder !== r.id) return invalid('data_source_id');
     return null;
   }
 
-  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined): Outcome {
+  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined, links: string[]): Outcome {
     const it = this.item(key, r.kind, r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -922,8 +944,12 @@ class Batch {
     this.plan.pagesNew.push(page);
     if (page.tr === null) this.plan.creates.push(r.id);
     this.addNode(page);
+    for (const to of links) this.plan.pageLinks.push([r.id, to]);
     if (r.kind === 'database') {
-      this.plan.dbsNew.push({ id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id });
+      this.plan.dbsNew.push({
+        id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id,
+        ds: r.data_source_id === r.id ? null : r.data_source_id,
+      });
       this.dbs.set(r.id, { schema: db!.schema, views: db!.views, version: null, next: r.next_unique_id, prefix: r.uid_prefix });
       if (r.uid_prefix !== null) this.prefixes.set(r.uid_prefix, r.id);
       this.plan.news.schemas.set(r.id, db!.schema);
@@ -979,7 +1005,7 @@ class Batch {
     const stored = this.dbs.get(r.id);
     const linked = stored?.schema.properties.some((p) => p.type === 'relation' || p.type === 'rollup') ?? false;
     this.plan.dbsChanged.push({
-      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id,
+      id: r.id, inline: r.inline ? 1 : 0, next: r.next_unique_id, ds: r.data_source_id === r.id ? null : r.data_source_id,
       ...(linked ? {} : { schema: JSON.stringify(db.schema), views: JSON.stringify(db.views), prefix: r.uid_prefix }),
     });
     if (!linked) {
@@ -992,12 +1018,16 @@ class Batch {
   }
 
   /**
-   * Notion's data source id of a database, kept in `import_items` (kind `data_source`): Plan 7's
-   * `databases.data_source_id` column is not on this branch yet (P8-R79); once it is, the database
-   * statements write it too. A data source id equal to the database's own id needs no entry.
+   * Notion's data source id of a database (P8-R79): Plan 7's `databases.data_source_id` (written by
+   * the database statements; NULL when it is the database's own id), and an `import_items` entry
+   * (kind `data_source`) so a later record cannot take it (F8). A data source id equal to the
+   * database's own id needs no entry.
    */
   private noteSource(r: ImportDatabase): void {
-    if (r.data_source_id !== r.id) this.noteItem(r.data_source_id, 'data_source', r.id, r.hash);
+    if (r.data_source_id !== r.id) {
+      this.noteItem(r.data_source_id, 'data_source', r.id, r.hash);
+      this.sources.set(r.data_source_id, r.id);
+    }
   }
 
   /** Views normalized for `schema` (formula result types from `schemas`), within the set limits; else the refusal. */
@@ -1014,7 +1044,7 @@ class Batch {
     return out;
   }
 
-  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined): Outcome {
+  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined, links: string[]): Outcome {
     const it = this.item(key, 'row', r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -1058,6 +1088,7 @@ class Batch {
       this.plan.pagesNew.push(cols);
       this.addNode(cols);
       this.noteRow(r.db, cols);
+      for (const to of links) this.plan.pageLinks.push([r.id, to]);
     }
     if (r.unique_num !== null) {
       this.numbers.set(`${r.db}:${r.unique_num}`, r.id);
@@ -1427,8 +1458,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // Databases: new ones (version 0, moved to 1 below), then changed ones (only the run's own).
   if (plan.dbsNew.length) {
     add(
-      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version)
-       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0 ${from}
+      `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version, next_unique_id, version, data_source_id)
+       SELECT ${v('id')}, ${v('schema')}, ${v('views')}, ${v('prefix')}, ${v('inline')}, '{}', 0, ${v('next')}, 0, ${v('ds')} ${from}
        WHERE ${open} AND NOT EXISTS (SELECT 1 FROM databases d WHERE d.page_id = ${v('id')})`,
       plan.dbsNew,
     );
@@ -1438,7 +1469,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       `UPDATE databases SET schema = COALESCE(${v('schema')}, schema), views = COALESCE(${v('views')}, views),
          views_version = views_version + CASE WHEN ${v('views')} IS NULL THEN 0 ELSE 1 END,
          uid_prefix = CASE WHEN json_type(u.v, '$.prefix') IS NULL THEN uid_prefix ELSE ${v('prefix')} END,
-         inline = COALESCE(${v('inline')}, inline), next_unique_id = MAX(next_unique_id, COALESCE(${v('next')}, 0))
+         inline = COALESCE(${v('inline')}, inline), next_unique_id = MAX(next_unique_id, COALESCE(${v('next')}, 0)),
+         data_source_id = CASE WHEN json_type(u.v, '$.ds') IS NULL THEN data_source_id ELSE ${v('ds')} END
        ${from} WHERE databases.page_id = ${v('id')} AND ${open}
          AND EXISTS (SELECT 1 FROM pages g WHERE g.id = databases.page_id AND g.import_run = ?2)`,
       part,
@@ -1481,6 +1513,17 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
          dbv = CASE WHEN kind = 'row' THEN (SELECT version FROM databases WHERE page_id = pages.parent_id) ELSE dbv END
        ${from} WHERE pages.id = ${v('id')} AND pages.import_run = ?2 AND ${open}`,
       part,
+    );
+  }
+  // Plan 6's links of the new bodies (P8-R79): what the room's D1 copy writes (rooms/refs.ts), with no
+  // notification. A target the run loads in a later batch is linked already: an imported body names
+  // only pages the run imports (Task 9 turns mentions of others into text), so the link is live once
+  // its target lands, without a rewrite of the linking body.
+  if (plan.pageLinks.length) {
+    add(
+      `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.value ->> '$[0]', j.value ->> '$[1]' FROM json_each(?1) j
+       WHERE ${open} AND EXISTS (SELECT 1 FROM pages f WHERE f.id = (j.value ->> '$[0]') AND f.import_run = ?2)`,
+      plan.pageLinks,
     );
   }
   // Moves (F10): one page a batch, `movePage`'s statements.
@@ -1657,7 +1700,7 @@ export async function applyImport(
     const restore = state.mark();
     let out: Outcome;
     try {
-      out = state.apply(line.key, line.record, line.body);
+      out = state.apply(line.key, line.record, line.body, line.links);
       // Tests: a record that fails after its plan is built (`Workspace.importFault`).
       if (opts.fault === line.key) throw new Error('import fault (test)');
     } catch (e) {
