@@ -24,12 +24,33 @@ export {
 } from './spec';
 export type { Block, InlineContent, InlineEquation, Link, Mention, PmNode, StyledText, Styles, TableCell, TableContent } from './types';
 export { blocksToPmDoc, pmDocToBlocks } from './pm';
-export { copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks } from './yjs';
+export { applyBlockEdits, applyBlockOps, copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks, type YBlockOp } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
-export { escapeText, parseTag } from './markdown-inline';
+export { escapeText, inlineToMarkdown, markdownToInline, parseTag } from './markdown-inline';
+export {
+  applyEditOps,
+  editRefIds,
+  hasHiddenRefs,
+  hasPlaceholder,
+  HIDDEN_REF,
+  MAX_EDIT_SPLICES,
+  MAX_MARKDOWN_UPDATES,
+  maskBlocks,
+  maskedMarkdown,
+  planMarkdownEdit,
+  planReplace,
+  refIdsOf,
+  type BlockEditOp,
+  type ContentEdit,
+  type EditPlan,
+  type EditRefusal,
+  type MarkdownEdit,
+  type PlanOptions,
+  type RefView,
+} from './markdown-edit';
 export { blocksToSearchText, blocksToText, inlineSearchText } from './text';
 export { parseBlocks, parseInline, structureProblem } from './validate';
 export { buttonTemplate, cloneWithNewIds } from './button';
 export { fileRefs } from './file-refs';
 export { blockRefs, MAX_REF_PAGES, MAX_REF_USERS, REF_TEXT_CHARS, type BlockRefs } from './refs';
-export { cutPart, firstCutAfter } from './paging';
+export { cutPart, cutPoints, firstCutAfter } from './paging';

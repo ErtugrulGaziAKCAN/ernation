@@ -1,6 +1,6 @@
 import { isLevel, type Level } from '@ernation/shared';
 import { cleanLabel, cleanText, fail } from '../auth/http';
-import { isAgent, type AuthUser } from '../auth/session';
+import { hasCapability, isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { UUID } from './acl';
 
@@ -133,7 +133,8 @@ export async function getTeamspace(db: D1Database, me: AuthUser, id: string) {
 export async function teamspaceView(db: D1Database, me: AuthUser, id: string, extra: D1PreparedStatement[] = []) {
   const l = await load(db, me, id, [
     db.prepare(
-      `SELECT u.id, u.name, u.email, m.role FROM teamspace_members m JOIN users u ON u.id = m.user_id
+      // Emails only for a caller holding read_user_email (P7-R51).
+      `SELECT u.id, u.name,${hasCapability(me, 'read_user_email') ? ' u.email,' : ''} m.role FROM teamspace_members m JOIN users u ON u.id = m.user_id
        WHERE m.teamspace_id = ?1 AND u.disabled_at IS NULL
        ORDER BY m.role = 'owner' DESC, u.name, u.id`,
     ).bind(id),

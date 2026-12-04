@@ -4,6 +4,8 @@ import {
   FORMULA_STEP_BUDGET,
   inlineText,
   newEvalCtx,
+  pageRefsOf,
+  refsOfHref,
   parseDateValue,
   rollup,
   zonedValue,
@@ -16,8 +18,7 @@ import {
   type Schema,
   type TypeEnv,
 } from '@ernation/shared';
-import { pageMentions } from '../export/csv-rows';
-import { emailEntry, linkedPage, refEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
+import { emailEntry, refEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 
 // Formulas and rollups at write time (spec §4, §5; Plan 4 Task 6), inside the Workspace DO. A
 // write hands `recompute` the rows whose values changed; it evaluates every formula and rollup of
@@ -124,14 +125,30 @@ function sameTouched(a: Map<string, Set<string>>, b: Map<string, Set<string>> | 
 }
 
 /** The page ids a computed value holds (lists flattened). */
-/** The pages a stored rich text value names, as touched entries (backport of P7-R103): what a formula reading it would show of them. */
-function refsIn(prop: PropertyDef, value: unknown, out: Set<string>): void {
-  if (prop.type !== 'rich_text' || !Array.isArray(value)) return;
-  for (const id of pageMentions(value)) out.add(refEntry(id));
-  for (const i of value) {
-    const id = i && typeof i === 'object' && (i as { type?: unknown }).type === 'link' ? linkedPage((i as { href?: unknown }).href) : null;
-    if (id) out.add(refEntry(id));
+/** A link's own origin (the DO knows no workspace origin: every absolute link may name a page here; fail-closed). */
+function hrefOrigin(href: string): string {
+  try {
+    const u = new URL(href);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : '';
+  } catch {
+    return '';
   }
+}
+
+/**
+ * The pages a stored value of `prop` names by reference, as touched entries (P7-R103): a rich text's
+ * page mentions and links, a url, the files' addresses. What a formula or rollup reading the value
+ * would show of a page its reader may not see (a mention's label, an address with its id).
+ */
+function refsIn(prop: PropertyDef, value: unknown, out: Set<string>): void {
+  const add = (href: unknown) => {
+    if (typeof href === 'string' && href !== '') for (const id of refsOfHref(href, hrefOrigin(href))) out.add(refEntry(id));
+  };
+  if (prop.type === 'rich_text' && Array.isArray(value)) {
+    for (const id of pageRefsOf(value, '')) out.add(refEntry(id));
+    for (const i of value) if (i && typeof i === 'object' && (i as { type?: unknown }).type === 'link') add((i as { href?: unknown }).href);
+  } else if (prop.type === 'url') add(value);
+  else if (prop.type === 'files' && Array.isArray(value)) for (const f of value) if (f && typeof f === 'object') add((f as { url?: unknown }).url);
 }
 
 function pagesIn(c: Computed | undefined, out: Set<string>): void {

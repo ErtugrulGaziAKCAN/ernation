@@ -312,7 +312,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     const [d] = await rows(db, [{ title: 'D sonradan' }]);
     const res = await restore(db, v!.id);
     expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-    expect(await json(res)).toEqual({ restored: 2, trashed: 1, recreated: 1, skipped: 0 });
+    expect(await json(res)).toEqual({ restored: 2, trashed: 1, recreated: 1, skipped: 0, left: 0 });
     const got = await json(await send('GET', `/api/databases/${db}`, ali));
     expect(got.database.schema.properties.map((p: { id: string }) => p.id)).toContain(not);
     expect(await stored(a!.id)).toMatchObject({ title: 'A', trashed_at: null, props: { [adet]: 1, [not]: text('a notu') } });
@@ -400,7 +400,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     const [v] = await versions(db);
     await purge(made.map((r) => r.id));
     const res = await restore(db, v!.id);
-    expect(await json(res)).toEqual({ restored: 0, trashed: 0, recreated: 20, skipped: 2 });
+    expect(await json(res)).toEqual({ restored: 0, trashed: 0, recreated: 20, skipped: 2, left: 0 });
     const back = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(db).first<number>('n');
     expect(back).toBe(20);
   });
@@ -423,6 +423,23 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect((await stored(g!.id))!.props[proje]).toEqual([p1!.id]);
     expect((await stored(p1!.id))!.props[gorevler]).toEqual([g!.id]);
     expect((await stored(p2!.id))!.props[gorevler] ?? []).toEqual([]);
+  });
+
+  it('restore keeps a self relation pair with a separate partner symmetric (P7-R78): 001 gains no dependency', async () => {
+    const { id: db } = await newDb('Görevler');
+    const s = await ops(db, [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Sonra' } }]);
+    const [deps, waiting] = [pid(s, 'Önce'), pid(s, 'Sonra')];
+    const [m001, m027] = await rows(db, [{ title: '001' }, { title: '027' }]);
+    await write(m027!.id, { [deps]: [m001!.id] });
+    await snapshotNow();
+    const v = (await versions(db))[0]!;
+    await write(m027!.id, { [deps]: [] });
+    expect((await stored(m001!.id))!.props).toEqual({});
+    expect((await restore(db, v.id)).status).toBe(200);
+    expect((await stored(m027!.id))!.props).toEqual({ [deps]: [m001!.id] });
+    expect((await stored(m001!.id))!.props).toEqual({ [waiting]: [m027!.id] });
+    const schema = (await json(await send('GET', `/api/databases/${db}`, ali))).database.schema as Schema;
+    expect(schema.properties.filter((p) => p.type === 'relation').map((p) => [p.id, (p.config as { partner: string | null }).partner])).toEqual([[deps, waiting], [waiting, deps]]);
   });
 
   it('a restore whose version relates 40 rows to rows trashed since reads them once (P4-R73 I1)', async () => {
@@ -609,7 +626,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
       e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full'), (?1, ?3, 'view')`).bind(`c:${b!.id}`, `u:${ali.id}`, `u:${can.id}`),
     ]);
     const res = await restore(db, v!.id, can);
-    expect(await json(res)).toEqual({ restored: 1, trashed: 0, recreated: 0, skipped: 1 });
+    expect(await json(res)).toEqual({ restored: 1, trashed: 0, recreated: 0, skipped: 1, left: 0 });
     expect((await stored(a!.id))!.props[adet]).toBe(1);
     expect((await stored(b!.id))!.props[adet]).toBe(2);
   });

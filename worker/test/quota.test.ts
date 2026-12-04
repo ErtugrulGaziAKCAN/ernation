@@ -1,7 +1,8 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
-import type { Schema, SearchInput } from '@ernation/shared';
+import { ALL_CAPABILITIES, type Schema, type SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
+import { runTool } from '../src/mcp/tools';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
@@ -214,6 +215,180 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(counting.rowsRead()).toBeLessThanOrEqual(20);
   });
 
+  it('a warm /v1 query of 100 rows by database id reads ≤ 17 rows and is 2 D1 calls + 1 DO call in the Worker (Plan 7 Task 3)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const body = JSON.stringify({ page_size: 100, sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }] });
+    const v1 = (e: Record<string, unknown>) =>
+      worker.fetch(
+        new Request(`${ORIGIN}/v1/data_sources/${database}/query`, {
+          method: 'POST', headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' }, body,
+        }),
+        e as never,
+        createExecutionContext(),
+      );
+    // Warm the DO first.
+    expect((await v1({ ...env })).status).toBe(200);
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    const res = await v1({ ...env, DB: counting.db, WORKSPACE: ns });
+    const out = (await res.json()) as { results: unknown[]; has_more: boolean; next_cursor: string | null };
+    expect(res.status).toBe(200);
+    expect(out.results).toHaveLength(100);
+    expect(out.has_more).toBe(true);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+    // Measured (spec §12): 14, the token lookup and pageAccess with the data source lookup (review m6: measured + 3).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(17);
+    // The DO's side of a warm Notion-shaped query: the version row and the database page, as a web query (measured 5).
+    const warm = await inDo((inst) => inst.query({ id: member.id, role: member.role }, database, { format: 'notion', page_size: 100, origin: ORIGIN, lang: 'tr' }, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(8);
+    expect(warm.calls).toBe(1);
+  });
+
+  it('an MCP SQL query is one DO call in the Worker (Plan 7 Task 8, P7-R32/F25)', async () => {
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    let runnerCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    // The Worker never reaches the runner itself: only the Workspace DO does (with its own env).
+    const runner = { idFromName: () => (runnerCalls++, null), get: () => (runnerCalls++, null) };
+    const me: AuthUser = { id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:sql', label: 'SQL' } };
+    const query = `SELECT count(*) AS n, max("Ad") FROM "collection://${database}"`;
+    const run = (e: Record<string, unknown>, db: D1Database) =>
+      runTool({ db, me, origin: ORIGIN, env: e as unknown as Env, waitUntil: () => {} }, 'query', { mode: 'sql', data_sources: [`collection://${database}`], query });
+    // Warm the DO first.
+    expect((await run({ ...env }, env.DB)).isError).toBe(false);
+    const out = await run({ ...env, DB: counting.db, WORKSPACE: ns, SQL_RUNNER: runner }, counting.db);
+    expect(out.isError, out.content[0]!.text).toBe(false);
+    expect(JSON.parse(out.content[0]!.text)).toEqual({ columns: ['n', 'max("Ad")'], rows: [[500, 'Görev 99']], has_more: false });
+    // One D1 call (the data sources' access, the collection:// lookup in it) and one DO call; /mcp adds its token lookup.
+    expect(counting.calls()).toBe(1);
+    expect(doCalls).toBe(1);
+    expect(runnerCalls).toBe(0);
+    // Measured: 13 rows (the database page, the data source lookup and the member's rank on it, as pageAccess reads).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(16);
+    // The DO's side of a warm SQL query: as a warm query (the version row and the database page), nothing written.
+    const warm = await inDo((inst) => inst.sql({ id: member.id, role: member.role, connection: { id: 't:sql' } }, [database], query, [], { levels: ['edit'], origin: ORIGIN }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(8);
+    expect(warm.calls).toBe(1);
+    expect(warm.written).toBe(0);
+  });
+
+  it('a title-only /v1 query of rows that mention pages and relate to rows looks up no referenced page: 1 DO D1 call (P7-R58)', async () => {
+    // 100 rows, each with a relation to another of its rows, a page mention and an own-origin link
+    // to a page the member cannot see (Plan 8's import turns Notion mentions into these). Its own
+    // database: the other tests' rows stay unrelated.
+    const linked = await insertPage({ title: 'Bağlantılı', createdBy: owner.id, teamspace: genel });
+    const schema = {
+      properties: [
+        { id: 'title', name: 'Ad', type: 'title', config: {} },
+        { id: 'notes', name: 'Notlar', type: 'rich_text', config: {} },
+        { id: 'link', name: 'Bağlantı', type: 'url', config: {} },
+        { id: 'rel', name: 'Bağlı', type: 'relation', config: { target: linked, partner: null, limit: null } },
+      ],
+      sub_items: null,
+    };
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(linked),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(linked, JSON.stringify(schema)),
+    ]);
+    const hidden = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? LIMIT 200`).bind(arsiv).all<{ id: string }>()).results.map((r) => r.id);
+    const ids = Array.from({ length: 100 }, () => crypto.randomUUID());
+    const now = Date.now();
+    await env.DB.batch(
+      Array.from({ length: 100 }, (_, i) => {
+        const props = {
+          notes: [{ type: 'text', text: 'Bkz. ', styles: {} }, { type: 'mention', props: { kind: 'page', id: hidden[i]!, date: '', label: 'x' } }],
+          link: `${ORIGIN}/p/${hidden[100 + i]!}`,
+          rel: [ids[(i + 1) % 100]!],
+        };
+        return env.DB.prepare(
+          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+           VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, ?5, ?5, '', ?6, ?7, ?6, ?7, ?8)`,
+        ).bind(ids[i]!, linked, genel, `t:${genel}`, `Bağ ${i}`, owner.id, now + i, JSON.stringify(props));
+      }),
+    );
+    const by = { id: member.id, role: member.role };
+    const ask = (props: string[]) => inDo((inst) => inst.query(by, linked, { format: 'notion', page_size: 100, filter_properties: props, origin: ORIGIN, lang: 'tr' }, { level: 'edit' }));
+    // Cold first (the rows, the relation targets), then warm.
+    expect((await ask(['title'])).value.ok).toBe(true);
+    const titleOnly = await ask(['title']);
+    expect(titleOnly.value.ok).toBe(true);
+    const page = JSON.parse((titleOnly.value as { value: string }).value) as { results: { properties: Record<string, unknown> }[] };
+    expect(page.results).toHaveLength(100);
+    expect(Object.keys(page.results[0]!.properties)).toEqual(['Ad']);
+    // Measured 5 (review m6: measured + 3): the version row and the database page, in one call; no referenced page is looked up.
+    expect(titleOnly.calls).toBe(1);
+    expect(titleOnly.read).toBeLessThanOrEqual(8);
+    // A query that returns the text still resolves its mentions (one VISIBLE_SQL lookup: measured 227 rows, the 200 references and the ACLs).
+    const withNotes = await ask(['title', 'Notlar']);
+    expect(withNotes.value.ok).toBe(true);
+    expect(withNotes.calls).toBe(2);
+    expect(JSON.stringify((withNotes.value as { value: string }).value)).not.toContain(hidden[0]!);
+  });
+
+  it('an MCP query looks up mentioned pages only when a returned value mentions one: no extra D1 call without (P7-R72)', async () => {
+    const notes = await insertPage({ title: 'Notlu', createdBy: owner.id, teamspace: genel });
+    const schema = { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }, { id: 'notes', name: 'Notlar', type: 'rich_text', config: {} }], sub_items: null };
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(notes),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(notes, JSON.stringify(schema)),
+    ]);
+    const hidden = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? LIMIT 1`).bind(arsiv).first<string>('id'))!;
+    const now = Date.now();
+    const row = (i: number, value: unknown[]) =>
+      env.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+         VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, ?5, ?5, '', ?6, ?7, ?6, ?7, ?8)`,
+      ).bind(crypto.randomUUID(), notes, genel, `t:${genel}`, `Not ${i}`, owner.id, now + i, JSON.stringify({ notes: value }));
+    await env.DB.batch(Array.from({ length: 50 }, (_, i) => row(i, [{ type: 'text', text: `yalnız metin ${i}`, styles: {} }])));
+    const by = { id: member.id, role: member.role, connection: { id: 't:quota' } };
+    const ask = () => inDo((inst) => inst.query(by, notes, { format: 'agent', by_name: true, page_size: 100, origin: ORIGIN }, { level: 'edit' }));
+    expect((await ask()).value.ok).toBe(true);
+    // Warm, no mention in any value: the version row and the database page, one call, as before.
+    const plain = await ask();
+    expect(plain.value.ok).toBe(true);
+    expect(plain.calls).toBe(1);
+    // One row mentions a page the member cannot see: one lookup for the whole answer, not one per value.
+    await env.DB.batch([
+      row(50, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }]),
+      row(51, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }, { type: 'link', href: `/p/${hidden}`, content: [{ type: 'text', text: 'bağ', styles: {} }] }]),
+    ]);
+    expect((await ask()).value.ok).toBe(true);
+    const mentioned = await ask();
+    expect(mentioned.calls).toBe(2);
+    expect((mentioned.value as { value: string }).value).not.toContain(hidden);
+    // An agent's new row looks referenced pages up only when a value names one (P7-R75).
+    const make = (value: string) => inDo((inst) => inst.createRows(by, notes, [{ title: 'Yeni', values: { Notlar: value } }], { pages: true, agent: { origin: ORIGIN } }));
+    expect((await make('ısınma')).value.ok).toBe(true);
+    const plainRow = await make('yalnız metin');
+    expect(plainRow.value.ok).toBe(true);
+    const seenPage = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? AND kind = 'page' LIMIT 1`).bind(genel).first<string>('id'))!;
+    const withRef = await make(`<mention-page id="${seenPage}">Görünür</mention-page>`);
+    expect(withRef.value.ok).toBe(true);
+    // Measured: 2 calls (the read batch and the commit) without a reference; with one, the check and the answer's masking add one lookup each.
+    expect(plainRow.calls).toBe(2);
+    expect(withRef.calls).toBe(4);
+  });
+
   it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
     const since = await top();
     const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;
@@ -272,6 +447,61 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(warm.read).toBeLessThanOrEqual(30);
     expect(warm.calls).toBe(1);
     expect(warm.written).toBe(0);
+  });
+});
+
+describe('D1 rows of /v1 blocks (Plan 7 Task 5, spec §12)', () => {
+  it('GET children of a container reads ≤ 12 rows and makes 1 room call; of the page, the same', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas blok', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Bloklu', createdBy: owner.id, teamspace: genel });
+    const toggle = { id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: Array.from({ length: 30 }, (_, i) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: `Satır ${i}`, styles: {} }], children: [] })) };
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [toggle] })).status).toBe(200);
+    const get = (path: string, e: Record<string, unknown>) =>
+      worker.fetch(new Request(ORIGIN + path, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), e as never, createExecutionContext());
+    // Warm (the room's document loaded, as in a walk).
+    expect((await get(`/v1/blocks/${page}/children`, { ...env })).status).toBe(200);
+    for (const [what, id, results] of [['container', toggle.id, 30], ['page', page, 1]] as const) {
+      const counting = countingDb(env.DB);
+      const { counted, n } = countingEnv(env as never);
+      const res = await get(`/v1/blocks/${id}/children`, { ...counted, DB: counting.db });
+      const out = (await res.json()) as { results: unknown[] };
+      expect(res.status).toBe(200);
+      expect(out.results).toHaveLength(results);
+      console.log(`GET /v1/blocks/<${what}>/children: ${counting.rowsRead()} rows read, ${counting.calls()} D1 calls, ${n.rooms} room calls`);
+      // The token, then the block's page (block_index) with the caller's rank and the page's times in one statement.
+      expect(counting.calls()).toBe(2);
+      expect(counting.rowsRead()).toBeLessThanOrEqual(12);
+      expect(n.rooms).toBe(1);
+    }
+  });
+  it('the first walk of a page no room copied since deploy writes its container rows once: 3 a container and the day counter (P7-R98 F11)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas soğuk', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Soğuk', createdBy: owner.id, teamspace: genel });
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    await env.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify(Array.from({ length: 12 }, toggle)), page).run();
+    // The room's own D1 (its seed, its visibility read, its baseline) is counted here, not the Worker's.
+    const written = await runInDurableObject(env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page)), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const c = countingDb(real.DB);
+      holder.env = { ...real, DB: c.db };
+      try {
+        await inst.onLoad();
+        const r = await inst.blockChildren(null, null, 100, { pageId: page, uid: member.id, agent: true, origin: ORIGIN, lang: 'tr', tz: 'UTC', times: { created_at: 1, edited_at: 1, created_by: owner.id, edited_by: owner.id } });
+        expect(r.ok).toBe(true);
+        return { written: c.rowsWritten(), read: c.rowsRead() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    console.log(`first walk of a 12-container page: ${written.written} rows written, ${written.read} read`);
+    expect(written.written).toBe(12 * 3 + 1);
+    // A second read writes nothing.
+    const again = await worker.fetch(new Request(`${ORIGIN}/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), { ...env } as never, createExecutionContext());
+    expect(again.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(page).first('n')).toBe(12);
   });
 });
 
@@ -637,7 +867,7 @@ const SUBTREE_500 = { share: { written: 2529, read: 7600 }, reset: { written: 25
 const SUBTREE_3000 = { share: { written: 15029, read: 45100 }, reset: { written: 15026, read: 51108 }, move: { written: 18019, read: 128637 }, trash: { written: 18012, read: 53295 }, restore: { written: 18013, read: 51141 } };
 
 describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
-  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'session' });
+  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'session' });
   /** searchPages for the member with its D1 rows counted. */
   async function measuredSearch(input: SearchInput) {
     const counting = countingDb(env.DB);

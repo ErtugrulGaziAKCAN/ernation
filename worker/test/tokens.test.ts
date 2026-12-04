@@ -1,4 +1,5 @@
 import { env, SELF } from 'cloudflare:test';
+import { ALL_CAPABILITIES } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { b64url, BOOT, cookieOf, ORIGIN, sha256Hex, UUID_V4 } from './helpers';
 
@@ -76,7 +77,7 @@ describe('access tokens', () => {
     expect(text).not.toContain('token_hash');
     const list = JSON.parse(text) as { id: string; label: string; created_at: number; last_used_at: number | null }[];
     const mine = list.find((t) => t.id === id);
-    expect(mine).toEqual({ id, label: 'Listelenen', created_at: expect.any(Number), last_used_at: null });
+    expect(mine).toEqual({ id, label: 'Listelenen', created_at: expect.any(Number), last_used_at: null, capabilities: [...ALL_CAPABILITIES] });
     // Revoked tokens are hidden.
     await send('DELETE', `/api/tokens/${id}`, { cookie: owner });
     const after = (await (await send('GET', '/api/tokens', { cookie: owner })).json()) as { id: string }[];
@@ -178,5 +179,63 @@ describe('access tokens', () => {
     for (let i = 0; i < 50; i++) await mint(c, `t${i}`);
     const res = await send('POST', '/api/tokens', { cookie: c }, { label: 'one too many' });
     expect(res.status).toBe(409);
+  });
+});
+
+// Plan 7 Task 1: Notion's capability names on access tokens (spec §7, P7-R18).
+describe('token capabilities', () => {
+  const capsOf = async (cookie: string, id: string) =>
+    ((await (await send('GET', '/api/tokens', { cookie })).json()) as { id: string; capabilities: string[] }[]).find((t) => t.id === id)?.capabilities;
+
+  it('POST /api/tokens with capabilities [read_content] stores exactly that and GET lists it', async () => {
+    const res = await send('POST', '/api/tokens', { cookie: owner }, { label: 'Atlas', capabilities: ['read_content'] });
+    expect(res.status).toBe(200);
+    const { id } = (await res.json()) as { id: string };
+    const row = await env.DB.prepare('SELECT capabilities FROM api_tokens WHERE id = ?').bind(id).first<{ capabilities: string }>();
+    expect(JSON.parse(row!.capabilities)).toEqual(['read_content']);
+    expect(await capsOf(owner, id)).toEqual(['read_content']);
+    // Without the field a token holds every capability, in Notion's order whatever order was sent.
+    expect(await capsOf(owner, (await mint(owner, 'Tümü')).id)).toEqual([...ALL_CAPABILITIES]);
+    const mixed = await send('POST', '/api/tokens', { cookie: owner }, { label: 'Karışık', capabilities: ['read_user_email', 'read_user_info', 'read_content'] });
+    expect(await capsOf(owner, ((await mixed.json()) as { id: string }).id)).toEqual(['read_content', 'read_user_info', 'read_user_email']);
+  });
+
+  it('an unknown capability, an empty list, or read_user_email without read_user_info → 400 invalid_capabilities', async () => {
+    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>();
+    for (const capabilities of [['read_content', 'delete_everything'], [], ['read_user_email'], ['read_content', 'read_content'], 'read_content', null, [7]]) {
+      const res = await send('POST', '/api/tokens', { cookie: owner }, { label: 'Kötü', capabilities });
+      expect(res.status, JSON.stringify(capabilities)).toBe(400);
+      expect(await res.json()).toEqual({ error: 'Yetenek listesi geçersiz.', code: 'invalid_capabilities' });
+    }
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>())?.n).toBe(before?.n);
+  });
+
+  it('a token created before 0028 holds every capability', async () => {
+    // A row written the way the app wrote it before the migration: no capabilities column given.
+    const token = `ern_${b64url(crypto.getRandomValues(new Uint8Array(32)))}`;
+    const id = crypto.randomUUID();
+    const me = (await (await send('GET', '/auth/me', { cookie: owner })).json()) as { user: { id: string } };
+    await env.DB.prepare('INSERT INTO api_tokens (token_hash, user_id, label, created_at, id) VALUES (?, ?, ?, ?, ?)')
+      .bind(await sha256Hex(token), me.user.id, 'Eski', Date.now(), id).run();
+    expect(await capsOf(owner, id)).toEqual([...ALL_CAPABILITIES]);
+    expect((await send('GET', '/api/users', bearer(token))).status).toBe(200);
+    const page = await send('POST', '/api/pages', bearer(token), { title: 'Eski anahtarla', parent: { kind: 'private', id: me.user.id } });
+    expect(page.status).toBe(201);
+  });
+
+  it('a read_content token: GET /api/changes 200, POST /api/pages 403 capability_missing, DELETE /api/tokens/<itself> 200', async () => {
+    const res = await send('POST', '/api/tokens', { cookie: owner }, { label: 'Salt okunur', capabilities: ['read_content'] });
+    const { token, id } = (await res.json()) as { token: string; id: string };
+    expect((await send('GET', '/api/changes', bearer(token))).status).toBe(200);
+    const me = (await (await send('GET', '/auth/me', { cookie: owner })).json()) as { user: { id: string } };
+    const write = await send('POST', '/api/pages', bearer(token), { title: 'Yazamaz', parent: { kind: 'private', id: me.user.id } });
+    expect(write.status).toBe(403);
+    expect(await write.json()).toEqual({
+      error: 'Bu erişim anahtarının bu işlem için yeteneği yok (update_content).',
+      code: 'capability_missing',
+      params: { capability: 'update_content' },
+    });
+    expect((await send('DELETE', `/api/tokens/${id}`, bearer(token))).status).toBe(200);
+    expect((await send('GET', '/api/changes', bearer(token))).status).toBe(401);
   });
 });

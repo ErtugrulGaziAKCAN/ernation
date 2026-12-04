@@ -1,7 +1,9 @@
 // Filters: a row's values as cells (also read by sort.ts and group.ts), condition checking per
 // property type, and matching. Text conditions compare normalizeForSearch forms; dates compare
 // calendar days as the viewer sees them; negative conditions (does_not_equal, does_not_contain)
-// are the opposite of the positive ones, so an empty value meets them.
+// are the opposite of the positive ones, so an empty value meets them. A date condition value with
+// a time is an instant (P7-R10/F3; UTC without a zone, as Notion reads it): it is compared in epoch
+// ms with the instant of a created or edited time, or of a timed date value.
 import { MAX_TEXT_CHARS, STATUS_GROUPS, type Computed, type FType, type Option, type PropertyDef, type StatusConfig } from '../database';
 import { inlineText } from '../database/display';
 import { charCount, isObj } from '../database/schema';
@@ -10,8 +12,11 @@ import { normalizeForSearch } from '../search';
 import {
   addMonths,
   dayOfWall,
+  instantDay,
+  instantOf,
   isoDay,
   monthSpan,
+  pointInstant,
   RELATIVE_DAYS,
   relativeDay,
   shownSpan,
@@ -40,12 +45,15 @@ import {
 // ---------------------------------------------------------------------------------------------
 // Cells
 
-/** A value as filters, sorts and groups read it. Dates are shown wall times (dates.ts). */
+/**
+ * A value as filters, sorts and groups read it. Dates are shown wall times (dates.ts); `at` holds
+ * the instants (epoch ms) of a created or edited time or of a timed date value, none for a day.
+ */
 export type Cell =
   | { k: 'empty' }
   | { k: 'text'; v: string }
   | { k: 'number'; v: number }
-  | { k: 'date'; start: number; end: number }
+  | { k: 'date'; start: number; end: number; at?: { start: number; end: number } }
   | { k: 'bool'; v: boolean }
   /** A select or status option id. */
   | { k: 'option'; v: string }
@@ -85,13 +93,17 @@ export function optionIdsOf(prop: PropertyDef): ReadonlySet<string> {
 function dateCell(v: unknown, tz: string): Cell {
   const d = parseDateValue(v);
   const span = d && shownSpan(d, tz);
-  return span ? { k: 'date', ...span } : EMPTY;
+  if (!span) return EMPTY;
+  const start = pointInstant(d.start, d.tz);
+  if (start === null) return { k: 'date', ...span };
+  const end = d.end === null ? start : pointInstant(d.end, d.tz) ?? start;
+  return { k: 'date', ...span, at: { start, end: Math.max(start, end) } };
 }
 
 function instantCell(ms: unknown, tz: string): Cell {
   if (typeof ms !== 'number' || !Number.isFinite(ms)) return EMPTY;
   const wall = wallOfInstant(ms, tz);
-  return { k: 'date', start: wall, end: wall };
+  return { k: 'date', start: wall, end: wall, at: { start: ms, end: ms } };
 }
 
 /** A formula or rollup result as a cell; errors read as empty. */
@@ -303,7 +315,7 @@ const NUMBER_ONLY: ReadonlySet<string> = new Set(['greater_than', 'greater_than_
 const DATE_ONLY: ReadonlySet<string> = new Set(['before', 'after', 'on_or_before', 'on_or_after']);
 
 function dateSpec(v: unknown): DateSpec | undefined {
-  if (typeof v === 'string') return isoDay(v) === null ? undefined : v;
+  if (typeof v === 'string') return isoDay(v) !== null || instantOf(v) !== null ? v : undefined;
   if (isObj(v) && (RELATIVE_DAYS as readonly unknown[]).includes(v.relative)) return { relative: v.relative as RelativeDay };
   return undefined;
 }
@@ -475,26 +487,48 @@ function period(condition: ConditionName, ctx: MatchCtx): [number, number] {
   }
 }
 
-function matchDate(cell: { start: number; end: number }, condition: ConditionName, value: unknown, ctx: MatchCtx): boolean {
+/** Whether span `s`…`e` meets `condition` at point `x` (days, or instants in ms: the same order). */
+function compare(s: number, e: number, condition: ConditionName, x: number): boolean {
+  switch (condition) {
+    case 'equals': return s <= x && x <= e;
+    case 'before': return s < x;
+    case 'on_or_before': return s <= x;
+    case 'after': return e > x;
+    default: return e >= x; // on_or_after
+  }
+}
+
+/**
+ * A condition's date value as an instant (a date-time, UTC without a zone) or a day; null when it is
+ * neither (a masked id, a malformed value). An instant met by a cell without one (a day value)
+ * reads as its day in the viewer's zone.
+ */
+function specPoint(spec: unknown, ctx: MatchCtx): { ms: number } | { day: number } | null {
+  const ms = instantOf(spec);
+  if (ms !== null) return { ms };
+  const day = specDay(spec, ctx.today);
+  return day === null ? null : { day };
+}
+const dayOfPoint = (p: { ms: number } | { day: number }, ctx: MatchCtx) => ('day' in p ? p.day : instantDay(p.ms, ctx.tz));
+
+function matchDate(cell: Extract<Cell, { k: 'date' }>, condition: ConditionName, value: unknown, ctx: MatchCtx): boolean {
   const s = dayOfWall(cell.start);
   const e = dayOfWall(cell.end);
   if (condition === 'between') {
     const r = value as { start: unknown; end: unknown };
-    const a = specDay(r.start, ctx.today);
-    const b = specDay(r.end, ctx.today);
+    const a = specPoint(r.start, ctx);
+    const b = specPoint(r.end, ctx);
     if (a === null || b === null) return false;
-    return s <= Math.max(a, b) && e >= Math.min(a, b);
+    if (cell.at && 'ms' in a && 'ms' in b) return cell.at.start <= Math.max(a.ms, b.ms) && cell.at.end >= Math.min(a.ms, b.ms);
+    const da = dayOfPoint(a, ctx);
+    const db = dayOfPoint(b, ctx);
+    return s <= Math.max(da, db) && e >= Math.min(da, db);
   }
   if (DATE_ONLY.has(condition) || condition === 'equals') {
-    const x = specDay(value, ctx.today);
+    const x = specPoint(value, ctx);
     if (x === null) return false;
-    switch (condition) {
-      case 'equals': return s <= x && x <= e;
-      case 'before': return s < x;
-      case 'on_or_before': return s <= x;
-      case 'after': return e > x;
-      default: return e >= x; // on_or_after
-    }
+    if (cell.at && 'ms' in x) return compare(cell.at.start, cell.at.end, condition, x.ms);
+    return compare(s, e, condition, dayOfPoint(x, ctx));
   }
   const [a, b] = period(condition, ctx);
   return s <= b && e >= a;

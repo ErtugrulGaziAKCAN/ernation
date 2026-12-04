@@ -226,9 +226,9 @@ describe('POST /api/pages/previews', () => {
   });
 });
 
-// A preview masks references to pages its reader cannot see, for every caller (backport of Plan 7's
-// final review F3, P7-R113): a mention, a link and a sub-page block of a hidden page read exactly as
-// ones of a page that does not exist, with neither id nor title, for a web session and a token alike.
+// A preview masks references to pages its reader cannot see, for every caller (final review F3,
+// P7-R113): a mention, a link and a sub-page block of a hidden page read exactly as ones of a page
+// that does not exist, with neither id nor title, for a web session and for an access token alike.
 describe('POST /api/pages/previews masks hidden references', () => {
   const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
   const naming = (id: string): Block[] =>
@@ -236,6 +236,7 @@ describe('POST /api/pages/previews masks hidden references', () => {
       { id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Bak: ', styles: {} }, mention(id, 'Gizli plan'), { type: 'link', href: `/p/${id}`, content: [{ type: 'text', text: 'bağ', styles: {} }] }], children: [] },
       { id: crypto.randomUUID(), type: 'subpage', props: { pageId: id, label: 'Gizli plan' }, children: [] },
     ] as unknown as Block[];
+  /** The answer without block ids, which differ between two pages. */
   const shape = (a: Answer) => JSON.stringify(a.previews.map((p) => p.blocks)).replaceAll(/"id":"[0-9a-f-]{36}",?/g, '');
 
   it('a web session and a token read a hidden page mention as a missing one; a visible one stays', async () => {
@@ -248,8 +249,10 @@ describe('POST /api/pages/previews masks hidden references', () => {
     await withBody(none, naming(crypto.randomUUID()));
     await withBody(seen, naming(open));
     const token = await mintToken(bea);
-    const asToken = (ids: string[]) =>
-      SELF.fetch(`${ORIGIN}/api/pages/previews`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) });
+    const asToken = async (ids: string[]) => {
+      const res = await SELF.fetch(`${ORIGIN}/api/pages/previews`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) });
+      return res;
+    };
     for (const [who, read] of [
       ['session', (ids: string[]) => previews(bea, ids)],
       ['token', asToken],
@@ -262,6 +265,7 @@ describe('POST /api/pages/previews masks hidden references', () => {
       expect(shape(a), who).toBe(shape(b));
       const c = JSON.stringify(await (await read([seen])).json());
       expect(c, who).toContain(open);
+      expect(c, who).toContain('Gizli plan'); // a visible page's mention keeps its stored label
     }
   });
 

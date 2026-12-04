@@ -18,6 +18,17 @@ const key = (u: { block: string; user: string }) => `${u.block}:${u.user}`;
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /**
+ * A writer of the room as `flushActors` keeps it (P7-C1): the user id, and for an agent's write the
+ * connection it came through (`t:…` / `o:…`), as `uid` or `uid\u0000via` (plain strings, so the
+ * room's stored clock keeps its shape).
+ */
+export const writerKey = (uid: string, via: string | null | undefined): string => (via ? `${uid}\u0000${via}` : uid);
+export function writerOf(key: string): { uid: string; via: string | null } {
+  const at = key.indexOf('\u0000');
+  return at < 0 ? { uid: key, via: null } : { uid: key.slice(0, at), via: key.slice(at + 1) };
+}
+
+/**
  * The statements one D1 copy of page `pageId` adds for `refs` (blockRefs of the body), given `prev`:
  * - links: when the set changed (or `prev` is null), the links the body no longer has are deleted and
  *   the new ones inserted (`INSERT OR IGNORE`: only the difference is written), while the page exists,
@@ -70,10 +81,12 @@ export function refStatements(
     for (const m of refs.users) {
       if (told.has(m.user) || before.has(key(m)) || (now.get(m.user) ?? 0) <= (was.get(m.user) ?? 0)) continue;
       told.add(m.user);
+      // The update's author (`authors`, a writer key), else the first editor of the window who is not the mentioned user.
       const author = opts.authors?.[key(m)];
-      const actor = author ?? actors.find((a) => a !== m.user);
-      if (actor === undefined || actor === m.user) continue;
-      notices.push({ user: m.user, page: pageId, actor, snippet: snippetOf(m.text), block: m.block });
+      const actor = author !== undefined ? writerOf(author) : actors.map(writerOf).find((a) => a.uid !== m.user);
+      if (actor === undefined || actor.uid === m.user) continue;
+      // An agent's mention (written with its connection) uses that connection's budget (P7-R86, P7-C1).
+      notices.push({ user: m.user, page: pageId, actor: actor.uid, snippet: snippetOf(m.text), block: m.block, via: actor.via });
     }
     statements.push(...noticeStatements(db, 'mention', notices, opts.now ?? Date.now()));
   }

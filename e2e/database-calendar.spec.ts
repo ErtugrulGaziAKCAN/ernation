@@ -126,17 +126,23 @@ test("add a Takvim view by Tarih: Dec 2026 shows the fixture's events on their d
   await expect(owner.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
   await owner.getByTestId('db-add-view').click();
   const saved = viewsSaved(owner, viewsDb);
+  // The new grid first draws the rows the table already holds (a window of the 250) while its own range query
+  // is in flight: the day counts are only the fixture's once that query has answered and been drawn.
+  const ranged = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${viewsDb}/query` && (r.request().postData() ?? '').includes('"range"') && r.ok());
   await owner.getByRole('dialog', { name: 'Görünüm ekle' }).locator('[data-testid="db-add-view-type"][data-type="calendar"]').click();
   await saved;
+  await ranged;
   await expect(owner.getByTestId('cal-grid')).toBeVisible();
   await expect(owner.getByTestId('cal-title')).toHaveText(monthTitle(0));
   await expect(owner.getByRole('columnheader').first()).toHaveText('Pzt');
   // Every day of the grid says how many fixture rows fall on it.
   const perDay = new Map<string, number>();
   for (let i = 0; i < VIEWS_ROWS; i++) perDay.set(rowValues(i).tarih, (perDay.get(rowValues(i).tarih) ?? 0) + 1);
-  const days = await owner.getByTestId('cal-day').evaluateAll((els) => els.map((e) => [e.getAttribute('data-cal-focus')!, e.getAttribute('aria-label')!] as const));
-  expect(days).toHaveLength(42);
-  for (const [d, label] of days) expect(label, d).toMatch(new RegExp(`, ${perDay.get(d) ?? 0} sayfa$`));
+  const grid = owner.getByTestId('cal-day');
+  await expect(grid).toHaveCount(42);
+  const days = await grid.evaluateAll((els) => els.map((e) => e.getAttribute('data-cal-focus')!));
+  // Web-first: drawing the answered rows is a render after the response, so each label is read until it settles.
+  for (const [i, d] of days.entries()) await expect(grid.nth(i), d).toHaveAttribute('aria-label', new RegExp(`, ${perDay.get(d) ?? 0} sayfa$`));
   // Today holds fixture rows (the fixture's 28 days hold this week): three bars, the rest under "+n daha".
   const n = perDay.get(TODAY)!;
   expect(n).toBeGreaterThan(3);

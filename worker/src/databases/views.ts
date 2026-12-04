@@ -11,14 +11,14 @@ import {
   type FType,
   type Schema,
 } from '@ernation/shared';
-import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { rankOf, rankOnPageSql, templateFreeSql, UUID } from '../acl/acl';
 import type { Role } from '../auth/http';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { targetsOfSchema, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { formulaTypes } from './schema-ops';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 
 // View sets (spec §4, Plan 5 Task 1), written only by the Workspace DO under its lock: a
 // database's views (`databases.views`) and a linked view block's (`linked_views`). One D1 batch
@@ -220,7 +220,7 @@ export async function updateViews(
   const res = await d1.batch([
     d1.prepare(
       `SELECT l.views, l.version, l.database_id, l.host_id, h.locked AS h_locked, h.trashed_at AS h_trashed, ${rankOnPageSql('h', '?2')} AS hr,
-              dp.trashed_at AS d_trashed, ${rankOnPageSql('dp', '?2')} AS dr, d.schema, d.views_version
+              dp.trashed_at AS d_trashed, ${rankOnPageSql('dp', '?2')} AS dr, d.schema, d.views_version, NOT ${templateFreeSql('dp')} AS d_tpl
        FROM linked_views l JOIN pages h ON h.id = l.host_id JOIN pages dp ON dp.id = l.database_id JOIN databases d ON d.page_id = l.database_id
        WHERE l.id = ?1 AND l.deleted_at IS NULL`,
     ).bind(linkId, by.id),
@@ -229,11 +229,12 @@ export async function updateViews(
   ]);
   type LinkRead = {
     views: string; version: number; database_id: string; host_id: string; h_locked: number; h_trashed: number | null; hr: number;
-    d_trashed: number | null; dr: number; schema: string; views_version: number;
+    d_trashed: number | null; dr: number; schema: string; views_version: number; d_tpl: number;
   };
   const l = res[0]?.results[0] as LinkRead | undefined;
   // A host or database the caller cannot see answers as a link that does not exist (neither is named).
-  if (!l || l.hr <= 0 || l.dr <= 0 || l.h_trashed !== null || l.d_trashed !== null) return refuse(404, 'page_not_found');
+  // A link showing template content does not exist for a token (P7-R68, final review F2).
+  if (!l || l.hr <= 0 || l.dr <= 0 || l.h_trashed !== null || l.d_trashed !== null || (l.d_tpl && noTemplatesFor(by))) return refuse(404, 'page_not_found');
   if (l.hr < EDIT) return refuse(403, 'forbidden');
   if (l.h_locked) return refuse(409, 'page_locked');
   const schema = parseSchema(l.schema);
@@ -402,7 +403,9 @@ async function reviveLink(d1: D1Database, by: Caller, input: NewLink, unseen: Re
 export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
   if (!UUID.test(linkId) || !UUID.test(at.host)) return refuse(404, 'page_not_found');
   const now = Date.now();
-  const mine = `l.id = ?1 AND l.block_id = ?4 AND l.host_id = ?5 AND l.deleted_at IS NULL`;
+  // A link showing template content does not exist for a token (P7-R68, final review F2).
+  const free = noTemplatesFor(by) ? ` AND EXISTS (SELECT 1 FROM pages t WHERE t.id = l.database_id AND ${templateFreeSql('t')})` : '';
+  const mine = `l.id = ?1 AND l.block_id = ?4 AND l.host_id = ?5 AND l.deleted_at IS NULL${free}`;
   const res = await d1.batch([
     d1.prepare(`SELECT h.trashed_at, h.locked, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE ${mine}`)
       .bind(linkId, by.id, now, at.block, at.host),

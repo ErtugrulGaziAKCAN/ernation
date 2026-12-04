@@ -4,7 +4,7 @@ import type { Env } from '../env';
 /** The chunk size: one SQLite row per MB (a DO row holds at most 2 MB). */
 export const CHUNK_BYTES = 1024 * 1024;
 
-export type PutResult = { ok: true; chunks: number } | { ok: false; reason: 'length_mismatch' | 'stream_error' | 'storage_full' };
+export type PutResult = { ok: true; chunks: number; bytes: number } | { ok: false; reason: 'length_mismatch' | 'stream_error' | 'storage_full' };
 
 /**
  * SQLite's "database or disk is full": the object reached its storage limit (1 GB a SQLite DO on
@@ -36,9 +36,11 @@ export class Files extends DurableObject {
    * (`length_mismatch`; a longer one is cancelled at the first byte past `size`). A failing
    * stream (the client went away) deletes it too (`stream_error`): a value, not a throw, so the
    * caller rolls back the same way and the runtime logs no rejected call. A full object
-   * (SQLITE_FULL) deletes it too (`storage_full`).
+   * (SQLITE_FULL) deletes it too (`storage_full`). `upTo`: `size` is only the most the body may
+   * hold (a multipart part whose envelope's last line break is optional: /v1/file_uploads); a shorter
+   * body is kept and `bytes` says how long it was.
    */
-  async put(fileId: string, pageId: string, body: ReadableStream<Uint8Array>, size: number): Promise<PutResult> {
+  async put(fileId: string, pageId: string, body: ReadableStream<Uint8Array>, size: number, opts: { upTo?: boolean } = {}): Promise<PutResult> {
     const lengthOf = (i: number) => Math.max(0, Math.min(CHUNK_BYTES, size - i * CHUNK_BYTES));
     const reader = body.getReader();
     let i = 0;
@@ -74,11 +76,22 @@ export class Files extends DurableObject {
       this.drop(fileId);
       return { ok: false, reason: isStorageFull(e) ? 'storage_full' : 'stream_error' };
     }
-    if (total !== size) {
+    if (total !== size && !(opts.upTo && total < size)) {
       this.drop(fileId);
       return { ok: false, reason: 'length_mismatch' };
     }
-    if (size === 0) {
+    if (total < size && fill > 0) {
+      // A shorter body (`upTo`): its last, partly filled chunk.
+      try {
+        this.writeChunk(fileId, pageId, i, buf.slice(0, fill).buffer);
+      } catch (e) {
+        this.drop(fileId);
+        if (!isStorageFull(e)) throw e;
+        return { ok: false, reason: 'storage_full' };
+      }
+      i++;
+    }
+    if (total === 0) {
       try {
         this.writeChunk(fileId, pageId, 0, new ArrayBuffer(0));
       } catch (e) {
@@ -87,7 +100,7 @@ export class Files extends DurableObject {
       }
       i = 1;
     }
-    return { ok: true, chunks: i };
+    return { ok: true, chunks: i, bytes: total };
   }
 
   /** One chunk row (a method of its own, so a test can stand in for a full object). */
@@ -173,6 +186,23 @@ export class Files extends DurableObject {
       for (const p of pairs) this.drop(p.to);
       return 'storage_full';
     }
+  }
+
+  /**
+   * Gives these files' chunks to page `toPageId` (staged uploads attached to a page, or put back
+   * under their upload when the write that attached them was refused: `/v1/file_uploads`, Plan 7
+   * Task 7), so a purge of that page deletes them. The bytes stay where they are; the number of
+   * chunks retagged.
+   */
+  async retag(fileIds: string[], toPageId: string): Promise<number> {
+    if (fileIds.length === 0) return 0;
+    return this.ctx.storage.sql.exec('UPDATE chunks SET page_id = ? WHERE file_id IN (SELECT value FROM json_each(?)) RETURNING i', toPageId, JSON.stringify(fileIds)).toArray().length;
+  }
+
+  /** Deletes the chunks of these files (expired staged uploads: the daily cron); the number of chunks deleted. */
+  async deleteFiles(fileIds: string[]): Promise<number> {
+    if (fileIds.length === 0) return 0;
+    return this.ctx.storage.sql.exec('DELETE FROM chunks WHERE file_id IN (SELECT value FROM json_each(?)) RETURNING i', JSON.stringify(fileIds)).toArray().length;
   }
 
   /** Deletes one file's chunks (a failed or abandoned upload). */

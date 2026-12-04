@@ -204,12 +204,15 @@ export async function writeSnapshots(
 const tombstonesStatement = (d1: D1Database, dbId: string) => d1.prepare('SELECT row_id FROM purged_rows WHERE database_id = ?1').bind(dbId);
 /** Ids one tombstone read matches (a UUID is 39 characters in a JSON list; D1 takes a 2 MB value). */
 const TOMBSTONE_IDS_PER_READ = 15_000;
+/** Where an id a version names is now: a page's kind and parent (no entry: no page has that id). */
+type Place = { kind: string; parent_id: string | null };
 /**
  * The tombstoned ones among the rows a version holds and every id its relation values name, under
- * the version's own schema (PR8-R2: a relation the database has dropped since still counts). One D1
- * batch, one statement per TOMBSTONE_IDS_PER_READ ids.
+ * the version's own schema (PR8-R2: a relation the database has dropped since still counts), and
+ * where each of those ids is now (P7-R97: a row can leave its database, Plan 7 Task 4b). One D1
+ * batch, two statements per TOMBSTONE_IDS_PER_READ ids.
  */
-async function tombstonesIn(d1: D1Database, snap: { schema: Schema; rows: { id: string; values: Record<string, unknown> }[] }): Promise<Set<string>> {
+async function tombstonesIn(d1: D1Database, snap: { schema: Schema; rows: { id: string; values: Record<string, unknown> }[] }): Promise<{ dead: Set<string>; where: Map<string, Place> }> {
   const rels = snap.schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
   const ids = new Set<string>();
   for (const r of snap.rows) {
@@ -217,25 +220,45 @@ async function tombstonesIn(d1: D1Database, snap: { schema: Schema; rows: { id: 
     for (const p of rels) for (const t of strings(r.values[p])) ids.add(t);
   }
   const list = [...ids];
-  if (list.length === 0) return new Set();
+  if (list.length === 0) return { dead: new Set(), where: new Map() };
   const reads: D1PreparedStatement[] = [];
   for (let i = 0; i < list.length; i += TOMBSTONE_IDS_PER_READ) {
-    reads.push(d1.prepare('SELECT row_id FROM purged_rows WHERE row_id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(list.slice(i, i + TOMBSTONE_IDS_PER_READ))));
+    const part = JSON.stringify(list.slice(i, i + TOMBSTONE_IDS_PER_READ));
+    reads.push(
+      d1.prepare('SELECT row_id FROM purged_rows WHERE row_id IN (SELECT value FROM json_each(?1))').bind(part),
+      d1.prepare('SELECT id, kind, parent_id FROM pages WHERE id IN (SELECT value FROM json_each(?1))').bind(part),
+    );
   }
-  const out = new Set<string>();
-  for (const r of await d1.batch(reads)) for (const t of tombstonesOf(r)) out.add(t);
-  return out;
+  const res = await d1.batch(reads);
+  const dead = new Set<string>();
+  const where = new Map<string, Place>();
+  res.forEach((r, i) => {
+    if (i % 2 === 0) for (const t of tombstonesOf(r)) dead.add(t);
+    else for (const p of (r.results ?? []) as (Place & { id: string })[]) where.set(p.id, { kind: p.kind, parent_id: p.parent_id });
+  });
+  return { dead, where };
 }
 const tombstonesOf = (r: D1Result | undefined) => new Set(((r?.results ?? []) as { row_id: string }[]).map((t) => t.row_id));
 
-/** `values` without the ids of rows deleted for good in its relation properties. */
-function withoutDead(schema: Schema, values: Record<string, unknown>, dead: ReadonlySet<string>): Record<string, unknown> {
-  if (dead.size === 0) return values;
+/** A page that is no row of `dbId` now: a row that left it (Plan 7 Task 4b), which a restore never touches (P7-R97). */
+const leftFrom = (where: ReadonlyMap<string, Place>, id: string, dbId: string) => {
+  const p = where.get(id);
+  return p !== undefined && !(p.kind === 'row' && p.parent_id === dbId);
+};
+
+/**
+ * `values` without the ids of rows deleted for good in its relation properties, nor (P7-R97) of
+ * pages that are no row of the relation's target database now (a row that left it): a relation
+ * restored from history names only rows of its target. An id no page has (a row the cron purged)
+ * stays as before: this restore may re-create it.
+ */
+function withoutDead(schema: Schema, values: Record<string, unknown>, dead: ReadonlySet<string>, where: ReadonlyMap<string, Place> = new Map()): Record<string, unknown> {
+  if (dead.size === 0 && where.size === 0) return values;
   let out = values;
   for (const p of schema.properties) {
     if (p.type !== 'relation' || !Array.isArray(values[p.id])) continue;
     const list = strings(values[p.id]);
-    const kept = list.filter((id) => !dead.has(id));
+    const kept = list.filter((id) => !dead.has(id) && !leftFrom(where, id, p.config.target));
     if (kept.length === list.length) continue;
     if (out === values) out = { ...values };
     if (kept.length) out[p.id] = kept;
@@ -285,8 +308,14 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
   if (!snap) return refuse(404, 'version_not_found');
   const now = new Map(((res[1]?.results ?? []) as RankedRow[]).map((r) => [r.id, r]));
   const dead = tombstonesOf(res[2 + VERSION_STATEMENTS]);
+  // A row that left the database since (a page now, or a row elsewhere: Plan 7 Task 4b) is no row of
+  // this version for anyone (P7-R97); one D1 call more, bounded by the version's rows not here now.
+  const away = snap.rows.filter((r) => !now.has(r.id) && !dead.has(r.id)).map((r) => r.id);
+  const left = away.length
+    ? new Set((((await ctx.d1.prepare('SELECT id FROM pages WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(away)).all()).results ?? []) as { id: string }[]).map((r) => r.id))
+    : new Set<string>();
   const seen = (r: SnapRow) => {
-    if (dead.has(r.id)) return false;
+    if (dead.has(r.id) || left.has(r.id)) return false;
     const cur = now.get(r.id);
     return cur ? cur.r > 0 : r.own !== 1;
   };
@@ -300,7 +329,8 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
 
 // --- restore ----------------------------------------------------------------------------------------
 
-export type RestoreCounts = { restored: number; trashed: number; recreated: number; skipped: number };
+/** `left`: rows of the version that left the database since (a page now, or a row elsewhere; Plan 7 Task 4b): never touched (P7-R97). */
+export type RestoreCounts = { restored: number; trashed: number; recreated: number; skipped: number; left: number };
 /** What restoreDatabase answers: the counts, and the databases whose formulas and rollups the DO recomputes next. */
 export type RestoreOut = RestoreCounts & { recompute: string[] };
 
@@ -316,16 +346,17 @@ const parseProps = (t: string | null | undefined): Record<string, unknown> => {
 
 /**
  * The version's schema made to fit the databases around it now (as schema-ops `repair` does for a
- * schema op): a two-way relation whose partner in another database is gone or no longer points
- * back becomes one-way; a rollup whose target property in another database is gone shows the
+ * schema op): a two-way relation whose partner (in another database, or a separate property of this
+ * one) is gone or no longer points back becomes one-way; a rollup whose target property in another database is gone shows the
  * related titles; the unique-ID prefix stays the current one (prefixes are workspace-unique).
  */
 function fitSchema(version: Schema, current: Schema, dbId: string, others: (id: string) => Schema | undefined): Schema {
   const s: Schema = structuredClone(version);
   const find = (sc: Schema, id: string) => sc.properties.find((p) => p.id === id);
   for (const p of s.properties) {
-    if (p.type === 'relation' && p.config.partner !== null && p.config.target !== dbId) {
-      const other = others(p.config.target);
+    if (p.type === 'relation' && p.config.partner !== null && p.config.partner !== p.id) {
+      // The partner lives in another database, or in this one (a self pair, P7-R78: the version's own schema).
+      const other = p.config.target === dbId ? version : others(p.config.target);
       const back = other ? find(other, p.config.partner) : undefined;
       if (back?.type !== 'relation' || back.config.target !== dbId || back.config.partner !== p.id) p.config = { ...p.config, partner: null };
     } else if (p.type === 'rollup') {
@@ -391,7 +422,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const shards = new Set([0, ...((res[2]?.results ?? []) as { shard: number }[]).map((r) => r.shard)]);
   // Rows deleted for good from the trash never come back, nor do their ids in relations, under the
   // version's relations (PR8-R1 c, PR8-R2). One D1 call more, after the version is read.
-  const dead = await tombstonesIn(d1, snap);
+  const { dead, where } = await tombstonesIn(d1, snap);
 
   // 2. The cache of the database and of everything related to it.
   await complete(ctx, { changed: new Map(), fresh: new Set() }, new Set(), [dbId]);
@@ -399,7 +430,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   if (!db) return refuse(400, 'not_a_database');
   const schema = fitSchema(snap.schema, db.schema, dbId, (id) => store.get(id)?.schema);
   const editable = (r: RankedRow) => r.r >= EDIT_CONTENT && !r.locked;
-  const counts: RestoreCounts = { restored: 0, trashed: 0, recreated: 0, skipped: 0 };
+  const counts: RestoreCounts = { restored: 0, trashed: 0, recreated: 0, skipped: 0, left: 0 };
   const inVersion = new Set(snap.rows.map((r) => r.id));
   // Every row the restorer cannot edit keeps what it holds; a property whose type the version
   // changes would then hold values of another type there (and, into options, show what they hold).
@@ -419,8 +450,14 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const mirrorWork: { id: string; before: Record<string, unknown> }[] = [];
   for (const snapRow of snap.rows) {
     if (dead.has(snapRow.id)) continue;
-    const r = { ...snapRow, values: withoutDead(schema, snapRow.values, dead) };
+    const r = { ...snapRow, values: withoutDead(schema, snapRow.values, dead, where) };
     const cur = current.get(r.id);
+    // A row that left the database since (Plan 7 Task 4b) is a page, or another database's row: it is
+    // never trashed, reset, emptied or re-created here (P7-R97: no room reset, no file delete).
+    if (!cur && leftFrom(where, r.id, dbId)) {
+      counts.left++;
+      continue;
+    }
     if (cur) {
       if (!editable(cur)) {
         counts.skipped++;

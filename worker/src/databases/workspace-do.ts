@@ -1,28 +1,38 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Level, Schema } from '@ernation/shared';
+import { templateFreeSql, UUID } from '../acl/acl';
+import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows, sqlSnapshot, type SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
-import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
+import { runSql, SentKeys, SQL_MAX_IN_FLIGHT, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
+import { SQL_MAX_PARAMS } from '../sql/shared';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
+import { describeDatabase, type DescribeAnswer, type DescribeInput } from './description';
 import { setLayout } from './layout';
 import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
-import { dropFromRelations } from './purged';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
+import { movePageRows, type MovedRows } from './page-rows';
+import type { Mover } from '../pages/write';
+import {
+  BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS, parentBlockStep, UNPLACED_SQL,
+  blockIndexStep,
+} from './backfill';
 import {
   dueAt,
   gzipText,
@@ -105,6 +115,8 @@ export class Workspace extends DurableObject {
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
+  /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
+  blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -113,6 +125,9 @@ export class Workspace extends DurableObject {
     initVersionTables(ctx.storage.sql);
     // Rows deleted for good whose ids still have to leave other rows' relations (purgedRows; the alarm retries).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS purge_cleanup (row_id TEXT PRIMARY KEY, db TEXT NOT NULL)');
+    // Rows moved out of a database (Plan 7 Task 4b) whose id still has to leave the relation values
+    // that named it when it left (`holders`, read before the move: P7-R97); retried with purge_cleanup.
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS move_cleanup (row_id TEXT PRIMARY KEY, db TEXT NOT NULL, holders TEXT NOT NULL)');
     // Duplicates made in the last hour, per person, with the D1 rows each wrote (DUPLICATES_PER_HOUR, P4-R73 I4; DUPLICATE_ROWS_PER_HOUR, P4-R83 I3).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0)');
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
@@ -225,10 +240,12 @@ export class Workspace extends DurableObject {
   }
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
-  private rowsCtx(): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
+  private rowsCtx(origin?: string, raw = false): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set(), ...(origin ? { origin } : {}), ...(raw ? { raw } : {}) };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
+    const env = this.env as unknown as Env;
+    ctx.signFiles = (origin, paths) => (fileSigningKey(env, origin) === null ? Promise.resolve(null) : signFileUrls(env, origin, paths));
     return ctx;
   }
 
@@ -325,10 +342,52 @@ export class Workspace extends DurableObject {
    * Runs `fn` after every call queued before it; a failure does not stop the calls after it. Each
    * call starts with a fresh formula budget (FORMULA_CALL_STEPS across all its rows, P4-R83).
    */
+  /**
+   * `lock` for a call that names pages by id (`ids`: the database, row or page it is about): a token
+   * caller (`noTemplatesFor`, P7-R88) naming a template or anything under one gets 404
+   * page_not_found, as for a missing page, before the call runs. Known from the cache for its
+   * databases and rows; any other id is asked in one D1 call (none for a session).
+   */
+  private async lockFor<T>(by: Caller, ids: (string | undefined)[], fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
+    if (noTemplatesFor(by)) {
+      const ask: string[] = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !UUID.test(id)) continue;
+        const db = this.cache.get(id);
+        if (db) {
+          if (db.page.under_template) return refuse(404, 'page_not_found');
+          continue;
+        }
+        const found = this.cache.findRow(id);
+        if (found) {
+          if (found.row.template || found.db.page.under_template) return refuse(404, 'page_not_found');
+          continue;
+        }
+        ask.push(id);
+      }
+      if (ask.length > 0) {
+        const hit = await this.d1
+          .prepare(`SELECT 1 AS t FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND NOT ${templateFreeSql('p')} LIMIT 1`)
+          .bind(JSON.stringify(ask))
+          .first<{ t: number }>();
+        if (hit) return refuse(404, 'page_not_found');
+      }
+    }
+    return this.lock(fn);
+  }
+
+  /** Calls running inside `lock` right now (0 or 1; tests check that SQL tables are built outside it, N7). */
+  locked = 0;
+
   private lock<T>(fn: () => Promise<T>): Promise<T> {
-    const call = () => {
+    const call = async () => {
       this.computer.beginCall(this.callSteps);
-      return fn();
+      this.locked++;
+      try {
+        return await fn();
+      } finally {
+        this.locked--;
+      }
     };
     const run = this.chain.then(call, call);
     this.chain = run.then(
@@ -352,7 +411,7 @@ export class Workspace extends DurableObject {
    * `ifVersion`: the databases.schema_version the edit was built on; another answers 409 schema_conflict (P4-R81, P4-R82).
    */
   updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       let written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
@@ -407,11 +466,24 @@ export class Workspace extends DurableObject {
    * database's unchanged views_version (F8). Answers `{ views, views_version }` / `{ views, version }`.
    */
   updateViews(by: Caller, target: ViewsTarget, ops: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, ['db' in target ? target.db : undefined], async () => {
       const r = await updateViews(this.d1, this.cache, by, target, ops);
       if (!r.ok) return r;
       notify(this.ctx, r.value.db, 'views', r.value.views_version);
       return ok(r.value.text);
+    });
+  }
+
+  /**
+   * A database's description (P7-R78, P7-R92 F3/F6; description.ts): merged against the value
+   * stored now, under the lock, so a hidden reference written meanwhile is never dropped. A change
+   * moves schema_version and the database's sockets get `{"t":"schema",…}`, as a schema op's do.
+   */
+  describe(by: Caller, dbId: string, input: DescribeInput): Promise<DbResult<DescribeAnswer>> {
+    return this.lockFor(by, [dbId], async () => {
+      const r = await describeDatabase(this.d1, by, dbId, input);
+      if (r.ok && r.value.changed) notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? 0, r.value.schema_version);
+      return r;
     });
   }
 
@@ -422,7 +494,7 @@ export class Workspace extends DurableObject {
    * `{"t":"views","db","v"}`. Answers `{ layout, views_version }`.
    */
   setLayout(by: Caller, dbId: string, layout: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const r = await setLayout(this.d1, this.cache, by, dbId, layout);
       if (!r.ok) return r;
       notify(this.ctx, dbId, 'views', r.value.views_version);
@@ -432,7 +504,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
-    return this.lock(() => createLinkedView(this.d1, by, input));
+    return this.lockFor(by, [input.host, input.database], () => createLinkedView(this.d1, by, input));
   }
 
   /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
@@ -445,7 +517,7 @@ export class Workspace extends DurableObject {
    * back; its ref block in the parent's body changes type through the parent's room.
    */
   inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
-    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+    return this.lockFor(by, [dbId], () => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
   }
 
   /**
@@ -454,7 +526,7 @@ export class Workspace extends DurableObject {
    * `input`: Plan 5's rows, or a CSV's text cells `{ columns, cells }` (Plan 6 Task 10, ImportRowsInput).
    */
   importRows(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const limited = this.importRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -538,13 +610,15 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * The daily cron's call (P6-R63): while `meta.backfill` is not 'done', the next backfill step is
-   * due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
+   * The daily cron's call (P6-R63): while a pass of the backfill (the search pass's `meta.backfill`,
+   * the block_index pass's `meta.block_index_backfill`, Plan 7 Task 5) is not 'done', the next step
+   * is due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
    */
   startBackfill(): Promise<{ started: boolean }> {
     return this.lock(async () => {
-      const state = await this.d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`).first<string>('value');
-      if (state === null || state === 'done') return { started: false };
+      // The two passes' watermarks, and whether a database waits for its place (the parent_block pass, Task 9c): one D1 read.
+      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill') UNION ALL SELECT CASE WHEN ${UNPLACED_SQL} THEN 'due' ELSE 'done' END`).all<{ value: string }>();
+      if (states.results.every((r) => r.value === 'done')) return { started: false };
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
       await this.schedule();
@@ -575,15 +649,34 @@ export class Workspace extends DurableObject {
 
   /**
    * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
-   * A failure is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a
-   * row; the next daily cron starts it again.
+   * The search pass while it is not done, then the block_index pass (Plan 7 Task 5, its own
+   * watermark), then the parent_block pass: all three within BLOCK_INDEX_DAY_CONTAINERS units a UTC
+   * day, with the rooms' baselines (P7-R113); past it, they wait for the next daily cron. A step is
+   * one pass's batch, two only in the step where the search pass ends. A failure
+   * is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a row; the
+   * next daily cron starts it again.
    */
   private async backfillStep(): Promise<{ done: boolean }> {
     let done = false;
     try {
-      done = (await runBackfillStep(this.d1, this.backfillBatchBytes)).done;
+      // The search pass (Plan 6), on the same daily budget as the index passes (P7-R113).
+      const search = await runBackfillStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+      // Once the search pass is done, the block_index pass's step (one read when it is done too),
+      // within its daily budget of rows written; past it, the next daily cron resumes it.
+      let paused = search.paused === true;
+      if (search.done) {
+        // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
+        const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+        paused = step.paused === true;
+        // Then the parent_block pass (Task 9c), on the same budget, until no database waits for its place.
+        if (step.done) {
+          const placing = await parentBlockStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+          done = placing.done;
+          paused = placing.paused === true;
+        }
+      }
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
-      if (done) await this.ctx.storage.delete(BACKFILL_AT_KEY);
+      if (done || paused) await this.ctx.storage.delete(BACKFILL_AT_KEY);
       else await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now() + this.backfillStepMs);
     } catch (e) {
       const tries = ((await this.ctx.storage.get<number>(BACKFILL_TRIES_KEY)) ?? 0) + 1;
@@ -620,7 +713,7 @@ export class Workspace extends DurableObject {
    * version's schema, views and the row titles the reader can see.
    */
   versionPreview(by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
-    return this.lock(() => versionPreview(this.rowsCtx(), by, dbId, vid));
+    return this.lockFor(by, [dbId], () => versionPreview(this.rowsCtx(), by, dbId, vid));
   }
 
   /**
@@ -628,7 +721,7 @@ export class Workspace extends DurableObject {
    * Worker checked the lock and the hourly limit): counts of rows restored, trashed, re-created and skipped.
    */
   restore(by: Caller, dbId: string, versionId: string): Promise<DbResult<RestoreCounts>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const sql = this.ctx.storage.sql;
       const keepCurrent = async (db: DbCache) => {
@@ -680,7 +773,7 @@ export class Workspace extends DurableObject {
    * row (`duplicateRow`). Answers `{ page }` and, for the Worker, where the copy is.
    */
   duplicatePages(by: Caller, rootId: string, opts: { title?: string; after?: string | null; database?: boolean } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rootId], async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -705,7 +798,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/databases/:id/rows/:rowId/duplicate (duplicate.ts `duplicateRow`): the row and its sub-items. */
   duplicateRow(by: Caller, dbId: string, rowId: string): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId, rowId], async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -730,7 +823,7 @@ export class Workspace extends DurableObject {
 
   /** GET /api/databases/:id/templates: the database's templates and its default (`view`). */
   listTemplates(by: Caller, dbId: string): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const r = await listTemplates(this.rowsCtx(), by, dbId);
       this.cache.trim(this.cache.component([dbId]));
       return r;
@@ -739,7 +832,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/databases/:id/templates { title?, from? } (`edit`): a new template, or a copy of one; a copy with sub-pages or files counts as a duplicate. */
   createTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
@@ -752,7 +845,7 @@ export class Workspace extends DurableObject {
 
   /** PUT /api/databases/:id/default-template { template, view? } (`edit`): the database's default, or one view's (a partial view update, F43). */
   setDefaultTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       let views: number | null = null;
       const r = await setDefaultTemplate(ctx, by, dbId, input, async (ops) => {
@@ -772,7 +865,7 @@ export class Workspace extends DurableObject {
    * files counts as one duplicate and its rows go to the hourly rows budget (F12); else none.
    */
   createFromTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createFromTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
@@ -788,7 +881,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row): the template's values, body, sub-pages and files. */
   applyTemplate(by: Caller, rowId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await applyTemplate(ctx, this.env as unknown as Env, by, rowId, input, opts);
@@ -801,7 +894,7 @@ export class Workspace extends DurableObject {
 
   /** DELETE /api/pages/:id of a row (duplicate.ts `trashRow`): with its sub-items. */
   trashRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
       const r = await trashRow(ctx, by, rowId);
       if (!r.ok) return r;
@@ -812,12 +905,41 @@ export class Workspace extends DurableObject {
 
   /** POST /api/pages/:id/restore of a row (duplicate.ts `restoreRow`): with the sub-items trashed with it. */
   restoreRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
       const r = await restoreRow(ctx, by, rowId);
       if (!r.ok) return r;
       if (r.value) await this.afterBypass(ctx, by, r.value.db);
       return ok({ ok: true as const });
+    });
+  }
+
+  /**
+   * POST /api/pages/:id/move into or out of a database (page-rows.ts, Plan 7 Task 4b): a page that
+   * becomes a row of `hint.into`, a row of `hint.out` that becomes a page (or a row of `hint.into`).
+   * After the write: a row that left is dropped from the cache and its id leaves every relation
+   * value that named it (the purge cleanup: `purge_cleanup`, retried by the alarm on failure, written
+   * as the system, PR8-R2); then both databases are recomputed, noted for their versions and announced.
+   */
+  movePage(by: Mover, id: string, body: Record<string, unknown>, hint: { into: string | null; out: string | null }): Promise<DbResult<MovedRows>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      // The rows naming the row that leaves, read before the move inside the lock (nothing can link
+      // it meanwhile): the cleanup and any retry of it touch only them (P7-R97).
+      const holders = hint.out && UUID.test(id) && UUID.test(hint.out) ? await relationHolders(ctx, { id, db: hint.out }) : [];
+      const r = await movePageRows(ctx, by, id, body, hint);
+      if (!r.ok) return r;
+      const caller: Caller = by.connection ? { id: by.id, role: by.role, connection: { id: by.connection.id } } : { id: by.id, role: by.role };
+      if (hint.out) {
+        const left = this.cache.get(hint.out);
+        if (left) this.cache.dropRow(left, id);
+        this.ctx.storage.sql.exec('INSERT OR REPLACE INTO move_cleanup (row_id, db, holders) VALUES (?, ?, ?)', id, hint.out, JSON.stringify(holders));
+        await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+        await this.runCleanup();
+        await this.afterBypass(ctx, caller, hint.out);
+      }
+      if (hint.into) await this.afterBypass(ctx, caller, hint.into);
+      return r;
     });
   }
 
@@ -845,14 +967,72 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
    * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
+   * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
-  query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
-    return this.lock(async () => {
-      const ctx = this.rowsCtx();
+  query(by: Caller, dbId: string, input: unknown, access: { level: Level }, origin?: string): Promise<DbResult<string>> {
+    return this.lockFor(by, [dbId], async () => {
+      const ctx = this.rowsCtx(origin);
       const r = await queryRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       return r;
+    });
+  }
+
+  /** Keys of the SQL tables sent to the callers' runners (sql.ts: the next call sends the key only). */
+  readonly sqlSent = new SentKeys();
+  /** Called as each SQL table is built (tests: never inside `lock`, N7). */
+  onSqlBuild?: () => void;
+
+  /**
+   * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25; review round 1, P7-R96): `query` with
+   * `params` over the tables of `dsIds` (database ids; at most SQL_MAX_SOURCES), each holding
+   * exactly the rows and values a query of it gives `by`. `access.levels[i]`: the caller's level on
+   * `dsIds[i]`, from the Worker's access read (as `query` takes it). Inside `lock` (`lockFor`: a
+   * token caller finds no template content) only the snapshots are taken (query.ts `sqlSnapshot`);
+   * the tables are built, and the caller's SqlRunner runs the statement, after it, so neither a
+   * build nor a slow query holds the database writes up. Answers `{ columns, rows, has_more }` as text.
+   */
+  async sql(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
+    if (!Array.isArray(dsIds) || dsIds.length === 0 || !Array.isArray(access?.levels) || access.levels.length !== dsIds.length) return refuse(400, 'invalid_request');
+    if (dsIds.length > SQL_MAX_SOURCES) return refuse(400, 'sql_too_many_tables', { max: SQL_MAX_SOURCES });
+    if (typeof query !== 'string' || query.length > SQL_MAX_QUERY_CHARS || !Array.isArray(params) || params.length > SQL_MAX_PARAMS) return refuse(400, 'invalid_request');
+    // At most SQL_MAX_IN_FLIGHT calls hold snapshots and tables at once (review round 4 S3): checked
+    // before the snapshot, so a burst of parallel calls cannot pile its tables up in this isolate.
+    if (this.sqlInFlight >= SQL_MAX_IN_FLIGHT) return { ...refuse(429, 'sql_busy', { seconds: 1 }), headers: { 'Retry-After': '1' } };
+    this.sqlInFlight++;
+    try {
+      return await this.sqlCall(by, dsIds, query, params, access);
+    } finally {
+      this.sqlInFlight--;
+    }
+  }
+
+  /** SQL calls between the cap check and their answer (`sql`). */
+  sqlInFlight = 0;
+
+  private async sqlCall(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
+    const ids = [...new Set(dsIds)];
+    const levels = ids.map((id) => access.levels[dsIds.indexOf(id)]!);
+    const snapped = await this.lockFor(by, ids, async () => {
+      const ctx = this.rowsCtx();
+      const out: SqlSnapshot[] = [];
+      for (const [i, id] of ids.entries()) {
+        const r = await sqlSnapshot(ctx, by, id, { level: levels[i]! }, access.origin);
+        if (!r.ok) return r;
+        out.push(r.value);
+      }
+      this.cache.trim(this.cache.component(ids));
+      this.announce(ctx);
+      return ok(out);
+    });
+    if (!snapped.ok) return snapped;
+    const ctx = this.rowsCtx();
+    return runSql(this.env as unknown as Env, by, snapped.value, this.sqlSent, query, params, {
+      origin: access.origin,
+      ...(ctx.signFiles ? { signFiles: ctx.signFiles } : {}),
+      built: () => this.onSqlBuild?.(),
     });
   }
 
@@ -862,7 +1042,7 @@ export class Workspace extends DurableObject {
    * `input`: `{ view?, link?, cursor?, stale_ok?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
    */
   exportCsv(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await exportRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
@@ -876,9 +1056,9 @@ export class Workspace extends DurableObject {
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
    * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
-      const ctx = this.rowsCtx();
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; raw?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lockFor(by, [opts.db], async () => {
+      const ctx = this.rowsCtx(opts.origin, opts.raw === true);
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
@@ -887,10 +1067,46 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+  /**
+   * GET /v1/pages/:id of a row (query.ts `notionPage`): Notion's page object as the reader sees it,
+   * built as a /v1 query's results are. The DO checks the reader's access to the row itself.
+   * `trashedAt`: the page's, from the Worker's access read.
+   */
+  notionPage(by: Caller, rowId: string, opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null }): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
+      const r = await notionPage(ctx, by, rowId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * GET /v1/pages/:id/properties/:propId (query.ts `propertyItems`, Plan 7 Task 3): one property of a
+   * row as the reader sees it, Notion's property items (paged for title, rich_text, people and
+   * relation). The DO checks the reader's access to the row itself. `origin` and `lang`: the
+   * request's, for file addresses and the hidden-page label.
+   */
+  propertyItems(by: Caller, rowId: string, propId: string, opts: { cursor?: string; page_size?: number; origin?: string; lang?: 'tr' | 'en' }): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
+      const ctx = this.rowsCtx();
+      const r = await propertyItems(ctx, by, rowId, propId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
+   * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
+   */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; origin?: string } = {}): Promise<DbResult<string>> {
+    return this.lockFor(by, [dbId], async () => {
+      const ctx = this.rowsCtx(opts.origin);
       const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
@@ -904,7 +1120,7 @@ export class Workspace extends DurableObject {
    * as a new row, by anyone with `view` on the database, within the submitter's form limits.
    */
   submitForm(by: Caller, dbId: string, viewId: string, answers: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const limited = this.formRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -918,17 +1134,18 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * PATCH /api/pages/:id/properties, MCP update-page (`agent`) and PATCH /v1/pages/:id (`notion`:
+   * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
-      const ctx = this.rowsCtx();
-      const { session, ...rest } = opts;
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean; origin?: string } = {}): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
+      const ctx = this.rowsCtx(opts.origin);
+      const { session, origin: _origin, ...rest } = opts;
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
-          : Promise.resolve(refuse(403, 'account_session_required'));
+          : Promise.resolve(noTemplatesFor(by) ? refuse(404, 'page_not_found') : refuse(403, 'account_session_required'));
       // A template the cache knows goes straight to its writer: one read, not two (review M3).
       const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;
@@ -945,7 +1162,7 @@ export class Workspace extends DurableObject {
    * one `changed` notice per database moved.
    */
   moveRows(by: Caller, dbId: string, moves: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await moveRows(ctx, by, dbId, moves);
       this.cache.trim(this.cache.component([dbId]));
@@ -977,11 +1194,21 @@ export class Workspace extends DurableObject {
   private async runCleanup(): Promise<{ databases: number; pending: boolean }> {
     const sql = this.ctx.storage.sql;
     const pending = sql.exec<{ id: string; db: string }>('SELECT row_id AS id, db FROM purge_cleanup').toArray();
-    if (pending.length === 0) return { databases: 0, pending: false };
+    const moves = sql.exec<{ id: string; db: string; holders: string }>('SELECT row_id AS id, db, holders FROM move_cleanup').toArray();
+    if (pending.length === 0 && moves.length === 0) return { databases: 0, pending: false };
     const ctx = this.rowsCtx();
     let changed: string[];
     try {
-      changed = await dropFromRelations(ctx, pending, SYSTEM);
+      // A row that is a live row of its database again (it came back, or a restore re-created a
+      // purged one) keeps the relations made to it since (P7-R97): its cleanup is dropped.
+      const back = await backAgain(ctx, [...pending, ...moves.map(({ id, db }) => ({ id, db }))]);
+      const set = new Set<string>();
+      for (const m of moves) {
+        if (back.has(m.id)) continue;
+        for (const d of await dropFromHolders(ctx, m.id, JSON.parse(m.holders) as Holder[], SYSTEM)) set.add(d);
+      }
+      for (const d of await dropFromRelations(ctx, pending.filter((p) => !back.has(p.id)), SYSTEM)) set.add(d);
+      changed = [...set];
     } catch (e) {
       const tries = ((await this.ctx.storage.get<number>(CLEANUP_TRIES_KEY)) ?? 0) + 1;
       await this.ctx.storage.put(CLEANUP_TRIES_KEY, tries);
@@ -996,6 +1223,7 @@ export class Workspace extends DurableObject {
       return { databases: 0, pending: true };
     }
     sql.exec('DELETE FROM purge_cleanup');
+    sql.exec('DELETE FROM move_cleanup');
     await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
     if (changed.length === 0) return { databases: 0, pending: false };
     try {

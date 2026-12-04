@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { pageAccess } from '../acl/acl';
 import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
-import { bearerToken, requireUser, sessionToken } from '../auth/session';
+import { isAgent, requireUser, sessionToken } from '../auth/session';
 import type { AppEnv } from '../env';
 import { IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
 import { room } from './page-room';
@@ -12,6 +12,13 @@ import { room } from './page-room';
 // the same identity and page checks as REST, in two D1 calls (the identity, then one
 // `pageAccess` batch). Nothing touches the room before every check passed. The room gets who
 // the caller is in `x-ern-identity` and rechecks it while the socket stays open.
+//
+// The web session only (final review F4, P7-R113): an access token is refused with 403
+// `account_session_required` before any page is read, whatever the id names. A socket carries the
+// raw Yjs document (hidden mentions and links, every block id: nothing can be masked per client in
+// a CRDT) and its writes skip the hidden-reference rules, the rate limit and the room's agent
+// budget; agents read and write through /v1 and MCP. The web app and the desktop app use the
+// session cookie.
 
 export const rooms = new Hono<AppEnv>();
 
@@ -52,19 +59,19 @@ rooms.get('/:id', async (c) => {
   const schema = editorSchemaOf(c.req.url);
   if (schema === null) fail(426, 'client_update_required');
   const me = await requireUser(c);
+  if (isAgent(me)) fail(403, 'account_session_required');
   const pageId = c.req.param('id');
   const { access } = await pageAccess(c.env.DB, me, pageId);
   if (!access || access.level === 'none') fail(404, 'page_not_found');
   if (access.page.kind === 'database') fail(400, 'database_has_no_content');
 
-  // requireUser accepted exactly one credential: the bearer token, else the session cookie.
-  const token = me.via === 'token' ? bearerToken(c.req.header('authorization')) : sessionToken(c);
+  const token = sessionToken(c);
   if (token === null) fail(401, 'session_required');
   const identity: RoomIdentity = {
     uid: me.id,
     name: me.name,
-    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session'),
-    credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
+    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template),
+    credential: { kind: 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
     schema,
   };

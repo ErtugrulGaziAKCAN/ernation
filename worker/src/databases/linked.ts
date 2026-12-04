@@ -4,7 +4,7 @@ import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser, type AuthUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { unwrap } from './result';
-import { databaseJson, databaseStatements } from './routes';
+import { databaseStatements, describedJson } from './routes';
 import { callerOf, workspace } from './stub';
 import { hiddenViewIdsSql, linkJsonSql, maskViewsIn } from './views';
 
@@ -33,7 +33,7 @@ const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => 
  * that the caller cannot see (F6). One D1 call. A link of another database, or a host or database
  * the caller cannot see → 404 page_not_found.
  */
-export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: string, databaseId: string): Promise<string> {
+export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: string, databaseId: string, origin = ''): Promise<string> {
   if (!UUID.test(linkId) || !UUID.test(databaseId)) fail(404, 'page_not_found');
   const { access, extra } = await pageAccess(db, me, databaseId, [
     ...databaseStatements(db, me, databaseId),
@@ -46,7 +46,7 @@ export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: strin
   checkLevel(access, 'view');
   const link = extra[4]?.results[0] as { j: string; database_id: string; hr: number } | undefined;
   if (!link || link.database_id !== databaseId || link.hr <= 0) fail(404, 'page_not_found');
-  const database = databaseJson(extra);
+  const database = await describedJson(db, me, origin, extra);
   if (!database) fail(404, 'page_not_found');
   const unseen = new Set(((extra[5]?.results ?? []) as { id: string }[]).map((r) => r.id));
   return `{"link":${maskViewsIn(link.j, unseen)},"database":${database}}`;
@@ -71,7 +71,7 @@ linkedViews.post('/', async (c) => {
 
 linkedViews.get('/:id', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await linkedViewBody(c.env.DB, me, c.req.param('id'), c.req.query('database') ?? ''));
+  return jsonText(c, await linkedViewBody(c.env.DB, me, c.req.param('id'), c.req.query('database') ?? '', new URL(c.req.url).origin));
 });
 
 /** PATCH /api/linked-views/:id {ops}: up to 20 view operations on the link's set (`edit` on the host, `view` on the database) → `{ views, version }`. One DO call. */

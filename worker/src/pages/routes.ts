@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import { appendSubpages, relinkRestored, relinkSubpage } from '../content/content';
 import type { AppEnv } from '../env';
 import { fail, jsonBody, requireJson } from '../auth/http';
-import { requireUser } from '../auth/session';
+import { isAgent, requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
@@ -72,7 +72,7 @@ pages.delete('/:id', async (c) => {
 // A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
+  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id)), { env: c.env }));
 });
 // `subpage_block: false`: the caller brought the block back itself (the editor's ⌘Z), so the room
 // is not asked to: its own Yjs update may not have reached the room yet, and the room would append
@@ -106,9 +106,13 @@ export const tree = new Hono<AppEnv>();
 
 tree.get('/tree', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await treeBody(c.env.DB, me.id, me.role));
+  // A token never lists template content (P7-R68, final review F2), here or in the trash.
+  return jsonText(c, await treeBody(c.env.DB, me.id, me.role, isAgent(me)));
 });
-tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
+tree.get('/trash', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await trashBody(c.env.DB, me.id, isAgent(me)));
+});
 
 /**
  * Subrequests "Kalıcı olarak sil" spends before it drains: the session lookup, the purge batch and
@@ -144,7 +148,10 @@ tree.delete('/trash/:id', async (c) => {
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);
   const n = Number(c.req.query('since') ?? 0);
-  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, me.inbox_seq));
+  // rows=1: the database-aware mode (Atlas's sync, P7-R8/F1): database writes included, with `ds`/`db`.
+  const rows = c.req.query('rows') === '1';
+  // A token caller never learns of template content (P7-R68): its entries are left out.
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0, { rows, noTemplates: isAgent(me), inbox: me.inbox_seq }));
 });
 tree.put('/favorites/:pageId', async (c) => {
   const me = await requireUser(c);

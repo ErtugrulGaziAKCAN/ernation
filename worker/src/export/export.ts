@@ -1,5 +1,5 @@
 import { atLeast, type Level } from '@ernation/shared';
-import { myAclsSql, UUID } from '../acl/acl';
+import { myAclsSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 
@@ -163,6 +163,12 @@ export const pagesSql = (role: string) => `WITH vis(acl_id, r) AS MATERIALIZED (
 export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')})
   SELECT json_object('visible', json_group_array(p.id)) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
   WHERE +p.trashed_at IS NULL AND +p.acl_id IN (SELECT acl_id FROM vis)`;
+
+/**
+ * VISIBLE_SQL for a token caller (/v1, MCP; P7-R68): a template and every page under one are not
+ * visible, so a mention of one or a link to one in a returned value reads as missing.
+ */
+export const VISIBLE_NO_TEMPLATES_SQL = `${VISIBLE_SQL} AND ${templateFreeSql('p')}`;
 
 /**
  * The ids of ?1 (a JSON array) user ?2 may export (exportableSql, root ?3); an unknown id and a hidden

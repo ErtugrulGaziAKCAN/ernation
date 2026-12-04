@@ -1,5 +1,5 @@
-import { env, runInDurableObject } from 'cloudflare:test';
-import { writeBlocks, type Block, type Level } from '@ernation/shared';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
+import { ALL_CAPABILITIES, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import type { AuthUser } from '../src/auth/session';
@@ -10,7 +10,7 @@ import { pageDetail, purgeTrash } from '../src/pages/write';
 import { NOTICES_PER_HOUR, UUID_V4_SQL } from '../src/comments/notify';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { ok as mcpOk } from './mcp-helpers';
 import { connectRoom, until, updateMessage } from './room-client';
 
@@ -100,7 +100,7 @@ const linksFrom = async (page: string) =>
   (await e.DB.prepare('SELECT to_id FROM page_links WHERE from_id = ?1 ORDER BY to_id').bind(page).all<{ to_id: string }>()).results.map((r) => r.to_id);
 const linksTo = async (page: string) =>
   (await e.DB.prepare('SELECT from_id FROM page_links WHERE to_id = ?1 ORDER BY from_id').bind(page).all<{ from_id: string }>()).results.map((r) => r.from_id);
-const asUser = (who: Who, email: string): AuthUser => ({ id: who.id, email, name: 'Kişi', role: who.role, status: 'active', inbox_seq: 0, via: 'session' });
+const asUser = (who: Who, email: string): AuthUser => ({ id: who.id, email, name: 'Kişi', role: who.role, status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'session' });
 
 describe('mentions in the body notify through the D1 copy', () => {
   it('a flush after adding @Üye notifies the member once; the next flush notifies nobody', async () => {
@@ -262,7 +262,8 @@ describe('mentions in the body notify through the D1 copy', () => {
     expect(await linksFrom(page)).toEqual([b]);
   });
 
-  it('an unchanged flush still writes 3 rows', async () => {
+  // Plan 7 Task 6 (P7-R80): the edit moves the page in pages_recent, one more index write (3 before).
+  it('an unchanged flush still writes 4 rows', async () => {
     const target = await pageFor([], 'Hedef');
     const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
     const written = await inRoom(page, async (inst) => {
@@ -274,7 +275,7 @@ describe('mentions in the body notify through the D1 copy', () => {
       w.restore();
       return w.written();
     });
-    expect(written).toBe(3);
+    expect(written).toBe(4);
   });
 
   it('an MCP update-page that adds a mention notifies like typing', async () => {
@@ -282,6 +283,81 @@ describe('mentions in the body notify through the D1 copy', () => {
     const token = await mintToken(ali);
     await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: `Toplantı <mention-user id="${bea.id}">Bea</mention-user>` } });
     expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.kind, n.snippet])).toEqual([[bea.id, ali.id, 'mention', 'Toplantı Bea']]);
+  });
+
+  it('Task 4\'s anchor and match edits (MCP update-page insert / update) feed backlinks, mention notices and search like typing (P7-R55)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const target = await pageFor([[ali, 'view'], [bea, 'view']], 'Hedef sayfa');
+    const other = await pageFor([[ali, 'view'], [bea, 'view']], 'Öteki hedef');
+    const token = await mintToken(ali);
+    await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: '## Notlar\nİlk satır' } });
+    // insert after an anchor: a page mention and a person mention.
+    await mcpOk(token, 'update-page', {
+      id: page,
+      content: { mode: 'insert', after: '## Notlar', markdown: `Bak <mention-page id="${target}">Hedef sayfa</mention-page> ve <mention-user id="${bea.id}">Bea</mention-user> zürafa` },
+    });
+    const links = () => linksFrom(page);
+    expect(await links()).toEqual([target]);
+    const backlinks = (await json(await send('GET', `/api/pages/${target}/backlinks`, bea))) as { pages: { id: string }[] };
+    expect(backlinks.pages.map((p) => p.id)).toEqual([page]);
+    expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.kind])).toEqual([[bea.id, ali.id, 'mention']]);
+    expect(await e.DB.prepare('SELECT search_body FROM pages WHERE id = ?').bind(page).first<string>('search_body')).toContain('zurafa');
+    // An update that swaps the page mention moves the backlink; the person mentioned once is not notified again.
+    const read = (await mcpOk(token, 'fetch', { id: page })) as { content: string };
+    expect(read.content).toContain(target);
+    await mcpOk(token, 'update-page', {
+      id: page,
+      content: { mode: 'update', updates: [{ old_str: `<mention-page id="${target}">Hedef sayfa</mention-page>`, new_str: `<mention-page id="${other}">Öteki hedef</mention-page>` }] },
+    });
+    expect(await links()).toEqual([other]);
+    expect((await noticesOn(page)).length).toBe(1);
+  });
+
+  it('body mentions an agent writes through the room count against its connection\'s budget, not the person\'s (P7-C1, P7-R86)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view'], [cem, 'view']]);
+    const token = await mintToken(ali);
+    const via = `t:${(await e.DB.prepare('SELECT id FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(ali.id).first<string>('id'))!}`;
+    const hour = Date.now() - 1000;
+    const fill = (n: number, v: string | null) =>
+      e.DB.batch(Array.from({ length: n }, () =>
+        e.DB.prepare(`INSERT INTO notifications (id, user_id, kind, page_id, actor_id, snippet, created_at, via) VALUES (?1, ?2, 'mention', ?3, ?4, '', ?5, ?6)`)
+          .bind(crypto.randomUUID(), owner.id, page, ali.id, hour, v)));
+    // The filler counts in ali's budgets for the hour: removed at the end, so later tests start clean.
+    const cleanUp = () => e.DB.prepare('DELETE FROM notifications WHERE page_id = ? AND user_id = ?').bind(page, owner.id).run();
+    try {
+      // The person's browser budget used up: the agent's mention still notifies, as its connection.
+      await fill(NOTICES_PER_HOUR, null);
+      await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: `Ajan <mention-user id="${bea.id}">Bea</mention-user>` } });
+      const told = (await e.DB.prepare(`SELECT user_id, actor_id, via FROM notifications WHERE page_id = ? AND user_id <> ?`).bind(page, owner.id).all()).results;
+      expect(told).toEqual([{ user_id: bea.id, actor_id: ali.id, via }]);
+      // The connection's budget used up: its next mention notifies nobody.
+      await fill(NOTICES_PER_HOUR, via);
+      await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: `Yine <mention-user id="${cem.id}">Cem</mention-user>` } });
+      expect((await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ? AND user_id = ?').bind(page, cem.id).first<number>('n'))).toBe(0);
+    } finally {
+      await cleanUp();
+    }
+  });
+
+  it('a /v1 block write by a token carries the refs diff, the block index and its connection in one D1 copy (Task 5 + Plan 6 + P7-C1)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const target = await pageFor([[ali, 'view'], [bea, 'view']], 'Blok hedefi');
+    const token = await mintToken(ali);
+    const via = `t:${(await e.DB.prepare('SELECT id FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(ali.id).first<string>('id'))!}`;
+    const res = await SELF.fetch(`${ORIGIN}/v1/blocks/${page}/children`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' },
+      body: JSON.stringify({ children: [{
+        type: 'toggle',
+        toggle: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: target } } }, { type: 'mention', mention: { type: 'user', user: { id: bea.id } } }],
+          children: [{ type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'içeride' } }] } }] },
+      }] }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const toggle = ((await res.json()) as { results: { id: string }[] }).results[0]!.id;
+    expect(await linksFrom(page)).toEqual([target]);
+    expect(await e.DB.prepare('SELECT page_id FROM block_index WHERE block_id = ?').bind(toggle).first<string>('page_id')).toBe(page);
+    expect((await e.DB.prepare('SELECT user_id, actor_id, via FROM notifications WHERE page_id = ?').bind(page).all()).results).toEqual([{ user_id: bea.id, actor_id: ali.id, via }]);
   });
 
   it('a version restore notifies nobody of the mentions it brings back', async () => {

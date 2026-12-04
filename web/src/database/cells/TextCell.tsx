@@ -1,4 +1,4 @@
-import { inlineText, type PropertyDef } from '@ernation/shared';
+import { editInline, inlineText, type InlineContent, type PropertyDef } from '@ernation/shared';
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { DraftContext } from '../db-store';
 import { CellButton, type EditProps } from './CellButton';
@@ -18,14 +18,22 @@ export function editText(prop: PropertyDef, value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-/** The value a field's text writes; undefined when it is not one (an unreadable number). */
-export function parseText(prop: PropertyDef, text: string): unknown {
+/**
+ * The value a field's text writes; undefined when it is not one (an unreadable number). Rich text
+ * typed over `before` (its value) keeps what the edit does not touch (P7-R92 F4: styles, links,
+ * mentions, and a placeholder of a page the writer cannot see, which the server takes back).
+ */
+export function parseText(prop: PropertyDef, text: string, before?: unknown): unknown {
   const t = text.trim();
   switch (prop.type) {
     case 'title':
       return text.replace(/\n/g, ' ');
-    case 'rich_text':
-      return text === '' ? null : [{ type: 'text', text, styles: {} }];
+    case 'rich_text': {
+      if (text === '') return null;
+      if (!Array.isArray(before)) return [{ type: 'text', text, styles: {} }];
+      const next = editInline(before as InlineContent[], text);
+      return next.length ? next : null;
+    }
     case 'number':
       return parseNumber(t);
     default:
@@ -110,6 +118,7 @@ export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps 
   return (
     <TextField
       prop={prop}
+      value={value}
       initial={editText(prop, value)}
       typed={start}
       label={props.label}
@@ -124,6 +133,7 @@ export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps 
 
 function TextField({
   prop,
+  value,
   initial,
   typed,
   label,
@@ -131,6 +141,8 @@ function TextField({
   onDone,
 }: {
   prop: PropertyDef;
+  /** The value the field edits (rich text keeps what the edit does not touch). */
+  value: unknown;
   initial: string;
   /** Typed on the cell: the field starts with it in place of the value. */
   typed: string | null;
@@ -144,7 +156,7 @@ function TextField({
   const done = useRef(false);
   const save = () => {
     if (!dirty.current || text.current === initial) return;
-    const next = parseText(prop, text.current);
+    const next = parseText(prop, text.current, value);
     if (next !== undefined) onWrite(next);
   };
   const finish = (commit: boolean, byKey = false) => {

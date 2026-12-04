@@ -1,8 +1,8 @@
 import { Hono } from 'hono';
-import { hasFullSql, myAclsSql, UUID } from '../acl/acl';
+import { hasFullSql, myAclsSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { BOOTSTRAP } from '../auth/invites';
-import { isAgent, requireUser } from '../auth/session';
+import { hasCapability, isAgent, requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 
 // Pending invites (Task 13), mounted at /api/invites.
@@ -28,14 +28,14 @@ invites.get('/', async (c) => {
   if (me.role !== 'owner' && me.role !== 'membership_admin') fail(403, 'forbidden');
   const row = await c.env.DB.prepare(
     `WITH mine AS MATERIALIZED (${myAclsSql('?1')})
-     SELECT json_group_array(json_object('id', l.id, 'email', l.email, 'role', l.role,
+     SELECT json_group_array(json_object('id', l.id,${hasCapability(me, 'read_user_email') ? " 'email', l.email," : ''} 'role', l.role,
          'page_id', p.id, 'page_title', p.title, 'level', CASE WHEN p.id IS NULL THEN NULL ELSE l.level END,
          'created_by', cu.name, 'expires_at', l.expires_at) ORDER BY l.expires_at DESC, l.id) AS invites
      FROM (SELECT id, email, role, page_id, level, created_by, MAX(expires_at) AS expires_at FROM invites i
            WHERE used_at IS NULL AND expires_at > ?2 AND created_by <> '${BOOTSTRAP}'
              AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
            GROUP BY email, role, page_id) l
-     LEFT JOIN pages p ON p.id = l.page_id AND p.trashed_at IS NULL AND p.acl_id IN (SELECT acl_id FROM mine)
+     LEFT JOIN pages p ON p.id = l.page_id AND p.trashed_at IS NULL AND p.acl_id IN (SELECT acl_id FROM mine)${isAgent(me) ? ` AND ${templateFreeSql('p')}` : ''}
      LEFT JOIN users cu ON cu.id = l.created_by`,
   ).bind(me.id, Date.now()).first<{ invites: string }>();
   return c.body(`{"invites":${row?.invites ?? '[]'}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });

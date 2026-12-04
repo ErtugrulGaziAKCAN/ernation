@@ -37,7 +37,8 @@ export function InboxItemRow({ item, now }: { item: Item; now: number }) {
   const [resolved, setResolved] = useState(item.resolved);
   // A refreshed item (someone reopened or resolved the thread) wins over what this row last showed.
   useEffect(() => setResolved(item.resolved), [item.resolved]);
-  const actor = item.actor.name || m.inbox.someone;
+  // An agent's comment names its connection after the person (Plan 7 Task 6).
+  const actor = (item.actor.name || m.inbox.someone) + (item.actor.via ? ` · ${item.actor.via}` : '');
   const lines = m.inbox.lines;
   // The sentence with the actor's name set apart (the strings hold the name inline).
   const MARK = '\u0001';

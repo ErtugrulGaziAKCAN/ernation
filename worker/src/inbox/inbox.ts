@@ -78,6 +78,16 @@ export function parseCursor(view: InboxView, v: string | undefined): Cursor | nu
 }
 
 /**
+ * The connection a comment item's comment came through (Plan 7 Task 6, P7-R19/F12): the label kept on
+ * the comment row when it was written (`comments.via_label`: a token's name, '<client> — OAuth'), so it
+ * stays after the token or grant row is purged (review F6); a generic 'API' / 'OAuth' if an agent row
+ * has none; null for the web session and items without a comment. One primary-key read per comment item.
+ */
+const VIA_LABEL = `CASE WHEN k.comment_id IS NOT NULL THEN (
+    SELECT CASE WHEN cm.via IS NULL THEN NULL ELSE COALESCE(cm.via_label, CASE substr(cm.via, 1, 2) WHEN 't:' THEN 'API' ELSE 'OAuth' END) END
+    FROM comments cm WHERE cm.id = k.comment_id) END`;
+
+/**
  * The item JSON of a picked row `k` (page columns `p_*`) for reader ?1: the page with its parent
  * when the reader can see that parent now (else `parent_id` and `parent_title` are null, F3), the
  * actor as their account reads now, the people property's name for an assignment, the thread's
@@ -91,7 +101,7 @@ const ITEM_JSON = `json_object('id', k.id, 'kind', k.kind,
     'property_name', CASE WHEN k.kind = 'assigned' AND k.property_id IS NOT NULL THEN (
       SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
       WHERE d.page_id = k.p_parent AND j.value ->> '$.id' = k.property_id) END,
-    'actor', json_object('id', k.actor_id, 'name', COALESCE(a.name, ''), 'avatar', a.avatar),
+    'actor', json_object('id', k.actor_id, 'name', COALESCE(a.name, ''), 'avatar', a.avatar, 'via', ${VIA_LABEL}),
     'snippet', k.snippet, 'created_at', k.created_at,
     'read', json(CASE WHEN k.read_at IS NULL THEN 'false' ELSE 'true' END),
     'archived', json(CASE WHEN k.archived_at IS NULL THEN 'false' ELSE 'true' END),

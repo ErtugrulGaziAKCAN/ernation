@@ -1,10 +1,10 @@
 import { createExecutionContext, env, listDurableObjectIds, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
-import { EDITOR_SCHEMA_VERSION, FRAGMENT, readBlocks, writeBlocks, type Block, type Level } from '@ernation/shared';
+import { EDITOR_SCHEMA_VERSION, FRAGMENT, readBlocks, THREADS_MAP, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/index';
 import type { Env } from '../src/env';
-import { checkRoomAccess, IDENTITY_HEADER, identityHeader } from '../src/rooms/access';
+import { checkRoomAccess, IDENTITY_HEADER, identityHeader, parseIdentity } from '../src/rooms/access';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import {
   bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, sha256Hex, type Who,
@@ -178,19 +178,26 @@ describe('room write rights', () => {
     a.close();
   });
 
-  it("an ern_ token connects with its owner's level", async () => {
-    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
-    const writer = await connectRoom(page, { token: await mintToken(ali) });
-    const reader = await connectRoom(page, { token: await mintToken(bea) });
-    await Promise.all([writer.synced, reader.synced]);
-    type(reader, 'Okuyucu jetonu');
-    await reader.roundTrip();
-    type(writer, 'Yazar jetonu');
-    await until(async () => (await roomText(page)).includes('Yazar jetonu'), 3000, 'the token edit');
-    await until(() => docText(reader.doc).includes('Yazar jetonu'), 3000, 'the reader');
-    expect(await roomText(page)).not.toContain('Okuyucu jetonu');
-    writer.close();
-    reader.close();
+  it('an ern_ token is refused before any page is read, whatever the id names (P7-R113)', async () => {
+    const writable = await pageFor([[ali, 'edit_content']]);
+    const hidden = await pageFor([[bea, 'edit']]);
+    const token = await mintToken(ali);
+    for (const page of [writable, hidden, crypto.randomUUID()]) {
+      const res = await roomRequest(page, { token });
+      expect(res.webSocket).toBeNull();
+      expect(await errorOf(res), page).toEqual({ status: 403, code: 'account_session_required' });
+    }
+    // No room was started for it.
+    const ids = await listDurableObjectIds(e.PAGE_ROOM);
+    expect(ids.some((id) => id.equals(e.PAGE_ROOM.idFromName(writable)))).toBe(false);
+    // A token without read_content is refused by the capability gate first.
+    const minted = await SELF.fetch(`${ORIGIN}/api/tokens`, {
+      method: 'POST',
+      headers: { cookie: ali.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Yorum', capabilities: ['read_comments'] }),
+    });
+    const blind = ((await minted.json()) as { token: string }).token;
+    expect((await errorOf(await roomRequest(writable, { token: blind }))).status).toBe(403);
   });
 
   it('a trashed page opens read-only', async () => {
@@ -476,16 +483,9 @@ describe('rechecks of connections that only listen', () => {
     a.close();
   });
 
-  it('an ern_ token revoked while connected is closed out', async () => {
-    const page = await pageFor([[ali, 'edit']]);
-    const token = await mintToken(ali);
-    const c = await connectRoom(page, { token });
-    await c.synced;
-    await recheckAll(page);
-    await e.DB.prepare('UPDATE api_tokens SET revoked_at = 1 WHERE token_hash = ?').bind(await sha256Hex(token)).run();
-    c.sendAwareness();
-    await until(() => c.closed !== null, 3000, 'close');
-    expect(c.closed!.code).toBe(4403);
+  it('a stored identity naming an access token is no identity: the room drops it (P7-R113)', async () => {
+    expect(parseIdentity({ uid: ali.id, name: 'Ali', write: true, credential: { kind: 'token', hash: 'h' }, checkedAt: 1 })).toBeNull();
+    expect(parseIdentity({ uid: ali.id, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: 1 })).not.toBeNull();
   });
 
   it('an account set pending while connected is closed out', async () => {

@@ -5,6 +5,7 @@ import type { DbRow } from '../api';
 import { currentPlatform } from '../editor/shortcuts';
 import { errorText, useT } from '../i18n';
 import { openPage } from '../shell/actions';
+import { DRAG_TYPE, endDrag, startDrag } from '../shell/drag-state';
 import { claim } from '../ui/layers';
 import { toast } from '../ui/toast';
 import { AddProperty } from './AddProperty';
@@ -655,6 +656,10 @@ export function Table(props: {
                 }
                 dragRow.current = { id: r.id, ...(r.group !== undefined ? { group: r.group } : {}), ...(r.sub_group !== undefined ? { sub_group: r.sub_group } : {}) };
                 e.dataTransfer.setData(ROW_DRAG, r.id);
+                // The sidebar takes it too (Plan 7 Task 4b): dropped on a page, a teamspace or the
+                // private section the row becomes a page; on another database, its row.
+                e.dataTransfer.setData(DRAG_TYPE, r.id);
+                startDrag(r.id, props.store.dbId);
                 e.dataTransfer.effectAllowed = 'move';
                 const rowEl = e.currentTarget.closest('tr');
                 if (rowEl) e.dataTransfer.setDragImage(rowEl, 16, 16);
@@ -662,6 +667,7 @@ export function Table(props: {
               onDragEnd={() => {
                 dragRow.current = null;
                 setDropLine(null);
+                endDrag();
               }}
             >
               <GripVertical size={14} aria-hidden />

@@ -23,6 +23,8 @@ npx wrangler d1 create ernation
 npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc
 ```
 
+**Göç sırası (P7-R113):** göçler numaralıdır ama canlıya planların çıkış sırasıyla girer. Plan 7 (0028–0032, 0037, 0038) Plan 8'den (0033–0035) önce çıkar, bu yüzden canlı D1 0033–0035'i 0037 ve 0038'den **sonra** uygular; yeni bir veritabanı (CI, testler, `wrangler dev`) ise numara sırasıyla. Bu güvenlidir: `d1 migrations apply`, `d1_migrations` tablosunda kaydı olmayan dosyaları ada göre sıralayıp uygular, aradaki boşluğa ya da daha yüksek numaralı bir dosyanın önceden uygulanmış olmasına bakmaz. 0033–0035 yalnız yeni tablolar (`import_runs`, `import_keys`, `import_items`, `import_files`), `users`'a sütunlar ve `pages.import_run` ekler; 0037–0038 yalnız `databases`'e sütunlar (`description`, `parent_block`), `databases_unplaced` dizinini ve bir `meta` satırını (`workspace_id`). İki küme birbirinin oluşturduğu hiçbir şeyi okumaz ya da değiştirmez, dolayısıyla iki sırada da aynı şema çıkar. Kural: bir göç, kendinden yüksek numaralı bir kardeşine dayanamaz (`AGENTS.md`, `worker/migrations` satırı); dayanması gerekirse yeni ve en yüksek numarayı alır.
+
 ## 1b. OAuth deposu (AI bağlayıcısı)
 
 AI uygulamalarının "İzin ver" ile bağlanması (docs/AI-KULLANIM.md) OAuth kayıtlarını ücretsiz bir KV deposunda tutar:
@@ -61,15 +63,29 @@ Değerleri komut sorduğunda kendi terminalinize yapıştırın:
 npx wrangler secret put GOOGLE_CLIENT_ID --config worker/wrangler.jsonc
 npx wrangler secret put GOOGLE_CLIENT_SECRET --config worker/wrangler.jsonc
 npx wrangler secret put BOOTSTRAP_SECRET --config worker/wrangler.jsonc   # uzun, rastgele bir değer; yalnız ilk sahip daveti için
+npx wrangler secret put FILE_URL_SECRET --config worker/wrangler.jsonc    # en az 32 karakter, rastgele; imzalı dosya adreslerinin anahtarı
 ```
+
+`FILE_URL_SECRET`, AI araçlarının ve `/v1`'in verdiği bir saatlik imzalı dosya adreslerini (`/api/files/…?exp=…&sig=…`, kimliksiz indirilebilir) imzalar. **Plan 7'yi canlıya almadan önce tanımlayın** ve `npx wrangler secret list --config worker/wrangler.jsonc` ile denetleyin. Tanımlı değilken (ya da 32 karakterden kısayken) üretim adresi imzalı adres vermez ve hiçbirini kabul etmez: `get-file-download-urls` ve `create-attachment` 503 `file_urls_unavailable` döner; `/v1` yanıtları yine gelir ama her dosya nesnesi `{"type": "file", "file": null, "ernation_error": "file_urls_unavailable"}` olur, MCP SQL kipi dosya adreslerini imzasız verir (günlükte `FILE_URL_SECRET_MISSING`). Yalnız geliştirme adresleri (`localhost`, `*.localhost`, `*.test`) depodaki geliştirme anahtarını kullanır. Değeri değiştirmek verilmiş bütün imzalı adresleri hemen geçersiz kılar.
 
 ## 4. İlk dağıtım ve çalışma alanı sahibi
 
 ```sh
-npx wrangler deploy --config worker/wrangler.jsonc
+npx wrangler deploy --config worker/wrangler.sql.jsonc   # önce: ernation-sql (MCP SQL kipinin SqlRunner'ı)
+npx wrangler deploy --config worker/wrangler.jsonc       # sonra: ernation
 ```
 
-Dağıtım Durable Object göçlerini (`worker/wrangler.jsonc` › `migrations`; etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu; etiket `v2`: `Workspace` veritabanı nesnesi; hepsi SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. **Geri alma:** bir DO göç etiketi uygulandıktan sonra o etiketten önceki bir Worker sürümüne dönülemez (Cloudflare izin vermez). Sorunlu bir dağıtımı düzeltmenin yolu, `v2` girdisini koruyan düzeltilmiş bir sürümü yeniden dağıtmaktır. D1 verisi için son çare D1 Time Travel'dır (`npx wrangler d1 time-travel restore ernation --timestamp …`); o andan sonraki bütün yazmalar kaybolur, bu yüzden yalnız veri bozulmasında kullanılır. D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
+Bu iki komut ilk kurulumda (ya da elle dağıtımda) kendi terminalinizde çalışır; sonraki dağıtımları iki ayrı Workers Builds projesi yapar (§5).
+
+**Sıra önemlidir:** MCP `query` kipinin `sql`'i ayrı bir Worker'da, `ernation-sql`'de çalışır (`worker/wrangler.sql.jsonc`, `worker/src/sql/`; P7-R110: sql.js'in belleği ve işlemcisi `Workspace` DO'suyla aynı yalıtıma hiç düşmez). Ana Worker onu `SQL_RUNNER` adıyla `script_name: "ernation-sql"` üzerinden bağlar; var olmayan bir betiğin sınıfına bağlama reddedileceği için önce `ernation-sql`, sonra `ernation` dağıtılır (`npm run deploy` ikisini bu sırayla yapar). `ernation-sql`'in genel adresi yoktur (`workers_dev` ve önizlemeler kapalı); kendi Durable Object göçü vardır (`worker/wrangler.sql.jsonc` › `migrations`, etiket `v1`: `SqlRunner`, SQLite tabanlı, depoya hiç yazmaz) ve sırrı yoktur. Yerelde ikisi birlikte: `npm run dev` (`wrangler dev -c worker/wrangler.jsonc -c worker/wrangler.sql.jsonc`). SQL kipinin dosyaları (`worker/src/sql/metered.wasm`, `glue.js`, `progress.wasm`, `function.wasm`) sabitlenmiş sql.js'ten `node worker/scripts/sql-meter.mjs` ile üretilir ve depoya işlenir; derleme adımı gerekmez.
+
+Dağıtım Durable Object göçlerini (`worker/wrangler.jsonc` › `migrations`; etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu; etiket `v2`: `Workspace` veritabanı nesnesi; hepsi SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. **Geri alma:** bir DO göç etiketi uygulandıktan sonra o etiketten önceki bir Worker sürümüne dönülemez (Cloudflare izin vermez). Sorunlu bir dağıtımı düzeltmenin yolu, `v2` girdisini koruyan düzeltilmiş bir sürümü yeniden dağıtmaktır. D1 verisi için son çare D1 Time Travel'dır (`npx wrangler d1 time-travel restore ernation --timestamp …`); o andan sonraki bütün yazmalar kaybolur, bu yüzden yalnız veri bozulmasında kullanılır. **Her D1 geri yüklemesinden hemen sonra değişiklik günlüğünün dönemini değiştirin** (P7-R108): istemciler (web kenar çubuğu, Atlas'ın aynası) imleçlerini günlük sırasıyla tutar ve geri sarılan bir günlükte aynı numaralar başka değişikliklere verilir; dönem değişince hepsi baştan okur:
+
+```sh
+npx wrangler d1 execute ernation --remote --command "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
+```
+
+(`/api/changes` her yanıtta `top`'u da verir: geri sarılan günlükte `top`, istemcinin gördüğü sıranın altına iner; dönem değişikliği yine de zorunludur.) D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
 
 İlk sahip davetini kendi terminalinizde oluşturun (`$BOOTSTRAP_SECRET` sizin kabuğunuzda tanımlı olsun; değer ekrana ya da bir dosyaya yazılmaz):
 
@@ -87,7 +103,9 @@ npx wrangler secret delete BOOTSTRAP_SECRET --config worker/wrangler.jsonc
 
 ## 5. Otomatik dağıtım (Workers Builds)
 
-Cloudflare › Workers & Pages › **ernation** › Settings › **Build**:
+İki Worker, iki Builds projesi: `ernation` (ana Worker, D1 göçleriyle) ve `ernation-sql` (MCP SQL kipinin `SqlRunner`'ı, §4). İkisi aynı depoya bağlıdır ve `main`'e her push'ta ikisi de kendi betiğini dağıtır. **Tek proje iki betiği dağıtamaz** (P7-R113, son inceleme F1): Workers Builds bağlı Worker'ın adını ve etiketini wrangler'a verir (`WRANGLER_CI_OVERRIDE_NAME`, `WRANGLER_CI_MATCH_TAG`); `ernation` projesinde çalışan `wrangler deploy --config worker/wrangler.sql.jsonc` ya `ernation-sql`'i reddeder ya da en kötü durumda `ernation` betiğinin yerine SQL runner'ı yükler. Bu yüzden `ernation` projesinin komutu yalnız göçleri ve ana Worker'ı dağıtır.
+
+**`ernation` projesi** — Cloudflare › Workers & Pages › **ernation** › Settings › **Build**:
 
 | Ayar | Değer |
 |---|---|
@@ -98,9 +116,34 @@ Cloudflare › Workers & Pages › **ernation** › Settings › **Build**:
 | Deploy command | `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc` |
 | Non-production branch builds | kapalı |
 
-Bağlantı kuruldu: `ernation` Worker'ı GitHub deposuna bağlı; `main`'e her push yukarıdaki dağıtım komutuyla yayınlanır, elle dağıtım gerekmez.
+Bu, Plan 7'den önceki komutun aynısıdır: Plan 7 için değiştirilmez. (Bir ara `ernation-sql`'i de dağıtan uzun komut önerildiyse ve ayara yazıldıysa, yukarıdakine geri alın.) Komut önce yeni göçleri canlı D1'e uygular, sonra `ernation`'ı yayınlar; göç adımı başarısız olursa dağıtım olmaz.
 
-Dağıtım komutu önce yeni göçleri canlı D1'e uygular, sonra Worker'ı yayınlar; göç başarısız olursa yeni kod yayınlanmaz.
+**`ernation-sql` projesi** — `ernation-sql` Worker'ı ilk kez elle dağıtıldıktan sonra (aşağıdaki sıra, adım 2) Cloudflare panelinde:
+
+1. Workers & Pages › **ernation-sql** › Settings › **Build** › **Connect** (Git deposu bağla).
+2. GitHub hesabını ve `ErtugrulGaziAKCAN/ernation` deposunu seçin.
+3. Ayarlar:
+
+| Ayar | Değer |
+|---|---|
+| Production branch | `main` |
+| Root directory | `/` |
+| Build command | boş |
+| Deploy command | `npx wrangler deploy --config worker/wrangler.sql.jsonc` |
+| Non-production branch builds | kapalı |
+| Build watch paths (isteğe bağlı) | boş bırakın: her push'ta dağıtır (betik küçük; yalnız `worker/src/sql/**` ve `worker/wrangler.sql.jsonc` yazılırsa runner'ın kullandığı `shared/` değişikliği kaçabilir) |
+
+4. **Save / Connect**. Yeni gizli değer gerekmez (`ernation-sql`'in sırrı yok). Builds'in API anahtarı aynı hesabın Workers Scripts yetkisini kullanır; Worker adı yapılandırmadaki adla (`ernation-sql`) aynı olduğu için Builds'in ad denetimi geçer.
+
+**İlk dağıtımın sırası (Plan 7'nin canlıya çıkışı):** ana Worker `SQL_RUNNER`'ı `script_name: "ernation-sql"` ile bağlar; var olmayan bir betiğe bağlanan dağıtım reddedilir. Plan 7 `main`'e girdiği push'ta iki proje aynı anda çalışır ve hangisinin önce bittiği belli değildir, bu yüzden `ernation-sql` **önceden** var olmalıdır:
+
+1. `FILE_URL_SECRET` tanımlı (§3; `npx wrangler secret list --config worker/wrangler.jsonc`).
+2. Plan 7'nin dalı (`plan-07-api`) çekilmiş bir kopyada, kendi terminalinizde: `npm ci && npx wrangler deploy --config worker/wrangler.sql.jsonc` (`npm run deploy:sql`). Bu `ernation-sql`'i ve `SqlRunner` DO'sunu oluşturur; ana Worker onu bağlamadan önce zararsızdır. Denetim: `npx wrangler deployments list --config worker/wrangler.sql.jsonc`.
+3. Yukarıdaki gibi `ernation-sql` projesini bağlayın; `ernation` projesinin komutunun yukarıdaki iki adımlı komut olduğunu denetleyin.
+4. Plan 7'yi `main`'e birleştirin. `ernation-sql` projesi aynı betiği yeniden dağıtır (zararsız), `ernation` projesi 0028–0032, 0037 ve 0038'i uygular ve ana Worker'ı dağıtır.
+5. Denetim: iki projenin de Builds günlüğü başarılı; `npx wrangler deployments list --config worker/wrangler.jsonc` ve `… --config worker/wrangler.sql.jsonc`; MCP `query` `sql` kipinde bir sorgu yanıt verir (çapraz betik bağlantısı).
+
+Sonraki push'larda sıra önemsizdir: iki betik arasındaki çağrı sürümlüdür (`SQL_RPC_VERSION`); yeni runner bir süre eski ana Worker'la (ya da yeni ana Worker eski runner'la) konuşabilir ve önceki çağrı biçimini kabul eder; uyuşmazlıkta SQL kipi `sql_unavailable` (503) verir, öteki her şey çalışır. `ernation-sql` yeni bir betik ve kendi DO göçü olduğu için `wrangler versions upload` onu oluşturamaz: ilk denetimi adım 2'deki `wrangler deploy`'dur, hesabın boyutunu ve `SqlRunner` sınıfını kabul ettiğini o gösterir. İşlemci ölçümünde (`wrangler tail`) `SqlRunner`'ın satırları ana Worker'da değil `ernation-sql`'dedir: `npx wrangler tail ernation-sql --format json --config worker/wrangler.sql.jsonc`. CI (`.github/workflows/ci.yml`) iki betiği de `wrangler deploy --dry-run` ile derler; Cloudflare'e bir şey göndermez (kuru çalıştırma Builds'in ad ve etiket denetimlerini de atlar, bu yüzden yukarıdaki sorunu yakalayamaz).
 
 **API anahtarı:** Builds'in kullandığı anahtarda Workers Scripts yetkisinin yanında **Account › D1 › Edit** de olmalı. Cloudflare › My Profile › API Tokens'ta Builds için oluşturulan anahtarı düzenleyip bu yetkiyi ekleyin (ya da bu yetkilerle yeni bir anahtar oluşturup Build ayarlarında onu seçin). Yetki yoksa göç adımı hata verir ve dağıtım olmaz.
 

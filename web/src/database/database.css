@@ -1643,3 +1643,99 @@ a.db-embed-title:hover,
 .db-fields-name:hover {
   background: var(--button-hover);
 }
+
+/* ---------- The description under a database's title (P7-R78, P7-R92) ---------- */
+
+.db-description-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 0 0 6px;
+}
+.db-description,
+.db-description-add {
+  display: block;
+  max-width: 100%;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.db-description-add {
+  margin-bottom: 6px;
+  border: 0;
+  background: none;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-description.editable {
+  cursor: text;
+}
+.db-description.editable:hover,
+.db-description-add:hover {
+  background: var(--bg-hover);
+}
+.db-description-edit-button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  opacity: 0;
+}
+.db-description-row:hover .db-description-edit-button,
+.db-description-edit-button:focus-visible {
+  opacity: 1;
+}
+.db-description-edit-button:hover {
+  background: var(--bg-hover);
+}
+.db-description-link {
+  color: inherit;
+  text-decoration: underline;
+}
+.db-description-mention {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  color: inherit;
+  text-decoration: none;
+}
+.db-description-mention .ern-page-icon {
+  display: inline-flex;
+  align-self: center;
+}
+.db-description-mention .ern-page-title {
+  text-decoration: underline;
+  text-decoration-color: var(--text-tertiary);
+}
+.db-description-t.b { font-weight: 600; }
+.db-description-t.i { font-style: italic; }
+.db-description-t.u { text-decoration: underline; }
+.db-description-t.s { text-decoration: line-through; }
+.db-description-t.c { font-family: var(--font-mono, monospace); }
+.db-description-edit {
+  margin: 0 0 6px;
+}
+.db-description-input.text-input {
+  display: block;
+  height: auto;
+  min-height: 30px;
+  padding: 3px 6px;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}

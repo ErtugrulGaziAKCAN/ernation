@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type ThreadMeta, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Capability, type SearchInput, type SearchResult, type ThreadMeta, type Computed, type FType, type FullView, type InlineContent, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -72,6 +72,8 @@ export type BacklinkPage = { id: string; title: string; icon: string | null; kin
 export type PagePatch = {
   title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean; backlinks?: BacklinksMode;
   comments_top?: CommentsTop; comments_inline?: CommentsInline;
+  /** A database's description (P7-R78): rich text, null removes it. */
+  description?: InlineContent[] | null;
 };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 /** `inbox`: the caller's Inbox sequence (users.inbox_seq), in every answer; a rise means "refetch the Inbox" (Plan 6 Task 7). */
@@ -92,7 +94,8 @@ export type InboxItem = {
   block_id: string | null;
   property_id: string | null;
   property_name: string | null;
-  actor: { id: string; name: string; avatar: string | null };
+  /** `via`: the agent connection a comment came through (a token's label, an OAuth client), null from the browser. */
+  actor: { id: string; name: string; avatar: string | null; via?: string | null };
   snippet: string;
   created_at: number;
   read: boolean;
@@ -131,7 +134,7 @@ export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; t
 export type PendingInvite = {
   id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
 };
-export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null };
+export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null; capabilities: Capability[] };
 /** An app connected through OAuth (the AI connector, Task 17): its self-chosen name and use. */
 export type ConnectedApp = { id: string; name: string; created_at: number; last_used_at: number | null };
 export type UserPatch = Partial<{ role: Role; disabled: boolean; name: string; avatar: string | null; prefs: { [K in keyof Prefs]: Prefs[K] | null } }>;
@@ -167,6 +170,8 @@ export type StoredView = DbView & Partial<FullView>;
 export type DatabaseInfo = {
   id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
   inline?: boolean; layout?: unknown; views_version?: number;
+  /** Its description under the title (P7-R78), null for none; a page mention the reader cannot see has no id or label. */
+  description?: InlineContent[] | null;
   /** In the trash (a trashed database stays readable). */
   trashed?: boolean;
   /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
@@ -490,7 +495,7 @@ export const api = {
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
-  createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),
+  createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),
   connections: () => request<ConnectedApp[]>('GET', '/api/connections'),
   revokeConnection: (id: string) => request<{ ok: true }>('DELETE', `/api/connections/${encodeURIComponent(id)}`),
@@ -547,6 +552,17 @@ export const api = {
    * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
    * schema_conflict with `current_schema` and `schema_version` in the error body (P4-R81, P4-R82).
    */
+  /**
+   * A database's description (PATCH /api/databases/:id/description, P7-R78/R92): rich text whose
+   * id-less page mentions are the placeholders GET gave; `ifSchemaVersion` the version this tab read
+   * (a newer one → 409 schema_conflict). Answers the description as the caller reads it now.
+   */
+  describeDatabase: (id: string, description: InlineContent[] | null, ifSchemaVersion?: number) =>
+    request<{ description: InlineContent[] | null; schema_version: number }>(
+      'PATCH',
+      `/api/databases/${id}/description`,
+      ifSchemaVersion === undefined ? { description } : { description, if_schema_version: ifSchemaVersion },
+    ),
   patchSchema: (id: string, ops: unknown[], ifVersion?: number) =>
     request<{ schema: Schema; views: DbView[]; version: number; schema_version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
   /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */
@@ -556,7 +572,7 @@ export const api = {
   dbVersion: (id: string, vid: string) => request<DbVersion>('GET', `/api/pages/${id}/history/${vid}`),
   /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
   restoreDbVersion: (id: string, vid: string) =>
-    request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
+    request<{ restored: number; trashed: number; recreated: number; skipped: number; left: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
   /** View operations (PATCH /api/databases/:id/views, `edit`): the new set and its views_version. */
   updateViews: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; views_version: number }>('PATCH', `/api/databases/${id}/views`, { ops }),
   /** Moves rows (a board card, a dragged table row): new positions and group values; refused whole (POST /api/databases/:id/rows/move). */

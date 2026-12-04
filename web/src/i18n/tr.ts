@@ -148,8 +148,11 @@ export const tr = {
   },
   move: {
     title: 'Taşı',
-    placeholder: 'Sayfa ya da teamspace ara…',
+    placeholder: 'Sayfa, veritabanı ya da teamspace ara…',
     none: 'Sonuç yok',
+    intoDatabase: 'Sayfa veritabanına satır olarak taşındı.',
+    outOfDatabase: 'Satır sayfaya dönüştü; alan değerleri kaldırıldı.',
+    rowToDatabase: 'Satır öteki veritabanına taşındı; alan değerleri kaldırıldı.',
   },
   workspaceMenu: {
     settings: 'Ayarlar',
@@ -233,6 +236,23 @@ export const tr = {
     created: (d: string) => `Oluşturuldu: ${d}`,
     lastUsed: (d: string) => `Son kullanım: ${d}`,
     neverUsed: 'Hiç kullanılmadı',
+    // Erişim anahtarının yetenekleri (Notion'un adları ve gruplaması)
+    capabilities: 'Yetenekler',
+    capabilitiesHint: 'Anahtar yalnız seçtiğiniz işleri yapar; hiçbir zaman sizin izinlerinizin ötesine geçmez.',
+    capabilityGroups: { content: 'İçerik', comments: 'Yorumlar', users: 'Kullanıcı bilgisi' },
+    capabilityNames: {
+      read_content: 'İçerik okuma',
+      update_content: 'İçerik güncelleme',
+      insert_content: 'İçerik ekleme',
+      read_comments: 'Yorum okuma',
+      insert_comments: 'Yorum ekleme',
+    },
+    userInfo: { none: 'Yok', no_email: 'E-postasız', with_email: 'E-postalı' },
+    capabilitiesNone: 'En az bir yetenek seçin.',
+    capabilitiesAll: 'Tüm yetenekler',
+    capabilitiesReadOnly: 'Salt okunur',
+    capabilitiesUserInfo: 'Kullanıcı bilgisi',
+    capabilitiesUserEmail: 'Kullanıcı bilgisi (e-postalı)',
     // Bağlantılar → Bağlı uygulamalar (OAuth ile bağlanan AI uygulamaları)
     connectedApps: 'Bağlı uygulamalar',
     connectedAppsHint: 'Claude gibi uygulamalar ErNation’a “İzin ver” ile bağlanır ve sizin izinlerinizle çalışır. Kaldırdığınız uygulamanın erişimi hemen biter.',
@@ -910,6 +930,8 @@ export const tr = {
   /** Databases (Plan 4 Task 10): the table, its cells and the row page. */
   database: {
     defaultTitle: 'Ad',
+    /** A database's description under its title (P7-R78). */
+    description: { add: 'Açıklama ekle', edit: 'Açıklamayı düzenle', label: 'Açıklama', placeholder: 'Bu veritabanı ne için?' },
     /** Inline databases and linked views in a page's body (Plan 5 Task 10). */
     inline: {
       pickerTitle: 'Bir veritabanı seçin',
@@ -1070,6 +1092,8 @@ export const tr = {
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
       partnerName: (db: string) => `${db} üzerindeki adı`,
+      partnerSelf: 'Karşı alanın adı',
+      partnerSelfHint: 'Boşsa bu alanın kendisi',
       twoWay: 'Çift yönlü ilişki',
       offText: (name: string, db: string) => `“${name}” alanı ${db} veritabanında silinecek ve değerleri gidecek. Devam edilsin mi?`,
       remove: 'Kaldır',

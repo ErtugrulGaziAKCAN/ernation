@@ -38,7 +38,8 @@ describe('hidden page mentions in rich text cells on /api', () => {
     const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [note]: value } }] });
     expect(made.status, await made.clone().text()).toBe(201);
     const row = (await json(made)).rows[0].id as string;
-    const shown = [text('Bkz. '), mention(open, 'Kurallar'), text(', '), mention('', 'Erişilemeyen sayfa'), text(' ve '), text('plan')];
+    // Plan 7's masking (P7-R72, P7-R99; it wins over this backport's): a hidden link reads as an id-less page mention with its text.
+    const shown = [text('Bkz. '), mention(open, 'Kurallar'), text(', '), mention('', 'Erişilemeyen sayfa'), text(' ve '), mention('', 'plan')];
 
     const q = await send('POST', `/api/databases/${db}/query`, bea, {});
     const qText = await q.text();
