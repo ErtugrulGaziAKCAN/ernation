@@ -1,4 +1,4 @@
-import { IMPORT_MAX_BATCH_BYTES } from '@ernation/shared';
+import { blocksToSearchText, IMPORT_MAX_BATCH_BYTES, notionChildren, refIdsOf, toNotionBlock, type Block, type BlockCtx, type NotionBlock } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { randomToken, sha256Hex } from '../auth/crypto';
@@ -289,6 +289,88 @@ importRoutes.post('/settle/:dbId', async (c) => {
   const cursor = b.cursor === undefined || b.cursor === null ? null : typeof b.cursor === 'string' && b.cursor.length <= 200 ? b.cursor : fail(400, 'invalid_cursor');
   const text = unwrap(await workspace(c.env).importSettle(run, db, cursor));
   return c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+/** Items one Notion-shaped read-back answers at most (a page's whole body each). */
+const NOTION_READ_MAX = 25;
+
+type NotionReadRow = {
+  source_id: string; target_id: string; kind: string; title: string | null; parent_kind: string | null; parent_id: string | null; space_kind: string | null;
+  space_id: string | null; content_json: string | null; created_at: number; created_by: string; edited_at: number; edited_by: string; schema: string | null;
+};
+type NotionTree = NotionBlock & { children?: NotionTree[] };
+
+/**
+ * POST /api/import/notion { ids } (import key; at most 25 of the run's items by Notion id): each item
+ * as Notion's API would show it (P8-R103), for the verify report: `{ items: [{ source_id, id, kind,
+ * title, parent: { kind, id }, blocks, schema, comments }] }`. `blocks` is the page's body as Plan
+ * 7's /v1 renderer gives it (`toNotionBlock`, a table's rows through `notionChildren`), every block's
+ * children nested under `children`, built from D1's copy of the body; `schema` a database's
+ * properties; `comments` the live comments with their thread, block, author and text. Two D1 calls
+ * besides the key's (the items with their pages, databases and comments; the referenced titles).
+ */
+importRoutes.post('/notion', async (c) => {
+  const { runId: run } = await requireImportKey(c);
+  requireJson(c);
+  const b = await jsonBody(c, 64 * 1024);
+  const ids = Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= NOTION_READ_MAX && b.ids.every((x) => typeof x === 'string' && UUID.test(x)) ? (b.ids as string[]) : fail(400, 'invalid_request');
+  const db = c.env.DB;
+  const [rows, comments] = await db.batch([
+    db.prepare(
+      `SELECT i.source_id, i.target_id, p.kind, p.title, p.parent_kind, p.parent_id, p.space_kind, p.space_id, p.content_json,
+              p.created_at, p.created_by, p.edited_at, p.edited_by, d.schema
+       FROM import_items i JOIN pages p ON p.id = i.target_id LEFT JOIN databases d ON d.page_id = p.id
+       WHERE i.source_id IN (SELECT value FROM json_each(?1)) AND +i.run_id = ?2 AND i.kind IN ('page', 'database', 'row')`,
+    ).bind(JSON.stringify(ids), run),
+    db.prepare(
+      `SELECT c.page_id, c.thread_id, c.block_id, c.author_id, c.body, c.body_text FROM comments c
+       WHERE c.page_id IN (SELECT i.target_id FROM import_items i WHERE i.source_id IN (SELECT value FROM json_each(?1)) AND +i.run_id = ?2) AND c.deleted_at IS NULL
+       ORDER BY c.created_at, c.id`,
+    ).bind(JSON.stringify(ids), run),
+  ]);
+  const found = (rows?.results ?? []) as NotionReadRow[];
+  if (new Set(found.map((r) => r.source_id)).size !== new Set(ids).size) fail(404, 'page_not_found');
+  const origin = new URL(c.req.url).origin;
+  const bodies = new Map(found.map((r) => [r.target_id, r.content_json ? (JSON.parse(r.content_json) as Block[]) : []]));
+  const refIds = [...new Set([...bodies.values()].flatMap((blocks) => refIdsOf(blocks, origin)))];
+  const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
+  if (refIds.length > 0) {
+    const r = await db.prepare(`SELECT id, title, kind, COALESCE(length(CAST(content_json AS BLOB)), 0) > 2 AS has_body FROM pages WHERE id IN (SELECT value FROM json_each(?1))`)
+      .bind(JSON.stringify(refIds)).all<{ id: string; title: string; kind: string; has_body: number }>();
+    for (const x of r.results) refs.set(x.id, { title: x.title, kind: x.kind, has_body: x.has_body === 1 });
+  }
+  const byPage = new Map<string, Record<string, unknown>[]>();
+  for (const x of (comments?.results ?? []) as { page_id: string; thread_id: string; block_id: string | null; author_id: string; body: string; body_text: string }[]) {
+    let text = x.body_text;
+    if (!text) {
+      try {
+        text = blocksToSearchText(JSON.parse(x.body) as Block[]);
+      } catch {
+        text = '';
+      }
+    }
+    byPage.set(x.page_id, [...(byPage.get(x.page_id) ?? []), { thread: x.thread_id, block: x.block_id, author: x.author_id, text }]);
+  }
+  const items = found.map((r) => {
+    const ctx: BlockCtx = {
+      origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: 'en', dataSourceOf: (id) => id,
+      visible: (id) => id === r.target_id || refs.has(id), ref: (id) => refs.get(id) ?? null,
+      pageId: r.target_id, times: { created_at: r.created_at, edited_at: r.edited_at, created_by: r.created_by, edited_by: r.edited_by },
+    };
+    const tree = (list: Block[], parentId: string | null): NotionTree[] =>
+      list.map((blk) => {
+        const nb: NotionTree = toNotionBlock(blk, { ...ctx, parentId });
+        if (nb.has_children && nb.id === blk.id) nb.children = blk.type === 'table' ? notionChildren(blk, { ...ctx, parentId }) : tree(blk.children ?? [], blk.id);
+        return nb;
+      });
+    const parent = r.parent_kind === 'page' || r.parent_kind === 'database' ? { kind: r.parent_kind, id: r.parent_id } : { kind: r.space_kind, id: r.space_id };
+    return {
+      source_id: r.source_id, id: r.target_id, kind: r.kind, title: r.title ?? '', parent,
+      ...(r.kind === 'database' ? { schema: r.schema ? (JSON.parse(r.schema) as unknown) : null } : { blocks: tree(bodies.get(r.target_id) ?? [], null) }),
+      comments: byPage.get(r.target_id) ?? [],
+    };
+  });
+  return c.json({ items });
 });
 
 /** The highest `max_file_mb` a workspace may set (workspace.ts): a body over it is refused before it is read. */

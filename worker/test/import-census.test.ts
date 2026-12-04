@@ -170,6 +170,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/runs/:id/keys': 'the import itself (owner session)',
   'POST /api/import/runs/:id/close': 'the import itself (owner session)',
   'POST /api/import/settle/:dbId': 'the import key’s own (run items only, F7)',
+  'POST /api/import/notion': 'the import key’s own read-back in Notion shape (run items only, F7; writes nothing)',
   'POST /api/import/users': 'the import key’s own (the people map: users rows, not imported content)',
   'POST /api/import/batch': 'the import key’s own: the one writer of imported content (Workspace.importBatch), records scoped to the run (F7)',
   'POST /api/import/file': 'the import key’s own (Task 4): a file of a page of the run (run items only, F7), never a session or token',

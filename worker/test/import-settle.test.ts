@@ -772,6 +772,36 @@ describe('read-back', () => {
   });
 });
 
+// P8-R103: verify reads ErNation back in Notion's shape (the /v1 renderers), batched with the import key.
+describe('read-back in Notion shape (POST /api/import/notion)', () => {
+  it('answers each run item with its title, parent, block tree (nested, Notion types), schema and comments', async () => {
+    const page = uuid();
+    const child = uuid();
+    const todo = { id: uuid(), type: 'checkListItem', props: { checked: true }, content: [{ type: 'text', text: 'bitti', styles: { bold: true } }], children: [] };
+    const toggle = { id: uuid(), type: 'toggleListItem', props: {}, content: [{ type: 'link', href: 'https://example.test/a', content: [{ type: 'text', text: 'bağ', styles: {} }] }], children: [paragraph('iç', child)] };
+    await batch([pageRec(page, { title: 'Biçimli', content: [todo, toggle, { id: uuid(), type: 'divider', props: {}, children: [] }] })]);
+    await batch([threadRec(page, [comment(ayse.id, 'Bir yorum')])]);
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page, YUK] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const items = ((await res.json()) as { items: Rec[] }).items;
+    const p = items.find((x) => x.source_id === page) as { title: string; parent: Rec; blocks: Rec[]; comments: Rec[] };
+    expect(p.title).toBe('Biçimli');
+    expect(p.parent).toEqual({ kind: 'teamspace', id: TS });
+    expect(p.blocks.map((b) => b.type)).toEqual(['to_do', 'toggle', 'divider']);
+    expect(p.blocks[0]).toMatchObject({ to_do: { checked: true, rich_text: [{ plain_text: 'bitti', annotations: { bold: true } }] } });
+    expect(p.blocks[1]).toMatchObject({ has_children: true, toggle: { rich_text: [{ plain_text: 'bağ', href: 'https://example.test/a' }] } });
+    expect((p.blocks[1]!.children as Rec[]).map((b) => [b.id, b.type])).toEqual([[child, 'paragraph']]);
+    expect(p.comments).toEqual([expect.objectContaining({ author: ayse.id, text: 'Bir yorum', block: null })]);
+    const db = items.find((x) => x.source_id === YUK) as { kind: string; schema: { properties: Rec[] } };
+    expect(db.kind).toBe('database');
+    expect(db.schema.properties.map((x) => x.id)).toEqual(expect.arrayContaining(['title', 'puan', 'iki', 'bag', 'say']));
+    // Run items only (F7): an ordinary page is not answered.
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan' }))).page.id as string;
+    const other = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [ordinary] }) });
+    expect(other.status).toBe(404);
+  });
+});
+
 describe('a close racing a batch (review round 2)', () => {
   it('a write batch that the close made a no-op answers import_closed, never applied', async () => {
     const page = uuid();
