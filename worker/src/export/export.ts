@@ -155,6 +155,16 @@ export const pagesSql = (role: string) => `WITH vis(acl_id, r) AS MATERIALIZED (
     'next', (SELECT MIN(id) FROM picked WHERE NOT (upto <= ?3 OR k = 1))) AS j`;
 
 /**
+ * The ids of ?1 (a JSON array) user ?2 can see, live: plain visibility, as the page tree and the
+ * room apply it (a guest's `view`, template content included). The masking of page mentions in
+ * database cells (query.ts) uses this, never the export rule below: a mention is hidden only from
+ * someone who cannot see the page. Both id lookups are driven from the list (`CROSS JOIN`, `+`).
+ */
+export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')})
+  SELECT json_object('visible', json_group_array(p.id)) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
+  WHERE +p.trashed_at IS NULL AND +p.acl_id IN (SELECT acl_id FROM vis)`;
+
+/**
  * The ids of ?1 (a JSON array) user ?2 may export (exportableSql, root ?3); an unknown id and a hidden
  * one are both left out. Both id lookups are driven from the list (`CROSS JOIN`, `+`): driven by the
  * ACL index, SQLite read every page of the caller's ACLs.
