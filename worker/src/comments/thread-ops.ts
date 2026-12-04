@@ -67,7 +67,8 @@ export type ThreadImportOp = {
 };
 /** Per thread of a ThreadImportOp: written (D1 and the map), or why not. */
 export type ThreadImportItem = { id: string; ok: true } | { id: string; ok: false; status: number; code: ErrorCode; params?: ErrorParams };
-export type ThreadImportResult = { ok: true; imported: ThreadImportItem[] } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
+/** `rows_written`: the D1 rows the room's batch wrote (the import's daily budget counts them, P8-R92 F4). */
+export type ThreadImportResult = { ok: true; imported: ThreadImportItem[]; rows_written?: number } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
 
 /** What the room gives an op: its document, D1, its page, and how to apply a thread transaction. */
 export type ThreadRoom = {
@@ -984,6 +985,10 @@ export async function runThreadImport(room: ThreadRoom, op: ThreadImportOp, by: 
   }
   const f = (k: string) => `(j.value ->> '$.${k}')`;
   const stmts: D1PreparedStatement[] = [
+    // Whether the page is still the open run's (P8-R92 F5: after close the import writes nothing, `import_closed`).
+    db.prepare(`SELECT (SELECT state FROM import_runs WHERE id = ?2) AS state, (SELECT import_run FROM pages WHERE id = ?1) AS run`).bind(pageId, op.run),
+    // Thread ids another page holds: never taken over (409 import_target_exists).
+    db.prepare(`SELECT id FROM comment_threads WHERE id IN (SELECT value ->> '$.id' FROM json_each(?2)) AND page_id <> ?1`).bind(pageId, threadsJson),
     db.prepare(
       `INSERT INTO comment_threads (id, page_id, anchor, block_id, property_id, quote, reaction_only, created_by, created_at, updated_at, resolved_at, resolved_by)
        SELECT ${f('id')}, ?1, ${f('a')}, ${f('b')}, NULL, NULL, 0, ${f('cb')}, ${f('ca')}, ${f('u')}, ${f('r')}, NULL FROM json_each(?3) j WHERE ${OWN}
@@ -1016,6 +1021,12 @@ export async function runThreadImport(room: ThreadRoom, op: ThreadImportOp, by: 
     return { ok: false, status: 503, code: 'comment_save_retry' };
   }
   const read = res.slice(res.length - plans.length);
+  const own = res[0]?.results[0] as { state: string | null; run: string | null } | undefined;
+  if (own?.state !== 'open' || own.run !== op.run) {
+    for (const p of plans) fail(p.id, 409, 'import_closed');
+    return { ok: true, imported: results };
+  }
+  const elsewhere = new Set(((res[1]?.results ?? []) as { id: string }[]).map((x) => x.id));
   const held: [ImportPlan, Stored][] = [];
   plans.forEach((p, i) => {
     const st = threadFromJson((read[i]?.results[0] as { j?: string } | undefined)?.j);
@@ -1027,7 +1038,7 @@ export async function runThreadImport(room: ThreadRoom, op: ThreadImportOp, by: 
     });
     if (!ok) {
       // The page left the run (closed, or not imported) or an id belongs elsewhere.
-      fail(p.id, st ? 409 : 404, st ? 'import_target_exists' : 'page_not_found');
+      fail(p.id, st || elsewhere.has(p.id) ? 409 : 404, st || elsewhere.has(p.id) ? 'import_target_exists' : 'page_not_found');
       return;
     }
     held.push([p, st!]);
@@ -1040,5 +1051,5 @@ export async function runThreadImport(room: ThreadRoom, op: ThreadImportOp, by: 
     return { ok: false, status: 503, code: 'comment_save_retry' };
   }
   for (const [p] of held) results.push({ id: p.id, ok: true });
-  return { ok: true, imported: results };
+  return { ok: true, imported: results, rows_written: res.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0) };
 }

@@ -356,6 +356,7 @@ describe('the route census', () => {
     /** Room writes only the import key reaches (Workspace.importBatch, which skips the lock: Plan 8 Tasks 3–4), with the reason. */
     const importOnly: Record<string, string> = {
       importContent: 'POST /api/import/batch: a changed body of the run’s page (the import key is its only writer, F42)',
+      importWrite: 'inside importContent (its Yjs write, after the run-guarded D1 write)',
     };
     const others: Record<string, string> = {
       constructor: 'the class', roomEnv: 'its bindings', onLoad: 'loading its state', seed: 'loading its state', listen: 'sockets',

@@ -8,7 +8,7 @@ import { unwrap } from '../databases/result';
 import { workspace } from '../databases/stub';
 import { isZone } from '../databases/compute';
 import { filePart } from '../files/multipart';
-import { cleanMime, fileName, IMPORTED_FILE_SQL, MB, storeImportFile, typeOfName } from '../files/routes';
+import { claimImported, cleanMime, fileName, IMPORTED_FILE_SQL, MB, storeImportFile, typeOfName, type ImportedFile } from '../files/routes';
 import type { AppEnv } from '../env';
 import { importUsers, parseImportUsers } from './users';
 import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
@@ -294,7 +294,8 @@ const SOURCE_KEY = /^[0-9a-f]{64}$/;
  * POST /api/import/file?page=<id>&source_key=<64 hex> (import key; a multipart body: the field
  * `name`, the file's name, then the part `file`, its bytes; P8-R90: names travel in the body, never
  * the query string): a file of a page of the run, stored once per (page, source key)
- * (`storeImportFile`). 201 `{ file: { id, url, ref }, rows_written }`; 200 with the file that (page,
+ * (`storeImportFile`). 201 `{ file: { id, url, ref }, rows_written }`; 409 import_file_pending while
+ * an upload of that (page, key) is in flight (one that died is released and started again, P8-R92); 200 with the file that (page,
  * key) already holds, its body cancelled unread; 404 page_not_found for a page that is no run item or
  * is in the trash (as /api/files); 413 file_too_large over `max_file_mb`, storage_full; 400
  * invalid_file without `Content-Length`, a name or a file part. The bytes stream, never buffered.
@@ -327,23 +328,31 @@ async function importFile(c: Context<AppEnv>): Promise<Response> {
     await drop();
     fail(400, 'invalid_file');
   }
-  // One D1 call: the page is a run item (F7), and the file the (page, key) may already hold.
-  const [item, existing] = await c.env.DB.batch([
+  // One D1 call: the page is a run item (F7), what the (page, key) already holds, and the file limit.
+  const [item, existing, limit] = await c.env.DB.batch([
     c.env.DB.prepare(`SELECT 1 AS here FROM import_items WHERE target_id = ?1 AND +run_id = ?2 LIMIT 1`).bind(page, run),
     c.env.DB.prepare(IMPORTED_FILE_SQL).bind(page, sourceKey),
+    c.env.DB.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
   ]);
   if (!item!.results.length) {
     await drop();
     fail(404, 'page_not_found');
   }
-  const have = existing!.results[0] as { id: string } | undefined;
-  if (have) {
+  // Stored: that file, the body unread; in flight: pending; a reservation that died: released, then uploaded again (P8-R92 F2).
+  const held = await claimImported(c.env, page, sourceKey, existing!.results[0] as ImportedFile | undefined);
+  if (held.kind === 'stored') {
     await drop();
-    return c.json({ file: { id: have.id, url: `/api/files/${page}/${have.id}`, ref: `file:${page}/${have.id}` }, rows_written: 0 }, 200);
+    return c.json({ file: { id: held.id, url: `/api/files/${page}/${held.id}`, ref: `file:${page}/${held.id}` }, rows_written: 0 }, 200);
   }
-  if (Number(declared) > MAX_FILE_LIMIT_MB * MB + ENVELOPE_BYTES) {
+  if (held.kind === 'pending') {
     await drop();
-    fail(413, 'file_too_large', { params: { max: MAX_FILE_LIMIT_MB } });
+    fail(409, 'import_file_pending');
+  }
+  // Over the workspace's limit by its declared size: refused unread, naming that limit (P8-R92 F10).
+  const max = (limit!.results[0] as { max: number } | undefined)?.max ?? MAX_FILE_LIMIT_MB;
+  if (Number(declared) > max * MB + ENVELOPE_BYTES) {
+    await drop();
+    fail(413, 'file_too_large', { params: { max } });
   }
   const part = await filePart(c.req.raw, Number(declared));
   if (part === null) fail(400, 'invalid_file');
@@ -354,7 +363,7 @@ async function importFile(c: Context<AppEnv>): Promise<Response> {
   }
   const named = part.type && part.type !== 'application/octet-stream' ? cleanMime(part.type) : null;
   const mime = named ?? typeOfName(name) ?? 'application/octet-stream';
-  const out = await storeImportFile(c.env, page, sourceKey, name, part.size, part.body, { owner: ownerId, mime });
+  const out = await storeImportFile(c.env, page, sourceKey, name, part.size, part.body, { owner: ownerId, mime, run });
   return c.json({ file: out.file, rows_written: out.rows_written }, out.created ? 201 : 200);
 }
 

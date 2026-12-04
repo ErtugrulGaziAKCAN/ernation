@@ -684,6 +684,20 @@ class Batch {
     return out;
   }
 
+  /**
+   * Pages and rows whose item is room-pending (ROOM_PENDING: their room's D1 write landed, the room's
+   * own write or the item's hash did not): their body goes to the room again, whatever D1 holds (P8-R92 F1).
+   */
+  roomPending(lines: ImportLine[]): string[] {
+    const out: string[] = [];
+    for (const { key, record: r } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'row')) continue;
+      const item = this.items.get(key);
+      if (item?.hash === ROOM_PENDING && item.run_id === this.run && this.nodes.has(r.id)) out.push(r.id);
+    }
+    return out;
+  }
+
   /** People named in rows' people values whom the first read did not bring (the second read fetches them). */
   unknownPeople(lines: ImportLine[]): string[] {
     const schemas = new Map<string, Schema>([...this.dbs].map(([id, d]) => [id, d.schema]));
@@ -1685,22 +1699,58 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
 
 /** How the DO reaches a page's room: its body (`PageRoom.importContent`) and its threads (`threadOp` mode `import`). */
 export type ImportRooms = {
-  content(page: string, blocks: Block[], by: string, at: number): Promise<ImportContentResult>;
+  /** `item`: the record's `import_items` key, marked room-pending in the room's D1 batch until the DO stores its hash (P8-R92 F1). */
+  content(page: string, blocks: Block[], by: string, at: number, item: string): Promise<ImportContentResult>;
   threads(page: string, op: ThreadImportOp): Promise<ThreadImportResult>;
 };
+
+/**
+ * The `import_items.hash` a body's room writes in its own D1 batch (`PageRoom.importContent`): D1 holds
+ * the body, the room may not yet. Never a record's hash (64 hex), so the record is never `unchanged`
+ * while it stands, and its body goes to the room again (P8-R92 F1). The DO stores the record's hash
+ * once the room answered.
+ */
+export const ROOM_PENDING = 'room-pending';
 
 /** Room answers that mean "try again" (the record is `deferred`, the CLI resends it). */
 const RETRY: ReadonlySet<string> = new Set(['content_save_retry', 'comment_save_retry']);
 
 /**
- * The room half of a batch, after its write batch: every changed body (each page's room once, in
- * parallel), then each page's threads in one call (in parallel; a page whose body call failed gets
- * its threads `deferred`, their anchors may be in that body). A record the room wrote gets its item
- * (returned, written by the caller); a retry answer or a failed call is `deferred`; another refusal
- * refuses the record with the room's code. Room calls are counted.
+ * Changed bodies through their rooms (`PageRoom.importContent`), before the write batch, each page's
+ * room once, in parallel. A body the room wrote gives its record's item (written by the caller once
+ * the batch is in); a retry answer or a failed call makes the record `deferred`, another refusal
+ * refuses it with the room's code: both are in `failed`, and the batch is planned again without them.
  */
-async function roomWrites(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[]): Promise<{ calls: number; items: [string, string, string, string][] }> {
+async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): Promise<{ calls: number; items: [string, string, string, string][]; failed: Map<string, Outcome>; rows: number }> {
   const items: [string, string, string, string][] = [];
+  const failed = new Map<string, Outcome>();
+  let rows = 0;
+  await Promise.all(bodies.map(async (b) => {
+    let r: ImportContentResult;
+    try {
+      r = await rooms.content(b.id, b.blocks, b.by, b.at, b.key);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page: b.id, error: String(e) }));
+      r = { ok: false, code: 'content_save_retry' };
+    }
+    if (r.ok) {
+      items.push([b.key, b.kind, b.id, b.hash]);
+      rows += r.rows_written ?? 0;
+    } else failed.set(b.key, RETRY.has(r.code) ? DEFERRED : refused({ code: r.code as ErrorCode }));
+  }));
+  void run;
+  return { calls: bodies.length, items, failed, rows };
+}
+
+/**
+ * Each page's threads of the batch in one room call (`threadOp` mode `import`), in parallel, after the
+ * write batch. A page whose body did not land gets its threads `deferred` (their anchors may be in that
+ * body). A thread the room wrote gives its item; a retry answer or a failed call is `deferred`; another
+ * refusal refuses the record with the room's code.
+ */
+async function roomThreads(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[], failed: ReadonlySet<string>): Promise<{ calls: number; items: [string, string, string, string][]; rows: number }> {
+  const items: [string, string, string, string][] = [];
+  let rows = 0;
   const set = (key: string, status: ImportStatus, code?: string, params?: ErrorParams) => {
     const r = results.find((x) => x.id === key);
     if (!r) return;
@@ -1709,22 +1759,6 @@ async function roomWrites(rooms: ImportRooms, run: string, plan: Plan, results: 
   };
   const outcome = (key: string, code: string, params?: ErrorParams) => (RETRY.has(code) ? set(key, 'deferred') : set(key, 'refused', code, params));
   let calls = 0;
-  const failed = new Set<string>();
-  await Promise.all(plan.bodies.map(async (b) => {
-    calls++;
-    let r: ImportContentResult;
-    try {
-      r = await rooms.content(b.id, b.blocks, b.by, b.at);
-    } catch (e) {
-      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page: b.id, error: String(e) }));
-      r = { ok: false, code: 'content_save_retry' };
-    }
-    if (r.ok) items.push([b.key, b.kind, b.id, b.hash]);
-    else {
-      failed.add(b.id);
-      outcome(b.key, r.code);
-    }
-  }));
   const byPage = new Map<string, { key: string; record: ThreadRecord }[]>();
   for (const t of plan.threads) {
     let list = byPage.get(t.record.page);
@@ -1751,6 +1785,7 @@ async function roomWrites(rooms: ImportRooms, run: string, plan: Plan, results: 
       for (const t of list) outcome(t.key, r.code, r.params);
       return;
     }
+    rows += r.rows_written ?? 0;
     for (const t of list) {
       const got = r.imported.find((x) => x.id === t.record.id);
       if (got?.ok) items.push([t.key, 'thread', t.record.id, t.record.hash]);
@@ -1758,7 +1793,7 @@ async function roomWrites(rooms: ImportRooms, run: string, plan: Plan, results: 
       else set(t.key, 'deferred');
     }
   }));
-  return { calls, items };
+  return { calls, items, rows };
 }
 
 // --- the call ----------------------------------------------------------------------------------------
@@ -1777,12 +1812,14 @@ export async function applyImport(
 ): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
   const now = opts.now ?? Date.now();
   let subrequests = 1;
-  const state = new Batch(run, now, await readStatements(d1, run, lines));
-  if (state.closed) return refuse(409, 'import_closed');
-  state.estimate = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
-  const changed = Object.entries(state.changedBodies(lines));
-  const people = state.unknownPeople(lines);
-  const parents = state.moveParents(lines);
+  const read = await readStatements(d1, run, lines);
+  const probe = new Batch(run, now, read);
+  if (probe.closed) return refuse(409, 'import_closed');
+  const changed = Object.entries(probe.changedBodies(lines));
+  const people = probe.unknownPeople(lines);
+  const parents = probe.moveParents(lines);
+  let second: D1Result[] | null = null;
+  let compared = 0;
   if (changed.length > 0 || people.length > 0 || parents.length > 0) {
     subrequests++;
     // Changed bodies compared with D1's, in parameters of at most PARAM_BYTES (a large one in pieces: P8-R85).
@@ -1795,7 +1832,8 @@ export async function applyImport(
       const ps = pieces(cj ?? '');
       compare.push(d1.prepare(`SELECT id FROM pages WHERE id = ?1 AND content_json IS NOT ${joined(ps.length, 2).sql}`).bind(id, ...ps));
     }
-    const res = await d1.batch([
+    compared = compare.length;
+    second = await d1.batch([
       ...compare,
       d1.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(people)),
       // A move's new parent and its ancestors (a cycle at any depth is refused, P8-R85).
@@ -1807,43 +1845,87 @@ export async function applyImport(
          SELECT start, id FROM up`,
       ).bind(JSON.stringify(parents)),
     ]);
-    for (const r of res.slice(0, compare.length)) for (const x of (r.results ?? []) as { id: string }[]) state.bodyChanged.add(x.id);
-    state.learnUsers(res[compare.length]);
-    state.learnAncestors(res[compare.length + 1]);
   }
-  const results: ImportResult[] = [];
-  let taken = 0;
-  let takenBytes = 0;
-  for (const line of lines) {
-    if (!line.record) {
-      const why = refuse(400, 'invalid_import_record', { reason: line.refusal?.reason ?? 'invalid' });
-      results.push({ id: line.key, status: 'refused', code: why.code, params: why.params! });
-      continue;
+  /**
+   * The plan of the batch from its reads, record by record; `forced`: records whose room refused or
+   * could not take their body (P8-R92 F8): answered as given, nothing of them planned.
+   */
+  const plan = (forced: ReadonlyMap<string, Outcome>): { state: Batch; results: ImportResult[] } | ReturnType<typeof refuse> => {
+    const state = new Batch(run, now, read);
+    state.estimate = lines.reduce((n, l) => n + (l.record ? estimateStatements(l.record) : 0), 0);
+    if (second) {
+      for (const r of second.slice(0, compared)) for (const x of (r.results ?? []) as { id: string }[]) state.bodyChanged.add(x.id);
+      state.learnUsers(second[compared]);
+      state.learnAncestors(second[compared + 1]);
     }
-    if (taken > 0 && takenBytes >= opts.takeBytes) {
-      results.push({ id: line.key, status: 'deferred' });
-      continue;
+    // A body D1 holds but its room may not (a room call that failed after its D1 write): the room again (P8-R92 F1).
+    for (const id of state.roomPending(lines)) state.bodyChanged.add(id);
+    const results: ImportResult[] = [];
+    let taken = 0;
+    let takenBytes = 0;
+    for (const line of lines) {
+      if (!line.record) {
+        const why = refuse(400, 'invalid_import_record', { reason: line.refusal?.reason ?? 'invalid' });
+        results.push({ id: line.key, status: 'refused', code: why.code, params: why.params! });
+        continue;
+      }
+      if (taken > 0 && takenBytes >= opts.takeBytes) {
+        results.push({ id: line.key, status: 'deferred' });
+        continue;
+      }
+      taken++;
+      takenBytes += line.bytes;
+      const given = forced.get(line.key);
+      if (given) {
+        results.push(given.status === 'refused' ? { id: line.key, status: 'refused', code: given.code, ...(given.params ? { params: given.params } : {}) } : { id: line.key, status: given.status });
+        continue;
+      }
+      // Everything the record queues is dropped unless it applies (P8-R85).
+      const restore = state.mark();
+      let out: Outcome;
+      try {
+        out = state.apply(line.key, line.record, line.body, line.links);
+        // Tests: a record that fails after its plan is built (`Workspace.importFault`).
+        if (opts.fault === line.key) throw new Error('import fault (test)');
+      } catch (e) {
+        // An option by a name its property lacks refuses the batch: nothing of it is written (P8-R82).
+        if (e instanceof UnknownOption) return refuse(400, 'invalid_import_record', { reason: 'option', record: e.record, property: e.property });
+        // Anything else unexpected refuses this record only, never the batch with a 500.
+        console.error(JSON.stringify({ event: 'IMPORT_RECORD_FAILED', record: line.key, error: String(e) }));
+        out = invalid('internal');
+      }
+      if (out.status !== 'applied') restore();
+      results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
     }
-    taken++;
-    takenBytes += line.bytes;
-    // Everything the record queues is dropped unless it applies (P8-R85).
-    const restore = state.mark();
-    let out: Outcome;
-    try {
-      out = state.apply(line.key, line.record, line.body, line.links);
-      // Tests: a record that fails after its plan is built (`Workspace.importFault`).
-      if (opts.fault === line.key) throw new Error('import fault (test)');
-    } catch (e) {
-      // An option by a name its property lacks refuses the batch: nothing of it is written (P8-R82).
-      if (e instanceof UnknownOption) return refuse(400, 'invalid_import_record', { reason: 'option', record: e.record, property: e.property });
-      // Anything else unexpected refuses this record only, never the batch with a 500.
-      console.error(JSON.stringify({ event: 'IMPORT_RECORD_FAILED', record: line.key, error: String(e) }));
-      out = invalid('internal');
+    return { state, results };
+  };
+  let planned = plan(new Map());
+  if (!('state' in planned)) return planned;
+  // Changed bodies go to their rooms before the write batch (P8-R92 F8): a body the room does not take
+  // takes its record's other columns with it (the batch is planned again without the record).
+  const roomItems: [string, string, string, string][] = [];
+  /** D1 rows the rooms wrote (their own batches): counted in the answer's `rows_written` (P8-R92 F4). */
+  let roomRows = 0;
+  const failedPages = new Set<string>();
+  if (planned.state.plan.bodies.length > 0) {
+    if (!opts.rooms) {
+      const forced = new Map(planned.state.plan.bodies.map((b): [string, Outcome] => [b.key, DEFERRED]));
+      for (const b of planned.state.plan.bodies) failedPages.add(b.id);
+      planned = plan(forced);
+    } else {
+      const bodies = await roomBodies(opts.rooms, run, planned.state.plan.bodies);
+      subrequests += bodies.calls;
+      roomRows += bodies.rows;
+      roomItems.push(...bodies.items);
+      if (bodies.failed.size > 0) {
+        for (const b of planned.state.plan.bodies) if (bodies.failed.has(b.key)) failedPages.add(b.id);
+        planned = plan(bodies.failed);
+      }
     }
-    if (out.status !== 'applied') restore();
-    results.push(out.status === 'refused' ? { id: line.key, status: 'refused', code: out.code, ...(out.params ? { params: out.params } : {}) } : { id: line.key, status: out.status });
+    if (!('state' in planned)) return planned;
   }
-  let rowsWritten = 0;
+  const { state, results } = planned;
+  let rowsWritten = roomRows;
   const { stmts, versionsAt, favoritesAt } = writeStatements(d1, run, now, { id: state.owner }, state.plan);
   if (stmts.length > 0) {
     subrequests++;
@@ -1862,28 +1944,33 @@ export async function applyImport(
       }
     }
   }
-  // Task 4: changed bodies, then comment threads, through their rooms; then the items of what they wrote.
-  if (opts.rooms && (state.plan.bodies.length > 0 || state.plan.threads.length > 0)) {
-    const rooms = await roomWrites(opts.rooms, run, state.plan, results);
-    subrequests += rooms.calls;
-    if (rooms.items.length > 0) {
-      subrequests++;
-      const { stmts: itemStmts } = writeStatements(d1, run, now, { id: state.owner }, { ...emptyPlan(), items: rooms.items });
-      try {
-        for (const r of await d1.batch(itemStmts)) rowsWritten += r.meta.rows_written ?? 0;
-      } catch (e) {
-        // The rooms wrote; without their items the CLI sends them again, and a resend is idempotent (never a 500, P8-R82).
-        console.error(JSON.stringify({ event: 'IMPORT_ROOM_ITEMS_FAILED', error: String(e) }));
-        for (const [key] of rooms.items) {
-          const r = results.find((x) => x.id === key);
-          if (r) r.status = 'deferred';
-        }
+  // Task 4: the comment threads through their rooms (after the write batch: a page and its threads may
+  // share one), then the items of what the rooms wrote, bodies included.
+  if (state.plan.threads.length > 0) {
+    if (opts.rooms) {
+      const threads = await roomThreads(opts.rooms, run, state.plan, results, failedPages);
+      subrequests += threads.calls;
+      rowsWritten += threads.rows;
+      roomItems.push(...threads.items);
+    } else {
+      for (const t of state.plan.threads) {
+        const r = results.find((x) => x.id === t.key);
+        if (r) r.status = 'deferred';
       }
     }
-  } else if (state.plan.bodies.length > 0 || state.plan.threads.length > 0) {
-    for (const k of [...state.plan.bodies.map((b) => b.key), ...state.plan.threads.map((t) => t.key)]) {
-      const r = results.find((x) => x.id === k);
-      if (r) Object.assign(r, { status: 'deferred' });
+  }
+  if (roomItems.length > 0) {
+    subrequests++;
+    const { stmts: itemStmts } = writeStatements(d1, run, now, { id: state.owner }, { ...emptyPlan(), items: roomItems });
+    try {
+      for (const r of await d1.batch(itemStmts)) rowsWritten += r.meta.rows_written ?? 0;
+    } catch (e) {
+      // The rooms wrote; without their items the CLI sends them again, and a resend is idempotent (never a 500, P8-R82).
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_ITEMS_FAILED', error: String(e) }));
+      for (const [key] of roomItems) {
+        const r = results.find((x) => x.id === key);
+        if (r) r.status = 'deferred';
+      }
     }
   }
   const count = (s: ImportStatus) => results.filter((r) => r.status === s).length;

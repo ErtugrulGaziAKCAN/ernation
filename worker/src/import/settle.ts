@@ -1,6 +1,6 @@
 import type { Computed, Schema } from '@ernation/shared';
 import { isRow, rowOf, type CachedRow, type PageRowOut } from '../databases/cache';
-import { FORMULA_CALL_STEPS, sameComputed } from '../databases/compute';
+import { sameComputed } from '../databases/compute';
 import { ok, refuse, type DbResult } from '../databases/result';
 import { complete, type RowsCtx } from '../databases/rows';
 
@@ -17,14 +17,17 @@ import { complete, type RowsCtx } from '../databases/rows';
 //   budget: each run still gets min(100,000, what is left)), SETTLE_ROWS rows were taken, or
 //   SETTLE_WALL_MS passed (Workers' clock moves only across I/O, so the step and row caps are what
 //   bound its CPU);
-// - a row whose formula the call's budget cut is not stored: the next step starts with it (never
-//   stored as too_complex); a run that used its own 100,000 steps is genuinely too_complex: stored
-//   and listed;
-// - a relation id whose page does not exist (not even in the trash) leaves the stored value and is
-//   listed (`relation_target_missing`); rollups count without it;
-// - writes, in one D1 batch, `computed` (and the cleaned relation values) of the rows whose values
-//   differ from D1's, only while the row is the run's and the run is open; the DO's cache takes them
-//   in place.
+// - a row whose formula the step's budget cut is not stored: the next step starts with it (never
+//   stored as too_complex), unless it is the step's first row (a row that alone needs more than a
+//   step: its cut values are stored too_complex and listed, so settle moves on within the cap); a run
+//   that used its own 100,000 steps is genuinely too_complex: stored and listed;
+// - a relation id whose page does not exist (not even in the trash) is left out of the computation
+//   (rollups count without it) and listed (`relation_target_missing`), but stays stored: it may name a
+//   run item not loaded yet, so a later load keeps the row's relations (P8-R92). The close drops the
+//   ids that never arrived and reports them (`Workspace.importClose`);
+// - writes, in one D1 batch, `computed` of the rows whose values differ from D1's (1 row written a
+//   row: no index or trigger reads `computed`), only while the row is the run's and the run is open;
+//   the DO's cache takes them in place. A failed write answers 503 `import_retry`: the same cursor again.
 // A pass over every row is followed by another (at most SETTLE_PASSES) when a row's values changed
 // and the database's formulas read computed values of its own rows (a self relation), so a value that
 // read a row computed later in the pass is caught up. At the end of the last pass, when nothing wrote
@@ -120,16 +123,16 @@ export async function settleStep(
   }
 
   const problems: SettleProblem[] = [];
-  const writes: { id: string; c: Record<string, Computed>; p?: Record<string, unknown> }[] = [];
+  const writes: { id: string; c: Record<string, Computed> }[] = [];
   const now = Date.now();
   let last = cursor.last;
   let changed = cursor.changed;
   let taken = 0;
-  let stopped = false;
-  /** Steps spent before a budget reset (the first row's second try). */
-  let before = 0;
   for (const row of slice) {
+    // Relation ids naming no page are left out of the computation and listed, and stay stored: their
+    // target may be a run item not loaded yet (P8-R92); the close drops those that never arrived.
     let values = row.values;
+    const listed: SettleProblem[] = [];
     for (const p of relations) {
       const list = ids(row.values[p.id]);
       const kept = list.filter((id) => !missing.has(id));
@@ -137,82 +140,48 @@ export async function settleStep(
       if (values === row.values) values = { ...row.values };
       if (kept.length > 0) values[p.id] = kept;
       else delete values[p.id];
-      problems.push({ row: row.id, property: p.id, code: 'relation_target_missing' });
+      listed.push({ row: row.id, property: p.id, code: 'relation_target_missing' });
     }
     const subject: CachedRow = values === row.values ? row : { ...row, values };
     const cut = new Set<string>();
-    let out = computer.evaluate(dbId, subject, { now, tz: computer.tz, cut });
-    // A row that alone needs more than a step's budget (many heavy formulas): once with a whole DO
-    // call's budget (FORMULA_CALL_STEPS), so settle always moves on.
+    const out = computer.evaluate(dbId, subject, { now, tz: computer.tz, cut });
+    // The step's budget ran out inside this row: the next step computes it (never stored too_complex)…
     const alone = cut.size > 0 && taken === 0;
-    if (alone) {
-      before += computer.callSpent;
-      computer.beginCall(FORMULA_CALL_STEPS);
-      cut.clear();
-      out = computer.evaluate(dbId, subject, { now, tz: computer.tz, cut });
-    }
-    // The call's budget ran out inside this row: the next step computes it (never stored too_complex).
-    if (cut.size > 0 && taken > 0) {
-      problems.splice(problems.length - problems.filter((x) => x.row === row.id).length);
-      stopped = true;
-      break;
-    }
+    if (cut.size > 0 && !alone) break;
+    // …unless it is the step's first row: a row that alone needs more than a step's budget keeps what
+    // the budget left it (its cut values read too_complex, listed), so settle moves on within the cap (P8-R92 F7).
+    problems.push(...listed);
     for (const [prop, v] of Object.entries(out.computed)) if (v.t === 'error' && v.code === 'too_complex') problems.push({ row: row.id, property: prop, code: 'too_complex' });
-    if (values !== row.values || !sameComputed(out.computed, store.storedComputed(row))) {
-      writes.push({ id: row.id, c: out.computed, ...(values !== row.values ? { p: values } : {}) });
+    if (!sameComputed(out.computed, store.storedComputed(row))) {
+      writes.push({ id: row.id, c: out.computed });
       changed = true;
     }
-    store.setRow(db, { ...subject, computed: out.computed });
+    store.setRow(db, { ...row, computed: out.computed });
     last = row.id;
     taken++;
-    if (alone || Date.now() - opts.started > SETTLE_WALL_MS) {
-      stopped = true;
-      break;
-    }
+    if (alone || Date.now() - opts.started > SETTLE_WALL_MS) break;
   }
   const passEnded = from < 0 || from + taken >= rows.length;
-  // Cleaned relation values move the database's version once (the rows take it as `dbv`, so the 0018
-  // trigger stays off and readers see the change); the pass's start version follows this own write.
-  const cleaned = writes.filter((w) => w.p !== undefined);
-  const version = db.version + (cleaned.length > 0 ? 1 : 0);
-  const startVersion = cursor.version === db.version ? version : cursor.version;
-  let next: Cursor | null = !passEnded ? { ...cursor, version: startVersion, changed, last } : null;
+  let next: Cursor | null = !passEnded ? { ...cursor, changed, last } : null;
   // Another pass when this one changed values and the database reads its own rows' computed values.
-  if (next === null && changed && cursor.pass + 1 < SETTLE_PASSES && computer.readsOwnRows(dbId)) next = { version, pass: cursor.pass + 1, changed: false, last: '' };
+  if (next === null && changed && cursor.pass + 1 < SETTLE_PASSES && computer.readsOwnRows(dbId)) next = { version: db.version, pass: cursor.pass + 1, changed: false, last: '' };
 
   const OPEN = `pages.import_run = ?3 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?3 AND state = 'open')`;
-  const stmts: D1PreparedStatement[] = [];
-  if (cleaned.length > 0) {
-    stmts.push(
-      d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id = ?1 AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?2)
-        AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'open')`).bind(dbId, run),
-    );
-    for (const part of parts(cleaned)) {
-      stmts.push(
-        d1.prepare(
-          `UPDATE pages SET computed = json(j.value -> '$.c'), props = json(j.value -> '$.p'), dbv = (SELECT version FROM databases WHERE page_id = ?2)
-           FROM json_each(?1) j WHERE pages.id = (j.value ->> '$.id') AND +pages.parent_id = ?2 AND +pages.kind = 'row' AND ${OPEN}`,
-        ).bind(part, dbId, run),
-      );
-    }
-  }
-  // Computed values only: `computed` is no column of the rows' version trigger, so no version moves.
-  for (const part of parts(writes.filter((w) => w.p === undefined))) {
-    stmts.push(
-      d1.prepare(
-        `UPDATE pages SET computed = json(j.value -> '$.c') FROM json_each(?1) j
-         WHERE pages.id = (j.value ->> '$.id') AND +pages.parent_id = ?2 AND +pages.kind = 'row' AND ${OPEN} AND pages.computed IS NOT json(j.value -> '$.c')`,
-      ).bind(part, dbId, run),
-    );
-  }
+  // Computed values only: `computed` is no column of the rows' version trigger, so no version moves (1 row written a row).
+  const stmts: D1PreparedStatement[] = parts(writes).map((part) =>
+    d1.prepare(
+      `UPDATE pages SET computed = json(j.value -> '$.c') FROM json_each(?1) j
+       WHERE pages.id = (j.value ->> '$.id') AND +pages.parent_id = ?2 AND +pages.kind = 'row' AND ${OPEN} AND pages.computed IS NOT json(j.value -> '$.c')`,
+    ).bind(part, dbId, run),
+  );
   // Done, and nothing else wrote the database since the pass began: its computed values reflect its rows and what it reads.
   const targets = Object.fromEntries([...store.forward(dbId)].map((t) => [t, store.get(t)?.version ?? 0]));
-  const synced = next === null && version === startVersion;
-  const already = db.synced.self === version && JSON.stringify(db.synced.targets) === JSON.stringify(targets);
+  const synced = next === null && db.version === cursor.version;
+  const already = db.synced.self === db.version && JSON.stringify(db.synced.targets) === JSON.stringify(targets);
   if (synced && !already) {
     stmts.push(
       d1.prepare(`UPDATE databases SET synced = json_set(COALESCE(synced, '{}'), '$.self', ?2, '$.targets', json(?3)) WHERE page_id = ?1 AND version = ?2
-        AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?4)`).bind(dbId, version, JSON.stringify(targets), run),
+        AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?4)`).bind(dbId, db.version, JSON.stringify(targets), run),
     );
   }
   let written = 0;
@@ -220,27 +189,24 @@ export async function settleStep(
     try {
       for (const r of await d1.batch(stmts)) written += r.meta.rows_written ?? 0;
     } catch (e) {
-      // The cache took values D1 does not hold: it reads the database again next time.
+      // The cache took values D1 does not hold: it reads the database again next time. The CLI sends
+      // the same cursor again (503 import_retry); the step recomputes and writes only differences.
+      console.error(JSON.stringify({ event: 'IMPORT_SETTLE_WRITE_FAILED', db: dbId, error: String(e) }));
       store.evict(dbId);
-      throw e;
+      return refuse(503, 'import_retry');
     }
   }
-  if (cleaned.length > 0) {
-    db.version = version;
-    for (const w of cleaned) {
-      const r = db.rows.get(w.id);
-      if (r) store.setRow(db, { ...r, dbv: version });
-    }
-  }
-  if (synced) db.synced = { self: version, targets };
+  if (synced) db.synced = { self: db.version, targets };
   const answer: SettleAnswer = {
-    done: next === null, cursor: next === null ? null : cursorText(next), rows_written: written, steps_used: before + computer.callSpent, wall_ms: Date.now() - opts.started, problems,
+    done: next === null, cursor: next === null ? null : cursorText(next), rows_written: written, steps_used: computer.callSpent, wall_ms: Date.now() - opts.started, problems,
   };
   return ok(JSON.stringify(answer));
 }
 
 /**
- * One page of database `dbId`'s rows for the verify report (F31), live and in the trash, by id after
+ * One page of database `dbId`'s live rows for the verify report (F31; P8-R92 F9: rows in the trash are
+ * left out: like every Plan 4 formula reader, settle never computes them, so their `computed` would be
+ * empty; Task 11 counts trashed items through the manifest and its trash records), by id after
  * `cursor`: their stored values and computed values, numbers, authors, times, body length
  * (`content_chars`: the characters of `content_text`) and trash state. With `at`, volatile formulas
  * (now() and what reads it) are computed at `at` in `tz` (the workspace's by default) from the cache
@@ -251,7 +217,7 @@ export async function valuesPage(ctx: RowsCtx, dbId: string, opts: { cursor: str
   const found = await d1.prepare(
     `SELECT id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv,
             length(COALESCE(content_text, '')) AS chars
-     FROM pages WHERE parent_id = ?1 AND kind = 'row' AND id > ?2 ORDER BY id LIMIT ?3`,
+     FROM pages WHERE parent_id = ?1 AND kind = 'row' AND trashed_at IS NULL AND id > ?2 ORDER BY id LIMIT ?3`,
   ).bind(dbId, opts.cursor, VALUES_PAGE + 1).all<PageRowOut & { chars: number }>();
   const list = found.results.slice(0, VALUES_PAGE);
   const more = found.results.length > VALUES_PAGE;

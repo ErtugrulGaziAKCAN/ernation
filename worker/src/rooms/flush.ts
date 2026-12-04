@@ -28,9 +28,10 @@ export function copyFits(blocks: Block[]): boolean {
  * page-reference labels (`blocksToSearchText`, F1): a reader who cannot see a referenced page
  * never matches its title, nor reads it in a snippet. One UPDATE; no `changes` row and no `bumpSeq`
  * (spec §17: a content save does not change the tree). Returns `[]` when the row would be too
- * large for D1; the caller then keeps the last copy and sets `oversize`.
+ * large for D1; the caller then keeps the last copy and sets `oversize`. `run`: the Notion import's
+ * copy (PageRoom.importContent) lands only while the page is that open run's (P8-R92 F5).
  */
-export function flushStatements(db: D1Database, pageId: string, blocks: Block[], clock: RoomClock): D1PreparedStatement[] {
+export function flushStatements(db: D1Database, pageId: string, blocks: Block[], clock: RoomClock, opts: { run?: string } = {}): D1PreparedStatement[] {
   const json = JSON.stringify(blocks);
   if (json.length > MAX_CONTENT_JSON_BYTES) return [];
   const md = blocksToMarkdown(blocks);
@@ -46,7 +47,7 @@ export function flushStatements(db: D1Database, pageId: string, blocks: Block[],
          edited_by = CASE WHEN ?5 >= edited_at THEN COALESCE(?6, edited_by) ELSE edited_by END,
          content_edited_at = MAX(COALESCE(content_edited_at, 0), ?5),
          content_edited_by = CASE WHEN ?5 >= COALESCE(content_edited_at, 0) THEN COALESCE(?6, content_edited_by) ELSE content_edited_by END
-       WHERE id = ?7`,
-    ).bind(json, md, text, search, clock.lastEditAt, clock.lastEditBy, pageId),
+       WHERE id = ?7${opts.run === undefined ? '' : ` AND import_run = ?8 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?8 AND state = 'open')`}`,
+    ).bind(json, md, text, search, clock.lastEditAt, clock.lastEditBy, pageId, ...(opts.run === undefined ? [] : [opts.run])),
   ];
 }

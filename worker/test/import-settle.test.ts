@@ -91,6 +91,9 @@ async function settleAll(db: string): Promise<Settled[]> {
 const computedOf = async (row: string) => JSON.parse((await one('SELECT computed FROM pages WHERE id = ?', row))!.computed ?? 'null') as Record<string, any> | null;
 
 const TS = uuid();
+/** A relation id whose row never loads: settle keeps it while the run is open, the close drops it (P8-R92 F3). */
+const GHOST = uuid();
+const HAYALET_ROW = uuid();
 const YUK = uuid();
 const BAG = uuid();
 const BAG_ROWS = [uuid(), uuid()];
@@ -257,6 +260,74 @@ describe('bodies and threads through the page room', () => {
     expect(await count('SELECT COUNT(*) AS n FROM comment_threads WHERE id = ?', lost.id)).toBe(0);
   });
 
+  it('a body whose room failed after its D1 write goes to the room again on resend, never unchanged (P8-R92 F1)', async () => {
+    const page = uuid();
+    const rec = pageRec(page, { title: 'Yarım kalan', content: [paragraph('İlk gövde')] });
+    expect((await batch([rec])).applied).toBe(1);
+    const roomMd = () => runInDurableObject(room(page), (inst: PageRoom) => inst.currentMarkdown().markdown);
+    // The room writes D1, then fails before its own write (a reset, a memory limit).
+    await runInDurableObject(room(page), (inst: PageRoom) => {
+      (inst as unknown as { importWrite: () => void }).importWrite = () => {
+        throw new Error('room down');
+      };
+    });
+    const changed = { ...rec, title: 'Yeni başlık', content: [paragraph('İkinci gövde')], hash: h() };
+    expect(statusOf(await batch([changed]), page)?.status).toBe('deferred');
+    const d1 = (await one('SELECT title, content_md FROM pages WHERE id = ?', page))!;
+    expect(d1.content_md).toContain('İkinci gövde');
+    expect(d1.title).toBe('Yarım kalan'); // nothing else of the record (P8-R92 F8)
+    expect(await roomMd()).toContain('İlk gövde');
+    expect((await one('SELECT hash FROM import_items WHERE source_id = ?', page))!.hash).toBe('room-pending');
+    await runInDurableObject(room(page), (inst: PageRoom) => void delete (inst as unknown as { importWrite?: unknown }).importWrite);
+    // The resend finds D1 already holding the body, and still brings it to the room.
+    expect(statusOf(await batch([changed]), page)?.status).toBe('applied');
+    const after = (await one('SELECT title, content_md FROM pages WHERE id = ?', page))!;
+    expect(after.title).toBe('Yeni başlık');
+    expect(await roomMd()).toBe(after.content_md);
+    expect((await one('SELECT hash FROM import_items WHERE source_id = ?', page))!.hash).toBe(changed.hash);
+    expect(statusOf(await batch([changed]), page)?.status).toBe('unchanged');
+  });
+
+  it('a room call failing mid-batch defers its record with nothing of it written; a refused body refuses its record whole; the others apply (P8-R92 F6, F8)', async () => {
+    const [p1, p2, p3] = [uuid(), uuid(), uuid()];
+    const recs = [p1, p2, p3].map((id, i) => pageRec(id, { title: `Eski ${i}`, content: [paragraph(`Eski gövde ${i}`)] }));
+    expect((await batch(recs)).applied).toBe(3);
+    // p1's room cannot reach D1; p3's room took a seed it could not read (frozen).
+    await runInDurableObject(room(p1), (inst: PageRoom) => {
+      const self = inst as unknown as { env: Env };
+      self.env = { ...self.env, DB: new Proxy(e.DB, { get: (tg, k) => (k === 'batch' ? () => Promise.reject(new Error('D1 down')) : Reflect.get(tg, k)) }) };
+    });
+    await runInDurableObject(room(p3), (inst: PageRoom) => void (inst.clock.seedRejected = true));
+    const changed = recs.map((r, i) => ({ ...r, title: `Yeni ${i}`, content: [paragraph(`Yeni gövde ${i}`)], hash: h() }));
+    const a = await batch(changed);
+    expect(a.results.map((r) => [r.status, r.code ?? null])).toEqual([['deferred', null], ['applied', null], ['refused', 'page_content_frozen']]);
+    const row = (id: string) => one('SELECT title, content_md FROM pages WHERE id = ?', id);
+    expect(await row(p1)).toMatchObject({ title: 'Eski 0' });
+    expect((await row(p1))!.content_md).toContain('Eski gövde 0');
+    expect(await row(p2)).toMatchObject({ title: 'Yeni 1' });
+    expect(await row(p3)).toMatchObject({ title: 'Eski 2' });
+    await runInDurableObject(room(p1), (inst: PageRoom) => void ((inst as unknown as { env: Env }).env = { ...(inst as unknown as { env: Env }).env, DB: e.DB }));
+    await runInDurableObject(room(p3), (inst: PageRoom) => void (inst.clock.seedRejected = false));
+    expect((await batch([changed[0], changed[2]])).applied).toBe(2);
+    expect(await row(p1)).toMatchObject({ title: 'Yeni 0' });
+  });
+
+  it('threads: a page outside the run is refused, a thread id another page holds is refused, a resolved thread stays resolved', async () => {
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan' }))).page.id as string;
+    const out = threadRec(ordinary, [comment(ayse.id, 'Dışarıda')]);
+    expect(statusOf(await batch([out]), out.id as string)).toMatchObject({ status: 'refused', code: 'import_parent_forbidden' });
+    const [a, b] = [uuid(), uuid()];
+    await batch([pageRec(a, { title: 'A' }), pageRec(b, { title: 'B' })]);
+    const t = threadRec(a, [comment(ayse.id, 'A’nın')], { resolved_at: T0 + 9_000 });
+    expect(statusOf(await batch([t]), t.id as string)?.status).toBe('applied');
+    expect((await one('SELECT resolved_at FROM comment_threads WHERE id = ?', t.id))!.resolved_at).toBe(T0 + 9_000);
+    expect(await runInDurableObject(room(a), (inst: PageRoom) => (inst.document.getMap(THREADS_MAP).get(t.id as string) as Y.Map<unknown>).get('resolved'))).toBe(true);
+    // The same discussion id named on another page: never moved there.
+    const moved = { ...t, page: b, hash: h() };
+    expect(statusOf(await batch([moved]), t.id as string)).toMatchObject({ status: 'refused', code: 'import_target_exists' });
+    expect((await one('SELECT page_id FROM comment_threads WHERE id = ?', t.id))!.page_id).toBe(a);
+  });
+
   it('a comment over Plan 6’s caps is refused (the CLI cuts first)', async () => {
     const page = uuid();
     await batch([pageRec(page, { title: 'Uzun yorum' })]);
@@ -304,10 +375,48 @@ describe('files (POST /api/import/file)', () => {
       const res = await upload(page, hex(32), 'video.mp4', new Uint8Array(1024 * 1024 + 10), 'video/mp4');
       expect(res.status).toBe(413);
       expect((await json(res)).code).toBe('file_too_large');
+      // A body over the limit by its declared size is refused unread, naming the workspace's limit (P8-R92 F10).
+      const big = await upload(page, hex(32), 'video.mp4', new Uint8Array(1024 * 1024 + 200_000), 'video/mp4');
+      expect(big.status).toBe(413);
+      expect(await json(big)).toMatchObject({ code: 'file_too_large', params: { max: 1 } });
       expect(await count('SELECT COUNT(*) AS n FROM files WHERE page_id = ?', page)).toBe(0);
     } finally {
       await e.DB.prepare(`UPDATE meta SET value = '20' WHERE key = 'max_file_mb'`).run();
     }
+  });
+
+  it('an upload that died is started again; one in flight answers import_file_pending (P8-R92 F2)', async () => {
+    const page = uuid();
+    await batch([pageRec(page, { title: 'Yarım yükleme' })]);
+    const filesBytes = async () => Number((await one(`SELECT value FROM meta WHERE key = 'files_bytes'`))!.value);
+    /** A reservation as storeImportFile makes it, whose Worker stopped before the bytes were stored. */
+    const reserve = async (key: string, at: number) => {
+      const id = uuid();
+      await e.DB.batch([
+        e.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard) VALUES (?1, ?2, 'yarım.txt', 'text/plain', 7, 1, ?3, ?4, 0)`).bind(id, page, owner.id, at),
+        e.DB.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + 7 WHERE key = 'files_bytes'`),
+        e.DB.prepare(`INSERT INTO file_shards (shard, bytes) VALUES (0, 7) ON CONFLICT(shard) DO UPDATE SET bytes = bytes + 7`),
+        e.DB.prepare(`INSERT INTO import_files (page_id, source_key, file_id, size, done, at) VALUES (?1, ?2, ?3, 7, 0, ?4)`).bind(page, key, id, at),
+      ]);
+      return id;
+    };
+    const deadKey = hex(32);
+    const dead = await reserve(deadKey, Date.now() - 11 * 60_000);
+    const before = await filesBytes();
+    const res = await upload(page, deadKey, 'tam.txt', new TextEncoder().encode('tamamı'));
+    expect(res.status, await res.clone().text()).toBe(201);
+    const got = ((await res.json()) as { file: { id: string } }).file.id;
+    expect(got).not.toBe(dead);
+    expect(await count('SELECT COUNT(*) AS n FROM files WHERE id = ?', dead)).toBe(0);
+    expect(await filesBytes()).toBe(before - 7 + new TextEncoder().encode('tamamı').byteLength);
+    expect(await one('SELECT file_id, done FROM import_files WHERE page_id = ? AND source_key = ?', page, deadKey)).toEqual({ file_id: got, done: 1 });
+    // A young reservation is an upload in flight: never answered as stored, nothing new stored.
+    const busyKey = hex(32);
+    await reserve(busyKey, Date.now());
+    const busy = await upload(page, busyKey, 'tam.txt', new TextEncoder().encode('ikinci'));
+    expect(busy.status).toBe(409);
+    expect((await json(busy)).code).toBe('import_file_pending');
+    expect(await count('SELECT COUNT(*) AS n FROM import_files WHERE page_id = ? AND source_key = ?', page, busyKey)).toBe(1);
   });
 
   it('an upload onto a trashed page is refused as /api/files does', async () => {
@@ -374,7 +483,7 @@ describe('settle (POST /api/import/settle/:dbId)', () => {
     expect((await computedOf(easy))!.f).toEqual({ t: 'number', v: 3 });
   });
 
-  it('a row that alone needs more than a step’s budget is computed with a whole call’s budget, so settle moves on', async () => {
+  it('a row that alone needs more than a step’s budget keeps what the cap left it, within the cap, and settle moves on (P8-R92 F7)', async () => {
     const db = uuid();
     const rows = [uuid(), uuid(), uuid()];
     await batch([dbRec(db, 'İki ağır', [{ id: 'a', type: 'formula', name: 'A', config: { expression: HEAVY } }, { id: 'b', type: 'formula', name: 'B', config: { expression: HEAVY } }])]);
@@ -384,16 +493,18 @@ describe('settle (POST /api/import/settle/:dbId)', () => {
     try {
       const calls = await settleAll(db);
       expect(calls).toHaveLength(3); // one row a step
-      for (const id of rows) expect(await computedOf(id)).toEqual({ a: { t: 'number', v: 5000 }, b: { t: 'number', v: 5000 } });
+      for (const c of calls) expect(c.steps_used).toBeLessThanOrEqual(120_000);
+      // A got its run; B was cut by the step's cap: stored too_complex and listed.
+      for (const id of rows) expect(await computedOf(id)).toEqual({ a: { t: 'number', v: 5000 }, b: { t: 'error', code: 'too_complex' } });
+      expect(calls.flatMap((c) => c.problems)).toEqual([...rows].sort().map((row) => ({ row, property: 'b', code: 'too_complex' })));
     } finally {
       await setSteps(5_000_000);
     }
   });
 
-  it('settle drops a relation id whose page does not exist and lists it', async () => {
+  it('settle keeps a relation id whose page is not loaded yet, lists it, and counts it once the row loads (P8-R92 F3)', async () => {
     const db = uuid();
-    const row = uuid();
-    const ghost = uuid();
+    const later = uuid();
     await batch([dbRec(db, 'Hayalet', [])]);
     // One component with Bağ (validated together, F3).
     const s = await batch([{ kind: 'schemas', id: `schemas:${[db, BAG].sort()[0]}`, hash: h(), schemas: [
@@ -404,11 +515,52 @@ describe('settle (POST /api/import/settle/:dbId)', () => {
       { db: BAG, views: [{ id: uuid(), name: '', type: 'table' }], schema: { sub_items: null, properties: [{ id: 'title', type: 'title', name: 'Ad' }] } },
     ] }]);
     expect(s.applied, JSON.stringify(s.results)).toBe(1);
-    expect((await batch([rowRec(row, db, 'Eksik bağlı', { rel: [BAG_ROWS[0], ghost] })])).applied).toBe(1);
-    const calls = await settleAll(db);
-    expect(calls.flatMap((c) => c.problems)).toEqual([{ row, property: 'rel', code: 'relation_target_missing' }]);
-    expect(JSON.parse((await one('SELECT props FROM pages WHERE id = ?', row))!.props).rel).toEqual([BAG_ROWS[0]]);
-    expect((await computedOf(row))!.say).toEqual({ t: 'number', v: 1 });
+    expect((await batch([rowRec(HAYALET_ROW, db, 'Eksik bağlı', { rel: [BAG_ROWS[0], later, GHOST] })])).applied).toBe(1);
+    const first = await settleAll(db);
+    expect(first.flatMap((c) => c.problems)).toEqual([{ row: HAYALET_ROW, property: 'rel', code: 'relation_target_missing' }]);
+    // Kept while the run is open: the target may still load.
+    expect(JSON.parse((await one('SELECT props FROM pages WHERE id = ?', HAYALET_ROW))!.props).rel).toEqual([BAG_ROWS[0], later, GHOST]);
+    expect((await computedOf(HAYALET_ROW))!.say).toEqual({ t: 'number', v: 1 });
+    // The row loads after settle: the relation into it was never lost.
+    expect((await batch([rowRec(later, BAG, 'Geç gelen')])).applied).toBe(1);
+    const second = await settleAll(db);
+    expect(second.flatMap((c) => c.problems)).toEqual([{ row: HAYALET_ROW, property: 'rel', code: 'relation_target_missing' }]);
+    expect((await computedOf(HAYALET_ROW))!.say).toEqual({ t: 'number', v: 2 });
+    expect(JSON.parse((await one('SELECT props FROM pages WHERE id = ?', HAYALET_ROW))!.props).rel).toEqual([BAG_ROWS[0], later, GHOST]);
+  });
+
+  it('a settle step whose write fails answers 503 import_retry; the same cursor again converges (P8-R92 F6)', async () => {
+    const db = uuid();
+    const rows = Array.from({ length: 30 }, () => uuid());
+    await batch([dbRec(db, 'Çöken', [{ id: 'puan', type: 'number', name: 'Puan' }, { id: 'iki', type: 'formula', name: 'İki kat', config: { expression: 'prop("Puan") * 2' } }])]);
+    for (let i = 0; i < 30; i += 13) await batch(rows.slice(i, i + 13).map((id, k) => rowRec(id, db, `Satır ${i + k}`, { puan: i + k })));
+    const setRows = (n: number) => runInDurableObject(workspaceStub(), (w: Workspace) => void (w.settleRows = n));
+    await setRows(10);
+    try {
+      const a = await settle(db);
+      expect(a.done).toBe(false);
+      // The next step's write fails (D1 refuses the batch that writes `computed`).
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        const self = w as unknown as { env: Env };
+        let armed = false;
+        self.env = { ...self.env, DB: new Proxy(e.DB, { get: (tg, k) => {
+          if (k === 'prepare') return (sql: string) => { if (sql.includes('SET computed = json(j.value')) armed = true; return tg.prepare(sql); };
+          if (k === 'batch') return (stmts: D1PreparedStatement[]) => { if (armed) { armed = false; return Promise.reject(new Error('D1 down')); } return tg.batch(stmts); };
+          const v = Reflect.get(tg, k);
+          return typeof v === 'function' ? v.bind(tg) : v;
+        } }) };
+      });
+      const crashed = await SELF.fetch(`${ORIGIN}/api/import/settle/${db}`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ cursor: a.cursor }) });
+      expect(crashed.status).toBe(503);
+      expect((await json(crashed)).code).toBe('import_retry');
+      await runInDurableObject(workspaceStub(), (w: Workspace) => void ((w as unknown as { env: Env }).env = { ...(w as unknown as { env: Env }).env, DB: e.DB }));
+      const again = await settle(db, a.cursor);
+      const rest = again.done ? [again] : [again, ...(await (async () => { const out: Settled[] = []; let c = again.cursor; for (;;) { const x = await settle(db, c); out.push(x); if (x.done) return out; c = x.cursor; } })())];
+      expect(a.rows_written + rest.reduce((n, x) => n + x.rows_written, 0)).toBe(30 + 1); // one row each, and synced
+      for (const [i, id] of rows.entries()) expect((await computedOf(id))!.iki).toEqual({ t: 'number', v: i * 2 });
+    } finally {
+      await setRows(1_000);
+    }
   });
 });
 
@@ -442,8 +594,12 @@ describe('read-back', () => {
     const db = uuid();
     const row = uuid();
     await batch([dbRec(db, 'Saat', [{ id: 'simdi', type: 'formula', name: 'Şimdi', config: { expression: 'now()' } }])]);
-    await batch([rowRec(row, db, 'Zamanlı')]);
+    const trashed = uuid();
+    await batch([rowRec(row, db, 'Zamanlı'), rowRec(trashed, db, 'Çöpteki')]);
+    await batch([{ kind: 'trash', id: trashed, hash: h() }]);
     await settleAll(db);
+    // Rows in the trash are no row of the database: settle never computes them, values leaves them out (P8-R92 F9).
+    expect((await values(db)).rows.map((r) => r.id)).toEqual([row]);
     const at = Date.UTC(2025, 0, 1, 12, 0);
     const v = await values(db, `?at=${at}&tz=Europe/Istanbul`);
     expect(JSON.stringify(v.rows[0]!.computed.simdi)).toContain('2025-01-01T15:00');
@@ -471,9 +627,21 @@ describe('read-back', () => {
     expect(items.find((x) => x.source_id === YUK_ROWS[0])).toMatchObject({ kind: 'row', content_chars: 'Merhaba dünya'.length, threads: 0, comments: 0, files: 0, bytes: 0 });
     expect(items.every((x) => typeof x.hash === 'string')).toBe(true);
     // Run items only (F7): an ordinary page never appears.
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan sayfa' }))).page.id as string;
+    const everything: Rec[] = [];
+    for (let c = '', i = 0; i < 10; i++) {
+      const m = (await (await SELF.fetch(`${ORIGIN}/api/import/manifest?cursor=${c}`, { headers: auth() })).json()) as { items: Rec[]; next: string | null };
+      everything.push(...m.items);
+      if (!m.next) break;
+      c = m.next;
+    }
+    expect(everything.length).toBeGreaterThan(200);
+    expect(everything.some((x) => x.source_id === ordinary || x.target_id === ordinary)).toBe(false);
     expect(items.some((x) => x.kind === 'thread')).toBe(true);
   });
 });
+
+let closeAnswer: { relations_dropped: { count: number; items: Rec[] } } = { relations_dropped: { count: 0, items: [] } };
 
 describe('after close (Task 2 review M7)', () => {
   it('an imported comment that mentions a placeholder stays editable by its author; a new placeholder mention is refused', async () => {
@@ -485,6 +653,7 @@ describe('after close (Task 2 review M7)', () => {
     expect(statusOf(await batch([t]), t.id as string)?.status).toBe('applied');
     const closed = await send('POST', `/api/import/runs/${run}/close`, owner, {});
     expect(closed.status, await closed.clone().text()).toBe(200);
+    closeAnswer = (await closed.clone().json()) as typeof closeAnswer;
     const edited = { ...mentionCan, content: [...mentionCan.content, { type: 'text', text: ', tamam', styles: {} }] };
     const res = await send('PUT', `/api/pages/${page}/threads/${t.id}/comments/${c.id}`, ayse, { comment: { body: [edited] } });
     expect(res.status, await res.clone().text()).toBe(200);
@@ -494,5 +663,23 @@ describe('after close (Task 2 review M7)', () => {
     const bid = ((await json(b)) as { comments: { id: string }[] }).comments.at(-1)!.id;
     const bad = await send('PUT', `/api/pages/${page}/threads/${t.id}/comments/${bid}`, bora, { comment: { body: [mentionCan] } });
     expect(bad.status).toBe(400);
+  });
+
+  it('the close drops the relation ids that never arrived and reports them; import writes after close refuse with import_closed (P8-R92 F3, F5)', async () => {
+    // The run was closed by the test above: its answer listed what it dropped.
+    expect(JSON.parse((await one('SELECT props FROM pages WHERE id = ?', HAYALET_ROW))!.props).rel).not.toContain(GHOST);
+    expect(JSON.parse((await one('SELECT props FROM pages WHERE id = ?', HAYALET_ROW))!.props).rel).toHaveLength(2);
+    expect(closeAnswer.relations_dropped).toEqual({ count: 1, items: [{ row: HAYALET_ROW, property: 'rel', id: GHOST }] });
+    // A batch in flight when the run closed: its room writes refuse, nothing lands.
+    const page = YUK_ROWS[1]!;
+    const body = await runInDurableObject(room(page), (inst: PageRoom) => inst.importContent([paragraph('Kapanıştan sonra')] as unknown as Block[], { id: owner.id }, { pageId: page, run, item: page }));
+    expect(body).toEqual({ ok: false, code: 'import_closed' });
+    expect((await one('SELECT content_md FROM pages WHERE id = ?', page))!.content_md ?? '').not.toContain('Kapanıştan sonra');
+    const threads = await runInDurableObject(room(page), (inst: PageRoom) =>
+      inst.threadOp({ op: 'import', run, threads: [{ id: uuid(), anchor: { kind: 'page' }, resolved_at: null, comments: [{ id: uuid(), author: ayse.id, body: [paragraph('Geç')], created_at: T0, edited_at: null }] }] }, { id: 'system', name: '', level: 'full' }, page));
+    expect(threads).toMatchObject({ ok: true, imported: [{ ok: false, code: 'import_closed' }] });
+    expect(await count('SELECT COUNT(*) AS n FROM comment_threads WHERE page_id = ?', page)).toBe(0);
+    // The key is revoked with the close: the routes take it no more.
+    expect((await upload(page, hex(32), 'a.txt', new TextEncoder().encode('x'))).status).toBe(401);
   });
 });

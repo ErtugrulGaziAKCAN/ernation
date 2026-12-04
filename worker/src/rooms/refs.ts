@@ -100,12 +100,14 @@ export const refStateChanged = (prev: RefState, next: RefState): boolean =>
  * imported body names only pages the run imports, and a target loaded in a later batch is linked
  * once it lands (as import/apply.ts writes new bodies' links). No notification.
  */
-export function importLinkStatements(db: D1Database, pageId: string, pages: string[]): D1PreparedStatement[] {
+export function importLinkStatements(db: D1Database, pageId: string, pages: string[], run: string): D1PreparedStatement[] {
   const list = JSON.stringify(pages);
+  // While the page is the open run's (P8-R92 F5), as the copy in the same batch.
+  const own = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?3) AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?3 AND state = 'open')`;
   return [
-    db.prepare(`DELETE FROM page_links WHERE from_id = ?1 AND to_id NOT IN (SELECT value FROM json_each(?2))`).bind(pageId, list),
+    db.prepare(`DELETE FROM page_links WHERE from_id = ?1 AND to_id NOT IN (SELECT value FROM json_each(?2)) AND ${own}`).bind(pageId, list, run),
     ...(pages.length
-      ? [db.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT ?1, value FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`).bind(pageId, list)]
+      ? [db.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT ?1, value FROM json_each(?2) WHERE ${own}`).bind(pageId, list, run)]
       : []),
   ];
 }

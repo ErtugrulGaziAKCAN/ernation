@@ -17,6 +17,7 @@ import type { Env } from '../env';
 import { checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
+import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
@@ -114,7 +115,7 @@ export type WriteContentRequest = {
 };
 
 /** What PageRoom.importContent answers (Plan 8 Task 4). */
-export type ImportContentResult = { ok: true } | { ok: false; code: 'page_not_found' | 'page_content_frozen' | 'invalid_content' | 'content_too_large' | 'content_save_retry' };
+export type ImportContentResult = { ok: true; rows_written?: number } | { ok: false; code: 'page_not_found' | 'page_content_frozen' | 'invalid_content' | 'content_too_large' | 'content_save_retry' | 'import_closed' };
 
 export type WriteContentResult =
   | { ok: true; editedAt: number }
@@ -1433,14 +1434,17 @@ export class PageRoom extends YServer {
    * 3. one Yjs transaction replaces the body (`writeBlocks` mode `replace`; the `threads` map is
    *    another root and stays), which open editors get as an update. It is no content edit: no D1 copy
    *    is due after it and no version snapshot is scheduled (F42). The room's state is stored at once.
-   * `opts.pageId`: the room's name (the caller uses a plain stub, as for `writeContent`).
+   * `opts.pageId`: the room's name (the caller uses a plain stub, as for `writeContent`); `opts.run`:
+   * the open import run the page belongs to (nothing is written otherwise: `import_closed`, P8-R92 F5);
+   * `opts.item`: the record's `import_items` key, marked room-pending with the copy (P8-R92 F1).
    */
-  async importContent(blocks: Block[], by: { id: string }, opts: { pageId: string; editedAt?: number }): Promise<ImportContentResult> {
+  async importContent(blocks: Block[], by: { id: string }, opts: { pageId: string; editedAt?: number; run: string; item?: string }): Promise<ImportContentResult> {
     const own = this.ctx.id.name;
     if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return { ok: false, code: 'page_not_found' };
     await this.setName(opts.pageId);
     const run = this.running.then(async (): Promise<ImportContentResult> => {
       if (this.purged) return { ok: false, code: 'page_not_found' };
+      if (typeof opts.run !== 'string' || opts.run === '') return { ok: false, code: 'import_closed' };
       if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
       const parsed = Array.isArray(blocks) ? parseBlocks(blocks) : null;
       if (parsed === null || structureProblem(parsed) !== null) return { ok: false, code: 'invalid_content' };
@@ -1448,19 +1452,45 @@ export class PageRoom extends YServer {
       const list = parsed.length > 0 ? parsed : (parseBlocks([{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }]) ?? []);
       const at = typeof opts.editedAt === 'number' && Number.isSafeInteger(opts.editedAt) && opts.editedAt >= 0 ? opts.editedAt : Date.now();
       const db = this.roomEnv.DB;
-      const copy = flushStatements(db, this.name, list, { ...this.clock, lastEditAt: at, lastEditBy: by.id });
+      // The copy lands only while the page is the open run's (P8-R92 F5): after close nothing is written.
+      const copy = flushStatements(db, this.name, list, { ...this.clock, lastEditAt: at, lastEditBy: by.id }, { run: opts.run });
       if (copy.length === 0) return { ok: false, code: 'content_too_large' };
       const refs = blockRefs(list, this.name);
       const pages = [...refs.pages].sort();
+      // The record's item is room-pending until the DO stores its hash (P8-R92 F1): if this room fails
+      // after its D1 write, the resend brings the body here again instead of reading D1 as done.
+      const mark = typeof opts.item === 'string'
+        ? [db.prepare(`UPDATE import_items SET hash = ?3 WHERE source_id = ?1 AND run_id = ?2 AND EXISTS (SELECT 1 FROM pages WHERE id = ?4 AND import_run = ?2)
+            AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'open')`).bind(opts.item, opts.run, ROOM_PENDING, this.name)]
+        : [];
       let written: D1Result[];
       try {
-        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages)]);
+        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark]);
       } catch (e) {
         this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
         return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
       }
-      if ((written[0]?.meta.changes ?? 0) === 0) return { ok: false, code: 'page_not_found' };
-      writeBlocks(this.document, list, 'replace', IMPORT);
+      if ((written[0]?.meta.changes ?? 0) === 0) {
+        const state = await db.prepare(`SELECT (SELECT state FROM import_runs WHERE id = ?1) AS state, (SELECT import_run FROM pages WHERE id = ?2) AS run`)
+          .bind(opts.run, this.name).first<{ state: string | null; run: string | null }>();
+        return { ok: false, code: state?.state !== 'open' || state?.run !== opts.run ? 'import_closed' : 'page_not_found' };
+      }
+      // A resend after this room already took the body (its item hash was not stored) changes nothing here.
+      let same = false;
+      try {
+        same = JSON.stringify(readBlocks(this.document)) === JSON.stringify(list);
+      } catch {
+        same = false;
+      }
+      if (!same) {
+        try {
+          this.importWrite(list);
+        } catch (e) {
+          // D1 holds the body, this room does not: the record's item stays room-pending and the resend comes here again (P8-R92 F1).
+          this.warnOnce('ROOM_IMPORT_WRITE_FAILED', errorKind(e));
+          return { ok: false, code: 'content_save_retry' };
+        }
+      }
       const c = this.clock;
       if (at >= c.lastEditAt) {
         c.lastEditAt = at;
@@ -1469,10 +1499,15 @@ export class PageRoom extends YServer {
       // The body's links and mentions are what D1 now holds: the next copy notifies none of them.
       this.saveRefs({ pages, users: refs.users.map((u) => `${u.block}:${u.user}`) });
       this.saveLocal();
-      return { ok: true };
+      return { ok: true, rows_written: written.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0) };
     });
     this.running = run.catch(() => {});
     return run;
+  }
+
+  /** The import's Yjs write of a body (one transaction, origin IMPORT); a test seam for a room that fails after its D1 write. */
+  importWrite(list: Block[]): void {
+    writeBlocks(this.document, list, 'replace', IMPORT);
   }
 
   /**
