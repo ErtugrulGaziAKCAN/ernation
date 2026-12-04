@@ -1,7 +1,8 @@
 // Comments (Plan 8 Task 7, F21): the crawl is sized by calls, not by blocks. Every page and row gets a
 // page-level `GET /v1/comments?block_id=<page>`; every block with text on a plain page gets its own
-// call; blocks of rows are scanned only when `blockComments` is `all`, or `auto` and the call estimate
-// stays within `blockCommentCallCap` — otherwise `comment:block_unscanned` is noted once per database.
+// call; blocks of rows are scanned when `blockComments` is `all` (the default since Task 11b), or
+// `auto` and the call estimate stays within `blockCommentCallCap` — otherwise `comment:block_unscanned`
+// is noted once per database.
 // Notion returns open comments only; resolved ones are a reported gap (P8-R4). Cached as
 // `extract/comments/<page>.json` when the page has any.
 import type { NotionComment } from '../notion/types';

@@ -13,7 +13,11 @@ export type Req = { method: string; path: string; search: URLSearchParams; body?
 
 type Fault = { status: number; code: string; times: number; headers?: Record<string, string> };
 
-export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean } = {}) {
+/**
+ * `partialViews`: the views list answers each view as `{ object, id }` only (as the real API did in
+ * the Task 11 rehearsal) and `GET /v1/views/:id` gives the whole view.
+ */
+export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean; partialViews?: boolean } = {}) {
   const pageSize = o.pageSize ?? 2;
   const log: Req[] = [];
   const fileLog: { url: string; status: number }[] = [];
@@ -99,7 +103,12 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
     }
     if (method === 'GET' && path === '/v1/views' && o.viewsEndpoint) {
       const views = ws.views.get(q.get('database_id') ?? '');
-      return views ? json(200, list(views, q.get('start_cursor'), q.get('page_size'))) : notFound();
+      const shown = o.partialViews ? views?.map((v) => ({ object: 'view', id: (v as { id: string }).id })) : views;
+      return shown ? json(200, list(shown, q.get('start_cursor'), q.get('page_size'))) : notFound();
+    }
+    if (method === 'GET' && o.viewsEndpoint && (m = path.match(/^\/v1\/views\/([^/]+)$/))) {
+      const v = [...ws.views.values()].flat().find((x) => (x as { id?: string }).id === m![1]);
+      return v ? json(200, fresh(v)) : notFound();
     }
     return error(400, 'invalid_request_url');
   }

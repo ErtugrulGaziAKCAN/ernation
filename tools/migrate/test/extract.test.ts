@@ -208,11 +208,11 @@ describe('extract', () => {
     expect(notes.filter((n) => n.key === 'comment:block_unscanned').map((n) => n.id)).toEqual([IDS.database]);
     expect(capped.commentCalls).toBe(targets.length);
 
-    // `all` scans the row blocks too.
+    // `all` (the default since Task 11b, P8-R95 g: every block comment is read) scans the row blocks too.
     await rm(dir, { recursive: true, force: true });
     dir = runDir('r', base);
     const all = fakeNotion(workspace());
-    await run(all, { config: { blockComments: 'all' } });
+    await run(all);
     for (const b of rowBlocks) expect(commentTargets(all.log)).toContain(b);
     const allNotes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string }[];
     expect(allNotes).toEqual([]);
@@ -329,6 +329,17 @@ describe('extract', () => {
     const rest = fakeNotion(workspace(), { viewsEndpoint: true });
     await run(rest, { inventory: inv });
     expect(await read('views', IDS.database)).toMatchObject({ source: 'rest', views: [{ object: 'view', name: 'Tablo', type: 'table' }] });
+  });
+
+  // Task 11b (P8-R95 d): the rehearsal's views list answered every view as `{ object, id }`; each
+  // such partial view is read whole with `GET /v1/views/:id` (one call per view).
+  it('a view the list answers partially is read whole by its id', async () => {
+    const ws = workspace();
+    const listed = ws.views.get(IDS.database)!;
+    const fake = fakeNotion(ws, { viewsEndpoint: true, partialViews: true });
+    await run(fake);
+    expect(await read('views', IDS.database)).toMatchObject({ source: 'rest', views: listed.map((v) => ({ id: (v as { id: string }).id, type: (v as { type: string }).type })) });
+    expect(fake.log.filter((r) => r.path.startsWith('/v1/views/')).map((r) => r.path)).toEqual(listed.map((v) => `/v1/views/${(v as { id: string }).id}`));
   });
 
   it('the Notion token never reaches the file host and no write request is made', async () => {
