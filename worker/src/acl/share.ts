@@ -1,4 +1,4 @@
-import { effectiveLevel, isLevel, type Level } from '@ernation/shared';
+import { atLeast, effectiveLevel, isLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { hasCapability, isAgent, type AuthUser } from '../auth/session';
@@ -42,7 +42,8 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
   const access = liveLevel(found, 'view');
   // What the menu shows is a read: the level without the import cap (P8-R74); every change is refused.
-  const { page, grants, principals, readLevel: level } = access;
+  // The `full` branch goes by the ACL level alone: a row grant never shares (R10/F5, D10).
+  const { page, grants, principals, aclLevel: level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.
@@ -65,8 +66,15 @@ function liveLevel(access: PageAccess | null, need: 'view' | 'full'): PageAccess
   return checkLevel(access, need);
 }
 
-/** The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. */
-const requireShareable = (access: PageAccess | null): PageAccess => liveLevel(access, 'full');
+/**
+ * The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. ACL
+ * `full`, as the write's guard (`hasFullSql`): a row grant never shares or invites (R10/F5).
+ */
+function requireShareable(access: PageAccess | null): PageAccess {
+  const shareable = liveLevel(access, 'full');
+  if (!atLeast(shareable.aclLevel, 'full')) fail(403, 'forbidden');
+  return shareable;
+}
 
 /** A page people may be given access to: shareable, and no database template (they follow the database's sharing, F43). */
 function requireGrantable(access: PageAccess | null): PageAccess {

@@ -11,7 +11,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
-import { requireNotImported } from '../import/lock';
+import { importCapSql, requireNotImported } from '../import/lock';
 import { pageDetailWithBacklinksSql } from './backlinks';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
@@ -539,25 +539,37 @@ const SUBTREE = `WITH RECURSIVE sub(id) AS (
 /**
  * SQL true when a page below ?1 (trashed or not) with its own permissions gives
  * the caller ?2 less than `full`. Its inheriting descendants share its ACL, and
- * the rest of the subtree shares ?1's, so this covers every page below ?1.
+ * the rest of the subtree shares ?1's, so this covers every page below ?1. ACL-only (the import
+ * cap kept): a row grant never moves a subtree (R10/F5).
  */
 const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (SELECT id FROM sub) AND d.id <> ?1 AND d.perm_custom = 1
-    AND ${rankOnPageSql('d', '?2')} < 5)`;
+    AND ${importCapSql('d', aclRankSql('d', '?2'))} < 5)`;
 
 /**
  * SQL true while user ?2 may trash or restore page ?1: `full`, or `edit_content` on an unlocked
- * row (spec §7, P4-R14; a locked row needs `full`, P4-R60 M6).
+ * row (spec §7, P4-R14; a locked row needs `full`, P4-R60 M6). ACL-only (`hasFullSql` and the
+ * capped ACL rank): a row grant never trashes or restores a row or a subtree (R10/F5, D10).
  */
 const TRASH_RIGHT = (allowTrashed: boolean) => `(${hasFullSql('?1', '?2', { allowTrashed })}
-  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND tr.locked = 0 AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
+  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND tr.locked = 0 AND ${importCapSql('tr', aclRankSql('tr', '?2'))} >= ${rankOf('edit_content')}))`;
+
+/**
+ * The rights a row grant never gives (sharing, moves, trash, restore, purge: R10/F5): 403 when the
+ * caller's ACL-only level (`aclLevel`) is below `need`, as the SQL guard (`hasFullSql`, the ACL rank)
+ * refuses it. After `checkLevel`/`requireLive`, so a hidden page stays 404 and an imported one 409.
+ */
+function requireAclLevel(access: PageAccess, need: Level): PageAccess {
+  if (!atLeast(access.aclLevel, need)) fail(403, 'forbidden');
+  return access;
+}
 
 /** SQL (over page ?1) that keeps an agent's write off a template's tree (P6-R68): its batch writes before the check reads. */
 const agentTemplateRule = (me: AuthUser) =>
   isAgent(me) ? ` AND NOT EXISTS (SELECT 1 FROM pages tt WHERE tt.id = ?1 AND (tt.template = 1 OR tt.under_template = 1))` : '';
 
-/** A row below `full` cannot trash or restore it while it is locked (409 page_locked). */
+/** A row below `full` (ACL-only: a grant never trashes) cannot trash or restore it while it is locked (409 page_locked). */
 function checkRowLock(access: PageAccess): void {
-  if (access.page.kind === 'row' && access.page.locked && access.level !== 'full') fail(409, 'page_locked');
+  if (access.page.kind === 'row' && access.page.locked && access.aclLevel !== 'full') fail(409, 'page_locked');
 }
 
 /**
@@ -585,8 +597,10 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     )}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
-  const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const need = access?.page.kind === 'row' ? 'edit_content' : 'full';
+  const checked = requireLive(access, need);
   requireTemplateWrite(me, checked);
+  requireAclLevel(checked, need);
   checkRowLock(checked);
   if (checked.page.kind === 'row') {
     if (!env) throw new Error('trashPage: a row needs env');
@@ -638,8 +652,10 @@ export async function restorePage(
     db.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?3, edited_by = ?2 WHERE id = ?1 AND ${guard}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
-  const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const need = access?.page.kind === 'row' ? 'edit_content' : 'full';
+  const checked = checkLevel(access, need);
   requireTemplateWrite(me, checked);
+  requireAclLevel(checked, need);
   const { page } = checked;
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);
@@ -756,6 +772,8 @@ export async function movePage(
   const moving = requireLive(access, 'full');
   // Out of a template's tree or into one: template content, never an agent's (P6-R68).
   requireTemplateWrite(me, moving);
+  // ACL `full`, as the write's guard (hasFullSql): a row grant never moves a page (R10/F5).
+  requireAclLevel(moving, 'full');
   const { page } = moving;
   // Nothing moves out of a page of the open import run (Plan 8 F6) …
   requireNotImported({ import_run: page.parent_import_run });
@@ -1215,6 +1233,9 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   if (!UUID.test(id)) fail(404, 'page_not_found');
   const now = Date.now();
   const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
+  // ACL-only, as every right a row grant never gives (R10/F5): the root needs ACL `full`
+  // (hasFullSql) and `blocked` ranks the subtree's ACLs (aclRankSql), so a row's `full` grant never
+  // purges it or a subtree.
   const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}`);
   const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
@@ -1251,7 +1272,8 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
     ).bind(id, now),
     ...purgeStatements(db, set, [id, now], now),
   ]);
-  if (!access || access.readLevel !== 'full') fail(404, 'page_not_found');
+  // The ACL level, uncapped (the root guard's hasFullSql): a `full` row grant gets the answer anyone below full gets.
+  if (!access || access.aclLevel !== 'full') fail(404, 'page_not_found');
   // A page of the open import run is never deleted (Plan 8 F25): the batch's guard (hasFullSql) held it already.
   requireNotImported(access.page);
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');

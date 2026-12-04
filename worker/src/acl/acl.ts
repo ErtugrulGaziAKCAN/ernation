@@ -21,6 +21,15 @@ import { importCapSql, requireNotImported } from '../import/lock';
 //   - a page, database or row of the open Notion import run (`pages.import_run`, Plan 8 F6) is at
 //     most `view` in SQL (`rankOnPageSql`, `hasFullSql`), and `checkLevel` refuses anything above
 //     `view` on it with 409 import_locked: it is read-only for everyone until the run closes.
+// Row grants (Plan 5b): a database row's page also takes the level its people properties grant
+// the caller (`row_access`, derived by migration 0036's triggers). The level is the higher of the
+// ACL level and the grant, then the import cap (R8/F3). A grant applies only to the row page
+// itself (its sub-pages keep the database's ACL), only on a live teamspace page or a private page
+// with its own c: ACL (never under p:, P5b-R1), never on a template or under one (R22/F17), and
+// never for a disabled account (`rowGrantAppliesSql`, `rowGrantApplies`). In a set of ACLs
+// (`myAclsSql`) a grant is the synthetic id `r:<row>`, never stored in `pages.acl_id` or
+// `acl_grants`; a page-set query tests a page with `pageSeenSql` / `pageRankInSql`. A grant never
+// shares, moves, trashes, restores or purges: `hasFullSql` and those guards stay ACL-only (R10/F5).
 // An invisible page is a 404 on every route, never a 403.
 
 /** `via` (an AuthUser's): which credential proved the caller; absent or 'session' for the web session. */
@@ -81,8 +90,22 @@ export type Grant = { principal: string; level: Level; name: string | null };
  * `level`: what the caller may do; a page of the open import run is at most `view` (Plan 8 F6, the
  * cap applied once here). `readLevel`: the same without that cap, for reads gated on a level (the
  * history of a page, a guest's export, what a query shows): the lock caps writes only (P8-R74).
+ * Both include the row grant (the higher of ACL and grant, then the cap, R8/F3); `aclLevel` does not.
  */
-export type PageAccess = { page: PageInfo; level: Level; readLevel: Level; grants: Grant[]; principals: string[] };
+export type PageAccess = {
+  page: PageInfo;
+  level: Level;
+  readLevel: Level;
+  /**
+   * The ACL-only level, uncapped (no row grant): what sharing, invites, moves, trash, restore and
+   * purge go by, as `hasFullSql` and the ACL-only guards do (R10/F5), and the share menu's `full` branch.
+   */
+  aclLevel: Level;
+  /** The caller's row grant on this page when it applies (`rowGrantApplies`), else null. */
+  rowGrant: Level | null;
+  grants: Grant[];
+  principals: string[];
+};
 
 /**
  * SQL that is true when principal column `col` is one of user `uid`'s
@@ -105,7 +128,8 @@ export function principalMatchSql(col: string, uid: string): string {
  * true when `uid` still has `full` after that grant is replaced: a write
  * guarded by it cannot take the caller's own `full` away, even when two
  * requests race. Trashed pages count only with `allowTrashed`. A page of the open import run is
- * never `full` (Plan 8 F6).
+ * never `full` (Plan 8 F6). ACL-only: a row grant never shares, moves, trashes or purges, so a
+ * `full` row grant never makes this true (R10/F5).
  */
 export function hasFullSql(page: string, uid: string, opts: { change?: { principal: string; level: string }; allowTrashed?: boolean } = {}): string {
   const match = (col: string) => `CASE WHEN fp.space_kind = 'private' THEN ${col} = 'u:' || ${uid} ELSE ${principalMatchSql(col, uid)} END`;
@@ -205,10 +229,10 @@ export async function principalsOf(db: D1Database, user: Caller): Promise<string
 }
 
 /**
- * The page, the caller's level on it, its ACL's grants (with names) and the
- * caller's principals, in one batched D1 round trip. `extra` statements ride in
- * the same batch; their results come back in `extra`. Null when the page does
- * not exist.
+ * The page, the caller's level on it, its ACL's grants (with names), the caller's principals and
+ * their row grant on it (`row_access`), in one batched D1 round trip. `extra` statements ride in
+ * the same batch; their results come back in `extra`. Null when the page does not exist. The row
+ * grant costs one primary-key probe (a row read only when the caller holds one).
  */
 export async function pageAccess(
   db: D1Database,
@@ -219,7 +243,7 @@ export async function pageAccess(
   if (!UUID.test(pageId)) {
     return { access: null, extra: extra.length ? await db.batch(extra) : [] };
   }
-  const [pageRes, grantRes, memberRes, ...rest] = await db.batch<Record<string, unknown>>([
+  const [pageRes, grantRes, memberRes, rowGrantRes, ...rest] = await db.batch<Record<string, unknown>>([
     db.prepare(
       `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at, p.template, p.under_template, p.import_run,
               t.name AS ts_name, t.access AS ts_access, t.archived_at AS ts_archived_at, (t.id IS NOT NULL) AS ts_exists,
@@ -239,6 +263,8 @@ export async function pageAccess(
        ORDER BY g.principal`,
     ).bind(pageId),
     membershipsStmt(db, user.id),
+    // The caller's row grant (Plan 5b): applied below only where `rowGrantApplies` says so.
+    db.prepare('SELECT level FROM row_access WHERE page_id = ?1 AND user_id = ?2').bind(pageId, user.id),
     ...extra,
   ]);
   const page = pageRes?.results[0] as PageInfo | undefined;
@@ -247,18 +273,60 @@ export async function pageAccess(
   // keep their own SQL guard (agentTemplateRule and the like), so none lands on one.
   if (hidesTemplates(user) && (page.template || page.under_template)) return { access: null, extra: rest };
   const principals = principalsFrom(user, (memberRes?.results ?? []) as Membership[]);
-  const { level, grants } = levelFrom(page, user, (grantRes?.results ?? []) as Grant[], principals);
+  const stored = (rowGrantRes?.results[0] as { level: Level } | undefined)?.level ?? null;
+  const rowGrant = stored !== null && rowGrantApplies(page) ? stored : null;
+  // The higher of the ACL level and the grant (`readLevel`), then the import cap (`level`, R8/F3).
+  const { level: readLevel, aclLevel, grants } = levelFrom(page, user, (grantRes?.results ?? []) as Grant[], principals, rowGrant);
   // A page of the open import run is at most `view` (Plan 8 F6); `readLevel` keeps the reader's own.
-  const capped = page.import_run !== null && rankOf(level) > rankOf('view') ? 'view' : level;
-  return { access: { page, level: capped, readLevel: level, grants, principals }, extra: rest };
+  const capped = page.import_run !== null && rankOf(readLevel) > rankOf('view') ? 'view' : readLevel;
+  return { access: { page, level: capped, readLevel, aclLevel, rowGrant, grants, principals }, extra: rest };
+}
+
+/**
+ * Whether a row grant counts on `page` (the TypeScript twin of `rowGrantAppliesSql`): a database
+ * row, no template and not under one (R22/F17), not under an implicit `p:` ACL (P5b-R1), and a
+ * private page (then shared: c:) or a page of a live teamspace. A disabled account never gets
+ * here (`requireUser` refuses it).
+ */
+export function rowGrantApplies(page: {
+  kind: string;
+  template?: number;
+  under_template?: number;
+  acl_id: string;
+  space_kind: string;
+  ts_exists: number;
+  ts_archived_at: number | null;
+}): boolean {
+  return (
+    page.kind === 'row' &&
+    page.template === 0 &&
+    page.under_template === 0 &&
+    !page.acl_id.startsWith('p:') &&
+    (page.space_kind === 'private' || (!!page.ts_exists && page.ts_archived_at === null))
+  );
 }
 
 /**
  * `pageAccess`'s rule: the caller's level on a page from its space, ACL, teamspace state, the ACL's
  * grants and the caller's principals; and the grants that apply (an implicit `p:` ACL has its
  * owner's only). Also for a route that reads these in its own statement (Plan 7 Task 5's blocks).
+ * `rowGrant`: the caller's stored row grant on the page (`row_access`); the level is the higher of
+ * the ACL level and it where `rowGrantApplies` (never lower). `aclLevel`: the ACL level alone.
+ * The import cap is the caller's to apply after (`pageAccess`).
  */
 export function levelFrom<G extends { principal: string; level: Level; name?: string | null }>(
+  page: { kind: string; template?: number; under_template?: number; space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null },
+  user: { id: string },
+  stored: G[],
+  principals: string[],
+  rowGrant: Level | null = null,
+): { level: Level; aclLevel: Level; grants: (G | Grant)[] } {
+  const { level: aclLevel, grants } = aclLevelFrom(page, user, stored, principals);
+  const level = rowGrant !== null && rowGrantApplies(page) && rankOf(rowGrant) > rankOf(aclLevel) ? rowGrant : aclLevel;
+  return { level, aclLevel, grants };
+}
+
+function aclLevelFrom<G extends { principal: string; level: Level; name?: string | null }>(
   page: { space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null },
   user: { id: string },
   stored: G[],
@@ -295,19 +363,38 @@ export const levelOfRankSql = (expr: string) =>
 export const rankOf = (l: Level) => LEVELS.indexOf(l);
 
 /**
+ * Which row grants `myAclsSql` adds as `r:<row>` entries: every one of the caller's (`'all'`),
+ * none (`'none'`: the ACL set alone, for readers that never list rows, such as the tree), or only
+ * those in the databases of `databases`, an SQL expression of a JSON array of database ids.
+ */
+export type RowGrantScope = 'all' | 'none' | { databases: string };
+
+/**
  * The ACLs whose pages user `uid` (SQL expression) can see, each with the
  * caller's rank on it: `SELECT acl_id, r`. Their own private section and the
  * c: ACLs of their own private pages are `full`; any other ACL needs a grant
  * above `none` to one of their principals and a live teamspace (t:, and c: of
  * a teamspace page); a c: ACL of someone else's private page counts only its
- * u: grant to the caller (R13). The same rule as `pageAccess`.
+ * u: grant to the caller (R13). The same rule as `pageAccess`. With `rows`
+ * (default `'all'`), also `('r:' || page_id, rank)` for each of the caller's row
+ * grants that applies (`rowGrantAppliesSql`): a page is in the set when its
+ * `acl_id` or its `r:<id>` is (`pageSeenSql`, `pageRankInSql`), never by `acl_id` alone.
  *
  * Read cost (R23): the grants are found from the caller's principals
  * (idx_acl_grants_principal) and their own shared private pages through
  * idx_pages_private_custom, so it reads rows in proportion to what the caller
- * can see, never every grant or page of the workspace.
+ * can see, never every grant or page of the workspace; plus ≤ 3 rows per grant
+ * in the scoped databases (its `row_access_user` entry, the row page, its teamspace).
  */
-export function myAclsSql(uid: string): string {
+export function myAclsSql(uid: string, rows: RowGrantScope = 'all'): string {
+  const grants =
+    rows === 'none'
+      ? ''
+      : `
+    UNION ALL
+    SELECT 'r:' || ra.page_id, ${rankSql('ra.level')} FROM row_access ra JOIN pages rp ON rp.id = ra.page_id
+    WHERE ra.user_id = ${uid}${typeof rows === 'object' ? ` AND ra.database_id IN (SELECT value FROM json_each(${rows.databases}))` : ''}
+      AND ${rowGrantAppliesSql('rp')}`;
   return `SELECT acl_id, MAX(r) AS r FROM (
     SELECT 'p:' || ${uid} AS acl_id, 5 AS r
     UNION ALL
@@ -322,7 +409,7 @@ export function myAclsSql(uid: string): string {
         WHERE cp.id = substr(g.acl_id, 3)
           AND ((cp.space_kind = 'teamspace' AND ct.id IS NOT NULL AND ct.archived_at IS NULL)
             OR (cp.space_kind = 'private' AND g.principal = 'u:' || ${uid})))
-      ELSE 0 END
+      ELSE 0 END${grants}
   ) GROUP BY acl_id`;
 }
 
@@ -336,29 +423,102 @@ export function myPrincipalsSql(uid: string): string {
 }
 
 /**
- * The rank of user `uid` on the page row aliased `p` (trashed or not): the
- * per-row form of `myAclsSql` and of `pageAccess`, for write guards and lists
- * of a few pages. A disabled user has rank 0. A page of the open import run is
- * at most `view` (1): every write guard over this rank refuses it (Plan 8 F6).
+ * SQL true when page alias `p` is seen in `set`, a CTE of `(acl_id, r)` built from `myAclsSql`:
+ * its ACL is in the set, or (a row only) its `r:<id>`. Both arms keep the `+`, and the `r:` arm is
+ * tested only for a row (`CASE`), so a walk's pinned seek never turns into a scan (R30/F25).
  */
-export function rankOnPageSql(p: string, uid: string): string {
-  return importCapSql(p, rankOnPageUncappedSql(p, uid));
+export function pageSeenSql(p: string, set: string): string {
+  return `(+${p}.acl_id IN (SELECT acl_id FROM ${set})
+      OR CASE WHEN +${p}.kind = 'row' THEN 'r:' || ${p}.id IN (SELECT acl_id FROM ${set}) ELSE 0 END)`;
 }
 
 /**
- * `rankOnPageSql` without the import cap: over a row aliased `p` that carries only `acl_id`,
- * `space_kind` and `space_id` (a set of ACLs, not pages: the rank is the same for every page of an
- * ACL), and for reads gated on a level (the trash list, a database version's preview; the lock caps
- * writes only, P8-R74). Its write callers check the import lock on the pages themselves.
+ * The caller's rank on page alias `p` from `set` (a CTE of `(acl_id, r)` from `myAclsSql`): the
+ * higher of its ACL's and, for a row only, its `r:<id>`'s; 0 when neither is in the set. The
+ * uncapped rank (`rankOnPageSql` before the import cap).
  */
-export function aclRankSql(p: string, uid: string): string {
-  return rankOnPageUncappedSql(p, uid);
+export function pageRankInSql(p: string, set: string): string {
+  return `MAX(COALESCE((SELECT MAX(ps.r) FROM ${set} ps WHERE ps.acl_id = +${p}.acl_id), 0),
+      CASE WHEN +${p}.kind = 'row' THEN COALESCE((SELECT MAX(ps.r) FROM ${set} ps WHERE ps.acl_id = 'r:' || ${p}.id), 0) ELSE 0 END)`;
 }
 
-function rankOnPageUncappedSql(p: string, uid: string): string {
+/**
+ * SQL true when a row grant counts on page alias `p` (`rowGrantApplies` is its TypeScript twin): a
+ * database row, no template and not under one (R22/F17), not under an implicit `p:` ACL (P5b-R1),
+ * and a private page (then shared: c:) or a page of a live teamspace. It does not check the user.
+ */
+export function rowGrantAppliesSql(p: string): string {
+  return `(+${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
+    AND (${p}.space_kind = 'private' OR EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL)))`;
+}
+
+/** The rank of `uid`'s stored row grant on page alias `p` (0 without one), not checking whether it applies. */
+const rowGrantProbeSql = (p: string, uid: string) =>
+  `COALESCE((SELECT ${rankSql('ga.level')} FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid}), 0)`;
+
+/** SQL true while user `uid` exists and is enabled. */
+const enabledSql = (uid: string) => `EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL)`;
+
+/**
+ * The rank (0 … 5) of user `uid`'s row grant on page alias `p`: 0 where no grant applies
+ * (`rowGrantAppliesSql`) or the account is disabled. It equals
+ * `CASE WHEN <rowGrantAppliesSql(p)> AND <uid enabled> THEN <the stored grant's rank> ELSE 0 END`,
+ * ordered for cost: a page that is no row (or a template, or under `p:`) never probes `row_access`
+ * (R14/F9), and the teamspace and account are read only for a grant that exists, so a row without
+ * one costs the primary-key probe alone.
+ */
+export function rowGrantRankSql(p: string, uid: string): string {
+  return `(CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
+    THEN COALESCE((SELECT CASE WHEN (${p}.space_kind = 'private' OR EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL))
+        AND ${enabledSql(uid)} THEN ${rankSql('ga.level')} ELSE 0 END
+      FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid}), 0)
+    ELSE 0 END)`;
+}
+
+/**
+ * The rank of user `uid` on the page row aliased `p` (trashed or not): the
+ * per-row form of `myAclsSql` and of `pageAccess`, for write guards and lists
+ * of a few pages. The higher of the ACL rank (`aclRankSql`) and the row grant
+ * (`rowGrantRankSql`), then the import cap: a page of the open import run is at
+ * most `view` (1), and every write guard over this rank refuses it (Plan 8 F6,
+ * R8/F3). A disabled user has rank 0. `p` must be a `pages` row (it reads `id`,
+ * `kind`, `template`, `under_template`); over a set of ACL tuples use `aclRankSql`.
+ *
+ * Written as one CASE equal to `importCapSql(p, CASE WHEN <disabled> THEN 0 ELSE
+ * MAX(aclRankSql(p, uid), rowGrantRankSql(p, uid)) END)` that reads the user and the
+ * teamspace once: a page that is no row reads exactly what `aclRankSql` reads.
+ */
+export function rankOnPageSql(p: string, uid: string): string {
+  const max = (where: string) => `COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = ${p}.acl_id AND ${where}), 0)`;
+  // The row grant once the space is known to allow one (rowGrantAppliesSql's other terms).
+  const grant = `CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
+      THEN ${rowGrantProbeSql(p, uid)} ELSE 0 END`;
+  return importCapSql(
+    p,
+    `(CASE
+    WHEN NOT ${enabledSql(uid)} THEN 0
+    WHEN ${p}.space_kind = 'private' THEN CASE
+      WHEN ${p}.space_id = ${uid} THEN 5
+      WHEN substr(${p}.acl_id, 1, 2) = 'c:' THEN MAX(${max(`rg.principal = 'u:' || ${uid}`)}, ${grant})
+      ELSE 0 END
+    WHEN EXISTS (SELECT 1 FROM teamspaces rt WHERE rt.id = ${p}.space_id AND rt.archived_at IS NULL)
+      THEN MAX(${max(principalMatchSql('rg.principal', uid))}, ${grant})
+    ELSE 0 END)`,
+  );
+}
+
+/**
+ * The ACL-only rank, uncapped: no row grant and no import cap. Over a row aliased `p` that carries
+ * only `acl_id`, `space_kind` and `space_id` (a set of ACLs, not pages: the rank is the same for
+ * every page of an ACL; a caller that ranks rows adds each row's own `rowGrantRankSql`), for reads
+ * gated on a level (the trash list, a database version's preview; the lock caps writes only,
+ * P8-R74), and, under `importCapSql`, for the rights a row grant never gives (trash, restore,
+ * purge: R10/F5). Its write callers check the import lock on the pages themselves.
+ */
+export function aclRankSql(p: string, uid: string): string {
   const max = (where: string) => `COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = ${p}.acl_id AND ${where}), 0)`;
   return `(CASE
-    WHEN NOT EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL) THEN 0
+    WHEN NOT ${enabledSql(uid)} THEN 0
     WHEN ${p}.space_kind = 'private' THEN CASE
       WHEN ${p}.space_id = ${uid} THEN 5
       WHEN substr(${p}.acl_id, 1, 2) = 'c:' THEN ${max(`rg.principal = 'u:' || ${uid}`)}
@@ -383,14 +543,6 @@ export function teamspaceRankSql(ts: string, uid: string): string {
       AND EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL)
     THEN COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = 't:' || ${ts} AND ${principalMatchSql('rg.principal', uid)}), 0)
     ELSE 0 END)`;
-}
-
-/**
- * Every ACL id whose pages the caller can see (`myAclsSql`). One D1 call.
- */
-export async function visibleAclIds(db: D1Database, user: Caller): Promise<string[]> {
-  const r = await db.prepare(`SELECT acl_id FROM (${myAclsSql('?1')})`).bind(user.id).all<{ acl_id: string }>();
-  return r.results.map((x) => x.acl_id);
 }
 
 /**

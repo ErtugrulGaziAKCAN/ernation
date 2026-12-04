@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { aclRankSql, rankOnPageSql } from '../acl/acl';
+import { aclRankSql, rowGrantRankSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
@@ -7,7 +7,7 @@ import type { AppEnv } from '../env';
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids } → { previews: [{ id, blocks }] }.
 // A board or gallery asks once per window of visible cards for the start of each card's body, not
 // one GET /api/pages/:id/content (up to 1.8 MB) per card. One D1 statement after the session
-// check: the caller's rank on each page in SQL (`rankOnPageSql`, as every read), so a page they
+// check: the caller's rank on each page in SQL (`rankOnPageSql`'s rule, as every read), so a page they
 // cannot see, a trashed one or an unknown id is simply absent (never an error, never its title).
 // D1 builds the answer: each body's first top-level blocks (at most PREVIEW_BLOCKS of them, read
 // by index) while their JSON stays within PREVIEW_BYTES; a first block alone above that is kept up
@@ -38,9 +38,10 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
 
 /**
  * The pages asked for (`?1`, a JSON id list): their access columns and body time only, read once
- * (`AS MATERIALIZED`); the caller's (`?2`) rank once per distinct (ACL, space) of them, since a rank
- * depends only on those columns (`rankOnPageSql`) and a database's rows nearly always share one
- * (review M1, as moves.ts does). A trashed page is ranked like any other and left out after, so it
+ * (`AS MATERIALIZED`); the caller's (`?2`) ACL rank once per distinct (ACL, space) of them, since an
+ * ACL rank depends only on those columns (`aclRankSql`) and a database's rows nearly always share one
+ * (review M1, as moves.ts does), and each row's own grant (Plan 5b, `rowGrantRankSql`: a row with
+ * none costs its primary-key probe, a page none). A trashed page is ranked like any other and left out after, so it
  * costs what a page the caller cannot see costs. Only then, for each visible page, its body is read
  * (by id) and its first blocks taken by index, kept while their running JSON size stays within
  * PREVIEW_BYTES (plain expressions: a window or `json_each` would read a temporary row per block,
@@ -49,7 +50,7 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
  */
 const PREVIEWS_SQL = `
 WITH pg AS MATERIALIZED (
-  SELECT p.id, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
+  SELECT p.id, p.kind, p.template, p.under_template, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
   FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))
 ),
 acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
@@ -59,7 +60,7 @@ FROM (
     (SELECT ${JOINED} FROM (SELECT *, ${SIZES} FROM (SELECT ${BLOCKS} FROM (SELECT COALESCE(b.content_json, '[]') AS body FROM pages b WHERE b.id = pg.id)))) AS blocks
   FROM pg JOIN acc ON acc.acl_id = pg.acl_id AND acc.space_kind = pg.space_kind AND acc.space_id IS pg.space_id
   -- One term, so the planner never checks the trash before the rank: a trashed page costs a hidden one's reads.
-  WHERE (acc.r > 0) + (pg.trashed_at IS NULL) = 2
+  WHERE (MAX(acc.r, ${rowGrantRankSql('pg', '?2')}) > 0) + (pg.trashed_at IS NULL) = 2
 ) x`;
 
 export const previews = new Hono<AppEnv>();

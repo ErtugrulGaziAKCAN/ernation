@@ -1,5 +1,5 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, type PropertyDef, type Schema } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { room } from '../rooms/page-room';
@@ -26,7 +26,7 @@ import {
 import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
-import { guardWritable } from '../import/lock';
+import { guardWritable, importCapSql } from '../import/lock';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -75,7 +75,8 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
+/** `seen`: whether the caller sees the row at all (`rankOnPageSql` > 0), where `r` is a narrower rank (restoreRow: rowRightSql's). */
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; seen?: number; template?: number; import_run: string | null };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
@@ -302,13 +303,19 @@ function rowValues(
 
 // --- sub-item trash and restore ----------------------------------------------------------------------
 
+/**
+ * The rank that may trash or restore row `r`: ACL-only under the import cap. A row grant never
+ * trashes or restores a row (R10/F5, D10), and bulk trash and restore never probe `row_access` (R14/F9).
+ */
+const rowRightRankSql = (r: string) => importCapSql(r, aclRankSql(r, '?2'));
+
 /** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6), a template edit (Plan 6 Task 8). */
 const rowRightSql = (r: string) =>
-  `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
+  `(${rowRightRankSql(r)} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rowRightRankSql(r)} >= ${FULL}) AND (${r}.template = 0 OR ${rowRightRankSql(r)} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
 function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore): DbResult<never> | null {
-  if (!access || access.r <= 0) return refuse(404, 'page_not_found');
+  if (!access || (access.seen ?? access.r) <= 0) return refuse(404, 'page_not_found');
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
   const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
@@ -320,9 +327,12 @@ function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore
   return null;
 }
 
-/** The access row of `rowId` (the caller's rank on it). */
+/**
+ * The access row of `rowId` for a restore: `r` is the rank rowRightSql goes by (ACL-only, capped: a
+ * row grant never restores), `seen` whether the caller sees the row at all (a grant counts there).
+ */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rowRightRankSql('p')} AS r, ${rankOnPageSql('p', '?2')} > 0 AS seen FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {

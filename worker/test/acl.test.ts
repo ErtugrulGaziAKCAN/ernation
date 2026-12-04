@@ -1,7 +1,13 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { levelOn, principalsOf, visibleAclIds } from '../src/acl/acl';
+import { levelOn, myAclsSql, principalsOf } from '../src/acl/acl';
 import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, share, type Who } from './helpers';
+
+/** Every ACL id whose pages the caller can see (`myAclsSql` without row grants; the helper it replaces had no callers, Plan 5b). */
+async function visibleAclIds(db: D1Database, user: Who): Promise<string[]> {
+  const r = await db.prepare(`SELECT acl_id FROM (${myAclsSql('?1', 'none')})`).bind(user.id).all<{ acl_id: string }>();
+  return r.results.map((x) => x.acl_id);
+}
 
 let owner: Who;
 let member: Who;
