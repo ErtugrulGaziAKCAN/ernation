@@ -23,7 +23,7 @@ import { placementChanged, placementStatement, type PlacementState } from './db-
 import { copyFits, flushStatements } from './flush';
 import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
-import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
+import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 import { VISIBLE_SQL } from '../export/export';
 
@@ -170,8 +170,6 @@ function connectionUid(connection: Connection): string | null {
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
-/** A connection that may not read comments (a token without `read_comments`, P7-R51): it never gets the `threads` map. */
-const commentBlind = (connection: Connection): boolean => identityOf(connection)?.comments === false;
 
 /** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
@@ -281,8 +279,6 @@ export class PageRoom extends YServer {
   recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
-  /** The agent connection of the socket whose message is applied (a token's, P7-C1), else null. */
-  editorVia: string | null = null;
   /** The in-memory cap of the document (tests set a small one). */
   maxDocBytes: number = ROOM_MAX_DOC_BYTES;
   /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
@@ -409,8 +405,6 @@ export class PageRoom extends YServer {
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
-      // Only once the library listens (onLoad's seed and load updates come before it and go to no one).
-      if (this.started) this.contentBroadcast = true;
       this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
       this.updates++;
@@ -420,8 +414,9 @@ export class PageRoom extends YServer {
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
       if (origin === THREAD_OP) return;
       const uid = this.editor ?? originUid(origin);
-      // Who wrote, with the agent connection it came through: their mentions use its budget (P7-C1).
-      const via = this.editor !== null ? this.editorVia : originVia(origin);
+      // Who wrote, with the agent connection a server-side write came through: their mentions use its
+      // budget (P7-C1). A socket is always a web session's (P7-R113).
+      const via = this.editor !== null ? null : originVia(origin);
       const now = Date.now();
       const c = this.clock;
       c.d1Dirty = true;
@@ -528,47 +523,15 @@ export class PageRoom extends YServer {
 
   /**
    * The connections the library broadcasts content and presence to: everyone but those held
-   * back by a running recheck, and while a document update goes out (`contentBroadcast`) the
-   * comment-blind ones (P7-R51), which get it without its threads from `sendBlind`. The room's
-   * own bookkeeping uses `everyone()`.
+   * back by a running recheck. The room's own bookkeeping uses `everyone()`.
    */
   getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
     const all = super.getConnections<TState>(tag);
-    const content = this.contentBroadcast;
-    if (this.held.size === 0 && !content) return all;
+    if (this.held.size === 0) return all;
     const held = this.held;
     return (function* () {
-      for (const c of all) if (!held.has(c.id) && !(content && commentBlind(c as Connection))) yield c;
+      for (const c of all) if (!held.has(c.id)) yield c;
     })();
-  }
-
-  /**
-   * True from the room's first `update` listener to the last one: the library's own listener in
-   * between broadcasts the update through `getConnections`, which then leaves comment-blind
-   * connections out.
-   */
-  private contentBroadcast = false;
-  /** The library's listeners are registered (onStart is done). */
-  private started = false;
-
-  /** Registered after the library's listeners: the update, without its threads, to the comment-blind connections it skipped. */
-  async onStart(): Promise<void> {
-    await super.onStart();
-    this.started = true;
-    this.document.on('update', (update: Uint8Array) => {
-      this.contentBroadcast = false;
-      this.sendBlind(update);
-    });
-  }
-
-  /** `update` without its threads (P7-R51) to every open comment-blind connection not held back by a recheck (those get it at its end). */
-  private sendBlind(update: Uint8Array): void {
-    let message: Uint8Array | null = null;
-    for (const c of this.everyone()) {
-      if (c.readyState !== OPEN || this.held.has(c.id) || !commentBlind(c)) continue;
-      message ??= updateMessage(withoutThreads(this.document, update));
-      sendQuietly(c, message);
-    }
   }
 
   private everyone(): Iterable<Connection> {
@@ -649,12 +612,12 @@ export class PageRoom extends YServer {
         return;
       }
       const identity = identityOf(c)!;
-      const write = access.contentWrite && roomWrite(access.level, access.trashed, access.template, identity.credential.kind);
+      const write = roomWrite(access.level, access.trashed, access.template);
       c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
       allowed.add(c.id);
       if (updates.length > 0) {
         const merged = Y.mergeUpdates(updates);
-        sendQuietly(c, updateMessage(identity.comments ? merged : withoutThreads(this.document, merged)));
+        sendQuietly(c, updateMessage(merged));
       }
       if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
       if (missedFits) this.sendCustomMessage(c, JSON.stringify({ type: 'fits' }));
@@ -734,16 +697,6 @@ export class PageRoom extends YServer {
         // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
         // only writer, F2), and within the in-memory cap.
         const sub = kind === MESSAGE_SYNC ? decoding.readVarUint(d) : -1;
-        // A comment-blind connection's sync step 1 (P7-R51): the room's answer without its threads.
-        if (kind === MESSAGE_SYNC && sub === syncProtocol.messageYjsSyncStep1 && commentBlind(connection)) {
-          const missing = Y.encodeStateAsUpdate(this.document, decoding.readVarUint8Array(d));
-          const out = encoding.createEncoder();
-          encoding.writeVarUint(out, MESSAGE_SYNC);
-          encoding.writeVarUint(out, syncProtocol.messageYjsSyncStep2);
-          encoding.writeVarUint8Array(out, withoutThreads(this.document, missing));
-          sendQuietly(connection, encoding.toUint8Array(out));
-          return;
-        }
         if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
           const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
           if (verdict === 'threads' || verdict === 'forged') {
@@ -775,12 +728,10 @@ export class PageRoom extends YServer {
       }
     }
     this.editor = connectionUid(connection);
-    this.editorVia = identityOf(connection)?.via ?? null;
     try {
       super.handleMessage(connection, message);
     } finally {
       this.editor = null;
-      this.editorVia = null;
     }
     // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
     // pending before it (every update is checked, and a load clears the queue), so whatever Yjs

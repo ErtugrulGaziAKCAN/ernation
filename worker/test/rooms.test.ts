@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/index';
 import type { Env } from '../src/env';
-import { checkRoomAccess } from '../src/rooms/access';
+import { checkRoomAccess, parseIdentity } from '../src/rooms/access';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import {
   bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, sha256Hex, type Who,
@@ -132,7 +132,7 @@ describe('GET /api/rooms/:id refusals', () => {
     expect(counting.calls()).toBe(2);
     const recheck = countingDb(e.DB);
     const hash = await sha256Hex(/^ern_session=(.*)$/.exec(ali.cookie)![1]!);
-    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false, template: false, contentWrite: true });
+    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false, template: false });
     expect(recheck.calls()).toBe(1);
     console.log('room rows_read', JSON.stringify({ upgrade: counting.rowsRead(), recheck: recheck.rowsRead() }));
     // Measured 10 (session 3 + pageAccess 7) and 7 here; both grow only with the page's grants and the caller's teamspaces.
@@ -178,19 +178,26 @@ describe('room write rights', () => {
     a.close();
   });
 
-  it("an ern_ token connects with its owner's level", async () => {
-    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
-    const writer = await connectRoom(page, { token: await mintToken(ali) });
-    const reader = await connectRoom(page, { token: await mintToken(bea) });
-    await Promise.all([writer.synced, reader.synced]);
-    type(reader, 'Okuyucu jetonu');
-    await reader.roundTrip();
-    type(writer, 'Yazar jetonu');
-    await until(async () => (await roomText(page)).includes('Yazar jetonu'), 3000, 'the token edit');
-    await until(() => docText(reader.doc).includes('Yazar jetonu'), 3000, 'the reader');
-    expect(await roomText(page)).not.toContain('Okuyucu jetonu');
-    writer.close();
-    reader.close();
+  it('an ern_ token is refused before any page is read, whatever the id names (P7-R113)', async () => {
+    const writable = await pageFor([[ali, 'edit_content']]);
+    const hidden = await pageFor([[bea, 'edit']]);
+    const token = await mintToken(ali);
+    for (const page of [writable, hidden, crypto.randomUUID()]) {
+      const res = await roomRequest(page, { token });
+      expect(res.webSocket).toBeNull();
+      expect(await errorOf(res), page).toEqual({ status: 403, code: 'account_session_required' });
+    }
+    // No room was started for it.
+    const ids = await listDurableObjectIds(e.PAGE_ROOM);
+    expect(ids.some((id) => id.equals(e.PAGE_ROOM.idFromName(writable)))).toBe(false);
+    // A token without read_content is refused by the capability gate first.
+    const minted = await SELF.fetch(`${ORIGIN}/api/tokens`, {
+      method: 'POST',
+      headers: { cookie: ali.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Yorum', capabilities: ['read_comments'] }),
+    });
+    const blind = ((await minted.json()) as { token: string }).token;
+    expect((await errorOf(await roomRequest(writable, { token: blind }))).status).toBe(403);
   });
 
   it('a trashed page opens read-only', async () => {
@@ -370,121 +377,9 @@ describe('rechecks of connections that only listen', () => {
     a.close();
   });
 
-  it('an ern_ token revoked while connected is closed out', async () => {
-    const page = await pageFor([[ali, 'edit']]);
-    const token = await mintToken(ali);
-    const c = await connectRoom(page, { token });
-    await c.synced;
-    await recheckAll(page);
-    await e.DB.prepare('UPDATE api_tokens SET revoked_at = 1 WHERE token_hash = ?').bind(await sha256Hex(token)).run();
-    c.sendAwareness();
-    await until(() => c.closed !== null, 3000, 'close');
-    expect(c.closed!.code).toBe(4403);
-  });
-
-  it('a token without update_content reads the live page but writes nothing, also after a recheck (Plan 7 Task 1)', async () => {
-    const page = await pageFor([[ali, 'edit']]);
-    const minted = await SELF.fetch(`${ORIGIN}/api/tokens`, {
-      method: 'POST',
-      headers: { cookie: ali.cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ label: 'Salt okunur', capabilities: ['read_content'] }),
-    });
-    const { token } = (await minted.json()) as { token: string };
-    const writer = await open(page, ali);
-    const c = await connectRoom(page, { token });
-    await c.synced;
-    type(c, 'Salt okunur jeton');
-    await c.roundTrip();
-    expect(await roomText(page)).not.toContain('Salt okunur jeton');
-    await recheckAll(page);
-    c.sendAwareness();
-    await c.roundTrip();
-    type(c, 'Denetimden sonra');
-    await c.roundTrip();
-    expect(await roomText(page)).not.toContain('Denetimden sonra');
-    // It still reads what others write.
-    type(writer, 'Sahibin yazısı');
-    await until(() => docText(c.doc).includes('Sahibin yazısı'), 3000, 'the reader');
-    writer.close();
-    c.close();
-  });
-
-  it('a token whose stored capability list is malformed stays connected, read-only, through a recheck (review m7)', async () => {
-    const page = await pageFor([[ali, 'edit']]);
-    const token = await mintToken(ali);
-    const c = await connectRoom(page, { token });
-    await c.synced;
-    await e.DB.prepare(`UPDATE api_tokens SET capabilities = 'bozuk' WHERE token_hash = ?`).bind(await sha256Hex(token)).run();
-    await recheckAll(page);
-    c.sendAwareness();
-    await c.roundTrip();
-    type(c, 'Bozuk listeyle');
-    await c.roundTrip();
-    expect(c.closed).toBeNull();
-    expect(await roomText(page)).not.toContain('Bozuk listeyle');
-    c.close();
-  });
-
-  it('a token without read_comments never receives comment threads: not in the first sync, not live (P7-R51)', async () => {
-    const page = await pageFor([[ali, 'edit']]);
-    const tokenFor = async (capabilities: string[]) => {
-      const res = await SELF.fetch(`${ORIGIN}/api/tokens`, {
-        method: 'POST',
-        headers: { cookie: ali.cookie, 'content-type': 'application/json' },
-        body: JSON.stringify({ label: capabilities.join('+'), capabilities }),
-      });
-      return ((await res.json()) as { token: string }).token;
-    };
-    const thread = (text: string) =>
-      SELF.fetch(`${ORIGIN}/api/pages/${page}/threads`, {
-        method: 'POST',
-        headers: { cookie: ali.cookie, 'content-type': 'application/json' },
-        body: JSON.stringify({ initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }] }, metadata: { anchor: 'page' } }),
-      });
-    expect((await thread('ILKGIZLIYORUM')).status).toBe(200);
-    /** Every binary frame a socket gets, as Latin-1 text (comment bodies travel as UTF-8 JSON). */
-    const frames = (c: RoomClient) => {
-      const seen: string[] = [];
-      c.ws.addEventListener('message', (ev) => {
-        if (typeof ev.data !== 'string') seen.push(String.fromCharCode(...new Uint8Array(ev.data as ArrayBuffer)));
-      });
-      return seen;
-    };
-    const blind = await connectRoom(page, { token: await tokenFor(['read_content', 'update_content', 'insert_content']) });
-    const blindFrames = frames(blind);
-    const full = await connectRoom(page, { token: await tokenFor(['read_content', 'read_comments']) });
-    const fullFrames = frames(full);
-    await Promise.all([blind.synced, full.synced]);
-    await until(() => fullFrames.join('').includes('ILKGIZLIYORUM'), 3000, 'the full token gets the thread');
-    expect(blindFrames.join('')).not.toContain('ILKGIZLIYORUM');
-    expect(blind.doc.getMap(THREADS_MAP).size).toBe(0);
-    expect(full.doc.getMap(THREADS_MAP).size).toBe(1);
-
-    // A live thread and a body edit: the body reaches both, the thread only the full token.
-    expect((await thread('CANLIGIZLIYORUM')).status).toBe(200);
-    const writer = await open(page, ali);
-    type(writer, 'Gövde yazısı');
-    await until(() => docText(blind.doc).includes('Gövde yazısı') && docText(full.doc).includes('Gövde yazısı'), 3000, 'the body edit');
-    await until(() => fullFrames.join('').includes('CANLIGIZLIYORUM'), 3000, 'the live thread');
-    await blind.roundTrip();
-    expect(blindFrames.join('')).not.toMatch(/GIZLIYORUM/);
-    expect(blind.doc.getMap(THREADS_MAP).size).toBe(0);
-    // The blind writer still writes the body, its clocks gap-free after the hidden threads.
-    type(blind, 'Kör yazar');
-    await until(async () => (await roomText(page)).includes('Kör yazar'), 3000, 'the blind write');
-    expect(blind.closed).toBeNull();
-    // With every access check stale, updates wait behind a recheck and go out merged: still without threads.
-    await recheckAll(page);
-    expect((await thread('DENETIMGIZLIYORUM')).status).toBe(200);
-    type(writer, 'Denetim sonrası');
-    await until(() => docText(blind.doc).includes('Denetim sonrası'), 3000, 'the body after a recheck');
-    await until(() => fullFrames.join('').includes('DENETIMGIZLIYORUM'), 3000, 'the thread after a recheck');
-    await blind.roundTrip();
-    expect(blindFrames.join('')).not.toMatch(/GIZLIYORUM/);
-    expect(blind.doc.getMap(THREADS_MAP).size).toBe(0);
-    writer.close();
-    blind.close();
-    full.close();
+  it('a stored identity naming an access token is no identity: the room drops it (P7-R113)', async () => {
+    expect(parseIdentity({ uid: ali.id, name: 'Ali', write: true, credential: { kind: 'token', hash: 'h' }, checkedAt: 1 })).toBeNull();
+    expect(parseIdentity({ uid: ali.id, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: 1 })).not.toBeNull();
   });
 
   it('an account set pending while connected is closed out', async () => {

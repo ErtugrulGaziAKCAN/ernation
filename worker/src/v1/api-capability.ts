@@ -75,7 +75,7 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/resolve/:ref', READ],
   ['GET', '/api/link-preview', READ],
   ['GET', '/api/files/:pageId/:fileId', READ],
-  // The live editor's socket: the room sends no comment threads to a token without read_comments (P7-R51).
+  // The live editor's socket: the web session only; the route refuses every token (P7-R113).
   ['GET', '/api/rooms/:id', READ],
   // Pages: writes.
   ['POST', '/api/pages', WRITE],

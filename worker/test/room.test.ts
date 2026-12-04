@@ -46,7 +46,7 @@ const conn = (uid: string) =>
   ({ id: `c-${uid}`, state: { uid, write: true }, readyState: 1, send() {}, close() {}, setState(this: { state: unknown }, v: unknown) { this.state = v; } }) as never;
 /** The upgrade request as the Worker route forwards it: with the caller's identity (rooms/access.ts). */
 const joinRequest = (uid: string) => new Request('https://ernation.test/', {
-  headers: { [IDENTITY_HEADER]: identityHeader({ uid, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() }) },
+  headers: { [IDENTITY_HEADER]: identityHeader({ uid, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() }) },
 });
 
 function varUint(n: number): number[] {
