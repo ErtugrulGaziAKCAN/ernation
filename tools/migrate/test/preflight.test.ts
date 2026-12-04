@@ -276,14 +276,15 @@ describe('preflight', () => {
         db: id(0xd21),
         ds: dataSource(id(0xe21), {
           Not: { id: 'nt', name: 'Not', type: 'rich_text', rich_text: {} },
-          Eş: { id: 'fx', name: 'Eş', type: 'formula', formula: { expression: `test({{notion:block_property:nt:${zero}:x}}, "(gizli)\\\\1")` } },
+          // A property id with a colon: the construct is split off at the last one.
+          Eş: { id: 'f:x', name: 'Eş', type: 'formula', formula: { expression: `test({{notion:block_property:nt:${zero}:x}}, "(gizli)\\\\1")` } },
         }),
       },
     ]);
     const r = await run({ notion });
     const c = check(r, 'schemas');
     expect(c.ok).toBe(false);
-    expect(c.detail).toContain(`${id(0xd21)} fx formula:unsupported regex_unsupported`);
+    expect(c.detail).toContain(`${id(0xd21)} f:x formula:unsupported regex_unsupported`);
     // Never the formula's text.
     expect(JSON.stringify(r.checks)).not.toContain('gizli');
   });

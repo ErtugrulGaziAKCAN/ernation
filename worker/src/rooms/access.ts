@@ -1,3 +1,4 @@
+import { MAINTENANCE_SQL, maintenanceIn } from '../maintenance';
 import { atLeast, LEVELS, type Level } from '@ernation/shared';
 import { rankOnPageSql } from '../acl/acl';
 
@@ -120,6 +121,23 @@ export async function checkRoomAccessMany(
   const results = await db.batch(distinct.map((c) => accessStmt(db, pageId, c, now)));
   const byKey = new Map(distinct.map((c, i) => [key(c), accessOf(results[i])]));
   return credentials.map((c) => byKey.get(key(c)) ?? null);
+}
+
+/**
+ * checkRoomAccessMany with the owner's maintenance flag (P8-R101) in the same batch: a room's access
+ * recheck learns that maintenance started and closes its connections.
+ */
+export async function checkRoomAccessAndMaintenance(
+  db: D1Database,
+  pageId: string,
+  credentials: RoomIdentity['credential'][],
+): Promise<{ results: (RoomAccess | null)[]; maintenance: boolean }> {
+  const key = (c: RoomIdentity['credential']) => `${c.kind}:${c.hash}`;
+  const distinct = [...new Map(credentials.map((c) => [key(c), c])).values()];
+  const now = Date.now();
+  const res = await db.batch([...distinct.map((c) => accessStmt(db, pageId, c, now)), db.prepare(MAINTENANCE_SQL)]);
+  const byKey = new Map(distinct.map((c, i) => [key(c), accessOf(res[i])]));
+  return { results: credentials.map((c) => byKey.get(key(c)) ?? null), maintenance: maintenanceIn(res.at(-1)) };
 }
 
 /** `checkRoomAccess` for one credential: one D1 batch with one statement. */

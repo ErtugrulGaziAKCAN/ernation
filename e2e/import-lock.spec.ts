@@ -152,6 +152,13 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   // runs to the end, and the page then loads from D1 and edits.
   await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   await win.getByRole('tab', { name: 'Notion\'dan taşıma' }).click();
+  // The maintenance flag (P8-R101): on, writes wait; off again.
+  const maint = panel.getByTestId('maintenance-state');
+  await expect(maint).toHaveText('Bakım kapalı.');
+  await panel.getByRole('button', { name: 'Bakımı aç' }).click();
+  await expect(maint).toHaveText('Bakım açık: yazmalar bekliyor.');
+  await panel.getByRole('button', { name: 'Bakımı kapat' }).click();
+  await expect(maint).toHaveText('Bakım kapalı.');
   await panel.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
   const reset = owner.getByRole('dialog', { name: "Odaları D1'den yeniden yükle" });
   await expect(reset).toContainText('Yalnız D1 geri yüklemesinden sonra yapın.');

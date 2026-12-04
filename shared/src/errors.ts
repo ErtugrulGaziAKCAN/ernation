@@ -251,6 +251,8 @@ export const ERRORS = {
   import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
   import_open: 'Açık bir taşıma zaten var.',
   import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  maintenance: 'ErNation bakımda: değişiklikler kısa bir süre kaydedilemez; okumak serbest. Bakım bitince yeniden deneyin.',
+  maintenance_required: 'Bu işlem yalnız bakım kipi açıkken yapılır (Ayarlar › Notion\'dan taşıma › Bakım).',
   import_discarded: 'Bu taşıma atıldı; yeniden açılamaz. Yeni bir taşıma başlatılabilir.',
   import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
   import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',

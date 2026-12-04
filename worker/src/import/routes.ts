@@ -218,10 +218,16 @@ importRoutes.post('/runs/:id/close', async (c) => {
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
 });
 
+/** The rooms left a discard answer counts at most (`rooms_left`; more reads as this many). */
+export const DISCARD_ROOMS_COUNTED = 500;
 /** Pages one discard call deletes at most (as one "Kalıcı olarak sil"). */
 export const DISCARD_BATCH = PURGE_MAX_PAGES;
-/** A discard call's own subrequests before it drains rooms: the session, the run batch, the page pick, the purge batch, the Workspace DO. */
-const DISCARD_CALLS_BEFORE_DRAIN = 5;
+/**
+ * A discard call's own subrequests besides its drain (≤ 50 in all, P8-R101): the session and the run
+ * batch; the purge batch and the Workspace DO's relation cleanup when it deletes pages; after the
+ * drain, the count, and at the end the run's databases, the DO's `forget` and the last batch.
+ */
+const DISCARD_CALLS = { always: 2, purging: 2, after: 4 };
 
 /**
  * POST /api/import/runs/:id/discard (the owner's web session; Plan 8 Task 12, P8-R97): the open run
@@ -261,14 +267,17 @@ importRoutes.post('/runs/:id/discard', async (c) => {
   const stamp = (runRes?.results[0] as { closed_at: number }).closed_at;
   const rowIds = ((rowsRes?.results ?? []) as { id: string }[]).map((r) => r.id);
   const ids = rowIds.length > 0 ? rowIds : ((othersRes?.results ?? []) as { id: string }[]).map((r) => r.id);
-  let budget = CRON_SUBREQUESTS - DISCARD_CALLS_BEFORE_DRAIN;
+  const budget = CRON_SUBREQUESTS - DISCARD_CALLS.always - (ids.length > 0 ? DISCARD_CALLS.purging : 0) - DISCARD_CALLS.after;
   if (ids.length > 0) {
     const set = `SELECT p.id AS id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2`;
     const results = await db.batch([
-      // Tombstones, as "Kalıcı olarak sil" writes them: a database version restore never re-creates these rows.
+      // Tombstones, as "Kalıcı olarak sil" writes them (a database version restore never re-creates these
+      // rows), only for rows whose database stays: the run's own databases go too, and their tombstones
+      // would be written now and deleted with them (~12k rows written over a 6,000-row run).
       db.prepare(
         `INSERT OR IGNORE INTO purged_rows (row_id, database_id, purged_at)
-         SELECT p.id, p.parent_id, ?3 FROM pages p WHERE p.id IN (${set}) AND p.kind = 'row' AND p.parent_id NOT IN (${set})`,
+         SELECT p.id, p.parent_id, ?3 FROM pages p WHERE p.id IN (${set}) AND p.kind = 'row' AND p.parent_id NOT IN (${set})
+           AND NOT EXISTS (SELECT 1 FROM pages dp WHERE dp.id = p.parent_id AND dp.import_run = ?2)`,
       ).bind(JSON.stringify(ids), id, stamp),
       ...purgeStatements(db, set, [JSON.stringify(ids), id], stamp),
     ]);
@@ -280,19 +289,32 @@ importRoutes.post('/runs/:id/discard', async (c) => {
         console.error('DISCARD_RELATIONS_FAILED', e);
       }
     }
-  } else budget += 1;
+  }
+  let drained = 0;
   try {
-    await drainRoomPurges(c.env, now, budget, stamp);
+    // With `reset`: a room still in memory ends itself, so a re-import of the same id starts afresh.
+    drained = await drainRoomPurges(c.env, now, budget, stamp, { reset: true });
   } catch (e) {
     console.error('DISCARD_DRAIN_FAILED', e);
   }
+  // The rooms left are counted up to DISCARD_ROOMS_COUNTED (a full count read the whole queue on every
+  // call: ~450k rows over a 6,000-page discard); `deleted` and `drained` say whether the call moved on.
   const [pagesLeft, roomsLeft] = await db.batch([
     db.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1').bind(id),
-    db.prepare('SELECT COUNT(*) AS n FROM room_purge_queue WHERE queued_at = ?1').bind(stamp),
+    db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM room_purge_queue WHERE queued_at = ?1 LIMIT ${DISCARD_ROOMS_COUNTED})`).bind(stamp),
   ]);
-  const left = { pages_left: (pagesLeft?.results[0] as { n: number }).n, rooms_left: (roomsLeft?.results[0] as { n: number }).n };
+  const left = { pages_left: (pagesLeft?.results[0] as { n: number }).n, rooms_left: (roomsLeft?.results[0] as { n: number }).n, deleted: ids.length, drained };
   if (left.pages_left > 0 || left.rooms_left > 0) return c.json({ done: false, ...left });
   const discarding = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'discarding')`;
+  // The Workspace DO forgets the run's databases (deleted now), so nothing stale is served or reused.
+  const dbIds = ((await db.prepare(`SELECT target_id FROM import_items WHERE run_id = ?1 AND kind IN ('database', 'data_source')`).bind(id).all<{ target_id: string }>()).results).map((r) => r.target_id);
+  if (dbIds.length > 0) {
+    try {
+      await workspace(c.env).forget([...new Set(dbIds)]);
+    } catch (e) {
+      console.error('DISCARD_FORGET_FAILED', e);
+    }
+  }
   await db.batch([
     db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT target_id FROM import_items WHERE run_id = ?1) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(id),
     db.prepare(`DELETE FROM import_items WHERE run_id = ?1 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),

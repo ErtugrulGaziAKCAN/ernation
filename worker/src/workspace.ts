@@ -1,13 +1,15 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { cleanLabel, fail, jsonBody, requireJson, UUID } from './auth/http';
 import { isAgent, requireUser } from './auth/session';
-import { bumpSeq, changeRows } from './changes';
+import { bumpRoomsEpoch, bumpSeq, changeRows } from './changes';
 import type { AppEnv } from './env';
 import { WORKSPACE_JSON } from './pages/tree';
 import { FILES_TOTAL_BYTES } from './files/routes';
 import { D1_DATABASE_LIMIT_BYTES, THIN_AT } from './history/thin';
 import { workspace as workspaceDo } from './databases/stub';
 import { ROOM_RESET } from './rooms/page-room';
+import { filesStub } from './files/files-do';
+import { MAINTENANCE_SQL, maintenanceIn, maintenanceOn } from './maintenance';
 
 // Workspace name and icon (parity "Çalışma alanı genel ayarları: Ad ve simge",
 // R20), kept in meta (workspace_name, workspace_icon; a missing row = not set,
@@ -73,44 +75,146 @@ workspace.get('/usage', async (c) => {
   );
 });
 
-/** Rooms one reset call empties at most (the free plan's 50 subrequests, less the session, the page read and the Workspace DO). */
+/** Rooms one reset call empties at most (≤ 50 subrequests: the session, the page read, the cache drop, 40 rooms, the cursor and the end). */
 export const ROOM_RESET_BATCH = 40;
+/** Where the reset keeps its place between calls (Settings' retries resume there, P8-R101). */
+const RESET_CURSOR_KEY = 'room_reset_cursor';
+/** Where the chunk reconcile keeps its place: `{ shard, after }`. */
+const RECONCILE_KEY = 'files_reconcile_cursor';
+/** Rounds of one reconcile call (each: the shard's list, the D1 check, the delete: ≤ 3 subrequests). */
+const RECONCILE_ROUNDS = 12;
+/** File ids one round reads from a shard. */
+const RECONCILE_PAGE = 500;
 
-/**
- * POST /api/workspace/rooms/reset {cursor?: string | null} (the owner's web session only; Plan 8
- * Task 12, P8-R97): the maintenance step after a D1 Time Travel restore (docs/TASIMA.md §7). A
- * page's room keeps its own Yjs copy and seeds from D1 only while that copy is empty, so a restored
- * D1 body never reaches a room that was used since; nor does the Workspace DO's cache, which trusts
- * `databases.version` to only grow. The first call (no cursor) has the Workspace DO forget its cache;
- * every call empties the stored state of the next ROOM_RESET_BATCH pages' rooms in id order (`purge`
- * with `reset`: a room in memory ends itself, so its next use seeds from D1; its open sockets close)
- * and answers `{ done, cursor, reset }`: the owner's next call goes on from `cursor` until `done`
- * (Settings › Notion'dan taşıma loops). Files are not touched. An access token, an OAuth connection
- * and the import key are refused (403 workspace_session_required; the import key is no session: 401).
- */
-workspace.post('/rooms/reset', async (c) => {
-  requireJson(c);
+/** The owner's web session only (an access token or OAuth connection: 403 workspace_session_required). */
+async function requireOwnerSession(c: Context<AppEnv>) {
   const me = await requireUser(c);
   if (isAgent(me)) fail(403, 'workspace_session_required');
   if (me.role !== 'owner') fail(403, 'forbidden');
+  return me;
+}
+
+/**
+ * GET /api/workspace/maintenance → `{ on }`; POST {on: boolean} sets it (the owner's web session only;
+ * Plan 8 Task 12, P8-R101). While on, every /api, /v1 and MCP write answers 503 `maintenance`, reads
+ * stay open, rooms refuse connections (1013) and close theirs at their next recheck, and a room's D1
+ * copy is refused (maintenance.ts). The rollback's first and last step (docs/TASIMA.md §7.2).
+ */
+workspace.get('/maintenance', async (c) => {
+  await requireOwnerSession(c);
+  return c.json({ on: await maintenanceOn(c.env.DB) });
+});
+workspace.post('/maintenance', async (c) => {
+  requireJson(c);
+  await requireOwnerSession(c);
   const b = await jsonBody(c, 1024);
-  const cursor = b.cursor ?? null;
-  if (cursor !== null && (typeof cursor !== 'string' || !UUID.test(cursor))) fail(400, 'invalid_request');
+  if (typeof b.on !== 'boolean') fail(400, 'invalid_request');
+  await (b.on
+    ? c.env.DB.prepare(`INSERT INTO meta (key, value) VALUES ('maintenance', '1') ON CONFLICT (key) DO UPDATE SET value = '1'`)
+    : c.env.DB.prepare(`DELETE FROM meta WHERE key = 'maintenance'`)
+  ).run();
+  return c.json({ on: b.on });
+});
+
+/**
+ * POST /api/workspace/rooms/reset {restart?: boolean} (the owner's web session only; Plan 8 Task 12,
+ * P8-R97/R101): the rollback step after a D1 Time Travel restore (docs/TASIMA.md §7.2). A page's
+ * room keeps its own Yjs copy and seeds from D1 only while that copy is empty, so a restored D1 body
+ * never reaches a room used since; nor does the Workspace DO's cache, which trusts
+ * `databases.version` to only grow. The first call (no saved place, or `restart`) has the Workspace
+ * DO forget its cache; every call empties the stored state of the next ROOM_RESET_BATCH pages' rooms
+ * in id order (`purge` with `reset`: a room in memory ends itself and seeds from D1 when next opened;
+ * its sockets close with 4410 `stale`, so devices drop their copy and reload) and keeps its place in
+ * `meta.room_reset_cursor`, so a retry resumes there. The last call moves the rooms epoch to a fresh
+ * random value (bumpRoomsEpoch) and forgets the place: `{ done, reset, cursor }`. Files are not
+ * touched. Open during maintenance; the import key is no session (401).
+ */
+workspace.post('/rooms/reset', async (c) => {
+  requireJson(c);
+  await requireOwnerSession(c);
+  const b = await jsonBody(c, 1024);
+  if (b.restart !== undefined && typeof b.restart !== 'boolean') fail(400, 'invalid_request');
+  const db = c.env.DB;
+  const restart = b.restart === true;
+  const from = restart ? `''` : `COALESCE((SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'), '')`;
+  const [saved, picked] = await db.batch([
+    db.prepare(`SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'`),
+    db.prepare(`SELECT id FROM pages WHERE id > ${from} ORDER BY id LIMIT ?1`).bind(ROOM_RESET_BATCH),
+  ]);
+  const cursor = restart ? null : ((saved?.results[0] as { value: string } | undefined)?.value ?? null);
   if (cursor === null) await workspaceDo(c.env).dropCache();
-  const ids = ((await c.env.DB.prepare('SELECT id FROM pages WHERE id > ?1 ORDER BY id LIMIT ?2').bind(cursor ?? '', ROOM_RESET_BATCH).all<{ id: string }>()).results).map((r) => r.id);
+  const ids = ((picked?.results ?? []) as { id: string }[]).map((r) => r.id);
   const settled = await Promise.allSettled(
     ids.map((id) =>
-      c.env.PAGE_ROOM.get(c.env.PAGE_ROOM.idFromName(id)).purge({ reset: true }).catch((e: unknown) => {
+      c.env.PAGE_ROOM.get(c.env.PAGE_ROOM.idFromName(id)).purge({ reset: true, stale: true }).catch((e: unknown) => {
         // A room in memory ends itself after emptying its storage: that answer means done.
         if (!String(e).includes(ROOM_RESET)) throw e;
       }),
     ),
   );
   const failed = settled.findIndex((r) => r.status === 'rejected');
-  if (failed >= 0) {
-    console.error('ROOM_RESET_FAILED', ids[failed]);
-    // Resume from the last page before the failed one: the owner's next call tries it again.
-    return c.json({ done: false, cursor: failed === 0 ? cursor : ids[failed - 1], reset: failed });
+  // The place after the last room emptied (before the first that failed: the next call tries it again).
+  const reached = failed >= 0 ? (failed === 0 ? cursor : ids[failed - 1]!) : (ids.at(-1) ?? cursor);
+  const done = failed < 0 && ids.length < ROOM_RESET_BATCH;
+  if (done) {
+    await db.batch([db.prepare(`DELETE FROM meta WHERE key = '${RESET_CURSOR_KEY}'`), bumpRoomsEpoch(db)]);
+  } else {
+    if (failed >= 0) console.error('ROOM_RESET_FAILED', ids[failed]);
+    await db.prepare(`INSERT INTO meta (key, value) VALUES ('${RESET_CURSOR_KEY}', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(reached ?? '').run();
   }
-  return c.json({ done: ids.length < ROOM_RESET_BATCH, cursor: ids.at(-1) ?? cursor, reset: ids.length });
+  return c.json({ done, reset: failed >= 0 ? failed : ids.length, cursor: done ? null : reached });
+});
+
+/**
+ * POST /api/workspace/files/reconcile {restart?: boolean} (the owner's web session only, while
+ * maintenance is on, else 409 maintenance_required; Plan 8 Task 12, P8-R101): after a D1 Time Travel
+ * restore, chunks of files uploaded after the bookmark stay in the Files DOs with no `files` row
+ * (no purge ever reaches them). Each call reads up to RECONCILE_ROUNDS × RECONCILE_PAGE file ids of
+ * the shards in order, deletes the chunks of those D1 does not hold (staged uploads have their `files`
+ * row too) and keeps its place in `meta.files_reconcile_cursor`: `{ done, scanned, deleted }`.
+ * Maintenance keeps uploads from racing it.
+ */
+workspace.post('/files/reconcile', async (c) => {
+  requireJson(c);
+  await requireOwnerSession(c);
+  const b = await jsonBody(c, 1024);
+  if (b.restart !== undefined && typeof b.restart !== 'boolean') fail(400, 'invalid_request');
+  const db = c.env.DB;
+  const [flag, saved, shardRows] = await db.batch([
+    db.prepare(MAINTENANCE_SQL),
+    db.prepare(`SELECT value FROM meta WHERE key = '${RECONCILE_KEY}'`),
+    db.prepare('SELECT shard FROM file_shards ORDER BY shard'),
+  ]);
+  if (!maintenanceIn(flag)) fail(409, 'maintenance_required');
+  const shards = [...new Set([0, ...((shardRows?.results ?? []) as { shard: number }[]).map((r) => r.shard)])].sort((x, y) => x - y);
+  const stored = b.restart === true ? null : ((saved?.results[0] as { value: string } | undefined)?.value ?? null);
+  let place = stored ? (JSON.parse(stored) as { shard: number; after: string }) : { shard: shards[0]!, after: '' };
+  let scanned = 0;
+  let deleted = 0;
+  let done = false;
+  for (let round = 0; round < RECONCILE_ROUNDS; round++) {
+    const ids = await filesStub(c.env, place.shard).listFiles(place.after, RECONCILE_PAGE);
+    if (ids.length === 0) {
+      const next = shards.find((s) => s > place.shard);
+      if (next === undefined) {
+        done = true;
+        break;
+      }
+      place = { shard: next, after: '' };
+      continue;
+    }
+    scanned += ids.length;
+    const have = new Set(((await db.prepare('SELECT id FROM files WHERE id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(ids)).all<{ id: string }>()).results).map((r) => r.id));
+    const orphans = ids.filter((id) => !have.has(id));
+    if (orphans.length > 0) {
+      await filesStub(c.env, place.shard).deleteFiles(orphans);
+      deleted += orphans.length;
+    }
+    place = { shard: place.shard, after: ids.at(-1)! };
+  }
+  await (done
+    ? db.prepare(`DELETE FROM meta WHERE key = '${RECONCILE_KEY}'`)
+    : db.prepare(`INSERT INTO meta (key, value) VALUES ('${RECONCILE_KEY}', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(place))
+  ).run();
+  return c.json({ done, scanned, deleted });
 });

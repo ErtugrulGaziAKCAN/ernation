@@ -14,7 +14,7 @@ import * as Y from 'yjs';
 import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
 import { reconcileMarks, runThreadImport, runThreadOp, type ThreadActor, type ThreadImportOp, type ThreadImportResult, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
-import { checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { checkRoomAccessAndMaintenance, checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
@@ -507,14 +507,23 @@ export class PageRoom extends YServer {
     // each connection (P8-R76), so a room that stays awake through a bump tells the new one: one
     // meta lookup per connection, none per wake.
     let roomsEpoch: string;
+    let maintenance = false;
     try {
-      const row = await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<{ value: string }>();
-      roomsEpoch = row?.value ?? '0';
+      // The epoch and the owner's maintenance flag (P8-R101) in one read.
+      const rows = (await this.roomEnv.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('rooms_epoch', 'maintenance')`).all<{ key: string; value: string }>()).results;
+      roomsEpoch = rows.find((r) => r.key === 'rooms_epoch')?.value ?? '0';
+      maintenance = rows.some((r) => r.key === 'maintenance' && r.value === '1');
     } catch (e) {
       // Without the epoch a device copy could not be judged: the client reconnects and asks again.
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
       this.unverified.delete(connection.id);
       closeQuietly(connection, 1011, 'epoch_unreadable');
+      return;
+    }
+    // While the owner rolls the workspace back no room takes a connection (P8-R101): 1013 "try again later".
+    if (maintenance) {
+      this.unverified.delete(connection.id);
+      closeQuietly(connection, 1013, 'maintenance');
       return;
     }
     // The epoch the client's document was loaded under (P8-R83): `new` is an empty document, any
@@ -664,10 +673,19 @@ export class PageRoom extends YServer {
   private async recheckNow(connections: Connection[], allowed: Set<string>): Promise<void> {
     const at = Date.now();
     let results: Awaited<ReturnType<typeof checkRoomAccessMany>> | null = null;
+    let maintenance = false;
     try {
-      results = await checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential));
+      ({ results, maintenance } = await checkRoomAccessAndMaintenance(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)));
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
+    }
+    // The owner's maintenance (P8-R101): open connections close at their recheck; they come back after it.
+    if (maintenance) {
+      for (const c of connections) {
+        this.held.delete(c.id);
+        if (c.readyState === OPEN) closeQuietly(c, 1013, 'maintenance');
+      }
+      return;
     }
     connections.forEach((c, i) => {
       const updates = this.held.get(c.id) ?? [];
@@ -1913,7 +1931,8 @@ export class PageRoom extends YServer {
         this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
         return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
       }
-      if ((written[0]?.meta.changes ?? 0) === 0) {
+      // The page's UPDATE is the copy's last statement (its first refuses the batch during maintenance).
+      if ((written[copy.length - 1]?.meta.changes ?? 0) === 0) {
         const state = await db.prepare(`SELECT (SELECT state FROM import_runs WHERE id = ?1) AS state, (SELECT import_run FROM pages WHERE id = ?2) AS run`)
           .bind(opts.run, this.name).first<{ state: string | null; run: string | null }>();
         return { ok: false, code: state?.state !== 'open' || state?.run !== opts.run ? 'import_closed' : 'page_not_found' };
@@ -2209,11 +2228,13 @@ export class PageRoom extends YServer {
    * (A timer would answer cleanly but runs only when the next request wakes the object: that
    * request would be the one aborted.)
    */
-  async purge(opts: { reset?: boolean } = {}): Promise<void> {
+  async purge(opts: { reset?: boolean; stale?: boolean } = {}): Promise<void> {
     this.purged = true;
     for (const c of this.everyone()) {
       try {
-        c.close(4404, 'page_deleted');
+        // `stale` (the owner's room reset, P8-R101): the page lives on; its clients drop their copy and reload (4410).
+        if (opts.stale) c.close(4410, 'stale');
+        else c.close(4404, 'page_deleted');
       } catch {
         // already closing
       }

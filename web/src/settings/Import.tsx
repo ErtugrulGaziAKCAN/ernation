@@ -1,7 +1,8 @@
 import { fillParams } from '@ernation/shared';
 import { Copy } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ImportKey, type ImportStatus } from '../api';
+import { holdStaleReloads } from '../editor/room-epoch';
 import { ConfirmDialog } from '../database/ConfirmDialog';
 import { errorText, formatDate, useT } from '../i18n';
 import { toast } from '../ui/toast';
@@ -59,14 +60,30 @@ export function ImportPanel() {
 
   // The items the run brought (what a discard deletes for good).
   const items = status ? status.counts.pages + status.counts.databases + status.counts.rows : 0;
-  /** Calls `step` until it says done, showing its progress. */
-  const loop = async <T extends { done: boolean }>(step: () => Promise<T>, label: (r: T) => string): Promise<T> => {
+  /**
+   * Calls `step` until it says done, showing its progress. Three calls in a row that move nothing
+   * (`moved`) stop it with a clear error (P8-R101): a stuck room or file shard would otherwise spend
+   * the day's requests in minutes. The server keeps its place, so pressing again resumes.
+   */
+  const loop = async <T extends { done: boolean }>(step: () => Promise<T>, label: (r: T) => string, moved: (r: T) => boolean): Promise<T> => {
+    let still = 0;
     for (;;) {
       const r = await step();
       setProgress(label(r));
       if (r.done) return r;
+      still = moved(r) ? 0 : still + 1;
+      if (still >= 3) throw new Error(t.noProgress);
     }
   };
+  // This tab's own open rooms close with 4410 too when the owner resets the rooms, and that close can
+  // arrive after the reset's last answer: from the confirm until this panel closes, a stale page here
+  // reopens in place instead of reloading the tab (which would end the loop and lose its result).
+  const staleHold = useRef<(() => void) | null>(null);
+  useEffect(() => () => staleHold.current?.(), []);
+  const [maintenance, setMaintenanceOn] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (status?.run) void api.maintenance().then((r) => setMaintenanceOn(r.on), () => setMaintenanceOn(null));
+  }, [status?.run]);
 
   // The close answer as close-report reads it (`relations_dropped`); a close that dropped nothing kept no report.
   const answer =
@@ -193,12 +210,55 @@ export function ImportPanel() {
       {status && run !== null && (
         <div className="settings-import-answer" data-testid="import-maintenance">
           <SettingsHeading>{t.maintenance}</SettingsHeading>
-          <p className="settings-row-hint">{t.resetRoomsHint}</p>
+          <p className="settings-row-hint">{t.maintenanceHint}</p>
+          <p className="settings-import-state" data-testid="maintenance-state">
+            {maintenance ? t.maintenanceOn : t.maintenanceOff}
+          </p>
           <div className="settings-import-actions">
+            <button
+              type="button"
+              className={`secondary-button small${maintenance ? '' : ' danger'}`}
+              disabled={busy || maintenance === null}
+              onClick={() => {
+                setBusy(true);
+                void api
+                  .setMaintenance(!maintenance)
+                  .then((r) => setMaintenanceOn(r.on), (e: unknown) => toast(errorText(e)))
+                  .finally(() => setBusy(false));
+              }}
+            >
+              {maintenance ? t.maintenanceEnd : t.maintenanceStart}
+            </button>
             <button type="button" className="secondary-button small" disabled={busy} onClick={() => setConfirm('reset')}>
               {t.resetRooms}
             </button>
+            <button
+              type="button"
+              className="secondary-button small"
+              disabled={busy || !maintenance}
+              onClick={() => {
+                setBusy(true);
+                let deleted = 0;
+                void loop(
+                  async () => {
+                    const r = await api.reconcileFiles();
+                    deleted += r.deleted;
+                    return r;
+                  },
+                  () => fillParams(t.reconcileProgress, { count: deleted.toLocaleString() }),
+                  (r) => r.scanned > 0,
+                )
+                  .then(() => toast(fillParams(t.reconcileDone, { count: deleted.toLocaleString() })), (e: unknown) => toast(errorText(e)))
+                  .finally(() => {
+                    setProgress(null);
+                    setBusy(false);
+                  });
+              }}
+            >
+              {t.reconcile}
+            </button>
           </div>
+          <p className="settings-row-hint">{t.resetRoomsHint}</p>
         </div>
       )}
       {confirm === 'discard' && run && (
@@ -211,7 +271,11 @@ export function ImportPanel() {
           onConfirm={async () => {
             setBusy(true);
             try {
-              await loop(() => api.discardImport(run.id), (r) => fillParams(t.discardProgress, { pages: r.pages_left.toLocaleString(), rooms: r.rooms_left.toLocaleString() }));
+              await loop(
+                () => api.discardImport(run.id),
+                (r) => fillParams(t.discardProgress, { pages: r.pages_left.toLocaleString(), rooms: r.rooms_left.toLocaleString() }),
+                (r) => r.deleted + r.drained > 0,
+              );
               setFresh(null);
               setConfirm(null);
               setProgress(null);
@@ -232,17 +296,17 @@ export function ImportPanel() {
           onCancel={() => setConfirm(null)}
           onConfirm={async () => {
             setBusy(true);
-            let cursor: string | null = null;
             let count = 0;
+            staleHold.current ??= holdStaleReloads();
             try {
               await loop(
                 async () => {
-                  const r = await api.resetRooms(cursor);
-                  cursor = r.cursor;
+                  const r = await api.resetRooms();
                   count += r.reset;
                   return r;
                 },
                 () => fillParams(t.resetRoomsProgress, { count: count.toLocaleString() }),
+                (r) => r.reset > 0,
               );
               setConfirm(null);
               setProgress(null);

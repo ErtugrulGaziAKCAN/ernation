@@ -1,3 +1,4 @@
+import { ROOM_RESET } from './page-room';
 import type { Env } from '../env';
 import { filesStub } from '../files/files-do';
 
@@ -19,7 +20,7 @@ export const DRAIN_D1_CALLS = 2;
  * `queuedAt` takes only the rows queued at that moment: "Kalıcı olarak sil" (pages/routes.ts)
  * drains what it just deleted, as far as its own request's subrequests reach.
  */
-export async function drainRoomPurges(env: Env, now: number, subrequests = 50, queuedAt: number | null = null): Promise<number> {
+export async function drainRoomPurges(env: Env, now: number, subrequests = 50, queuedAt: number | null = null, opts: { reset?: boolean } = {}): Promise<number> {
   const [queue, used] = await env.DB.batch([
     env.DB.prepare(
       `SELECT page_id FROM room_purge_queue WHERE queued_at <= ?1 AND (?3 IS NULL OR queued_at = ?3) ORDER BY queued_at
@@ -34,7 +35,12 @@ export async function drainRoomPurges(env: Env, now: number, subrequests = 50, q
   const ids = rows.map((r) => r.page_id);
   const settled = await Promise.allSettled([
     ...shards.map((n) => filesStub(env, n).deleteForPages(ids)),
-    ...rows.map(({ page_id }) => env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page_id)).purge()),
+    // `reset` (an import discard, P8-R101): a room still in memory ends itself, so its next use (a re-import
+    // of the same id) starts afresh instead of staying purged until evicted; its ROOM_RESET answer means done.
+    ...rows.map(({ page_id }) => {
+      const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page_id));
+      return opts.reset ? stub.purge({ reset: true }).catch((e: unknown) => { if (!String(e).includes(ROOM_RESET)) throw e; }) : stub.purge();
+    }),
   ]);
   const chunks = settled.slice(0, shards.length);
   const results = settled.slice(shards.length);

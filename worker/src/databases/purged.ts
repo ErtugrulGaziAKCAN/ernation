@@ -72,7 +72,9 @@ async function scan(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<F
     await d1
       .prepare(
         `SELECT d.page_id AS db, x.value ->> '$.id' AS prop FROM databases d, json_each(d.schema, '$.properties') x
-         WHERE x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' IN (SELECT value FROM json_each(?1))`,
+         WHERE x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' IN (SELECT value FROM json_each(?1))
+           -- A database an import discard is deleting holds nothing worth cleaning (P8-R101): its rows go too.
+           AND NOT EXISTS (SELECT 1 FROM pages hp JOIN import_runs ir ON ir.id = hp.import_run WHERE hp.id = d.page_id AND ir.state = 'discarding')`,
       )
       .bind(targets)
       .all<{ db: string; prop: string }>()

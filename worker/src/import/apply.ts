@@ -1470,6 +1470,22 @@ function culprit(schema: Schema, targets: ReadonlyMap<string, Schema>): { proper
   return {};
 }
 
+/**
+ * The moved rows ?1 (a JSON list) of run ?2 take their new database's version. `+import_run` keeps
+ * SQLite on the ids, not the pages_import_run index, which read every page of the run (Plan 8 Task 12;
+ * pinned in worker/test/hint-pins.test.ts). `open`: the run's guard.
+ */
+export const MOVED_ROWS_DBV_SQL = (open: string) =>
+  `UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id) WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND +import_run = ?2 AND ${open}`;
+
+/**
+ * The tree pages a batch created (?1, a JSON list) of run ?2, as `create` change rows (?3 actor, ?4
+ * time). `+` on import_run and trashed_at keeps SQLite on the ids, not the run's or the trash's index
+ * (Plan 8 Task 12; pinned in worker/test/hint-pins.test.ts).
+ */
+export const CREATED_TREE_PAGES_SQL = `SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?3 AS actor_id, ?4 AS at FROM pages p
+        WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2 AND p.kind <> 'row' AND +p.trashed_at IS NULL`;
+
 // --- the write ---------------------------------------------------------------------------------------
 
 /** Pages whose JSON is larger than this get a statement of their own, their body columns bound in pieces (`pieces`). */
@@ -1736,7 +1752,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   for (const m of plan.moves) out.push(...moveStatements(d1, run, by, now, m));
   // A moved row's `dbv` is its new database's version (the update above read the old parent's).
   if (plan.movedRows.length) {
-    add(`UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id) WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND +import_run = ?2 AND ${open}`, plan.movedRows);
+    add(MOVED_ROWS_DBV_SQL(open), plan.movedRows);
   }
   // Unique-id counters never go back (F11).
   if (plan.counters.size) {
@@ -1817,8 +1833,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // The change log (F10): a page inserted in the trash is not a tree page.
   if (plan.creates.length) {
     add(
-      insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?3 AS actor_id, ?4 AS at FROM pages p
-        WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2 AND p.kind <> 'row' AND +p.trashed_at IS NULL`, by),
+      insertChangesSql(CREATED_TREE_PAGES_SQL, by),
       plan.creates, by.id, now,
     );
   }

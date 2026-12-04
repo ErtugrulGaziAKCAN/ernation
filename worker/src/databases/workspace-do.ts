@@ -1255,6 +1255,19 @@ export class Workspace extends DurableObject {
    * cache trusts `databases.version` to only grow; a restore moves D1 back below the cached versions,
    * so the next use must read each database afresh. Under the lock, so no call sees half a cache.
    */
+  /** Forgets these databases (an import discard deleted them, P8-R101): a later use reads them afresh. */
+  forget(dbIds: string[]): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      let n = 0;
+      for (const id of dbIds) {
+        if (!this.cache.get(id)) continue;
+        this.cache.evict(id);
+        n++;
+      }
+      return { databases: n };
+    });
+  }
+
   dropCache(): Promise<{ databases: number }> {
     return this.lock(async () => {
       const ids = [...this.cache.all()].map((d) => d.id);

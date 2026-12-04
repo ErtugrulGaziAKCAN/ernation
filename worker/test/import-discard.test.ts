@@ -5,7 +5,9 @@ import type { Env } from '../src/env';
 import type { PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
 import { bootstrapOwner, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
-import { codeOf, importFixture, stampImported, uploadText, type ImportFixture } from './import-helpers';
+import { codeOf, importFixture, stampImported, uploadText, workspaceStub, type ImportFixture } from './import-helpers';
+import { countingEnv } from './helpers';
+import type { Workspace } from '../src/databases/workspace-do';
 
 // Throwing an open import run away before close (Plan 8 Task 12, P8-R97): the owner's web session
 // only; every page, database and row the run made goes for good through the trash purge's own
@@ -18,13 +20,30 @@ let member: Who;
 let fx: ImportFixture;
 let key = '';
 /** Pages one call deletes here (IMPORT_DISCARD_BATCH below), and rows the run made besides R: several calls delete. */
-const BATCH = 10;
-const EXTRA = 25;
+const BATCH = 60;
+const EXTRA = 100;
 
 const meta = async (k: string) => e.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(k).first<string>('value');
 const count = async (sql: string, ...binds: unknown[]) => (await e.DB.prepare(sql).bind(...binds).first<number>('n'))!;
-/** The discard through the real Worker with a small batch (IMPORT_DISCARD_BATCH). */
+/** Subrequests (D1 calls, room, Files and Workspace DO calls) each discard call made. */
+const subrequests: number[] = [];
+
+/** The discard through the real Worker with a small batch (IMPORT_DISCARD_BATCH), its subrequests counted. */
 async function discard(who: Who | null, run: string, headers: Record<string, string> = {}): Promise<Response> {
+  const { counted, n } = countingEnv(e as never);
+  let doCalls = 0;
+  const WORKSPACE = new Proxy(e.WORKSPACE, {
+    get(t, k) {
+      if (k === 'get') {
+        return (id: DurableObjectId) => {
+          const stub = t.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
+          return new Proxy(stub, { get: (st, m) => (...a: unknown[]) => (doCalls++, st[m as string]!(...a)) });
+        };
+      }
+      const v = Reflect.get(t, k);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
   const ctx = createExecutionContext();
   const res = await worker.fetch(
     new Request(`${ORIGIN}/api/import/runs/${run}/discard`, {
@@ -32,10 +51,11 @@ async function discard(who: Who | null, run: string, headers: Record<string, str
       headers: { 'content-type': 'application/json', origin: ORIGIN, ...(who ? { cookie: who.cookie } : {}), ...headers },
       body: '{}',
     }),
-    { ...e, IMPORT_DISCARD_BATCH: String(BATCH) } as never,
+    { ...counted, WORKSPACE, IMPORT_DISCARD_BATCH: String(BATCH) } as never,
     ctx,
   );
   await waitOnExecutionContext(ctx);
+  subrequests.push(n.d1 + n.rooms + n.files + doCalls);
   return res;
 }
 
@@ -47,6 +67,8 @@ beforeAll(async () => {
   fx = await importFixture(owner, 'Atılacak', { run: opened.run.id, stamp: false });
   // A file on the imported page (uploaded before the run stamped it), and stored state in its room.
   await uploadText(owner, fx.P, 'notion.txt', 'notion dosyası');
+  // An ordinary row's one-way relation into the run's row (made before the run locked it).
+  expect((await send('PATCH', `/api/pages/${fx.S}/properties`, owner, { values: { [fx.tek]: [fx.R] } })).status).toBe(200);
   await stampImported(fx);
   await e.DB.prepare(
     `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
@@ -103,7 +125,15 @@ describe('POST /api/import/runs/:id/discard', () => {
     expect(await meta('rooms_epoch')).toMatch(/^[0-9a-f]{16}$/);
     expect((await json(await send('GET', '/api/import/status', owner))).run).toMatchObject({ id: fx.run, state: 'discarded' });
     // An ordinary row's relation into the run's rows is cleaned (the Workspace DO's purge cleanup).
+    const sProps = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?1').bind(fx.S).first<string>('props')) ?? '{}') as Record<string, unknown>;
+    expect(sProps[fx.tek] ?? []).not.toContain(fx.R);
     expect((await send('GET', `/api/pages/${fx.S}/properties`, owner)).status).toBe(200);
+    // The Workspace DO forgot the run's database (P8-R101).
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.get(fx.D) === undefined)).toBe(true);
+    // Every call stayed within the free plan's 50 subrequests.
+    expect(Math.max(...subrequests)).toBeLessThanOrEqual(50);
+    // The drain used its share: the calls ran near the limit, so the bound means something.
+    expect(Math.max(...subrequests)).toBeGreaterThan(40);
   }, 120_000);
 
   it('a discarded run never reopens: its key is dead, close and discard answer import_discarded; a new run may start', async () => {

@@ -1308,7 +1308,8 @@ describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
     });
     expect(rows.wake).toEqual({ rows: 0, calls: 0 });
     expect(rows.first.calls).toBe(1);
-    expect(rows.first.rows).toBeLessThanOrEqual(2);
+    // The epoch and the maintenance flag in one read (P8-R101): at most both rows and their lookup.
+    expect(rows.first.rows).toBeLessThanOrEqual(3);
     expect(rows.second).toEqual(rows.first);
     expect(rows.hellos).toBe(2);
   });

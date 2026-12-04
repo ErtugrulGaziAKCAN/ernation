@@ -50,6 +50,9 @@ const ROWS: readonly Row[] = [
   ['PATCH', '/api/workspace', WRITE],
   // Plan 8 Task 12: the room reset after a D1 restore (the owner's web session only; a token then gets 403).
   ['POST', '/api/workspace/rooms/reset', WRITE],
+  ['GET', '/api/workspace/maintenance', READ],
+  ['POST', '/api/workspace/maintenance', WRITE],
+  ['POST', '/api/workspace/files/reconcile', WRITE],
   ['GET', '/api/teamspaces', READ],
   ['GET', '/api/teamspaces/:id', READ],
   ['POST', '/api/teamspaces', WRITE],

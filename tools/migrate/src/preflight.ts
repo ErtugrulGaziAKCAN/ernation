@@ -202,9 +202,9 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
     people = { ok: false, detail: `people.json okunamadı: ${e instanceof Error ? e.message : 'geçersiz'}`, map: null };
   }
   if (ernation && users.length > 0 && people.detail === ernationMissing) people = await checkPeople(ctx.dir, ernation, users, overrides, extracted);
+  else if (ernation && users.length === 0 && people.detail === ernationMissing) people = { ok: false, detail: 'Notion kişileri okunamadı (2. denetim).', map: null };
   // The names behind the ids the checks print, for the owner (the run folder only; never printed).
   if (users.length > 0) await writePrivate(join(ctx.dir, 'report', PEOPLE_NOTES), `${JSON.stringify(Object.fromEntries(users.map((u) => [u.id, u.name ?? null])), null, 2)}\n`);
-  else if (ernation && users.length === 0 && people.detail === ernationMissing) people = { ok: false, detail: 'Notion kişileri okunamadı (2. denetim).', map: null };
 
   // 4. Owners (F27).
   if (!inventory) add('owners', false, 'Envanter yok (3. denetim).');

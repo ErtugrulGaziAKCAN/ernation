@@ -184,10 +184,10 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 2. `canli` klasörü: provanın `inventory.json`'ı, gerçek `people.json` (yer tutucular yalnız bot, ayrılan ve kabul ettiğiniz kişiler), `migrate.config.json`:
 
    ```json
-   { "targets": { "production": "https://ernation.chairman-atlas.workers.dev" }, "measuredRowsPerPage": 17, "batchWriteReserve": 600, "otherWritesPerDay": null }
+   { "targets": { "production": "https://ernation.chairman-atlas.workers.dev" }, "blockComments": "all", "measuredRowsPerPage": 17, "batchWriteReserve": 600, "otherWritesPerDay": null }
    ```
 
-   (ölçülen değerler staging'den; `uidPrefixes` provadaki gibi).
+   (ölçülen değerler staging'den; `uidPrefixes` provadaki gibi). `"blockComments": "all"` satırların blok yorumlarını da okur (varsayılan `auto` çağrı sınırını aşınca okumaz, `comment:block_unscanned`).
 3. **(kullanıcı)** Ayarlar › Notion'dan taşıma › Taşımayı başlat (canlı, sahibin web oturumu); anahtar: `security add-generic-password -U -s ernation-migrate-import -a ernation -w`. Bundan sonra taşınan sayfalar "Taşınıyor" işaretiyle salt okunurdur; ErNation'ın geri kalanı kullanılmaya devam eder (P8-R2). Ekip taşınan içeriği geçişe dek Notion'da düzenlemeyi sürdürür.
 4. Okuma ve denetim (`preflight` bütün denetimlerden geçmeden yükleme yapılmaz):
 
@@ -215,7 +215,7 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
 ## 5. Geçiş (bir gece)
 
-`blockComments: all` (Task 11b, P8-R98) satırlardaki her blok yorumunu okur: son farkın yorum taraması ~63.000 Notion çağrısıdır, 2,5 istek/sn ile **~7 saat**. Geçiş bu yüzden bir gece sürer: akşam dondurulur, gece okunur ve yüklenir, sabah doğrulanıp kapatılır. Beklenen süreler:
+`blockComments: all` (§4.2, P8-R98) satırlardaki her blok yorumunu okur: son farkın yorum taraması ~63.000 Notion çağrısıdır, 2,5 istek/sn ile **~7 saat**. Bu taramayı Task 11c'nin `delta --comments-sweep`'i yapar (P8-R99: her sayfanın ve her satır bloğunun yorumları baştan okunur); bu dalın `delta`'sı yalnız sayfa düzeyindeki yorumları yeniden okur, geçişten önce Task 11c birleşmiş olmalı. Geçiş bu yüzden bir gece sürer: akşam dondurulur, gece okunur ve yüklenir, sabah doğrulanıp kapatılır. Beklenen süreler:
 
 | Adım | Ne zaman | Süre |
 |---|---|---|
@@ -228,11 +228,11 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 | ErNation'ı açma | ~09:00 | — |
 
 1. **(kullanıcı)** geçiş gecesini seçer ve ekibe bir gün önce duyurur: akşam 19:00'dan sabah ErNation açılana dek Notion'da da ErNation'da da düzenleme yapılmaz (kapatma oda dönemini değiştirir, dönemin üstünden açık kalan sekmenin gönderilmemiş düzenlemesi kaybolur, P8-R84).
-2. **(kullanıcı)** akşam dondurma: Notion'da her üst düzey sayfa ve veritabanında ••• › Kilitle, teamspace'in varsayılan erişimi "Görüntüleyebilir"; ErNation'ın açık bütün sekmeleri ve masaüstü pencereleri kapatılır. Kapatmadan önceki son yer imi alınır (§4.5).
-3. Gece: son fark, her sayfanın ve satır bloğunun yorumlarıyla (Mac uyumaz: `caffeinate -i` ile):
+2. **(kullanıcı)** akşam dondurma: Notion'da her üst düzey sayfa ve veritabanında ••• › Kilitle, teamspace'in varsayılan erişimi "Görüntüleyebilir"; ErNation'ın açık bütün sekmeleri ve masaüstü pencereleri kapatılır. Kilitle yorumları durdurmaz: yorum dondurması duyuruya ve görüntüleme erişimine dayanır. Kapatmadan önceki son yer imi alınır (§4.5).
+3. **(kullanıcı)** Gece: son fark, her sayfanın ve satır bloğunun yorumlarıyla (Task 11c'nin tam taraması). Mac'in güç adaptörü takılı, kapağı açık kalır; `caffeinate -dims` ekranı, diski ve sistemi uyutmaz (kapak kapanınca `-i` Mac'i uyanık tutmaz):
 
    ```sh
-   caffeinate -i npm run migrate -w tools/migrate -- delta --run canli --target production --comments-sweep --settle-now
+   caffeinate -dims npm run migrate -w tools/migrate -- delta --run canli --target production --comments-sweep --settle-now
    ```
 
    Durursa aynı komut kaldığı yerden sürer.
@@ -252,7 +252,7 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
    Yanıt başka bir taşımanınsa (örneğin staging'in) komut onu reddeder.
 7. **(kullanıcı)** ErNation'ı açar: ekibe duyurur. Denetim: taşınan bir veritabanında hücre yazması ve taşınan bir sayfanın açık odasında düzenleme bir `ROOM_RECHECK_MS` içinde olur (F8).
-8. **Notion döneminin talimatları (denetleyici, kapatmadan sonra, ErNation MCP ile):** taşınan dört sayfa artık Notion'u anlatmamalı. Kimlikleri yalnız denetleyicinin özel günlüğünde durur, repoya yazılmaz:
+8. **(kullanıcı) Notion döneminin talimatları:** sahip denetleyicinin ErNation MCP bağlantısını (OAuth ya da erişim anahtarı) onaylar; denetleyici kapatmadan sonra bu bağlantıyla yazar. Taşınan dört sayfa artık Notion'u anlatmamalı. Kimlikleri yalnız denetleyicinin özel günlüğünde durur, repoya yazılmaz:
    - `/chairman-memory` komutunu anlatan sayfa: kod bloğu `ernation-skill` dalındaki beceri metniyle değiştirilir (becerinin ErNation MCP'sini kullandığı; satır kimlikleri `PREFIX-n` ve kilit adımları aynı);
    - iki protokol sayfası (AI mekaniği ve UI geliştirici protokolleri): `formulaResult` notları çıkarılır (ErNation formül sonucunu değer olarak verir);
    - Notion çalışma kurallarını anlatan sayfa: adı "Çalışma Kuralları" olur, Notion'a özgü anlatımı ErNation'a göre güncellenir.
@@ -279,32 +279,34 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
 Notion hâlâ kaynaktır; sıradan ErNation düzenlemeleri korunur.
 
-1. **(kullanıcı)** Ayarlar › Notion'dan taşıma › **Taşımayı at**. Onay penceresi silinecek öğe sayısını söyler. Taşımanın getirdiği her sayfa, veritabanı ve satır, dosyaları, yorumları ve odalarıyla kalıcı olarak silinir ("Kalıcı olarak sil"in yoluyla, `POST /api/import/runs/:id/discard`; sahibin web oturumu ister, içe aktarma anahtarı ve erişim anahtarları reddedilir). Pencere çağrıları bitene dek sürdürür; yarıda kalırsa "Taşımayı at" yeniden basılır. Bitince değişiklik günlüğünün ve oda döneminin ikisi de değişir, taşıma "atıldı" olur ve bir daha açılmaz.
-2. Notion kaynak olarak kalır; istenirse sonra yeni bir taşıma başlatılır (§4.3): Notion kimlikleri yeni taşıma için yenidir.
-3. Taşımanın oluşturduğu teamspace'ler boşalır ama kalır; **(kullanıcı)** Ayarlar'dan arşivler. Yer tutucu kişiler kalır (listelenmez).
+1. **Önce yükleme durur:** çalışan `load` ya da `delta` bitirilir ya da durdurulur (Ctrl-C; günlüğü kaldığı yeri tutar) ve yeniden başlatılmaz. Atma anahtarları iptal eder; süren bir yükleme 401 alır.
+2. **(kullanıcı)** Ayarlar › Notion'dan taşıma › **Taşımayı at**. Onay penceresi silinecek öğe sayısını söyler. Taşımanın getirdiği her sayfa, veritabanı ve satır, dosyaları, yorumları ve odalarıyla kalıcı olarak silinir ("Kalıcı olarak sil"in yoluyla, `POST /api/import/runs/:id/discard`; sahibin web oturumu ister, içe aktarma anahtarı ve erişim anahtarları reddedilir). Pencere çağrıları bitene dek sürdürür; üç çağrı üst üste ilerlemezse durur ve hatayı söyler, yeniden basınca kaldığı yerden sürer. Odalar sıfırlanarak boşaltılır, Workspace DO taşımanın veritabanlarını unutur. Bitince değişiklik günlüğünün ve oda döneminin ikisi de değişir, taşıma "atıldı" olur ve bir daha açılmaz.
+3. **D1 maliyeti** (ölçülen, 6.000 satır ve 50 sayfa, `worker/test/import-discard-cost.test.ts`): ~148 çağrı, **~678.000 satır okuma, ~36.500 satır yazma** (sayfa başına ~6: sayfa, dizinleri, arama satırları, oda kuyruğunun girişi ve çıkışı). Günün yazma bütçesine (§4.6) sığmalı: yükleme gününde atılacaksa o günün yüklemesi yapılmaz.
+4. Notion kaynak olarak kalır; istenirse sonra yeni bir taşıma başlatılır (§4.3): Notion kimlikleri yeni taşıma için yenidir.
+5. Taşımanın oluşturduğu teamspace'ler boşalır ama kalır; **(kullanıcı)** Ayarlar'dan arşivler. Yer tutucu kişiler kalır (listelenmez).
 
 ### 7.2 Kapatmadan sonra: D1 Time Travel (yalnız 7 gün içinde, kurala göre)
 
-1. **(kullanıcı)** geri dönülecek yer imini `$RUN/canli/bookmarks.txt`'ten seçer (kapatmadan önceki son yer imi, §5.2) ve geri yükler:
+Sıra değişmez (P8-R101): **bakım açık → D1 geri yükleme → oda sıfırlama (sonunda oda dönemi) → dosya parçaları → bakım kapalı.** Bakım açıkken her yazma (uygulama, AI'lar, `/v1`, MCP, taşıma aracı) 503 `maintenance` ile bekler, okumak serbesttir; odalar bağlantı almaz, açık bağlantılar bir sonraki erişim denetiminde kapanır ve hiçbir oda D1'e gövde yazamaz. Böylece geri yüklemeden sonra eski belgeyi tutan bir oda geri alınmış D1'e yazamaz.
+
+0. **(kullanıcı)** Ekibe duyurulur; açık bütün ErNation sekmeleri ve masaüstü pencereleri kapatılır, AI ajanları, `/chairman-memory` becerisi ve Atlas durdurulur.
+1. **(kullanıcı) Bakımı aç:** Ayarlar › Notion'dan taşıma › Bakım › **Bakımı aç**. En az bir dakika beklenir (`ROOM_RECHECK_MS`: açık odalar bu sürede kapanır; odaların son kopyaları en çok 30 sn sonra yazılmak istenir ve reddedilir).
+2. **(kullanıcı) D1 geri yükleme, ardından hemen bakım bayrağı ve değişiklik günlüğünün dönemi.** Geri yüklenen D1'de bakım bayrağı yoktur (yer imi ondan öncedir): aynı satırda yeniden yazılır, arada geçen birkaç saniye dışında yazmalar bekler. Dönem, istemcileri ve Web Atlas'ı baştan okutur (P7-R108). Yer imi `$RUN/canli/bookmarks.txt`'ten seçilir (kapatmadan önceki son yer imi, §5.2):
 
    ```sh
-   npx wrangler d1 time-travel restore ernation --bookmark=<yer imi> --config worker/wrangler.jsonc
+   npx wrangler d1 time-travel restore ernation --bookmark=<yer imi> --config worker/wrangler.jsonc \
+     && npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "INSERT INTO meta (key, value) VALUES ('maintenance', '1') ON CONFLICT (key) DO UPDATE SET value = '1'; UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
    ```
 
-2. **(kullanıcı)** Değişiklik günlüğünün dönemi (istemciler ve Web Atlas ağacı baştan okur, P7-R108):
-
-   ```sh
-   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
-   ```
-
-3. **(kullanıcı)** Oda dönemi (cihazlardaki eski kopyalar ve açık sayfalar odaya yazamaz, F24). Yeni değer **her zaman rastgeledir, asla `+1` değil** (P9-R57): geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar. Kapatma ve atma da aynı biçimde rastgele değer yazar (`bumpRoomsEpoch`):
+3. **(kullanıcı) Odaları D1'den yeniden yükle:** Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; bakımda açıktır). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz. İlk çağrı Workspace DO'sunun önbelleğini bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); her çağrı sıradaki 40 sayfanın odasını boşaltır, açık bağlantılarını 4410 (`stale`) ile kapatır (cihaz kopyasını bırakıp yeniden yükler, "silindi" demez) ve yerini sunucuda tutar: hata olursa yeniden basınca kaldığı yerden sürer, üç çağrı üst üste ilerlemezse pencere durur ve söyler. **Son çağrı oda dönemini yeni, rastgele bir değere taşır** (`bumpRoomsEpoch`; asla `+1` değil, P9-R57: geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar). Sıfırlama yarıda kalır ve elle dönem gerekirse:
 
    ```sh
    npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'"
    ```
 
-4. **(kullanıcı) Odaları D1'den yeniden yükleme:** önce herkes ErNation sekmelerini kapatır; sonra Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; içe aktarma anahtarı ve erişim anahtarları reddedilir). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz, bu adım olmadan geri alınmış bir sayfayı açan ilk düzenleme odanın eski gövdesini D1'e geri yazar. İlk çağrı Workspace DO'sunun önbelleğini de bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); sonra her sayfanın odası sırayla boşalır (çağrı başına 40, pencere bitene dek sürdürür, yarıda kalırsa yeniden basılır). **Bilinen boşluk (P9 F7):** oda D1'den yeniden yüklenirken metindeki yorum işaretleri (vurgular ve odanın yorum dizisi eşlemesi) yeniden kurulmaz. Yorum dizileri (yorum paneli, yanıtlar, çözme) çalışmaya devam eder, ama metindeki vurguları kaybolur; Plan 9 Task 2 onları yeniden kuracak.
-5. **Dosyalar:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, D1'deki `files` satırları ve shard sayaçları geri döner. Bu parçalar sahipsiz kalır: hiçbir sayfa onları göstermez, kotaya sayılmazlar; bir sonraki temizliğe (çöpten kalıcı silme ve günlük cron) kadar yer tutarlar. Elle bir şey yapılmaz.
+   **Bilinen boşluk (P9 F7):** oda D1'den yeniden yüklenirken metindeki yorum işaretleri (vurgular ve odanın yorum dizisi eşlemesi) yeniden kurulmaz. Yorum dizileri (yorum paneli, yanıtlar, çözme) çalışmaya devam eder, ama metindeki vurguları kaybolur; Plan 9 Task 2 onları yeniden kuracak.
+4. **(kullanıcı) Sahipsiz dosya parçaları:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, `files` satırları geri yüklemeyle gider; hiçbir temizlik onlara ulaşmaz (D1'de olmayan bir sayfayı hiçbir çöp ya da cron silmez), kendiliğinden hiç gitmezler. Ayarlar › Bakım › **Sahipsiz dosya parçalarını temizle** (`POST /api/workspace/files/reconcile`; yalnız bakım açıkken, sahibin web oturumu, çağrı başına en çok 6.000 dosya kimliği, kaldığı yerden sürer) D1'de satırı olmayan dosyaların parçalarını siler. Shard sayaçları D1'den gelir, geri yüklemeyle zaten doğrudur.
+5. **(kullanıcı) Bakımı kapat:** Ayarlar › Bakım › **Bakımı kapat**. Sonra ekibe duyurulur; AI'lar ve Atlas yeniden başlatılır.
 6. Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
 
 D1 Time Travel'ı taşımanın açılışından öncesine götürmek kullanılmaz: taşınan sayfaların kimlikleri D1'den çıkar ama odaları kalır, oda sıfırlama onları bulamaz ve aynı kimliklerle yapılacak bir yeniden taşıma eski oda kopyalarına düşer. Kapatmadan önce geri dönüş §7.1'dir.
