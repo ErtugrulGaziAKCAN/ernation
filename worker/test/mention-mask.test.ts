@@ -1,0 +1,72 @@
+import { env } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { Env } from '../src/env';
+import { dbHelpers, json } from './db-helpers';
+import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
+
+// Rich text cells on /api (backport of Plan 7 Task 9b, P7-R92 F5 / P7-R101): a page mention of a
+// page the reader cannot see, or a relative `/p/<id>` link to one, never gives them that page's id
+// or title, in a query, a row read or a write's answer. The mention reads as an id-less one with
+// the inaccessible label; the link keeps only its text. The writer still reads the value whole.
+
+const e = env as unknown as Env;
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let ts = '';
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@bahsetme.test');
+  ali = await newUser(owner, 'ali@bahsetme.test', 'member');
+  bea = await newUser(owner, 'bea@bahsetme.test', 'member');
+  ts = await createTeamspace(owner, 'Bahsetme alanı', 'closed');
+});
+
+const { newDb, pageFor } = dbHelpers(() => ({ owner, teamspace: ts }));
+const text = (t: string) => ({ type: 'text', text: t, styles: {} });
+const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
+
+describe('hidden page mentions in rich text cells on /api', () => {
+  it('a query, a row read and a write answer give a web session neither the id nor the title of a page it cannot see', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const open = await pageFor([[ali, 'full'], [bea, 'view']], 'Kurallar');
+    const { id: db, schema } = await newDb(ali, 'Notlar', [{ name: 'Not', type: 'rich_text' }], [[bea, 'edit']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    const value = [text('Bkz. '), mention(open, 'Kurallar'), text(', '), mention(secret, 'Gizli plan'), text(' ve '), { type: 'link', href: `/p/${secret}`, content: [text('plan')] }];
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [note]: value } }] });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const row = (await json(made)).rows[0].id as string;
+    const shown = [text('Bkz. '), mention(open, 'Kurallar'), text(', '), mention('', 'Erişilemeyen sayfa'), text(' ve '), text('plan')];
+
+    const q = await send('POST', `/api/databases/${db}/query`, bea, {});
+    const qText = await q.text();
+    expect(q.status, qText).toBe(200);
+    expect(qText).not.toContain(secret);
+    expect(qText).not.toContain('Gizli plan');
+    expect((JSON.parse(qText) as { rows: { id: string; values: Record<string, unknown> }[] }).rows.find((r) => r.id === row)!.values[note]).toEqual(shown);
+
+    const r = await send('GET', `/api/pages/${row}/properties`, bea);
+    const rText = await r.text();
+    expect(r.status, rText).toBe(200);
+    expect(rText).not.toContain(secret);
+    expect(rText).not.toContain('Gizli plan');
+    expect((JSON.parse(rText) as { row: { values: Record<string, unknown> } }).row.values[note]).toEqual(shown);
+
+    // A write by bea answers with the masked row (the value she writes leaves the hidden mention out, as any text edit does today).
+    const w = await send('PATCH', `/api/pages/${row}/properties`, ali, { values: { [note]: value } });
+    expect(w.status).toBe(200);
+    const bw = await send('PATCH', `/api/pages/${row}`, bea, { title: 'Satır 2' });
+    expect(bw.status).toBe(200);
+    const answer = await send('PATCH', `/api/pages/${row}/properties`, bea, { values: { title: 'Satır 3' } });
+    const aText = await answer.text();
+    expect(answer.status, aText).toBe(200);
+    expect(aText).not.toContain(secret);
+    expect(aText).not.toContain('Gizli plan');
+    expect((JSON.parse(aText) as { row: { values: Record<string, unknown> } }).row.values[note]).toEqual(shown);
+
+    // The writer, who sees both pages, reads it whole; the stored value is untouched.
+    expect((await json(await send('GET', `/api/pages/${row}/properties`, ali))).row.values[note]).toEqual(value);
+    const stored = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(row).first<string>('props'))!) as Record<string, unknown>;
+    expect(stored[note]).toEqual(value);
+  });
+});

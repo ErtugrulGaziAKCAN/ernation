@@ -7,6 +7,7 @@ import {
   groupSlice,
   displayText,
   isObj,
+  type InlineContent,
   MAX_FILTER_DEPTH,
   DEFAULT_MAX_GROUPS,
   MAX_GROUPS,
@@ -260,11 +261,70 @@ export function mask(vis: Visibility, store: DbCacheStore, schema: Schema, row: 
   return { row: { ...row, values, computed, parent_item: parent !== null && vis.visible(parent) ? parent : null }, hidden };
 }
 
-/** A shown row in the API's shape (`format: 'ids'`): hidden counts end their relation lists; `project` keeps only these properties. */
-function idsRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project: Set<string> | null): RowOut {
+/**
+ * How an API-shaped answer masks rich text (backport of Plan 7 Task 9b, P7-R101): whether the
+ * reader sees a page a value names, and the inaccessible label in the answer's language.
+ */
+type TextMask = { visible: (id: string) => boolean; label: string };
+
+/** A relative link to a page of this workspace (`/p/<id>`): its id; null for any other address. */
+const OWN_PAGE_LINK = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+const linkedPage = (href: unknown): string | null => (typeof href === 'string' ? OWN_PAGE_LINK.exec(href.trim())?.[1]?.toLowerCase() ?? null : null);
+
+/**
+ * A rich text value as `mask` may show it: a mention of a page the reader cannot see (hidden, in
+ * the trash, missing) has neither id nor title, only the inaccessible label; a relative link to
+ * one keeps only its text.
+ */
+function maskText(v: unknown, mask: TextMask): unknown {
+  if (!Array.isArray(v)) return v;
+  return (v as InlineContent[]).flatMap((i): InlineContent[] => {
+    if (!isObj(i)) return [i];
+    if (i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && !mask.visible(String(i.props.id))) {
+      return [{ type: 'mention', props: { kind: 'page', id: '', date: '', label: mask.label } } as unknown as InlineContent];
+    }
+    if (i.type === 'link') {
+      const id = linkedPage(i.href);
+      if (id !== null && !mask.visible(id)) return Array.isArray(i.content) ? i.content : [];
+    }
+    return [i];
+  });
+}
+
+/**
+ * The mask of an API-shaped answer over `rows`: the pages their rich text mentions or links to,
+ * one VISIBLE_SQL lookup for the ones the DO does not know as visible rows (none when no value
+ * names a page). Undefined when the schema has no rich text.
+ */
+async function textMaskOf(ctx: RowsCtx, by: Caller, vis: Visibility, schema: Schema, rows: Iterable<CachedRow>, locale: 'tr' | 'en'): Promise<TextMask | undefined> {
+  const props = schema.properties.filter((p) => p.type === 'rich_text');
+  if (props.length === 0) return undefined;
+  const named = new Set<string>();
+  for (const r of rows) {
+    for (const p of props) {
+      const v = r.values[p.id];
+      for (const id of pageMentions(v)) named.add(id);
+      if (Array.isArray(v)) for (const i of v) if (isObj(i) && i.type === 'link') { const id = linkedPage(i.href); if (id) named.add(id); }
+    }
+  }
+  const ask = [...named].filter((id) => UUID.test(id) && !vis.visible(id));
+  const seen = new Set<string>();
+  if (ask.length > 0) {
+    const r = await ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
+    for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
+  }
+  return { visible: (id) => vis.visible(id) || seen.has(id), label: INACCESSIBLE[locale] };
+}
+
+/**
+ * A shown row in the API's shape (`format: 'ids'`): hidden counts end their relation lists; `project` keeps only these properties;
+ * `textMask`: rich text naming a page the reader cannot see is masked (P7-R101).
+ */
+function idsRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project: Set<string> | null, textMask?: TextMask): RowOut {
   const out = rowOut(db, shown.row, level, schema);
   for (const [p, n] of shown.hidden ?? []) out.values[p] = [...strings(out.values[p]), { hidden: n }];
   if (project) for (const k of Object.keys(out.values)) if (!project.has(k)) delete out.values[k];
+  if (textMask) for (const p of schema.properties) if (p.type === 'rich_text' && Array.isArray(out.values[p.id])) out.values[p.id] = maskText(out.values[p.id], textMask);
   return out;
 }
 
@@ -439,7 +499,9 @@ export async function presentRows(
   // answer's values read, up (P4-R62 M5, P4-R67); only a row, an ACL or an email read new to the
   // DO can still need this lookup (a cold write, already a third D1 call).
   await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows), emailsReadOf(ctx.store, rows));
-  return rows.map((r) => idsRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null));
+  const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
+  const textMask = await textMaskOf(ctx, by, vis, schema, shown.map((x) => x.row), 'tr');
+  return shown.map((x, i) => idsRow(db, x, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, textMask));
 }
 
 /** The rows an agent's write answers with, as the writer sees them (RowsCtx.presentAgent). */
@@ -1124,10 +1186,12 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
             ...(cells ? { cells: cells.map(({ key: c, ...more }) => ({ key: subKey(c, subValues.get(c)).key, ...more })) } : {}),
           }))
         : list);
+    // The API's page masks rich text naming pages the reader cannot see (P7-R101): one lookup, only when one is named.
+    const textMask = common.format === 'ids' ? await textMaskOf(ctx, by, vis, db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), common.locale) : undefined;
     const out = page.map((e: QueryEntry) => {
       const s = shown.get(e.row.id)!;
       const level = levelOf(vis.rank(s.row.acl_id));
-      const row: Record<string, unknown> = common.format === 'agent' ? agentRow(db, s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project);
+      const row: Record<string, unknown> = common.format === 'agent' ? agentRow(db, s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project, textMask);
       if (e.group !== undefined) row.group = groupKey(e.group).key;
       if (e.sub_group !== undefined) row.sub_group = subKey(e.sub_group).key;
       if (e.context) row.context = true;
@@ -1405,13 +1469,12 @@ export function readRows(
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
     const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
-    const out = visible
-      .filter((p) => p.db.id === db.id)
-      .map((p) => {
-        const s = mask(vis, store, db.schema, p.row, p.override);
-        const level = levelOf(vis.rank(p.row.acl_id));
-        return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
-      });
+    const shownRows = visible.filter((p) => p.db.id === db.id).map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
+    const textMask = common.format === 'ids' ? await textMaskOf(ctx, by, vis, db.schema, shownRows.map((x) => x.s.row), common.locale) : undefined;
+    const out = shownRows.map(({ p, s }) => {
+      const level = levelOf(vis.rank(p.row.acl_id));
+      return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null, textMask);
+    });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const schema = schemaFor(store, vis, db.schema);
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
