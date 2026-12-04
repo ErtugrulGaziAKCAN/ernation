@@ -14,6 +14,7 @@ import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage, restorePage, trashPage } from '../pages/write';
 import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
+import { parentBlockSql } from '../rooms/db-parent';
 import { sendPageMeta } from '../rooms/page-room';
 import { v1Json, v1User } from './door';
 
@@ -36,17 +37,26 @@ export type DatabaseRow = {
   id: string; title: string; icon: string | null; cover: string | null; locked: number; trashed_at: number | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; parent_kind: string; parent_id: string | null; space_kind: string;
   schema: string; data_source_id: string | null; inline: number; parent_seen: number;
+  /** The block holding the database in its parent page's body (`parentBlockSql`, Task 9c), else null; databaseObject shows it only with `parent_seen`. */
+  parent_block?: string | null;
   /** Its description's stored JSON (P7-R78), unmasked: databaseObject masks it with `seen`. */
   description: string | null;
 };
 
-/** The database page and its `databases` row (?1 the database, ?2 the caller): `parent_seen` says whether the caller sees its parent page. */
+/**
+ * The database page and its `databases` row (?1 the database, ?2 the caller): `parent_seen` says
+ * whether the caller sees its parent page, and only then `parent_block` names the block that holds
+ * the database in that page's body (Task 9c, rooms/db-parent.ts: one index row, no D1 call of its own).
+ */
 export function databaseRowStmt(db: D1Database, id: string, userId: string): D1PreparedStatement {
   return db.prepare(
-    `SELECT p.id, p.title, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.parent_kind, p.parent_id, p.space_kind,
-            d.schema, d.data_source_id, d.inline, d.description,
-            (p.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND ${rankOnPageSql('pp', '?2')} > 0)) AS parent_seen
-     FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
+    `SELECT x.id, x.title, x.icon, x.cover, x.locked, x.trashed_at, x.created_at, x.created_by, x.edited_at, x.edited_by, x.parent_kind, x.parent_id, x.space_kind,
+            x.schema, x.data_source_id, x.inline, x.description, x.parent_seen,
+            CASE WHEN x.parent_seen AND x.parent_kind = 'page' AND x.stored_block IS NOT NULL THEN ${parentBlockSql('x.stored_block', 'x.parent_id')} END AS parent_block FROM (
+       SELECT p.id, p.title, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.parent_kind, p.parent_id, p.space_kind,
+              d.schema, d.data_source_id, d.inline, d.description, d.parent_block AS stored_block,
+              (p.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND ${rankOnPageSql('pp', '?2')} > 0)) AS parent_seen
+       FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database') x`,
   ).bind(id, userId);
 }
 
@@ -162,7 +172,8 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, seen: (id: 
     description: toRichText(parseDescription(row.description) ?? [], workerNotionCtx(c, seen)),
     icon: page.icon,
     cover: page.cover,
-    parent: page.parent,
+    // Notion's parent of a database inside a column or toggle is that block (Task 9c); a hidden parent page is the workspace (P7-R12/F5).
+    parent: row.parent_seen === 1 && row.parent_block ? { type: 'block_id', block_id: row.parent_block } : page.parent,
     is_inline: row.inline === 1,
     is_locked: row.locked === 1,
     in_trash: page.in_trash,

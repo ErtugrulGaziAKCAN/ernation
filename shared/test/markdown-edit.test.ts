@@ -122,6 +122,46 @@ describe('update', () => {
     expect(blocksToMarkdown(r.blocks)).toBe('- Fiyat 6 [bağlantı yazısı](https://example.test/a)\n\tiç satır');
   });
 
+  it('a mermaid diagram and a code block in any language are matched and updated like a plain code block (Task 9c round 1)', () => {
+    const diagram: Block = { id: 'm', type: 'mermaid', props: { source: 'graph TD\n  A[Hub] --> B[Atlas]\n  B --> C[ErNation]' }, children: [] } as unknown as Block;
+    const py: Block = { id: 'k', type: 'codeBlock', props: { language: 'python', wrap: false, caption: '' }, content: [t('x = 1')], children: [] };
+    const asCode: Block = { id: 'c', type: 'codeBlock', props: { language: 'mermaid', wrap: false, caption: '' }, content: [t('graph LR\n  X --> Y')], children: [] };
+    const body = [para('p', t('Bağımlılıklar')), diagram, py, asCode];
+    const r = okPlan(planMarkdownEdit(body, { mode: 'update', updates: [
+      { old_str: 'B --> C[ErNation]', new_str: 'B --> C[ErNation]\n  C --> D[Web Atlas]' },
+      { old_str: 'x = 1', new_str: 'x = 2' },
+      { old_str: 'X --> Y', new_str: 'X --> Z' },
+    ] }));
+    expect(r.ops).toContainEqual({ op: 'source', id: 'm', source: 'graph TD\n  A[Hub] --> B[Atlas]\n  B --> C[ErNation]\n  C --> D[Web Atlas]' });
+    expect(r.warnings).toEqual([]);
+    expect(blocksToMarkdown(r.blocks)).toContain('C --> D[Web Atlas]');
+    expect(blocksToMarkdown(r.blocks)).toContain('x = 2');
+    expect(blocksToMarkdown(r.blocks)).toContain('X --> Z');
+    // Ambiguity and replace_all hold inside a diagram too; the Yjs document takes the op.
+    const twice: Block = { id: 'm2', type: 'mermaid', props: { source: 'A --> B\nA --> C' }, children: [] } as unknown as Block;
+    expect(planMarkdownEdit([twice], { mode: 'update', updates: [{ old_str: 'A -->', new_str: 'Z -->' }] })).toMatchObject({ ok: false, code: 'anchor_ambiguous' });
+    const all = okPlan(planMarkdownEdit([twice], { mode: 'update', updates: [{ old_str: 'A -->', new_str: 'Z -->', replace_all: true }] }));
+    expect(all.ops).toEqual([{ op: 'source', id: 'm2', source: 'Z --> B\nZ --> C' }]);
+    const d = new Y.Doc();
+    writeBlocks(d, body, 'replace');
+    applyBlockEdits(d, r.ops);
+    const back = readBlocks(d);
+    expect((back.find((b) => b.id === 'm')!.props as { source: string }).source).toContain('C --> D[Web Atlas]');
+  });
+
+  it('review round 2: a diagram match stays inside its own source: one that crosses its fence or into the next block is match_spans_blocks; a diagram in a toggle is found; the splice cap holds', () => {
+    const diagram = { id: 'm', type: 'mermaid', props: { source: 'graph TD\n  A --> B' }, children: [] } as unknown as Block;
+    const body = [para('p', t('Önce')), diagram, para('q', t('Sonra'))];
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: 'A --> B\n```', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: 'A --> B\n```\nSonra', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    expect(planMarkdownEdit(body, { mode: 'update', updates: [{ old_str: '```mermaid\ngraph', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'match_spans_blocks' });
+    const nested = block('tg', 'toggleListItem', [t('Aç')], {}, [{ id: 'm2', type: 'mermaid', props: { source: 'graph LR\n  X --> Y' }, children: [] } as unknown as Block]);
+    const r = okPlan(planMarkdownEdit([nested], { mode: 'update', updates: [{ old_str: 'X --> Y', new_str: 'X --> Z' }] }));
+    expect(r.ops).toEqual([{ op: 'source', id: 'm2', source: 'graph LR\n  X --> Z' }]);
+    const many = { id: 'm3', type: 'mermaid', props: { source: Array.from({ length: 1001 }, () => 'A').join('\n') }, children: [] } as unknown as Block;
+    expect(planMarkdownEdit([many], { mode: 'update', updates: [{ old_str: 'A', new_str: 'B', replace_all: true }] })).toMatchObject({ ok: false, code: 'too_many_edits' });
+  });
+
   it('a code block is matched and written as plain text', () => {
     const code: Block = { id: 'k', type: 'codeBlock', props: { language: 'ts', wrap: false, caption: '' }, content: [t('let a = *b*;\nreturn a;')], children: [] };
     const r = okPlan(planMarkdownEdit([code], { mode: 'update', updates: [{ old_str: '*b*;\nreturn', new_str: '**c**;\nyield' }] }));

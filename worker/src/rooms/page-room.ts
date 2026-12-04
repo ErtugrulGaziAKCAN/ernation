@@ -1,5 +1,5 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, containerIds, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -19,6 +19,7 @@ import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState,
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
+import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
@@ -341,6 +342,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS cursors (cursor TEXT NOT NULL, parent TEXT NOT NULL, pos INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cursor, parent))');
     // What the last landed D1 copy held of the body's references (rooms/refs.ts); none: unknown (a baseline).
     sql.exec('CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    // The databases nested in blocks the last landed D1 copy wrote (db-parent.ts, Task 9c); none: unknown (a baseline).
+    sql.exec('CREATE TABLE IF NOT EXISTS placements (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -1000,7 +1003,8 @@ export class PageRoom extends YServer {
       c.flushActors = [];
       const prevRefs = this.refState();
       const prevIndex = this.indexState();
-      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true, prevIndex);
+      const prevPlaced = this.placementState();
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true, prevIndex, prevPlaced);
       if (out === null) {
         tooLarge = true;
         copy = 'refused';
@@ -1008,6 +1012,7 @@ export class PageRoom extends YServer {
         try {
           const results = await db.batch(out.statements);
           if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
+          if (placementChanged(prevPlaced, out.placed)) this.savePlacements(out.placed);
           // A baseline past the day's index budget (P7-R98 F7) landed no row: the room stays unindexed.
           // An id another page owns stays its (P7-R104): not this room's, and its block is renamed below.
           const { held, owned } = indexOutcome(results, out.idx, out.statements.length - out.idx.statements.length);
@@ -1110,9 +1115,12 @@ export class PageRoom extends YServer {
    * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
    * when `quiet`) ride in the same batch; `refs` is what to store once it landed. So does the
    * difference of the page's container ids (block-index.ts, against `prevIndex`, Plan 7 Task 5);
-   * `index` is what to store then.
+   * `index` is what to store then. And the databases nested in blocks (db-parent.ts, against
+   * `prevPlaced`, Task 9c): one statement only when they changed; `placed` is what to store then.
    */
-  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; idx: IndexStatements } | null {
+  private d1Copy(
+    db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState, prevPlaced: PlacementState,
+  ): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; idx: IndexStatements; placed: [string, string][] } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
     try {
@@ -1129,8 +1137,10 @@ export class PageRoom extends YServer {
     const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
     const index = containerIds(blocks);
     const idx = blockIndexStatements(db, this.name, index, prevIndex);
+    const placed = nestedOwnBlocks(blocks);
+    const placing = placementStatement(db, this.name, placed, prevPlaced);
     // The index's statements come last: a baseline's budget check is the batch's last result.
-    return { statements: [...statements, ...refs.statements, ...idx.statements], refs: refs.next, index, idx };
+    return { statements: [...statements, ...refs.statements, ...(placing ? [placing] : []), ...idx.statements], refs: refs.next, index, idx, placed };
   }
 
   /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
@@ -1142,6 +1152,16 @@ export class PageRoom extends YServer {
   private saveRefs(refs: RefState): void {
     if (refs === null) this.ctx.storage.sql.exec('DELETE FROM refs');
     else this.ctx.storage.sql.exec('INSERT INTO refs (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(refs));
+  }
+
+  /** The nested databases the last landed copy wrote; null before the room's first one since migration 0038. */
+  private placementState(): PlacementState {
+    const row = this.ctx.storage.sql.exec<{ json: string }>('SELECT json FROM placements WHERE id = 1').toArray()[0];
+    return row ? (JSON.parse(row.json) as [string, string][]) : null;
+  }
+
+  private savePlacements(placed: [string, string][]): void {
+    this.ctx.storage.sql.exec('INSERT INTO placements (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(placed));
   }
 
   /** The container ids the last landed copy indexed; null before the room's first one since migration 0030. */
@@ -1639,12 +1659,16 @@ export class PageRoom extends YServer {
     } else {
       const p = parent;
       const slice = p.type === 'table' ? [] : p.children.slice(from, from + n);
-      const ctx = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
-      if ('ok' in ctx) return ctx;
+      const found = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
+      if ('ok' in found) return found;
+      // The parent's own nesting depth and its children's (a numbered item's list_format), in one walk of the body.
+      const depths = childrenDepths(blocks, [grand, p.id]);
+      const ctx = { ...found, depth: depths.get(grand) ?? 0 };
       const shown = toNotionBlock(p, ctx);
       // A block that shows no children of its own (a sub-page or database block is its page).
       if (!shown.has_children || shown.id !== p.id) return { ok: false, status: 404, code: 'block_not_found' };
-      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: p.id }));
+      const inner = { ...ctx, parentId: p.id, depth: depths.get(p.id) ?? 0 };
+      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, inner));
     }
     const next = from + n < ids.length ? ids[from + n]! : null;
     if (next !== null) {
@@ -1672,7 +1696,7 @@ export class PageRoom extends YServer {
     if (!place) return { ok: false, status: 404, code: 'block_not_found' };
     const ctx = await this.blockContext([place.block], view, place.parent?.id ?? null);
     if ('ok' in ctx) return ctx;
-    const block = toNotionBlock(place.block, ctx);
+    const block = toNotionBlock(place.block, { ...ctx, depth: childrenDepth(blocks, place.parent?.id ?? null) });
     if (block.id !== id) return { ok: false, status: 404, code: 'block_not_found' };
     return { ok: true, text: JSON.stringify(block) };
   }
@@ -1733,6 +1757,8 @@ export class PageRoom extends YServer {
       }
     }
     const ids = refIdsOf(named, view.origin).filter((id) => id !== view.pageId);
+    // An `after` naming a sub-page or database by its page's id counts only when the writer sees that page (Task 9c review round 2).
+    for (const op of ops) if (op.op === 'append' && op.after && op.after !== view.pageId && !ids.includes(op.after)) ids.push(op.after);
     const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     lap();
     if (ids.length > 0) {
@@ -1788,8 +1814,10 @@ export class PageRoom extends YServer {
         pageId: view.pageId, times: { ...view.times, edited_at: Math.max(view.times.edited_at, editedAt), edited_by: by.id },
         ...(files.signedFile ? { signedFile: files.signedFile } : {}),
       };
+      // The touched blocks' nesting depth (list_format), in the body as the plan wrote it: one walk for every parent touched.
+      const depths = childrenDepths(plan.result, plan.touched.map((t) => t.parent ?? null));
       const objects = plan.touched.flatMap((t) => t.blocks.map((b) => {
-        const o = toNotionBlock(b, { ...ctx, parentId: t.parent });
+        const o = toNotionBlock(b, { ...ctx, parentId: t.parent, depth: depths.get(t.parent ?? null) ?? 0 });
         return t.op === 'delete' ? { ...o, archived: true, in_trash: true } : o;
       }));
       if (ops.length === 1 && ops[0]!.op !== 'append') return { ok: true, text: JSON.stringify(objects[0]) };

@@ -1,3 +1,4 @@
+import { copyPlacementStatements } from '../rooms/db-parent';
 import {
   betweenRandom,
   blocksToMarkdown,
@@ -506,6 +507,8 @@ export function bodyStatements(d1: D1Database, bodies: Map<string, { json: strin
   for (const chunk of chunks(small)) {
     out.push(d1.prepare(`UPDATE pages SET content_json = j.value ->> '$.json', content_md = j.value ->> '$.md' FROM json_each(?1) j WHERE pages.id = j.key AND ${mark}`).bind(chunk));
   }
+  // The copies' nested databases name their holding blocks at once (Task 9c review round 2).
+  out.push(...copyPlacementStatements(d1, new Map([...bodies].map(([id, b]) => [id, b.json])), mark));
   return out;
 }
 

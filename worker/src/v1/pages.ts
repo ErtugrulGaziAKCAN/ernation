@@ -1,5 +1,5 @@
 import {
-  atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, markdownToBlocks, notionBlockType, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
+  atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, listFormatRefused, markdownToBlocks, notionBlockType, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
   type Block, type ContentEdit, type ErrorCode, type ErrorParams, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
@@ -255,7 +255,10 @@ v1Pages.post('/', async (c) => {
   if (body.markdown !== undefined && typeof body.markdown !== 'string') fail(400, 'invalid_request');
   // The body as Notion's blocks (Task 5) or as markdown, not both.
   if (body.children !== undefined && body.markdown !== undefined) fail(400, 'invalid_request');
-  const children = body.children === undefined ? null : blocksIn(body.children, origin);
+  const parsedChildren = body.children === undefined ? null : blocksIn(body.children, origin);
+  const children = parsedChildren?.blocks ?? null;
+  // A new page's blocks start at its top (depth 0): a numbered item's list_format must be the one it draws there.
+  if (parsedChildren && listFormatRefused(parsedChildren.blocks, 0, parsedChildren.listFormats)) fail(400, 'list_format_by_depth');
   const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
   if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
   const pageParent = parent.page_id !== undefined ? parent.page_id : undefined;
