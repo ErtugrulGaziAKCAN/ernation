@@ -1,4 +1,7 @@
 import { env } from 'cloudflare:test';
+import { ALL_CAPABILITIES } from '@ernation/shared';
+import type { AuthUser } from '../src/auth/session';
+import { runTool } from '../src/mcp/tools';
 import type { GrantLevel, Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -37,6 +40,8 @@ let n: Who;
 let x: Who;
 let ts = '';
 let ts2 = '';
+/** A private teamspace: not listed for a member outside it. */
+let tsHidden = '';
 
 beforeAll(async () => {
   owner = await bootstrapOwner('sahip@satiracl.test');
@@ -46,10 +51,12 @@ beforeAll(async () => {
   x = await newUser(owner, 'diger@satiracl.test', 'member');
   ts = await createTeamspace(owner, 'Satır ACL', 'closed');
   ts2 = await createTeamspace(owner, 'Arşivlenecek', 'closed');
+  tsHidden = await createTeamspace(owner, 'Gizli alan', 'private');
 });
 
 const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 const archivable = dbHelpers(() => ({ owner, teamspace: ts2 }));
+const hidden = dbHelpers(() => ({ owner, teamspace: tsHidden }));
 
 const caller = (who: Who): Caller => ({ id: who.id, role: who.role });
 const PROPS = [
@@ -153,6 +160,27 @@ describe('row grants in the permission engine (Plan 5b Task 2)', () => {
     // The tree is what it was with C shared: nothing new (rows are no tree pages).
     expect(await json(await send('GET', '/api/tree', g))).toEqual(treeShared);
     expect(treeShared.pages).toEqual(treeBefore.pages);
+  });
+
+  it('a member reaching a row only through a grant gets the masking of a hidden teamspace (hidden == missing)', async () => {
+    const t = await gorevler({ sorumlu: 'view' }, [], hidden);
+    const [a, c] = await rows(owner, t.db, [{ title: 'A' }, { title: 'C' }]);
+    await listIn(a.id, t.sorumlu, [x]);
+    // C is shared with x on its own: the answer for a page whose teamspace x cannot see.
+    expect((await send('PUT', `/api/pages/${c.id}/share`, owner, { principal: `u:${x.id}`, level: 'view' })).status).toBe(200);
+    const page = (await json(await send('GET', `/api/pages/${a.id}`, x))).page;
+    const shared = (await json(await send('GET', `/api/pages/${c.id}`, x))).page;
+    expect(page.level).toBe('view');
+    const around = (p: Record<string, unknown>) => ({ parent_id: p.parent_id ?? null, parent_kind: p.parent_kind ?? null, space_kind: p.space_kind, space_id: p.space_id ?? null });
+    expect(around(page)).toEqual(around(shared));
+    expect(page.space_id ?? null).toBeNull();
+    expect(JSON.stringify(page)).not.toContain(tsHidden);
+    // The MCP fetch of the same row names no teamspace either.
+    const me = { id: x.id, email: 'diger@satiracl.test', name: 'X', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Satır' } } as AuthUser;
+    const out = await runTool({ db: e.DB, me, origin: 'http://localhost', env: e, waitUntil: () => {} }, 'fetch', { id: a.id });
+    expect(out.isError, JSON.stringify(out)).toBe(false);
+    expect(out.content[0]!.text).not.toContain(tsHidden);
+    expect(JSON.parse(out.content[0]!.text).space).toBeNull();
   });
 
   it('sub-pages of a granted row are not granted', async () => {

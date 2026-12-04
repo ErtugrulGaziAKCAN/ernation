@@ -42,15 +42,17 @@ export function listableUserSql(u: string, me: string, role: Role): string {
   // `+`: a lookup by id or email stays on that index, never walks the status index.
   const active = `+${u}.disabled_at IS NULL AND +${u}.status = 'active'`;
   if (role !== 'guest') return `${active} AND ${me} IS NOT NULL`;
+  // The caller's ACL set is built once (a CTE both arms read), not once per arm: each of its entries costs ~3 rows.
   return `${active} AND (${u}.id = ${me} OR 'u:' || ${u}.id IN (
-           SELECT g.principal FROM acl_grants g JOIN (${myAclsSql(me)}) m ON m.acl_id = g.acl_id
+           WITH m AS MATERIALIZED (${myAclsSql(me)})
+           SELECT g.principal FROM acl_grants g JOIN m ON m.acl_id = g.acl_id
            WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
              AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)
            UNION
            -- D8: the people holding a grant on a row the guest sees through their own grant (the r: entries
            -- of the same set); a person who is only on rows the guest cannot see stays unlisted.
-           SELECT 'u:' || ra.user_id FROM (${myAclsSql(me)}) rm JOIN row_access ra ON rm.acl_id = 'r:' || ra.page_id
-           WHERE substr(rm.acl_id, 1, 2) = 'r:'))`;
+           SELECT 'u:' || ra.user_id FROM m JOIN row_access ra ON ra.page_id = substr(m.acl_id, 3)
+           WHERE substr(m.acl_id, 1, 2) = 'r:'))`;
 }
 
 /**

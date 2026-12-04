@@ -22,7 +22,6 @@ type Allowed = { file: string; pattern: keyof typeof PATTERNS; count: number; wh
 const PERMANENT: Allowed[] = [
   { file: 'pages/tree.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 2, why: 'parentPageSeen (pp.kind <> row) and favorites (fp.kind <> row): non-row pages' },
   { file: 'changes.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 2, why: 'dsNow `dp` and the left entry `lp`: both are database pages' },
-  { file: 'users/routes.ts', pattern: 'JOIN (${myAclsSql(', count: 1, why: 'a set of ACL grants, not of pages (D8 adds the r: arm beside it)' },
   { file: 'users/routes.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: '/manage: the c: ACL a guest holds through an acl_grants row; rows come from row_access beside it' },
   { file: 'databases/schema-ops.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'the ACLs of the database rows, to pick the caller\'s entries from their set; the r: arm sits beside it' },
   { file: 'v1/blocks.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: 'lists the grants of the page ACL (acl_grants), not a rank lookup' },

@@ -310,7 +310,7 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Çoklu seçim | Birden çok etiket; yazma tüm listeyi değiştirir | evet | 1 | 4 |
 | Durum | Seçenekler üç sabit grupta (yapılacak, sürüyor, tamamlandı); varsayılan seçenek | evet | 1 | 4 |
 | Tarih | Tek tarih ya da aralık, isteğe bağlı saat, biçim (tam, kısa, A/G/Y, G/A/Y, Y/A/G, göreli), 12/24 saat, saat dilimi | evet | 1 | 4 |
-| Kişi | Üyeler veya gruplar, çoklu; satır erişimi verebilir | evet | 1 | 4 |
+| Kişi | Üyeler veya gruplar, çoklu; satır erişimi verebilir (Plan 5b: `row_access`, done) | evet | 1 | 5b |
 | Dosyalar ve medya | Çoklu dosya; yükleme, sürükleme, bağlantı; sıralanabilir | evet | 1 | 4 |
 | Onay kutusu | Doğru/yanlış | evet | 1 | 4 |
 | URL | Yeni sekmede açılır | evet | 1 | 4 |
@@ -798,6 +798,7 @@ Veritabanı:
 - Onay kutusu alt satır hesaplarının yardım sayfasında yer alması.
 - `formatDate` ve `formatNumber` anlamları; işlev imzaları resmî olarak yayımlanmamış.
 - Kişi alanına göre satır erişiminin plan şartı; doğrulama alanının süre seçenekleri; alan türü dönüştürme kuralları.
+- Notion'da satır erişimiyle verilen 'Tam erişim'in paylaşma/taşıma hakkı doğrulanmadı; ErNation'da bu haklar yalnız ACL'den gelir (R10/F5).
 
 Çalışma alanı ve paylaşım:
 - Kenar çubuğu ön ayarlarının plan şartı.
