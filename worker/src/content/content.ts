@@ -1,5 +1,5 @@
 import {
-  cutPoints, markdownToBlocks, maskBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
+  cutPoints, fillMarkdownTitles, fillRefTitles, markdownToBlocks, maskBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { checkLevel, hidesTemplates, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
@@ -252,14 +252,16 @@ export async function readContent(
   return { ...out, content: await maskJson(db, me, out.content, reader.origin, reader.lang) };
 }
 
-/** The JSON copy (Block[] as text) as a reader may see it: unchanged unless it names a page they cannot see. */
+/** The JSON copy (Block[] as text) as a reader may see it: the pages it names that they cannot see masked, the others with their titles. */
 async function maskJson(db: D1Database, viewer: Viewer, json: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
   const blocks = JSON.parse(json) as Block[];
   const refs = refIdsOf(blocks, origin);
   if (refs.length === 0) return json;
   const seen = await visibleIds(db, refs, viewer);
-  if (refs.every((id) => seen.has(id))) return json;
-  return JSON.stringify(maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang }));
+  // The body names pages by id only (P5b-R45): the pages the reader sees carry their current titles.
+  const masked = refs.every((id) => seen.has(id)) ? blocks : maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang });
+  const shown = fillRefTitles(masked, (id) => seen.get(id));
+  return shown === blocks ? json : JSON.stringify(shown);
 }
 
 /** A conflict's current markdown as its writer may see it (P7-R66; any caller, P5b-R43): the same conflict, masked. */
@@ -281,7 +283,8 @@ export async function appendSubpages(env: Env, parentId: string, children: { id:
   // An inline database's ref block is a `database` block with no link (Plan 5 Task 10, F13).
   const blocks = children.map((c) => ({
     id: crypto.randomUUID(),
-    ...(c.inline ? { type: 'database', props: { databaseId: c.id, linkId: '' } } : { type: 'subpage', props: { pageId: c.id, label: c.title } }),
+    // By id only (P5b-R45): the editor draws each reader's title.
+    ...(c.inline ? { type: 'database', props: { databaseId: c.id, linkId: '' } } : { type: 'subpage', props: { pageId: c.id, label: '' } }),
     children: [],
   })) as unknown as Block[];
   try {
@@ -345,7 +348,7 @@ export async function relinkRestored(env: Env, page: { id: string; title: string
 
 async function subpageWrite(env: Env, parentId: string, mode: 'link_subpage' | 'unlink_subpage', page: { id: string; title: string; inline?: boolean }, actor: string): Promise<void> {
   try {
-    const subpage = { pageId: page.id, label: page.title, ...(page.inline ? { as: 'database' as const } : {}) };
+    const subpage = { pageId: page.id, ...(page.inline ? { as: 'database' as const } : {}) };
     const r = await roomStub(env, parentId).writeContent({ pageId: parentId, mode, subpage, actor });
     if (!r.ok) console.warn('SUBPAGE_RELINK_REFUSED', parentId, mode, r.code);
   } catch (e) {
@@ -575,10 +578,11 @@ export function candidateIds(text: string, origin: string): string[] {
  */
 export type Viewer = { id: string; via?: string };
 
-/** Which of `ids` `viewer` can see (none asked: none read). */
-export async function visibleIds(db: D1Database, ids: string[], viewer: Viewer): Promise<Set<string>> {
-  if (ids.length === 0) return new Set();
-  return new Set((await visibleIdsStmt(db, ids, viewer.id, hidesTemplates(viewer)).all<{ id: string }>()).results.map((r) => r.id));
+/** Which of `ids` `viewer` can see, each with its title (none asked: none read). */
+export async function visibleIds(db: D1Database, ids: string[], viewer: Viewer): Promise<Map<string, string>> {
+  if (ids.length === 0) return new Map();
+  const rows = (await visibleIdsStmt(db, ids, viewer.id, hidesTemplates(viewer)).all<{ id: string; title: string | null }>()).results;
+  return new Map(rows.map((r) => [r.id, r.title ?? '']));
 }
 
 /**
@@ -604,8 +608,10 @@ export async function maskPart(db: D1Database, viewer: Viewer, md: string, origi
   if (hits.length === 0) return whole;
   const asked = new Set(hits.flatMap((h) => h.ids));
   const seen = await visibleIds(db, [...asked], viewer);
+  // The body names pages by id only (P5b-R45): each page the reader sees reads with its current title.
+  const titled = (text: string) => fillMarkdownTitles(text, (id) => seen.get(id));
   const unseen = hits.filter((h) => h.ids.some((id) => !seen.has(id))).sort((x, y) => x.at - y.at);
-  if (unseen.length === 0) return whole;
+  if (unseen.length === 0) return { markdown: titled(md), covered: md };
   // The blocks around them: [the cut at or before the name, the next cut), within the budget.
   const cuts = [0, ...cutPoints(md), md.length];
   const spans: [number, number][] = [];
@@ -635,7 +641,7 @@ export async function maskPart(db: D1Database, viewer: Viewer, md: string, origi
   });
   // Ids only the structural read found (an unusual spelling): asked too, so reads and writes agree.
   const more = [...new Set(parsed.flatMap((p) => refIdsOf(p.blocks, origin)))].filter((id) => !asked.has(id));
-  for (const id of await visibleIds(db, more, viewer)) seen.add(id);
+  for (const [id, title] of await visibleIds(db, more, viewer)) seen.set(id, title);
   const view = { visible: (id: string) => seen.has(id), origin, lang };
   let out = '';
   let at = 0;
@@ -644,7 +650,7 @@ export async function maskPart(db: D1Database, viewer: Viewer, md: string, origi
     at = p.b;
   }
   const covered = md.slice(0, end);
-  return { markdown: out + md.slice(at, end), covered };
+  return { markdown: titled(out + md.slice(at, end)), covered };
 }
 
 /**

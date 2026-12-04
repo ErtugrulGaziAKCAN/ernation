@@ -67,7 +67,7 @@ export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: 
   const to = inline ? 'database' : 'subpage';
   let refusal: string | null = null;
   try {
-    const r = await roomStub(env, p.parent_id).writeContent({ pageId: p.parent_id, mode: 'swap_ref', ref: { childId: dbId, to, label: p.title }, actor: by.id });
+    const r = await roomStub(env, p.parent_id).writeContent({ pageId: p.parent_id, mode: 'swap_ref', ref: { childId: dbId, to }, actor: by.id });
     if (!r.ok) refusal = r.code;
   } catch (e) {
     console.warn('PLACEMENT_SWAP_FAILED', p.parent_id, e instanceof Error ? e.name : typeof e);

@@ -1,5 +1,6 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, fillRefTitles, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  maskBlocks, placeholdersWithoutIds, stripDocTitles, stripElementTitles, stripRefTitles, titledElements,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -24,8 +25,7 @@ import { copyFits, flushStatements } from './flush';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
-import { clearPending, updateVerdict, withoutItems } from './threads-guard';
-import { docRefIds, hiddenRefItem, hiddenRefSlot, newRefIds } from './ref-mask';
+import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 import { VISIBLE_SQL } from '../export/export';
 
@@ -57,6 +57,12 @@ const RENAME = Symbol('rename');
 const THREAD_OP = Symbol('threads');
 /** Transaction origin of the Notion import's body (importContent): D1 holds it already, no version (F42). */
 const IMPORT = Symbol('import');
+/**
+ * Transaction origin of the room removing page titles from its document (P5b-R45): once from a
+ * document stored before the rule, and from what a client just wrote. Not an edit (no edit time,
+ * no version), but the D1 copy is written again so it holds no title either.
+ */
+const STRIP = Symbol('strip');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
@@ -95,10 +101,10 @@ export type WriteContentRequest = {
    * the other type in one transaction (`swapRefBlocks`; none: the new block is appended).
    */
   mode: 'replace' | 'append' | 'link_subpage' | 'unlink_subpage' | 'swap_ref';
-  /** The child page of `link_subpage` / `unlink_subpage`, the block's label, and which ref block a link adds. */
-  subpage?: { pageId: string; label?: string; as?: 'subpage' | 'database' };
-  /** `swap_ref`: the child, the type its ref blocks become, and a subpage block's label. */
-  ref?: { childId: string; to: 'subpage' | 'database'; label?: string };
+  /** The child page of `link_subpage` / `unlink_subpage` and which ref block a link adds (by id only, P5b-R45: no title). */
+  subpage?: { pageId: string; as?: 'subpage' | 'database' };
+  /** `swap_ref`: the child and the type its ref blocks become. */
+  ref?: { childId: string; to: 'subpage' | 'database' };
   /**
    * `replace` / `append` from an agent (MCP update-page, F13): databases whose ref block
    * (`<database id>` with no link) may not be written here (the database is not a child of this
@@ -176,9 +182,6 @@ function connectionUid(connection: Connection): string | null {
 
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
-
-/** No page ids (`PageRoom.hiddenFor`). */
-const EMPTY: ReadonlySet<string> = new Set();
 
 /** A connection that may not read comments (a token without `read_comments`, P7-R51): it never gets the `threads` map. */
 const commentBlind = (connection: Connection): boolean => identityOf(connection)?.comments === false;
@@ -327,15 +330,6 @@ export class PageRoom extends YServer {
   private heldFits = new Set<string>();
   /** Held connections that missed the end of the frozen state (a restore): told at their recheck. */
   private heldThaw = new Set<string>();
-  /**
-   * Per connection id: the pages its reader sees and does not see among those the body names
-   * (P5b-R43, rooms/ref-mask.ts), read by its rechecks. A connection with none read yet gets no
-   * content until one ran (it is stale while the body names a page). An id stays where it was put
-   * for the connection's life: a page shared later shows after a reconnect.
-   */
-  private refVis = new Map<string, { seen: Set<string>; hidden: Set<string> }>();
-  /** The page ids the body names (`docRefIds`), kept up to date from each update's new references (a superset: removed ones stay); null until first needed. */
-  private docRefs: Set<string> | null = null;
 
 
   private get roomEnv(): Env {
@@ -379,6 +373,14 @@ export class PageRoom extends YServer {
       if (clearPending(this.document)) {
         console.warn('ROOM_PENDING_DROPPED', this.name);
         this.saveLocal();
+      }
+      // A document stored before P5b-R45 may hold the titles of the pages it names: removed once,
+      // stored at once, and its D1 copy written again (the alarm).
+      let stripped = 0;
+      this.document.transact(() => (stripped = stripDocTitles(this.document)), STRIP);
+      if (stripped > 0) {
+        this.saveLocal();
+        await this.schedule();
       }
       return;
     }
@@ -427,24 +429,27 @@ export class PageRoom extends YServer {
     // Registered before the library's broadcast (onStart runs onLoad first): connections whose
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
-    this.document.on('update', (update: Uint8Array, origin: unknown, _doc: Y.Doc, tr: Y.Transaction) => {
+    // A title a client wrote into a page reference (an old app version, a paste of another page's
+    // block) is removed at once (P5b-R45): the document holds ids only.
+    this.document.on('afterTransaction', (tr: Y.Transaction) => {
+      if (tr.origin === STRIP || tr.origin === LOAD || tr.origin === SEED) return;
+      const found = titledElements(this.document, tr);
+      if (found.length > 0) this.document.transact(() => found.forEach((el) => stripElementTitles(el)), STRIP);
+    });
+    this.document.on('update', (update: Uint8Array, origin: unknown) => {
       // Only once the library listens (onLoad's seed and load updates come before it and go to no one).
       if (this.started) this.contentBroadcast = true;
       this.grownBytes += update.byteLength;
-      if (origin === SEED || origin === LOAD) {
-        this.docRefs = null;
-        return;
-      }
+      if (origin === SEED || origin === LOAD) return;
       this.updates++;
       this.holdStale();
-      // A reference to a page some connection has not been checked for: held back and rechecked (P5b-R43).
-      const fresh = newRefIds(this.document, tr);
-      if (fresh.size > 0) {
-        if (this.docRefs !== null) for (const id of fresh) this.docRefs.add(id);
-        this.holdForRefs(fresh);
-      }
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
+      // Titles removed (P5b-R45): the D1 copy is written again, with no edit time and no version.
+      if (origin === STRIP) {
+        this.clock.d1Dirty = true;
+        return;
+      }
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
       // Nor is the import's body (importContent): D1 holds it already and it is no version (F42).
       if (origin === THREAD_OP || origin === IMPORT) return;
@@ -596,9 +601,8 @@ export class PageRoom extends YServer {
     const content = this.contentBroadcast;
     if (this.held.size === 0 && !content) return all;
     const held = this.held;
-    const filtered = (c: Connection) => this.filtered(c);
     return (function* () {
-      for (const c of all) if (!held.has(c.id) && !(content && filtered(c as Connection))) yield c;
+      for (const c of all) if (!held.has(c.id) && !(content && commentBlind(c as Connection))) yield c;
     })();
   }
 
@@ -623,105 +627,23 @@ export class PageRoom extends YServer {
     });
   }
 
-  /**
-   * `update` as each open filtered connection may see it (`maskFor`: no threads for a comment-blind
-   * one, P7-R51; no reference it cannot see, P5b-R43), to those not held back by a recheck (they get
-   * it at its end).
-   */
+  /** `update` without its threads (P7-R51) to every open comment-blind connection not held back by a recheck (those get it at its end). */
   private sendBlind(update: Uint8Array): void {
+    let message: Uint8Array | null = null;
     for (const c of this.everyone()) {
-      if (c.readyState !== OPEN || this.held.has(c.id) || !this.filtered(c)) continue;
-      sendQuietly(c, updateMessage(this.maskFor(c, update)));
+      if (c.readyState !== OPEN || this.held.has(c.id) || !commentBlind(c)) continue;
+      message ??= updateMessage(withoutThreads(this.document, update));
+      sendQuietly(c, message);
     }
-  }
-
-  /** The pages the body names that connection `c`'s reader cannot see (empty: none, or not read yet). */
-  private hiddenFor(c: Connection): ReadonlySet<string> {
-    return this.refVis.get(c.id)?.hidden ?? EMPTY;
-  }
-
-  /** A connection the library's content broadcast skips: comment-blind (P7-R51) or kept from some reference (P5b-R43). */
-  private filtered(c: Connection): boolean {
-    return commentBlind(c) || this.hiddenFor(c).size > 0;
-  }
-
-  /** `update` (items the room holds) as connection `c` may receive it: threads as GC structs (comment-blind), hidden references' ids and titles as deleted entries. */
-  private maskFor(c: Connection, update: Uint8Array): Uint8Array {
-    const hidden = this.hiddenFor(c);
-    return withoutItems(this.document, update, { threads: commentBlind(c), ...(hidden.size > 0 ? { hide: hiddenRefItem(hidden) } : {}) });
-  }
-
-  /** The page ids the body names (`docRefs`). */
-  private refsOfDoc(): Set<string> {
-    return (this.docRefs ??= docRefIds(this.document));
-  }
-
-  /** True while connection `c` has not been checked for every page the body names. */
-  private refsUnknown(c: Connection): boolean {
-    const v = this.refVis.get(c.id);
-    if (v === undefined) return this.refsOfDoc().size > 0;
-    for (const id of this.refsOfDoc()) if (!v.seen.has(id) && !v.hidden.has(id)) return true;
-    return false;
-  }
-
-  /**
-   * An update names pages `fresh`: every open connection not checked for one of them (and not under
-   * a recheck already, whose end reads them) is held back and rechecked before it gets the update.
-   */
-  private holdForRefs(fresh: Set<string>): void {
-    const stale: Connection[] = [];
-    for (const c of this.everyone()) {
-      if (c.readyState !== OPEN || this.checks.has(c.id)) continue;
-      const v = this.refVis.get(c.id);
-      if (v !== undefined && [...fresh].every((id) => v.seen.has(id) || v.hidden.has(id))) continue;
-      stale.push(c);
-    }
-    if (stale.length > 0) this.recheck(stale);
-  }
-
-  /**
-   * Reads which pages the body names each of `connections`' readers sees (one D1 batch, a
-   * `visibleIdsStmt` per connection with ids it was not checked for; a token reads no template
-   * content, P7-R68), until none is left unchecked (the body may name new pages while it reads).
-   * False when they could not be read.
-   */
-  private async checkRefs(connections: Connection[]): Promise<boolean> {
-    for (let round = 0; round < 4; round++) {
-      const asks: { c: Connection; ids: string[] }[] = [];
-      for (const c of connections) {
-        if (c.readyState !== OPEN) continue;
-        const v = this.refVis.get(c.id) ?? { seen: new Set<string>(), hidden: new Set<string>() };
-        this.refVis.set(c.id, v);
-        const ids = [...this.refsOfDoc()].filter((id) => !v.seen.has(id) && !v.hidden.has(id));
-        if (ids.length > 0) asks.push({ c, ids });
-      }
-      if (asks.length === 0) return true;
-      const db = this.roomEnv.DB;
-      let results: D1Result[];
-      try {
-        results = await db.batch(asks.map(({ c, ids }) => visibleIdsStmt(db, ids, identityOf(c)!.uid, identityOf(c)!.credential.kind !== 'session')));
-      } catch (e) {
-        console.error('ROOM_REFS_CHECK_FAILED', this.name, errorKind(e));
-        return false;
-      }
-      asks.forEach(({ c, ids }, i) => {
-        const v = this.refVis.get(c.id);
-        if (!v) return;
-        const seen = new Set((results[i]?.results ?? []).map((r) => (r as { id: string }).id));
-        for (const id of ids) (seen.has(id) ? v.seen : v.hidden).add(id);
-      });
-    }
-    return false;
   }
 
   private everyone(): Iterable<Connection> {
     return super.getConnections();
   }
 
-  /** Its access check is older than `recheckMs`, or it was not checked for every page the body names (P5b-R43). */
   private isStale(connection: Connection): boolean {
     const identity = identityOf(connection);
-    return identity !== null && (Date.now() - identity.checkedAt > this.recheckMs || this.refsUnknown(connection));
+    return identity !== null && Date.now() - identity.checkedAt > this.recheckMs;
   }
 
   /**
@@ -770,12 +692,7 @@ export class PageRoom extends YServer {
     const at = Date.now();
     let results: Awaited<ReturnType<typeof checkRoomAccessMany>> | null = null;
     try {
-      const [access, refs] = await Promise.all([
-        checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)),
-        this.checkRefs(connections),
-      ]);
-      // The references read must be current (the body may have named new pages while the access was read).
-      results = refs && (await this.checkRefs(connections)) ? access : null;
+      results = await checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential));
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
     }
@@ -803,7 +720,7 @@ export class PageRoom extends YServer {
       allowed.add(c.id);
       if (updates.length > 0) {
         const merged = Y.mergeUpdates(updates);
-        sendQuietly(c, updateMessage(this.maskFor(c, merged)));
+        sendQuietly(c, updateMessage(identity.comments ? merged : withoutThreads(this.document, merged)));
       }
       if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
       if (missedFits) this.sendCustomMessage(c, JSON.stringify({ type: 'fits' }));
@@ -883,26 +800,18 @@ export class PageRoom extends YServer {
         // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
         // only writer, F2), and within the in-memory cap.
         const sub = kind === MESSAGE_SYNC ? decoding.readVarUint(d) : -1;
-        // A filtered connection's sync step 1: the room's answer without its threads (a comment-blind
-        // one, P7-R51) and without the references it cannot see (P5b-R43).
-        if (kind === MESSAGE_SYNC && sub === syncProtocol.messageYjsSyncStep1 && this.filtered(connection)) {
+        // A comment-blind connection's sync step 1 (P7-R51): the room's answer without its threads.
+        if (kind === MESSAGE_SYNC && sub === syncProtocol.messageYjsSyncStep1 && commentBlind(connection)) {
           const missing = Y.encodeStateAsUpdate(this.document, decoding.readVarUint8Array(d));
           const out = encoding.createEncoder();
           encoding.writeVarUint(out, MESSAGE_SYNC);
           encoding.writeVarUint(out, syncProtocol.messageYjsSyncStep2);
-          encoding.writeVarUint8Array(out, this.maskFor(connection, missing));
+          encoding.writeVarUint8Array(out, withoutThreads(this.document, missing));
           sendQuietly(connection, encoding.toUint8Array(out));
           return;
         }
         if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
-          const hidden = this.hiddenFor(connection);
-          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d), hidden.size > 0 ? { item: hiddenRefItem(hidden), slot: hiddenRefSlot(hidden) } : undefined);
-          if (verdict === 'hidden') {
-            // It changes the id or title of a reference its client never got (P5b-R43): only a forged update does.
-            console.warn('ROOM_HIDDEN_WRITE_REFUSED', this.name);
-            closeQuietly(connection, 4400, 'hidden_write_refused');
-            return;
-          }
+          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
           if (verdict === 'threads' || verdict === 'forged') {
             console.warn('ROOM_THREADS_WRITE_REFUSED', this.name);
             closeQuietly(connection, 4400, 'threads_write_refused');
@@ -1048,7 +957,6 @@ export class PageRoom extends YServer {
   async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
     super.onClose(connection, code, reason, wasClean);
     this.resyncing.delete(connection.id);
-    this.refVis.delete(connection.id);
     let others = 0;
     for (const c of this.everyone()) if (c.id !== connection.id) others++;
     if (others > 0 || this.purged) return;
@@ -1363,11 +1271,10 @@ export class PageRoom extends YServer {
         this.warnOnce('ROOM_INVALID', errorKind(e));
         return { ok: false, code: 'page_content_frozen' };
       }
-      const label = typeof ref.label === 'string' ? ref.label : '';
       // At most one block more (none of the child's was there): what D1 must hold afterwards.
-      const extra = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: ref.childId, label }, children: [] } as unknown as Block;
+      const extra = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: ref.childId, label: '' }, children: [] } as unknown as Block;
       if (!copyFits([...current, extra])) return { ok: false, code: 'page_content_full' };
-      apply = () => void swapRefBlocks(this.document, ref.childId, ref.to, label, origin);
+      apply = () => void swapRefBlocks(this.document, ref.childId, ref.to, '', origin);
     } else if (req.mode === 'link_subpage' || req.mode === 'unlink_subpage') {
       const child = req.subpage;
       if (!child || typeof child.pageId !== 'string' || !child.pageId) return { ok: false, code: 'invalid_content' };
@@ -1378,7 +1285,7 @@ export class PageRoom extends YServer {
         const block =
           child.as === 'database'
             ? { id: crypto.randomUUID(), type: 'database', props: { databaseId: child.pageId, linkId: '' }, children: [] }
-            : { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: typeof child.label === 'string' ? child.label : '' }, children: [] };
+            : { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: '' }, children: [] };
         const blocks = parseBlocks([block]);
         if (blocks === null) return { ok: false, code: 'invalid_content' };
         let current: Block[];
@@ -1534,12 +1441,13 @@ export class PageRoom extends YServer {
     const read = this.updates;
     // 1. The writer's view: the pages the body and the edit name, one D1 read.
     const ids = [...new Set([...refIdsOf(current, opts.origin), ...editRefIds(edit, opts.origin)])];
-    let seen = new Set<string>();
+    let seen = new Map<string, string>();
     lap();
     if (ids.length > 0) {
       try {
         // An agent (a token or AI connection) sees no template content (P7-R68): it is a missing page.
-        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string }>()).results.map((r) => r.id));
+        const rows = (await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string; title: string | null }>()).results;
+        seen = new Map(rows.map((r) => [r.id, r.title ?? '']));
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
         return editRefused(503, 'content_save_retry');
@@ -1559,6 +1467,10 @@ export class PageRoom extends YServer {
         return editRefused(409, 'page_content_frozen');
       }
     }
+    // The body names pages by id only (P5b-R45): the writer's view carries the titles of the pages
+    // they see, as their read did (content.ts maskPart), so anchors and matches line up. A title in
+    // what they write back is never stored (writeBlocks, applyBlockEdits).
+    current = fillRefTitles(current, (id) => seen.get(id));
     if (opts.ifUnchangedSince !== undefined && this.clock.lastEditAt > opts.ifUnchangedSince) {
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
     }
@@ -1721,7 +1633,7 @@ export class PageRoom extends YServer {
     const times = c.lastEditAt > view.times.edited_at && c.lastEditBy ? { ...view.times, edited_at: c.lastEditAt, edited_by: c.lastEditBy } : view.times;
     return {
       origin: view.origin, now: Date.now(), tz: view.tz, lang: view.lang === 'en' ? 'en' : 'tr', dataSourceOf: (id) => id,
-      visible: (id) => id === view.pageId || refs.has(id), ref: (id) => refs.get(id) ?? null,
+      visible: (id) => id === view.pageId || refs.has(id), ref: (id) => refs.get(id) ?? null, titleOf: (id) => refs.get(id)?.title,
       pageId: view.pageId, parentId, times, ...(files.signedFile ? { signedFile: files.signedFile } : {}),
     };
   }
@@ -1903,7 +1815,7 @@ export class PageRoom extends YServer {
     }
     // A page named only after the read reads as hidden: fail closed.
     const refView: RefView = { visible: (id) => id === view.pageId || refs.has(id), origin: view.origin, lang: view.lang === 'en' ? 'en' : 'tr' };
-    const plan = planBlockOps(current, ops, refView, (id) => refs.get(id)?.title);
+    const plan = planBlockOps(current, ops, refView);
     lap();
     if (!plan.ok) return plan;
     // The answer's file objects are signed (P7-R76): a host that cannot sign refuses before anything
@@ -1998,7 +1910,8 @@ export class PageRoom extends YServer {
       if (this.purged) return { ok: false, code: 'page_not_found' };
       if (typeof opts.run !== 'string' || opts.run === '') return { ok: false, code: 'import_closed' };
       if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
-      const parsed = Array.isArray(blocks) ? parseBlocks(blocks) : null;
+      // Page references by id only (P5b-R45): the D1 copy written here holds what the document holds.
+      const parsed = Array.isArray(blocks) ? stripRefTitles(parseBlocks(blocks)) : null;
       if (parsed === null || structureProblem(parsed) !== null) return { ok: false, code: 'invalid_content' };
       // What the document will hold: an empty body is one empty paragraph (writeBlocks), so D1 gets the same.
       const list = parsed.length > 0 ? parsed : (parseBlocks([{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }]) ?? []);
@@ -2371,14 +2284,64 @@ export class PageRoom extends YServer {
     }
     const ids = refIds(blocks);
     let seen = new Set<string>();
+    let titles: Record<string, string> = {};
+    if (ids.length > 0) {
+      const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ids), uid).first<{ j: string }>();
+      const v = JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[]; titles?: Record<string, string> };
+      seen = new Set(v.visible);
+      titles = v.titles ?? {};
+    }
+    // The version names pages by id only (P5b-R45; an older one's titles are gone with readBlocks): the reader's titles.
+    const shown = exportBlocks(fillRefTitles(blocks, (id) => (Object.hasOwn(titles, id) ? titles[id] : undefined)), {
+      origin, visible: (id) => seen.has(id), pagePath: () => null, databasePath: () => null, filePath: () => null, inaccessible: INACCESSIBLE_PAGE[lang],
+    });
+    return { ok: true, markdown: blocksToMarkdown(shown), at: row.at };
+  }
+
+  /**
+   * Version `vid` of page `pageId` as the web's history preview reads it (GET
+   * /api/pages/:id/history/:vid) for reader `uid`: the version's body as a Yjs update, its page
+   * references by id only (P5b-R45: a version stored before the rule loses its titles here), and
+   * every reference to a page the reader cannot see (a sub-page, page link, database, mention, link
+   * or file of one) a placeholder with no id: hidden == missing, as the live editor draws a page it
+   * cannot open. A version with neither comes back as its stored gzip bytes (`gzip`). Read in this
+   * object, as versionMarkdown (the Yjs decode); two D1 calls at most (the version, the visible ids).
+   */
+  async versionSnapshot(pageId: string, vid: string, uid: string, origin: string): Promise<{ ok: true; bytes: Uint8Array; gzip: boolean } | { ok: false; code: 'version_not_found' }> {
+    const db = this.roomEnv.DB;
+    const row = await db.prepare(`SELECT snapshot FROM history WHERE id = ?1 AND page_id = ?2 AND format = 'yjs'`).bind(vid, pageId)
+      .first<{ snapshot: ArrayBuffer | number[] }>();
+    if (!row) return { ok: false, code: 'version_not_found' };
+    const stored = blobBytes(row.snapshot);
+    const old = new Y.Doc();
+    let blocks: Block[];
+    let titled = 0;
+    try {
+      Y.applyUpdate(old, await gunzip(stored));
+      old.transact(() => (titled = stripDocTitles(old)));
+      blocks = readBlocks(old);
+    } catch (e) {
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      return { ok: false, code: 'version_not_found' };
+    } finally {
+      old.destroy();
+    }
+    const ids = refIdsOf(blocks, origin);
+    let seen = new Set<string>();
     if (ids.length > 0) {
       const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ids), uid).first<{ j: string }>();
       seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
     }
-    const shown = exportBlocks(blocks, {
-      origin, visible: (id) => seen.has(id), pagePath: () => null, databasePath: () => null, filePath: () => null, inaccessible: INACCESSIBLE_PAGE[lang],
-    });
-    return { ok: true, markdown: blocksToMarkdown(shown), at: row.at };
+    const hidden = ids.some((id) => !seen.has(id));
+    if (titled === 0 && !hidden) return { ok: true, bytes: stored, gzip: true };
+    const shown = hidden ? placeholdersWithoutIds(maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang: 'tr' })) : blocks;
+    const out = new Y.Doc();
+    try {
+      writeBlocks(out, shown, 'replace');
+      return { ok: true, bytes: Y.encodeStateAsUpdate(out), gzip: false };
+    } finally {
+      out.destroy();
+    }
   }
 }
 

@@ -143,9 +143,11 @@ export const PAGES_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')}),
  * out. Both id lookups are driven from the list (`CROSS JOIN`, `+`): driven by the ACL index,
  * SQLite read every page of the caller's ACLs. A row the ACLs do not show is seen through the
  * caller's grant on it (one primary-key probe), not through every grant they hold (final review I1).
+ * `titles`: each visible page's title by id (a body names pages by id only, P5b-R45: an export and a
+ * version read show the titles of the pages their reader sees).
  */
 export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2', 'none')})
-  SELECT json_object('visible', json_group_array(p.id)) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
+  SELECT json_object('visible', json_group_array(p.id), 'titles', json_group_object(p.id, COALESCE(p.title, ''))) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
   WHERE +p.trashed_at IS NULL AND ${pageSeenProbeSql('p', 'vis', '?2')}`;
 
 /**

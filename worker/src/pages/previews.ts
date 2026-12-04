@@ -1,7 +1,9 @@
+import { maskBlocks, placeholdersWithoutIds, refIdsOf, stripRefTitles, type Block } from '@ernation/shared';
 import { Hono } from 'hono';
 import { aclRankSql, rowGrantRankSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
+import { visibleIds } from '../content/content';
 import type { AppEnv } from '../env';
 
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids } → { previews: [{ id, blocks }] }.
@@ -73,5 +75,26 @@ previews.post('/', async (c) => {
   const unique = [...new Set(ids as string[])];
   if (unique.length === 0) return c.json({ previews: [] });
   const row = await c.env.DB.prepare(PREVIEWS_SQL).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
-  return c.body(row?.answer ?? '{"previews":[]}', 200, { 'content-type': 'application/json; charset=UTF-8' });
+  const answer = row?.answer ?? '{"previews":[]}';
+  return c.body(REFERS.test(answer) ? await maskedPreviews(c.env.DB, me.id, answer, new URL(c.req.url).origin) : answer, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
+
+/** Text a preview holds only when one of its blocks may name a page: a page reference, a page mention, an address of this workspace. */
+const REFERS = /"pageId"|"databaseId"|"kind":"page"|\/p\/|\/api\/files\//;
+
+/**
+ * Previews whose blocks name pages, as their reader may see them (P5b-R43, P5b-R45: hidden ==
+ * missing): a reference to a page they cannot see is a placeholder with no id (the card draws
+ * "Erişilemeyen sayfa"), and a title a body stored before P5b-R45 is dropped (the card draws
+ * titles from the reader's tree). One D1 read more, only then.
+ */
+async function maskedPreviews(db: D1Database, uid: string, answer: string, origin: string): Promise<string> {
+  const out = JSON.parse(answer) as { previews: { id: string; edited_at: number; blocks: Block[] }[] };
+  const ids = [...new Set(out.previews.flatMap((p) => refIdsOf(p.blocks, origin)))];
+  const seen = await visibleIds(db, ids, { id: uid });
+  for (const p of out.previews) {
+    const own = stripRefTitles(p.blocks);
+    p.blocks = refIdsOf(own, origin).every((id) => seen.has(id)) ? own : placeholdersWithoutIds(maskBlocks(own, { visible: (id) => seen.has(id), origin, lang: 'tr' }));
+  }
+  return JSON.stringify(out);
+}

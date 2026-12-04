@@ -44,7 +44,7 @@ exportRoutes.post('/pages', async (c) => {
   return jsonText(c, row!.j);
 });
 
-/** POST /api/export/visible { ids } (≤ 1,000) → { visible }: the ids the caller can see. */
+/** POST /api/export/visible { ids } (≤ 1,000) → { visible, titles }: the ids the caller can see, with their titles (P5b-R45). */
 exportRoutes.post('/visible', async (c) => {
   const me = await requireUser(c);
   requireSession(me);

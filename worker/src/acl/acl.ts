@@ -591,11 +591,12 @@ export function teamspaceRankSql(ts: string, uid: string): string {
  * they hold a level above none (trashed or not). A missing id is never returned, so a missing page
  * reads exactly as a hidden one (P7-R12/F5). Content reads mask, and content writes refuse, the
  * references outside this set (Plan 7 Task 4). `noTemplates` (a token or AI caller, `hidesTemplates`):
- * template content is left out too, as a missing page (P7-R68).
+ * template content is left out too, as a missing page (P7-R68). With each one's title: a body names
+ * pages by id only (P5b-R45), and a read fills in the titles of the pages its reader sees.
  */
 export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
   return db
-    .prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .prepare(`SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
     .bind(JSON.stringify(ids), uid);
 }
 
