@@ -384,6 +384,26 @@ describe('preflight', () => {
     expect(JSON.stringify(listed)).not.toContain('Gizli');
   });
 
+  // Rehearsal 2026-12-04: preflight evaluates formulas over the extract's rows; a relation value naming a row it
+  // reads is no loss, so only a target the extract lacks is listed in the schemas warnings (5,494 false alarms).
+  it('the schemas warnings list only relation values whose target the extract lacks, never rows it reads', async () => {
+    const notion = await extracted();
+    // A kept relation (to the database's own data source) whose values name a row the extract reads and one it lacks.
+    const dsPath = join(dir, 'extract', 'data_sources', `${IDS.dataSource}.json`);
+    const ds = JSON.parse(readFileSync(dsPath, 'utf8')) as NotionDataSource;
+    ds.properties.Öz = relation('oz', IDS.dataSource) as never;
+    writeFileSync(dsPath, JSON.stringify(ds));
+    const rowPath = join(dir, 'extract', 'pages', `${IDS.row1}.json`);
+    const row1 = JSON.parse(readFileSync(rowPath, 'utf8')) as NotionPage;
+    const lacking = '0b5e0000-0000-4000-8000-00000000aa09';
+    row1.properties.Öz = { id: 'oz', type: 'relation', relation: [{ id: IDS.row2 }, { id: lacking }], has_more: false } as never;
+    writeFileSync(rowPath, JSON.stringify(row1));
+    const r = await run({ notion });
+    const warnings = check(r, 'schemas').warnings ?? [];
+    expect(warnings.filter((w) => w.includes(IDS.row2))).toEqual([]);
+    expect(warnings.filter((w) => w.includes('oz→'))).toEqual([expect.stringContaining(lacking)]);
+  });
+
   it('a 25,000-character text value is counted', async () => {
     const notion = await extracted();
     const path = join(dir, 'extract', 'pages', `${IDS.row1}.json`);

@@ -586,6 +586,45 @@ describe('fix round 1: relation values lose the deleted rows (PR8-R1 e)', () => 
   });
 });
 
+describe('go-live fix: the relation cleanup of a purged row reads what names it, not every row of the related database (F23)', () => {
+  it('a one-way relation from a 600-row database: the holder loses the id, and the cleanup reads far fewer rows than the database holds', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Dizin');
+    const { id: dbB, rows: [b1, b2] } = await dbWith(owner, parent, 'Hedef', ['b1', 'b2']);
+    const { id: dbC, rows: [c1] } = await dbWith(owner, parent, 'Büyük bağlı', ['c1']);
+    const sc = await schemaOps(owner, dbC, [{ op: 'add', property: { name: 'Tek yön', type: 'relation', config: { target: dbB } } }]);
+    const tek = pid(sc, 'Tek yön');
+    const space = (await e.DB.prepare('SELECT space_kind, space_id, acl_id FROM pages WHERE id = ?').bind(dbC).first()) as { space_kind: string; space_id: string; acl_id: string };
+    // 600 more rows of the related database, written by plain SQL as an import does: each names b2.
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+       INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?1, 'database', 'row', ?2, ?3, ?4, 'Satır ' || i, 'satir ' || i, '', ?5, 1, ?5, 1, json_object(?6, json_array(?7)) FROM n`,
+    ).bind(dbC, space.space_kind, space.space_id, space.acl_id, owner.id, tek, b2).run();
+    expect((await send('PATCH', `/api/pages/${c1}/properties`, owner, { values: { [tek]: [b1, b2] } })).status).toBe(200);
+    // The index follows the writes (insert by SQL, update through the API).
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b2)).toBe(601);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b1)).toBe(1);
+
+    await trash(owner, b1!);
+    const counting = countingDb(e.DB);
+    const res = await withDoDb(counting.db, () => purge(owner, b1!));
+    expect(res.status).toBe(200);
+    expect((await props(c1!))[tek]).toEqual([b2]);
+    // The index lost the purged row's entries once the holder was rewritten; the 600 others keep b2.
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b1)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE to_id = ?', b2)).toBe(601);
+    const scans = counting.statements().filter((st) => /json_each\(pages\.props\)|relation_refs/.test(st.sql));
+    expect(scans.length).toBeGreaterThan(0);
+    // Before the index this statement read every row of the 601-row database (~1,800 reads).
+    expect(Math.max(...scans.map((st) => st.rowsRead))).toBeLessThan(60);
+    // A row deleted for good leaves no entry as a holder either.
+    await trash(owner, c1!);
+    expect((await purge(owner, c1!)).status).toBe(200);
+    expect(await count('SELECT COUNT(*) AS n FROM relation_refs WHERE from_id = ?', c1)).toBe(0);
+  });
+});
+
 // ---- fix round 2 (re-review 1, ruling PR8-R2) ----
 
 /** The Workspace DO's env, swapped for a test (its D1 binding is read on each use) and put back. */

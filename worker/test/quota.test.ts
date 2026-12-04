@@ -659,10 +659,9 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(one.calls).toBe(2);
     expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
     expect(one.written).toBeLessThanOrEqual(9);
-    // Plan 5b Task 1 (0036): +1 read per moved row whose props text changes (row_access_au's WHEN reads
-    // the database's row_access_spec). This fixture's rows were inserted with props NULL and the move
-    // writes '{}', so all 50 pay it (measured 1,112–1,115 → 1,160–1,166); a row with props pays 0.
-    expect(inside.read).toBeLessThanOrEqual(1200);
+    // Migration 0042's relation_refs triggers (~+150 reads) plus Plan 5b Task 1 (0036): +1 read per moved
+    // row whose props text changes (row_access_au's WHEN reads the database's row_access_spec).
+    expect(inside.read).toBeLessThanOrEqual(1400);
     // P5b-R34: noise from the random fixture data spans 81–92 (the 1-row move itself reads +0 in 0036).
     expect(one.read).toBeLessThanOrEqual(95);
   });

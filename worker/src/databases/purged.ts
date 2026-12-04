@@ -10,8 +10,8 @@ import type { RowsCtx } from './rows';
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
-/** Databases whose rows one D1 read batch scans (one statement each, per id chunk). */
-const MAX_DATABASES = 40;
+/** Statements one D1 read batch holds (one per chunk of purged ids). */
+const MAX_STATEMENTS = 40;
 /**
  * Characters one bound text parameter holds at most: D1 takes a value of up to 2 MB, and a character
  * of a row's values is up to 3 bytes in UTF-8 (PR8-R2). Id lists and rewritten values are cut to it.
@@ -45,8 +45,8 @@ function objectChunks(updates: Map<string, string>): string[] {
 /**
  * Removes the ids `rows` (database rows deleted for good, with their databases) from the relation
  * values that hold them. D1 calls: one for the relation properties that target those databases;
- * one read batch per 40 related databases (a statement per database and id chunk, each reading that
- * database's rows); one write batch that moves each changed database's version once and stamps its
+ * one read batch per 40 id chunks (a statement each, reading the holders from the
+ * reverse index `relation_refs`, never the related databases' rows); one write batch that moves each changed database's version once and stamps its
  * rows with it (databases/bypass.ts: the DO's cache re-reads exactly them), with one `row` change per
  * database. Every bound list stays under PARAM_MAX_CHARS. Answers the databases it changed. The
  * writer is the system (PR8-R2): nobody is credited with edits to databases they may not see.
@@ -82,23 +82,30 @@ async function scan(ctx: RowsCtx, rows: { id: string; db: string }[]): Promise<F
   const byDb = new Map<string, string[]>();
   for (const p of props) byDb.set(p.db, [...(byDb.get(p.db) ?? []), p.prop]);
   const found: Found[] = [];
-  for (const part of chunksOf([...byDb.entries()], MAX_DATABASES)) {
-    const work = part.flatMap(([db, keys]) => idChunks.map((ids) => ({ db, keys, ids })));
-    if (work.length === 0) continue;
+  if (byDb.size === 0) return found;
+  // The holders come from the reverse index (relation_refs, migration 0042): the rows that name a
+  // gone id, by `to_id`, so the cost follows the rows that name it, never the size of their databases
+  // (F23: a scan of every row's props read 9,093 rows for a subtree of 2). Each holder is then read
+  // by id and kept only if it lives in a related database; writeDrops checks its real values, so a
+  // stale entry costs one read. The hints (`CROSS JOIN`, `+`) keep the walk in this order.
+  const dbs = JSON.stringify([...byDb.keys()]);
+  const seen = new Set<string>();
+  for (const part of chunksOf(idChunks, MAX_STATEMENTS)) {
     const res = await d1.batch(
-      work.map(({ db, keys, ids }) =>
+      part.map((ids) =>
         d1
           .prepare(
-            `SELECT id, props FROM pages WHERE parent_id = ?1 AND kind = 'row' AND EXISTS (
-               SELECT 1 FROM json_each(pages.props) k, json_each(k.value) v
-               WHERE k.key IN (SELECT value FROM json_each(?2)) AND k.type = 'array' AND v.value IN (SELECT value FROM json_each(?3)))`,
+            `SELECT DISTINCT p.id, p.parent_id AS db, p.props FROM json_each(?1) j CROSS JOIN relation_refs r ON r.to_id = j.value CROSS JOIN pages p ON p.id = r.from_id
+             WHERE +p.kind = 'row' AND +p.parent_id IN (SELECT value FROM json_each(?2))`,
           )
-          .bind(db, JSON.stringify(keys), ids),
+          .bind(ids, dbs),
       ),
     );
-    work.forEach(({ db, keys }, j) => {
-      for (const r of (res[j]?.results ?? []) as { id: string; props: string | null }[]) found.push({ id: r.id, db, keys, props: r.props });
-    });
+    for (const r of res.flatMap((x) => (x.results ?? []) as { id: string; db: string; props: string | null }[])) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      found.push({ id: r.id, db: r.db, keys: byDb.get(r.db) ?? [], props: r.props });
+    }
   }
   return found;
 }
