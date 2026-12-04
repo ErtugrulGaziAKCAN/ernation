@@ -264,7 +264,7 @@ export async function pageAccess(
     ).bind(pageId),
     membershipsStmt(db, user.id),
     // The caller's row grant (Plan 5b): applied below only where `rowGrantApplies` says so.
-    db.prepare('SELECT level FROM row_access WHERE page_id = ?1 AND user_id = ?2').bind(pageId, user.id),
+    db.prepare('SELECT level FROM row_access WHERE page_id = ?1 AND user_id = ?2 AND database_id = (SELECT parent_id FROM pages WHERE id = ?1)').bind(pageId, user.id),
     ...extra,
   ]);
   const page = pageRes?.results[0] as PageInfo | undefined;
@@ -393,8 +393,8 @@ export function myAclsSql(uid: string, rows: RowGrantScope = 'all'): string {
       : `
     UNION ALL
     SELECT 'r:' || ra.page_id, ${rankSql('ra.level')} FROM row_access ra JOIN pages rp ON rp.id = ra.page_id
-    WHERE ra.user_id = ${uid}${typeof rows === 'object' ? ` AND ra.database_id IN (SELECT value FROM json_each(${rows.databases}))` : ''}
-      AND ${rowGrantAppliesSql('rp')}`;
+    WHERE ra.user_id = ${uid} AND ra.database_id = rp.parent_id${typeof rows === 'object' ? ` AND ra.database_id IN (SELECT value FROM json_each(${rows.databases}))` : ''}
+      AND ${rowGrantAppliesSql('rp')} AND ${enabledSql(uid)}`;
   return `SELECT acl_id, MAX(r) AS r FROM (
     SELECT 'p:' || ${uid} AS acl_id, 5 AS r
     UNION ALL
@@ -454,7 +454,7 @@ export function rowGrantAppliesSql(p: string): string {
 
 /** The rank of `uid`'s stored row grant on page alias `p` (0 without one), not checking whether it applies. */
 const rowGrantProbeSql = (p: string, uid: string) =>
-  `COALESCE((SELECT ${rankSql('ga.level')} FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid}), 0)`;
+  `COALESCE((SELECT ${rankSql('ga.level')} FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid} AND ga.database_id = ${p}.parent_id), 0)`;
 
 /** SQL true while user `uid` exists and is enabled. */
 const enabledSql = (uid: string) => `EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL)`;
@@ -471,7 +471,7 @@ export function rowGrantRankSql(p: string, uid: string): string {
   return `(CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
     THEN COALESCE((SELECT CASE WHEN (${p}.space_kind = 'private' OR EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL))
         AND ${enabledSql(uid)} THEN ${rankSql('ga.level')} ELSE 0 END
-      FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid}), 0)
+      FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid} AND ga.database_id = ${p}.parent_id), 0)
     ELSE 0 END)`;
 }
 

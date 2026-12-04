@@ -319,4 +319,34 @@ describe('row grants in the permission engine (Plan 5b Task 2)', () => {
       .bind(g.id, t.db).all<{ id: string; rin: number }>()).results.map((r) => [r.id, r.rin]));
     expect([forG.get(a.id), forG.get(b.id), forG.get(c.id), forG.get(tpl.id)]).toEqual([4, 1, 2, 0]);
   });
+
+  it('a stored grant whose row is no longer in its database grants nothing there (finding 5)', async () => {
+    const t = await gorevler({ sorumlu: 'edit' });
+    const other = await gorevler({ sorumlu: 'edit' });
+    const [a] = await rows(owner, t.db, [{ title: 'A' }]);
+    await listIn(a.id, t.sorumlu, [g]);
+    expect(await grantRank(g, a.id)).toBe(4);
+    // The grant now names another database (a row that moved without the triggers revoking it).
+    await e.DB.prepare('UPDATE row_access SET database_id = ?3 WHERE page_id = ?1 AND user_id = ?2').bind(a.id, g.id, other.db).run();
+    expect(await grantRank(g, a.id)).toBe(0);
+    expect(await rankOn(g, a.id)).toBe(0);
+    const got = await access(g, a.id);
+    expect([got.level, got.rowGrant]).toEqual(['none', null]);
+    expect((await aclSet(myAclsSql('?1'), g.id)).filter((r) => r.acl_id === `r:${a.id}`)).toEqual([]);
+    expect(await status(g, `/api/pages/${a.id}`)).toBe(404);
+  });
+
+  it('myAclsSql gives a disabled account no r: entry, as rankOnPageSql gives it 0 (finding 6)', async () => {
+    const z = await newUser(owner, 'kapali@satiracl.test', 'member');
+    const t = await gorevler({ sorumlu: 'edit' });
+    const [a] = await rows(owner, t.db, [{ title: 'A' }]);
+    await listIn(a.id, t.sorumlu, [z]);
+    expect((await aclSet(myAclsSql('?1'), z.id)).filter((r) => r.acl_id === `r:${a.id}`)).toEqual([{ acl_id: `r:${a.id}`, r: 4 }]);
+    await e.DB.prepare('UPDATE users SET disabled_at = ?1 WHERE id = ?2').bind(Date.now(), z.id).run();
+    // Parity for the disabled caller: no entry, seen = false, rank 0 (an enabled-caller assumption no longer papers over it).
+    expect((await aclSet(myAclsSql('?1'), z.id)).filter((r) => r.acl_id.startsWith('r:'))).toEqual([]);
+    const row = await e.DB.prepare(`WITH s AS MATERIALIZED (${myAclsSql('?1')}) SELECT ${pageSeenSql('p', 's')} AS seen, ${rankOnPageSql('p', '?1')} AS rank, ${pageRankInSql('p', 's')} AS rin FROM pages p WHERE p.id = ?2`)
+      .bind(z.id, a.id).first<{ seen: number; rank: number; rin: number }>();
+    expect([row!.seen ? 1 : 0, row!.rank, row!.rin]).toEqual([0, 0, 0]);
+  });
 });

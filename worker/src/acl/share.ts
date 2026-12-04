@@ -3,7 +3,7 @@ import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { hasCapability, isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
-import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, rankOnPageSql, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { aclRankSql, checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 import { noticeStatements, snippetOf } from '../comments/notify';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 
@@ -166,9 +166,10 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   const pending = db.prepare(
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
-  // The person's rank on the page before this change: a share notifies only someone who could not see it (F45).
+  // The person's ACL rank on the page before this change: a share notifies only someone with no ACL access (F45).
+  // ACL-only: a row grant that shows them the row today ends with the property, so it is no reason to skip the notice.
   const person = email ? `(SELECT id FROM users WHERE email = ?2 AND disabled_at IS NULL)` : '?2';
-  const before = db.prepare(`SELECT ${rankOnPageSql('p', person)} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, email ?? userId ?? '');
+  const before = db.prepare(`SELECT ${aclRankSql('p', person)} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, email ?? userId ?? '');
   const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending, before]);
   const shareable = requireGrantable(access);
   const { page } = shareable;

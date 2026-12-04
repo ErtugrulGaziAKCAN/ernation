@@ -12,7 +12,8 @@ import {
   type Block,
   type Schema,
 } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { importCapSql } from '../import/lock';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import type { Env } from '../env';
 import { filesStub, isStorageFull } from '../files/files-do';
@@ -598,7 +599,7 @@ type RootRow = {
 
 /** SQL true while user ?2 may add a page next to page `r` (its parent's rules in createPages: P4-R7). */
 const siblingRightSql = (r: string) => `(CASE ${r}.parent_kind
-    WHEN 'page' THEN EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NULL AND pp.kind <> 'database' AND ${rankOnPageSql('pp', '?2')} >= ${EDIT})
+    WHEN 'page' THEN EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NULL AND pp.kind <> 'database' AND ${importCapSql('pp', aclRankSql('pp', '?2'))} >= ${EDIT})
     WHEN 'teamspace' THEN ${teamspaceWriteSql(`${r}.parent_id`, '?2')}
     WHEN 'private' THEN ${r}.parent_id = ?2 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND disabled_at IS NULL AND role <> 'guest')
     ELSE 0 END)`;

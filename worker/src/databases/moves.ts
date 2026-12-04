@@ -78,6 +78,14 @@ const movedBelowSql = (min: number) =>
      SELECT 1 FROM mr WHERE mr.acl_id = mt.acl_id AND mr.space_kind = mt.space_kind AND mr.space_id IS mt.space_id
        AND ${rowGrantRankSql('mr', '?2')} < ${min}))`;
 
+/**
+ * The write guard of a move, over ?1 the moved ids, ?2 the caller, ?4 the database: every row is live,
+ * unlocked, a non-template row of that database, and ranks at least edit_content (its ACL tuple's rank
+ * or its own grant). Exported so a test can evaluate it without the TypeScript refusals in front.
+ */
+export const moveGuardSql = () => `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
+      SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT ${movedBelowSql(EDIT_CONTENT)})`;
+
 const groupOf = (v: unknown): RowMove['group'] => {
   if (v === undefined) return undefined;
   if (!isObj(v) || typeof v.property !== 'string') return stop(refuse(400, 'invalid_request'));
@@ -193,8 +201,7 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // edit_content on each of them: the read's rule, the ACL rank once per triple (M3) and each
     // row's own grant (movedBelowSql).
     // `+` keeps the lookup on the ids: an index on parent_id or trashed_at would walk the database.
-    const guard = `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
-      SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT ${movedBelowSql(EDIT_CONTENT)})`;
+    const guard = moveGuardSql();
     // A row moved into a person's column (a board or a group by person) tells that person (F20).
     const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     // Neighbours only among the rows the writer can see: a move's key never hints at a hidden row (P5-R49 M1).

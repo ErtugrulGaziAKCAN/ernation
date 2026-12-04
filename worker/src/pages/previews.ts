@@ -50,7 +50,7 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
  */
 const PREVIEWS_SQL = `
 WITH pg AS MATERIALIZED (
-  SELECT p.id, p.kind, p.template, p.under_template, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
+  SELECT p.id, p.kind, p.parent_id, p.template, p.under_template, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
   FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))
 ),
 acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)

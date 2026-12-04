@@ -453,9 +453,10 @@ v1Pages.patch('/:id', async (c) => {
     requireNotImported(access.page);
     if (pageWrite && !atLeast(level, 'edit')) fail(403, 'forbidden');
     if (rowWrite && !atLeast(level, 'edit_content')) fail(403, 'forbidden');
-    if ((restoring || trashing) && !atLeast(level, isRow ? 'edit_content' : 'full')) fail(403, 'forbidden');
+    // Trash and restore go by the ACL level alone (a row grant never trashes: R10/F5), as trashPage answers: decided before any write.
+    if ((restoring || trashing) && !atLeast(access.aclLevel, isRow ? 'edit_content' : 'full')) fail(403, 'forbidden');
     const unlocking = body.is_locked === false;
-    if (m.locked === 1 && !unlocking && (Object.keys(fields).length > 0 || imageUploads || rowWrite || ((restoring || trashing) && isRow && level !== 'full'))) fail(409, 'page_locked');
+    if (m.locked === 1 && !unlocking && (Object.keys(fields).length > 0 || imageUploads || rowWrite || ((restoring || trashing) && isRow && access.aclLevel !== 'full'))) fail(409, 'page_locked');
   }
 
   const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
