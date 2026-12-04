@@ -355,6 +355,28 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     }
   }
 
+  // --- views per database: the extract's views of its data source against ErNation's (review 13) ---
+  const viewFiles = readDir<{ source?: string | null; views?: object[] | null }>(dir, 'views');
+  for (const r of records) {
+    if (r.kind !== 'database') continue;
+    const m = manifest.get(r.id) as (ManifestItem & { views?: number | null }) | undefined;
+    if (!m || typeof m.views !== 'number') continue;
+    const ds = uuidOf(r.data_source_id) ?? r.data_source_id;
+    const owner = (dataSources.get(ds) as { parent?: { database_id?: string } } | undefined)?.parent?.database_id;
+    const notionDb = viewFiles.has(r.id) ? r.id : owner ? (uuidOf(owner) ?? owner) : r.id;
+    const list = viewFiles.get(notionDb)?.views ?? null;
+    let want = 1;
+    if (list !== null) {
+      const named = list.filter((v) => typeof (v as { data_source_id?: unknown }).data_source_id === 'string');
+      const mine = named.length > 0 ? named.filter((v) => uuidOf((v as { data_source_id: string }).data_source_id) === ds) : notionDb === r.id ? list : [];
+      // Views the transform leaves out are its report's (a form, one that does not read): counted there.
+      const skipped = items.filter((i) => i.object === r.id && (i.what === 'view:form' || (i.what === 'view:unreadable' && /:skipped:/.test(i.detail ?? '')))).length;
+      want = Math.max(1, mine.length - skipped);
+    }
+    count('views', want, m.views);
+    if (want !== m.views) diffs.push({ database: r.id, kind: 'count', property: 'views', notion: want, ernation: m.views });
+  }
+
   // --- databases: rows, values, computed ----------------------------------------------------------
   const schemas = new Map<string, Schema>();
   const dsOf = new Map<string, string>();

@@ -94,7 +94,7 @@ async function extracted(ws: FakeWorkspace): Promise<void> {
   writeFileSync(join(dir, 'map', 'users.json'), JSON.stringify({ [IDS.ayse]: { user_id: ERN.ayse, status: 'active' }, [IDS.bora]: { user_id: ERN.bora, status: 'placeholder' } }));
 }
 
-type Item = { source_id: string; kind: string; hash: string; content_chars: number | null; threads: number | null; comments: number | null; files: number | null; bytes: number | null; target_id: string };
+type Item = { source_id: string; kind: string; hash: string; content_chars: number | null; threads: number | null; comments: number | null; files: number | null; bytes: number | null; views: number | null; target_id: string };
 type Row = {
   id: string; title: string; values: Record<string, unknown>; computed: Record<string, Computed>; unique_num: number | null; created_by: string; created_at: number;
   edited_by: string; edited_at: number; content_chars: number; trashed: boolean;
@@ -127,9 +127,18 @@ function mirror(): Mirror {
   for (const r of sent) if (r.kind === 'thread') threads.set(r.page, { threads: (threads.get(r.page)?.threads ?? 0) + 1, comments: (threads.get(r.page)?.comments ?? 0) + r.comments.length });
   const rows = new Map<string, Row[]>();
   const schemas = new Map<string, { id: string; type: string }[]>();
+  const viewCount = new Map<string, number>();
   for (const r of sent) {
-    if (r.kind === 'database') schemas.set(r.id, r.schema.properties);
-    if (r.kind === 'schemas') for (const s of r.schemas) schemas.set(s.db, s.schema.properties);
+    if (r.kind === 'database') {
+      schemas.set(r.id, r.schema.properties);
+      viewCount.set(r.id, r.views.length);
+    }
+    if (r.kind === 'schemas') {
+      for (const s of r.schemas) {
+        schemas.set(s.db, s.schema.properties);
+        viewCount.set(s.db, s.views.length);
+      }
+    }
   }
   const byId = new Map<string, LoadRecord>();
   for (const r of sent) if (r.kind !== 'schemas') byId.set('id' in r ? r.id : '', r);
@@ -141,7 +150,8 @@ function mirror(): Mirror {
     const paged = r.kind !== 'thread';
     items.set(r.id, {
       source_id: r.id, kind: r.kind, hash: r.hash, content_chars: paged ? (body ?? 0) : null, threads: paged ? t.threads : null, comments: paged ? t.comments : null,
-      files: paged ? keys.size : null, bytes: paged ? [...keys].reduce((n, k) => n + (index[k]?.size ?? 0), 0) : null, target_id: r.id,
+      files: paged ? keys.size : null, bytes: paged ? [...keys].reduce((n, k) => n + (index[k]?.size ?? 0), 0) : null,
+      views: r.kind === 'database' ? (viewCount.get(r.id) ?? 0) : null, target_id: r.id,
     });
     if (r.kind !== 'row') continue;
     const page = JSON.parse(readFileSync(join(dir, 'extract', 'pages', `${r.id}.json`), 'utf8')) as { properties: Record<string, { id: string; type: string }> };
@@ -388,6 +398,16 @@ describe('verify', () => {
     expect(r.unknownNotes).toEqual([{ key: 'something:new', id: IDS.database }]);
     expect(r.diffs).toMatchObject([{ kind: 'missing', page: IDS.database, report: 'row:bad_id' }]);
     expect(verdict(r, { accepted: [] }).problems).toContain('sınıfı olmayan okuma notu: something:new ×1');
+  });
+
+  // Review 13: a database's view count against Notion's (the extract's views of its data source).
+  it('a database that lost a view in ErNation is a views count diff', async () => {
+    await extracted(extended().ws);
+    const m = mirror();
+    expect((await run(m)).counts.views).toEqual({ notion: 1, ernation: 1 });
+    m.items.get(IDS.database)!.views = 2;
+    const r = await run(m);
+    expect(r.diffs).toMatchObject([{ kind: 'count', database: IDS.database, property: 'views', notion: 1, ernation: 2 }]);
   });
 
   it('multi-select order differences are not diffs', async () => {

@@ -304,9 +304,10 @@ export function transformViews(
   for (const raw of views) {
     const v = source === 'mcp' ? fromMcpView(raw) : isObj(raw) && typeof raw.id === 'string' && typeof raw.type === 'string' ? (raw as NotionView) : null;
     const unreadable = () => {
-      const r = raw as Record<string, unknown>;
-      const label = isObj(raw) ? `${str(r.name) ?? ''} (${str(r.type) ?? '?'})` : undefined;
-      ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', ...(label ? { detail: label } : {}) });
+      // One item per skipped view, by its id and type, never its name (review 13: verify counts them).
+      const r = isObj(raw) ? (raw as Record<string, unknown>) : {};
+      const id = str(r.id) ?? (typeof r.url === 'string' ? r.url.replace(/^view:\/\//, '') : '') ?? '';
+      ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${id || '?'}:skipped:${str(r.type) ?? '?'}` });
     };
     if (!v) {
       unreadable();
@@ -326,6 +327,11 @@ export function transformViews(
       continue;
     }
     if (asTable) ctx.report.add({ kind: 'unsupported', object: owner, what: AS_TABLE[v.type]!, detail: v.id });
+    // Quick filters (the view's filter bar) have no ErNation place yet: named, not silently left out.
+    const quick = (raw as { quick_filters?: unknown }).quick_filters;
+    if (isObj(quick) ? Object.keys(quick).length > 0 : Array.isArray(quick) && quick.length > 0) {
+      ctx.report.add({ kind: 'unsupported', object: owner, what: 'view:quick_filters', detail: v.id });
+    }
     // A board without its grouping or a calendar without its date read as something the view
     // shape did not carry (F20): kept with defaults, and named so the user can set it again.
     if (type === 'board' && r.view.group_by === null && !readableGroup(v, refs)) ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${v.id}:group_by` });

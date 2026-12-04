@@ -32,6 +32,8 @@ export const REPORT_KEYS = {
   'view:map': 'phase2',
   'view:feed': 'phase2',
   'view:dashboard': 'phase2',
+  /** A view's quick filters (the filter bar): ErNation has no place for them yet (review 13). */
+  'view:quick_filters': 'phase2',
   'block:synced_link': 'phase2',
   'block:template': 'phase2',
   'icon:custom_emoji': 'phase2',

@@ -46,7 +46,10 @@ export async function extractDatabase(w: Walk, id: string, via: 'root' | 'block'
         await w.store.write('data_sources', ds.id, ds);
         await extractRows(w, ds, id);
       }
-      if (!fresh) await extractViews(w, id);
+      // Views cached as references (an extract before views were read whole) are read again (review 13).
+      const cached = fresh ? await w.store.read<{ source?: string | null; views?: unknown[] | null }>('views', id) : null;
+      const partial = cached?.source === 'rest' && (cached.views ?? []).some((v) => typeof (v as { type?: unknown }).type !== 'string');
+      if (!fresh || partial) await extractViews(w, id);
     }
     return fresh ? null : db.last_edited_time;
   });

@@ -733,7 +733,7 @@ describe('read-back', () => {
     expect(JSON.stringify(utc.rows[0]!.computed.simdi)).toContain('2025-01-01T12:00');
   });
 
-  it('manifest items carry content_chars, threads, comments, files and bytes', async () => {
+  it('manifest items carry content_chars, threads, comments, files, bytes and a database\'s views', async () => {
     const page = uuid();
     await batch([pageRec(page, { title: 'Sayımlı', content: [paragraph('Beş on')] })]);
     await batch([threadRec(page, [comment(ayse.id, 'Bir'), comment(bora.id, 'İki')]), threadRec(page, [comment(ayse.id, 'Üç')])]);
@@ -752,6 +752,11 @@ describe('read-back', () => {
     expect(items.find((x) => x.source_id === page)).toMatchObject({ kind: 'page', content_chars: 'Beş on'.length, threads: 2, comments: 3, files: 1, bytes: 5 });
     expect(items.find((x) => x.source_id === YUK_ROWS[0])).toMatchObject({ kind: 'row', content_chars: 'Merhaba dünya'.length, threads: 0, comments: 0, files: 0, bytes: 0 });
     expect(items.every((x) => typeof x.hash === 'string')).toBe(true);
+    // A database carries its view count (Task 11 review 13): verify compares it with Notion's.
+    const db = items.find((x) => x.kind === 'database')!;
+    const stored = await e.DB.prepare('SELECT json_array_length(views) AS n FROM databases WHERE page_id = ?').bind(db.target_id).first<{ n: number }>();
+    expect(db.views).toBe(stored!.n);
+    expect(items.find((x) => x.source_id === page)!.views).toBeNull();
     // Run items only (F7): an ordinary page never appears.
     const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan sayfa' }))).page.id as string;
     const everything: Rec[] = [];

@@ -357,6 +357,21 @@ describe('extract', () => {
     expect(fake.log.filter((r) => r.path.startsWith('/v1/views/')).map((r) => r.path)).toEqual(listed.map((v) => `/v1/views/${(v as { id: string }).id}`));
   });
 
+  // Review 13: a run whose cached views are references (an older extract) reads them again even
+  // when the database itself did not change.
+  it('cached views that are references are read again on the next extract of the same run', async () => {
+    const ws = workspace();
+    const fake = fakeNotion(ws, { viewsEndpoint: true });
+    await run(fake);
+    const path = join(dir, 'extract', 'views', `${IDS.database}.json`);
+    const cached = JSON.parse(await readFile(path, 'utf8')) as { views: { id: string }[] };
+    await writeFile(path, JSON.stringify({ ...cached, views: cached.views.map((v) => ({ object: 'view', id: v.id })) }));
+    const before = fake.log.filter((r) => r.path === '/v1/views').length;
+    await run(fake, { now: '2026-11-26T12:00:00.000Z' });
+    expect(fake.log.filter((r) => r.path === '/v1/views').length).toBe(before + 1);
+    expect(await read('views', IDS.database)).toMatchObject({ views: [{ type: 'table' }] });
+  });
+
   it('the Notion token never reaches the file host and no write request is made', async () => {
     const fake = fakeNotion(workspace());
     await run(fake);

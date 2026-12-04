@@ -222,7 +222,8 @@ const MANIFEST_PAGE = 1000;
 /**
  * GET /api/import/manifest?cursor= (import key): the run's items by Notion id, 1,000 a page, as D1
  * builds them (`{ items: [{ source_id, kind, hash, content_chars, threads, comments, files, bytes,
- * target_id }], next }`), run items only (F7). For a page, database or row: `content_chars` is the
+ * views, target_id }], next }`), run items only (F7). `views`: a database's or linked view's view count
+ * (Task 11 review 13), null for the other kinds. For a page, database or row: `content_chars` is the
  * length of its body's plain text as stored (`content_text`: `blocksToSearchText`, so the verify
  * report compares the same text), `threads` and `comments` its live comment threads and comments,
  * `files` and `bytes` its files; null for the other kinds. One D1 call (besides the key's); rows read:
@@ -240,6 +241,8 @@ importRoutes.get('/manifest', async (c) => {
               'comments', ${paged} (SELECT COUNT(*) FROM comments WHERE page_id = target_id AND deleted_at IS NULL) END,
               'files', ${paged} (SELECT COUNT(*) FROM files WHERE page_id = target_id) END,
               'bytes', ${paged} (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id = target_id) END,
+              'views', CASE WHEN kind = 'database' THEN (SELECT json_array_length(views) FROM databases WHERE page_id = target_id)
+                            WHEN kind = 'linked_view' THEN (SELECT json_array_length(views) FROM linked_views WHERE id = target_id) END,
               'target_id', target_id) ORDER BY source_id) AS items,
             CASE WHEN COUNT(*) = ?3 THEN MAX(source_id) END AS next FROM page`,
   ).bind(run, cursor, MANIFEST_PAGE).first<{ items: string; next: string | null }>();
