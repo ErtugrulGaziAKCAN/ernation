@@ -18,6 +18,21 @@ export const REF_DELAY_MS = 25;
 /** Ids kept (and asked again by `refresh`) at most. */
 export const REF_KEEP = 500;
 
+/** The shape of every public page id; the route answers 400 for the whole batch when one id is not. */
+const PAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Wraps the route call: a body can name an id that is no page id (a hand-written or imported
+ * reference). Such an id names no page, so it is never sent (it would fail the whole batch of 50,
+ * leaving the valid ids loading) and is simply absent from the answer: "Erişilemeyen sayfa".
+ */
+export function askablePagesOnly(fetchTitles: (ids: string[]) => Promise<RefPage[]>): (ids: string[]) => Promise<RefPage[]> {
+  return (ids) => {
+    const valid = ids.filter((id) => PAGE_ID.test(id));
+    return valid.length === 0 ? Promise.resolve([]) : fetchTitles(valid);
+  };
+}
+
 export type RefPage = PageRefPage;
 /** An id's answer: the page, or null when the route left it out. An id not in the map is not answered yet. */
 export type RefAnswers = ReadonlyMap<string, RefPage | null>;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pageRef } from '../src/editor/blocks/logic';
-import { createRefTitles, REF_BATCH, REF_DELAY_MS, type RefPage } from '../src/editor/blocks/ref-titles';
+import { askablePagesOnly, createRefTitles, REF_BATCH, REF_DELAY_MS, type RefPage } from '../src/editor/blocks/ref-titles';
 
 // The titles of pages the sidebar tree lacks (database rows, pages under rows; P5b-R46): asked in
 // batches from POST /api/pages/titles, kept for the page view, asked again when the change poll
@@ -126,5 +126,17 @@ describe('pageRef with resolved titles', () => {
     expect(pageRef(tree, 'asking', '', resolved)).toEqual({ kind: 'loading', label: '' });
     expect(pageRef(tree, '', '', resolved)).toEqual({ kind: 'missing' });
     expect(pageRef(null, 'row', '', resolved)).toEqual({ kind: 'loading', label: '' });
+  });
+});
+
+describe('askablePagesOnly', () => {
+  const uuid = '0b0f6c1e-3f55-4f0e-9d0e-1a2b3c4d5e6f';
+  it('never sends an id that is no page id, so it cannot fail the batch of valid ids', async () => {
+    const fetchTitles = vi.fn(async (ids: string[]) => ids.map((i) => page(i)));
+    const ask = askablePagesOnly(fetchTitles);
+    expect(await ask(['p-2', uuid])).toEqual([page(uuid)]);
+    expect(fetchTitles).toHaveBeenCalledWith([uuid]);
+    expect(await ask(['p-2'])).toEqual([]);
+    expect(fetchTitles).toHaveBeenCalledTimes(1);
   });
 });
