@@ -5,8 +5,10 @@
 // asks the store for one set by name, outside any listing. Looked up: every night from the newest readable
 // one (or the last 8 days, whichever reaches further back, at most 62 days) to today, and the night of each
 // parca set tonight's plan would delete. A night found that the listing does not show refuses the plan.
-import type { Manifest } from '@ernation/shared/backup';
-import { MANIFEST, nightOrder, prunePlan, type PrunePlan } from './retention';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { manifestAssets, type Manifest } from '@ernation/shared/backup';
+import { FORGOTTEN_SET, FORGOTTEN_SUFFIX, keptManifests, loadManifests, MANIFEST, nightOrder, prunePlan, type PrunePlan } from './retention';
 import type { BackupStore, SetInfo } from './store/types';
 
 const DAY_MS = 86_400_000;
@@ -104,4 +106,58 @@ export async function freshNightId(now: number, sets: SetInfo[], store: Pick<Bac
     if ((await store.findSet(`gece-${tag}`)) !== null || (await store.findSet(`parca-${tag}`)) !== null) continue;
     return `gece-${tag}`;
   }
+}
+
+/** True when night `a` comes after night `b` (date, then night number). */
+function later(a: string, b: string): boolean {
+  const x = nightOrder(a);
+  const y = nightOrder(b);
+  return !!x && !!y && (x[0] > y[0] || (x[0] === y[0] && x[1] > y[1]));
+}
+
+export type ForgetResult =
+  | { ok: true; night: string }
+  | { ok: false; night: string; reason: 'present' | 'not_recorded' }
+  | { ok: false; night: string; reason: 'depended'; dependents: string[] };
+
+/**
+ * `ernation-backup forget-night` (P9-R84): stops expecting a night the owner deleted by hand, so one lost
+ * night does not refuse every prune until it ages out of retention. It writes one record
+ * (`unutulan/<night>.unutuldu`) and deletes nothing: the paced prune cleans up what the night alone held.
+ * Refused when the night is still in the store, when no record names it, and when a later kept night
+ * names parts of its sets (forgetting would not make that night restorable; the lines name them).
+ */
+export async function forgetNight(store: BackupStore, nightOrDate: string, now: number, tmp: string, log: (line: string) => void): Promise<ForgetResult> {
+  const night = nightOrDate.startsWith('gece-') ? nightOrDate : `gece-${nightOrDate}`;
+  const tag = night.slice('gece-'.length);
+  const sets = await store.listSets();
+  if (sets.some((s) => s.name === night) || (await store.findSet(night)) !== null) {
+    log(`unutulamadı: ${night} hâlâ depoda (önce depodan silinmeli)`);
+    return { ok: false, night, reason: 'present' };
+  }
+  const { manifests } = await loadManifests(store, sets, join(tmp, 'm'));
+  const from = chooseNights(sets, manifests).expectFrom;
+  if (!from || ![...from.store_nights, from.id].includes(night)) {
+    log(`unutulamadı: ${night} hiçbir kayıtta yok; unutacak bir şey yok`);
+    return { ok: false, night, reason: 'not_recorded' };
+  }
+  const kept = keptManifests(manifests, now);
+  const dependents = manifests
+    .filter((m) => kept.has(m.id) && later(m.id, night) && manifestAssets(m).some((a) => a.set === night || a.set === `parca-${tag}`))
+    .map((m) => m.id)
+    .sort();
+  if (dependents.length > 0) {
+    log(`unutulamadı: ${night}; şu geceler onun parçalarına dayanıyor: ${dependents.join(', ')}`);
+    return { ok: false, night, reason: 'depended', dependents };
+  }
+  await mkdir(tmp, { recursive: true });
+  const file = join(tmp, `${night}${FORGOTTEN_SUFFIX}`);
+  await writeFile(file, `${JSON.stringify({ night, forgotten_at: now })}\n`);
+  try {
+    await store.put(FORGOTTEN_SET, `${night}${FORGOTTEN_SUFFIX}`, file);
+  } finally {
+    await rm(file, { force: true });
+  }
+  log(`unutuldu: ${night} (kayıt: ${FORGOTTEN_SET}/${night}${FORGOTTEN_SUFFIX}; hiçbir şey silinmedi)`);
+  return { ok: true, night };
 }

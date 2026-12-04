@@ -17,6 +17,8 @@ export const AGE_RECIPIENT = /^age1[0-9a-z]{58}$/;
 export const AGE_HEADER = 'age-encryption.org/v1\n';
 /** The one asset stored in plain: the night's manifest (ids, sizes and hashes only; T4-4m). */
 export const PLAIN_ASSET = 'manifest.json.gz';
+/** A forgotten night's record (P9-R84): a night id and a time, plain too. */
+const FORGET_RECORD = /^gece-\d{4}-\d{2}-\d{2}(-\d+)?\.unutuldu$/;
 
 /** True when `file` starts with the age header. */
 export async function isAgeFile(file: string): Promise<boolean> {
@@ -31,11 +33,11 @@ export async function isAgeFile(file: string): Promise<boolean> {
 }
 
 /**
- * The last check before an upload (P9-R82): every asset but the manifest is named `….age` and is age
- * ciphertext; anything else throws `not_ciphertext` and is not sent.
+ * The last check before an upload (P9-R82): every asset but the manifest (and a forgotten night's record)
+ * is named `….age` and is age ciphertext; anything else throws `not_ciphertext` and is not sent.
  */
 export async function assertUploadable(name: string, file: string): Promise<void> {
-  if (name === PLAIN_ASSET) return;
+  if (name === PLAIN_ASSET || FORGET_RECORD.test(name)) return;
   if (!name.endsWith('.age') || !(await isAgeFile(file))) throw new CryptError('not_ciphertext');
 }
 

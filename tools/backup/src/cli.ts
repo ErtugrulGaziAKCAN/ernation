@@ -3,6 +3,7 @@
 // ernation-backup prune  --store … [--dry-run]     retention alone (the nightly prunes before it dumps)
 // ernation-backup watch  --store … [--deep]        the morning watchdog (`izle` workflow)
 // ernation-backup mirror --store … --to <path>     the local second copy
+// ernation-backup forget-night --store … <date>    stop expecting a night deleted by hand (P9-R84)
 //
 // Settings: AGE_RECIPIENTS (age public keys, one per line), the backup key (ERNATION_BACKUP_KEY or the
 // macOS Keychain item `ernation-backup-key`), ERNATION_BACKUP_REPO (the store repo when `github:` names
@@ -18,7 +19,7 @@ import { compactPlan } from './compact';
 import { AGE_RECIPIENT } from './crypt';
 import { mirror } from './mirror';
 import { errorCode, NightAlertError, nightly } from './nightly';
-import { applyPrune, chooseNights, planStorePrune } from './prune';
+import { applyPrune, chooseNights, forgetNight, planStorePrune } from './prune';
 import { loadManifests } from './retention';
 import { DirStore } from './store/dir';
 import { GitHubReleaseStore } from './store/github';
@@ -35,6 +36,7 @@ const USAGE = [
   '          ernation-backup prune --store <depo> [--dry-run]',
   '          ernation-backup watch --store <depo> [--deep]',
   '          ernation-backup mirror --store <depo> --to <klasör>',
+  '          ernation-backup forget-night --store <depo> <YYYY-AA-GG | gece-…>',
 ].join('\n');
 
 export class ConfigError extends Error {
@@ -91,9 +93,10 @@ export function openStore(spec: string, env: NodeJS.ProcessEnv, fetchFn?: typeof
 export type StoreCommand =
   | { command: 'prune'; store: BackupStore; dryRun: boolean }
   | { command: 'watch'; store: BackupStore; deep: boolean }
-  | { command: 'mirror'; store: BackupStore; to: DirStore };
+  | { command: 'mirror'; store: BackupStore; to: DirStore }
+  | { command: 'forget-night'; store: BackupStore; night: string };
 
-/** The settings of `prune`, `watch` and `mirror` (a store; no backup key, no age). */
+/** The settings of `prune`, `watch`, `mirror` and `forget-night` (a store; no backup key, no age). */
 export function readStoreConfig(argv: string[], env: NodeJS.ProcessEnv, fetchFn?: typeof fetch): StoreCommand {
   let parsed;
   try {
@@ -107,6 +110,11 @@ export function readStoreConfig(argv: string[], env: NodeJS.ProcessEnv, fetchFn?
   }
   const { positionals, values } = parsed;
   const command = positionals[0];
+  if (command === 'forget-night') {
+    const night = positionals[1] ?? '';
+    if (positionals.length !== 2 || !/^(gece-)?\d{4}-\d{2}-\d{2}(-\d+)?$/.test(night)) throw new ConfigError('gece');
+    return { command, store: openStore(values.store?.trim() ?? '', env, fetchFn), night: night.startsWith('gece-') ? night : `gece-${night}` };
+  }
   if (positionals.length !== 1 || (command !== 'prune' && command !== 'watch' && command !== 'mirror')) throw new ConfigError('komut');
   const store = openStore(values.store?.trim() ?? '', env, fetchFn);
   if (command === 'prune') return { command, store, dryRun: values['dry-run'] === true };
@@ -128,7 +136,7 @@ function inside(dir: string, root: string): boolean {
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
-  if (argv[0] === 'prune' || argv[0] === 'watch' || argv[0] === 'mirror') return storeCommand(argv);
+  if (argv[0] === 'prune' || argv[0] === 'watch' || argv[0] === 'mirror' || argv[0] === 'forget-night') return storeCommand(argv);
   let config: Awaited<ReturnType<typeof readConfig>>;
   try {
     config = await readConfig(argv, process.env);
@@ -189,6 +197,10 @@ async function storeCommand(argv: string[]): Promise<number> {
       const r = await watch(config.store, now, { deep: config.deep, tmp });
       for (const p of r.problems) console.error(p);
       if (r.ok) console.log(config.deep ? 'Yedek yerinde; bütün parçaların özeti tutuyor.' : 'Yedek yerinde.');
+      return r.ok ? 0 : 1;
+    }
+    if (config.command === 'forget-night') {
+      const r = await forgetNight(config.store, config.night, now, tmp, (l) => console.log(l));
       return r.ok ? 0 : 1;
     }
     if (config.command === 'mirror') {

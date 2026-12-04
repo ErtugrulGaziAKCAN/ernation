@@ -42,6 +42,9 @@ describeAge('crypt', () => {
     await writeFile(join(dir, 'kisa.age'), 'age');
     await expect(assertUploadable('kisa.age', join(dir, 'kisa.age'))).rejects.toMatchObject({ code: 'not_ciphertext' });
     await expect(assertUploadable('manifest.json.gz', join(dir, 'u.txt'))).resolves.toBeUndefined();
+    // A forgotten night's record (P9-R84) is plain too; nothing else under that suffix is.
+    await expect(assertUploadable('gece-2026-11-22.unutuldu', join(dir, 'u.txt'))).resolves.toBeUndefined();
+    await expect(assertUploadable('pages.unutuldu', join(dir, 'u.txt'))).rejects.toMatchObject({ code: 'not_ciphertext' });
   });
 
   it('a wrong identity fails with age_decrypt_failed', async () => {

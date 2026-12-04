@@ -20,6 +20,10 @@
 // manifest cannot be read hides its parts (`prune_manifest_unreadable`), and a planned delete that a
 // remaining night still names is refused (`prune_still_referenced`). None of the 7 newest `gece-*` sets is
 // ever deleted. Each plan names the nights to record for the next run (`nights`).
+//
+// Forgotten nights (P9-R84, `ernation-backup forget-night`): a night the owner deleted by hand is recorded
+// as `unutulan/<night>.unutuldu` and is no longer expected; the record is deleted once the newest night's
+// own record no longer names the night.
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -34,6 +38,9 @@ export const PARCA_GRACE_MS = 48 * 3_600_000;
 export const MAX_SET_DELETES = 10;
 export const MAX_ASSET_DELETES = 50;
 export const MANIFEST = 'manifest.json.gz';
+/** The set holding the records of forgotten nights (P9-R84), `<night>.unutuldu` each. */
+export const FORGOTTEN_SET = 'unutulan';
+export const FORGOTTEN_SUFFIX = '.unutuldu';
 const DAY_MS = 86_400_000;
 
 export type PruneRefusal = 'prune_listing_incomplete' | 'prune_manifest_unreadable' | 'prune_still_referenced';
@@ -70,6 +77,8 @@ export function keptManifests(ids: { id: string; created_at: number }[], now: nu
  * `unlisted`: nights a direct lookup found that the listing does not show.
  */
 export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, previous: Manifest | null, opts: { unlisted?: string[] } = {}): PrunePlan {
+  const records = (sets.find((s) => s.name === FORGOTTEN_SET)?.assets ?? []).map((a) => a.name).filter((n) => n.endsWith(FORGOTTEN_SUFFIX));
+  const forgotten = new Set(records.map((n) => n.slice(0, -FORGOTTEN_SUFFIX.length)));
   const listing = new Map(sets.map((s) => [s.name, new Set(s.assets.map((a) => a.name))]));
   const byId = new Map(manifests.map((m) => [m.id, m]));
   const geceSets = sets
@@ -79,7 +88,8 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   const nightNames = geceSets.filter((n) => n.s.assets.some((a) => a.name === MANIFEST)).map((n) => n.s.name);
   const listed = nightNames.map((n) => byId.get(n)).filter((m): m is Manifest => m !== undefined);
   const unlisted = (opts.unlisted ?? []).filter((n) => !nightNames.includes(n));
-  const expected = previous ? [...previous.store_nights, previous.id] : [];
+  const recorded = previous ? [...previous.store_nights, previous.id] : [];
+  const expected = recorded.filter((n) => !forgotten.has(n));
   const missing = [...new Set([...expected.filter((n) => !nightNames.includes(n)), ...unlisted])];
   // A missing night's creation time is unknown: the end of its day (later is safer: kept more often).
   const kept = keptManifests([...listed, ...missing.map((id) => ({ id, created_at: nightTimeUpper(id) }))], now);
@@ -122,6 +132,11 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
     } else {
       for (const a of s.assets) if (!names.has(a.name) && deleteAssets.length < MAX_ASSET_DELETES) deleteAssets.push({ set: s.name, name: a.name });
     }
+  }
+  // A forgotten night's record goes once the newest night's own record no longer names it.
+  for (const r of records) {
+    const night = r.slice(0, -FORGOTTEN_SUFFIX.length);
+    if (!recorded.includes(night) && deleteAssets.length < MAX_ASSET_DELETES) deleteAssets.push({ set: FORGOTTEN_SET, name: r });
   }
   const deleteSets = [...deleteGece, ...deleteParca];
   // The last check before anything is deleted: no night left after tonight names a set or asset going.
