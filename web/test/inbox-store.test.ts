@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { InboxItem, InboxPage } from '../src/api';
+import type { InboxItem, InboxPage, PageInboxItem, SystemInboxItem } from '../src/api';
 import { setLocale } from '../src/i18n';
-import { createInboxStore, groupByPage, hiddenKinds, itemPath, withKinds, type InboxDeps } from '../src/inbox/inbox-store';
+import { createInboxStore, groupByPage, hiddenKinds, itemPath, openItem, systemLine, withKinds, type InboxDeps } from '../src/inbox/inbox-store';
 
 // The Inbox store (Plan 6 Task 7): the badge count follows the Inbox sequence of the change-log
 // polls (a rise reads the count once, and the list while the panel is open); read and archive
 // actions show at once and roll back with a toast when the server refuses.
 
-const item = (id: string, o: Partial<InboxItem> = {}): InboxItem => ({
+const item = (id: string, o: Partial<PageInboxItem> = {}): PageInboxItem => ({
   id, kind: 'mention', page: { id: 'p1', title: 'Sayfa', icon: null, kind: 'page', parent_id: null, parent_title: null },
   thread_id: null, comment_id: null, block_id: null, property_id: null, property_name: null,
   actor: { id: 'u1', name: 'Ali', avatar: null }, snippet: 'Not', created_at: 1, read: false, archived: false, resolved: false, can_reply: false, ...o,
@@ -226,7 +226,27 @@ describe('model', () => {
   it('groups by page in the order of their newest item', () => {
     const p2 = { id: 'p2', title: 'İki', icon: null, kind: 'page' as const, parent_id: null, parent_title: null };
     const groups = groupByPage([item('a'), item('b', { page: p2 }), item('c')]);
-    expect(groups.map((g) => [g.page.id, g.items.map((i) => i.id)])).toEqual([['p1', ['a', 'c']], ['p2', ['b']]]);
+    expect(groups.map((g) => [g.page?.id, g.items.map((i) => i.id)])).toEqual([['p1', ['a', 'c']], ['p2', ['b']]]);
+  });
+
+  it('backup alerts (Plan 9 Task 3): one page-less group, a sentence from their code, and they open Ayarlar › Yedekler', () => {
+    const sys = (id: string, snippet: string): SystemInboxItem => ({
+      id, kind: 'system', page: null, thread_id: null, comment_id: null, block_id: null, property_id: null, property_name: null, actor: null,
+      snippet, created_at: 1, read: false, archived: false, resolved: false, can_reply: false,
+    });
+    const items: InboxItem[] = [sys('s1', 'backup_stale:37'), item('a'), sys('s2', 'drill_due:36')];
+    expect(groupByPage(items).map((g) => [g.page?.id ?? null, g.items.map((i) => i.id)])).toEqual([[null, ['s1', 's2']], ['p1', ['a']]]);
+    setLocale('tr');
+    expect(systemLine(sys('s', 'backup_stale:37'))).toBe('Gece yedeği 37 saattir alınamadı.');
+    expect(systemLine(sys('s', 'backup_failed:store_upload_failed'))).toBe('Son gece yedeği başarısız oldu (store_upload_failed).');
+    expect(systemLine(sys('s', 'drill_due:36'))).toBe('Yedekten geri yükleme provası 36 gündür yapılmadı.');
+    expect(systemLine(sys('s', 'other:1'))).toBe('other:1');
+    setLocale('en');
+    expect(systemLine(sys('s', 'backup_stale:37'))).toBe('The nightly backup hasn’t run for 37 hours.');
+    setLocale('tr');
+    const setRead = vi.fn(async () => undefined);
+    openItem(sys('s1', 'backup_stale:37'), { setRead } as never);
+    expect(setRead).toHaveBeenCalledWith(['s1'], true);
   });
 
   it('where an item opens: a body mention at its block, a comment with its thread (a row in its database\'s peek), an assignment the row', () => {

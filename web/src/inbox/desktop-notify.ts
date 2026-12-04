@@ -1,6 +1,6 @@
 import type { InboxItem } from '../api';
 import { messages } from '../i18n';
-import { inbox, openItem, type InboxStore } from './inbox-store';
+import { inbox, openItem, systemLine, type InboxStore } from './inbox-store';
 
 // System notifications for new Inbox items (Plan 6 Task 7, P6-R3): only in the desktop shell
 // (window.ernationDesktop), only while its window is not focused, only for items newer than the
@@ -19,14 +19,19 @@ export function shouldNotify(item: InboxItem, s: NotifyState): boolean {
   return true;
 }
 
-/** The notification's title: "{actor} · {page}". */
+/** The notification's title: "{actor} · {page}"; a backup alert's (Plan 9 Task 3): "Yedekler". */
 export const notifyTitle = (item: InboxItem): string =>
-  `${item.actor.name || messages().inbox.someone}${item.actor.via ? ` (${item.actor.via})` : ''} · ${item.page.title || messages().untitled}`;
+  item.kind === 'system'
+    ? messages().settings.tabs.backups
+    : `${item.actor.name || messages().inbox.someone}${item.actor.via ? ` (${item.actor.via})` : ''} · ${item.page.title || messages().untitled}`;
+
+/** The notification's body: the snippet; a backup alert's sentence. */
+const notifyBody = (item: InboxItem): string => (item.kind === 'system' ? systemLine(item) : item.snippet);
 
 /** Shows `item` as a system notification; a click brings the window forward and opens the item. */
 export function desktopNotify(item: InboxItem, open: (item: InboxItem) => void = (i) => openItem(i)): Notification | null {
   if (typeof Notification === 'undefined') return null;
-  const n = new Notification(notifyTitle(item), { body: item.snippet, tag: item.id });
+  const n = new Notification(notifyTitle(item), { body: notifyBody(item), tag: item.id });
   n.onclick = () => {
     const shell = window.ernationDesktop;
     if (typeof shell?.focusWindow === 'function') void shell.focusWindow();

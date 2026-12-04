@@ -64,8 +64,11 @@ describe('settings-model', () => {
 describe('settings sections by role', () => {
   it('Genel and Notion’dan taşıma are the owner’s; Kişiler and Teamspace’ler every non-guest’s (Plan 8 Task 1)', () => {
     expect(settingsTabAllowed('import', 'owner')).toBe(true);
+    // Yedekler (Plan 9 Task 3) is the owner's too: a member who opens it by name gets Hesabım.
+    expect(settingsTabAllowed('backups', 'owner')).toBe(true);
     for (const role of ['membership_admin', 'member', 'guest'] as const) {
       expect(settingsTabAllowed('import', role)).toBe(false);
+      expect(settingsTabAllowed('backups', role)).toBe(false);
       expect(settingsTabAllowed('workspace', role)).toBe(false);
       expect(settingsTabAllowed('account', role)).toBe(true);
     }

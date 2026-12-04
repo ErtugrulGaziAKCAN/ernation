@@ -148,6 +148,8 @@ it('counts every subrequest of a run against the free plan’s 50: the room purg
   const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
   // The archived-notification cleanup (Plan 6 Task 7, F48) is one DELETE, counted in the budget.
   expect(CRON_D1_CALLS.notifications).toBe(1);
+  // The backup watch (Plan 9 Task 3, F23): one read, one write batch.
+  expect(CRON_D1_CALLS.backup).toBe(2);
   const now = Date.now();
   // A large purge day: 60 rooms queued, all 8 Files shards in use.
   await env.DB.batch([
@@ -219,7 +221,12 @@ it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D
   const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
   const { UPLOAD_PURGE_D1_CALLS } = await import('../src/v1/file-uploads');
   expect(CRON_D1_CALLS.uploads).toBe(UPLOAD_PURGE_D1_CALLS);
+  expect(CRON_D1_CALLS.backup).toBe(2);
   const now = Date.now();
+  // A configured backup with a stale nightly and a due drill: the watch makes both of its calls.
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO backup_runs (kind, ok, started_at, finished_at) VALUES ('nightly', 1, ?1, ?1)`).bind(now - 40 * DAY),
+  ]);
   // A large purge day: 60 rooms queued, all 8 Files shards in use, and an expired upload in each shard.
   await env.DB.batch([
     ...Array.from({ length: 60 }, (_, i) => env.DB.prepare('INSERT INTO room_purge_queue (page_id, queued_at) VALUES (?, ?)').bind(crypto.randomUUID(), now - 1000 + i)),
@@ -236,7 +243,13 @@ it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D
   expect(n.d1 + n.rooms + n.files).toBeLessThanOrEqual(50);
   expect(n.rooms).toBe(50 - cronD1Calls() - 8 - 8);
   for (const u of uploads) expect(await env.DB.prepare('SELECT status FROM file_uploads WHERE id = ?').bind(u.upload).first('status')).toBe('expired');
-  await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
+  expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE kind = 'system' AND created_at = ?`).bind(now).first('n')).toBeGreaterThan(0);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM room_purge_queue'),
+    env.DB.prepare('DELETE FROM file_shards WHERE shard > 0'),
+    env.DB.prepare('DELETE FROM backup_runs'),
+    env.DB.prepare(`DELETE FROM notifications WHERE kind = 'system'`),
+  ]);
 });
 
 it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {

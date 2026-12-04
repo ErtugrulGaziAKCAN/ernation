@@ -1,10 +1,11 @@
-import { Building2, CircleUserRound, Import, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
+import { Building2, CircleUserRound, DatabaseBackup, Import, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
 import { useId, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { Avatar } from '../ui/Avatar';
 import { Modal } from '../ui/Modal';
 import { Account } from './Account';
+import { BackupsPanel } from './Backups';
 import { ImportPanel } from './Import';
 import { Members } from './Members';
 import { Preferences } from './Preferences';
@@ -18,7 +19,7 @@ import './settings.css';
 // Notion's settings window: a list on the left (the account on top, then
 // Hesap: Hesabım, Tercihler, Bağlantılar; Çalışma alanı: Genel (the owner
 // only: workspace name and icon), Kişiler, Teamspace'ler, Notion'dan taşıma (the
-// owner only, Plan 8 Task 1)), the section on the
+// owner only, Plan 8 Task 1), Yedekler (the owner only, Plan 9 Task 3)), the section on the
 // right. Guests get the account part only.
 // The list is a vertical tablist (↑/↓, Home/End); the window is a Modal
 // (focus trap, Escape, focus back to the opener). In a phone-sized window
@@ -46,6 +47,7 @@ const WORKSPACE: Item[] = [
   { tab: 'teamspaces', icon: <LayoutGrid size={18} /> },
 ];
 const WORKSPACE_IMPORT: Item = { tab: 'import', icon: <Import size={18} /> };
+const WORKSPACE_BACKUPS: Item = { tab: 'backups', icon: <DatabaseBackup size={18} /> };
 
 export function SettingsWindow({ user }: { user: User }) {
   const tab = useSettingsTab();
@@ -57,7 +59,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   const m = useT();
   const id = useId();
   const groups: { label: string; items: Item[] }[] = [{ label: m.settings.account, items: ACCOUNT }];
-  if (user.role !== 'guest') groups.push({ label: m.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE, WORKSPACE_IMPORT] : WORKSPACE });
+  if (user.role !== 'guest') groups.push({ label: m.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE, WORKSPACE_IMPORT, WORKSPACE_BACKUPS] : WORKSPACE });
   const order = groups.flatMap((g) => g.items.map((i) => i.tab));
   const narrow = useSyncExternalStore(onNarrow, narrowNow, () => false);
 
@@ -122,6 +124,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
           {tab === 'people' && <Members me={user} />}
           {tab === 'teamspaces' && <TeamspacesList />}
           {tab === 'import' && <ImportPanel />}
+          {tab === 'backups' && <BackupsPanel />}
         </div>
       </div>
     </Modal>

@@ -173,6 +173,7 @@ export const tr = {
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
       import: "Notion'dan taşıma",
+      backups: 'Yedekler',
     },
     /** Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only). */
     importer: {
@@ -197,6 +198,21 @@ export const tr = {
       kinds: { users: 'Kişi', teamspaces: "Teamspace", pages: 'Sayfa', databases: 'Veritabanı', rows: 'Satır', threads: 'Yorum dizisi', files: 'Dosya' },
       locked: 'Salt okunur sayfa',
       bytes: 'Dosya boyutu',
+      /** The "Bakım" room reset's help (Plan 8 Task 12) points to the backups (Plan 9 Task 3, F24). */
+      backupsHint: 'Yedekten geri dönüş için: Ayarlar › Yedekler.',
+    },
+    /** Ayarlar › Çalışma alanı › Yedekler (Plan 9 Task 3; the owner only). */
+    backups: {
+      lastNightly: 'Son gece yedeği',
+      lastNightlyValue: '{when} önce · {size} · {files} dosya',
+      lastFailure: 'Son hata: {code}',
+      lastDrill: 'Son geri yükleme provası',
+      /** The last drill's age (ours), and the same when it failed. */
+      lastDrillValue: '{when} önce',
+      lastDrillFailed: '{when} önce · başarısız',
+      none: 'Henüz yok',
+      notSetUp: 'Yedek kurulmadı. Adımlar: docs/KURULUM.md §10',
+      timeTravel: 'Zaman yolculuğu: son 7 günün herhangi bir dakikasına dönülebilir. Adımlar: docs/YEDEK.md §1',
     },
     // Hesabım
     profile: 'Profil',
@@ -408,6 +424,8 @@ export const tr = {
     confirmBody: (title: string) => `“${title}” ve altındaki her şey kalıcı olarak silinecek. Bu işlem geri alınamaz.`,
     confirm: 'Evet, kalıcı olarak sil',
     cancel: 'Vazgeç',
+    /** The permanent delete's backup line (Plan 9 Task 3, F33). */
+    confirmBackups: 'Şifreli yedeklerde en çok 6 ay kalır; geri yükleme o geceye döner.',
     deleted: 'Sayfa kalıcı olarak silindi.',
   },
   inbox: {
@@ -448,6 +466,12 @@ export const tr = {
     failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
     /** The reply box's send button (ours). */
     send: 'Gönder',
+    /** The owners' backup alerts (Plan 9 Task 3): `system` items, by their snippet's code. */
+    system: {
+      backup_stale: 'Gece yedeği {hours} saattir alınamadı.',
+      backup_failed: 'Son gece yedeği başarısız oldu ({code}).',
+      drill_due: 'Yedekten geri yükleme provası {days} gündür yapılmadı.',
+    },
   },
   home: {
     title: 'Ana sayfa',

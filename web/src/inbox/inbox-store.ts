@@ -1,7 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { api, type InboxItem, type InboxKind, type InboxPage, type InboxView } from '../api';
-import { messages } from '../i18n';
+import { fillParams } from '@ernation/shared';
+import { api, type InboxItem, type InboxKind, type InboxPage, type InboxPageRef, type InboxView, type PageInboxItem, type SystemInboxItem } from '../api';
+import { messages, type Messages } from '../i18n';
 import { navigate } from '../router';
+import { openSettings } from '../settings/settings-ui';
 import { toast } from '../ui/toast';
 
 // The Inbox on the client (Plan 6 Task 7): the unread count for the sidebar badge and the list the
@@ -303,7 +305,7 @@ export function useInbox(): InboxState {
  * its thread selected (`?thread=`; on a row whose database the reader sees, the row in the
  * database's peek, `?peek=<row>&thread=`), an assignment the row page, a share the page.
  */
-export function itemPath(item: InboxItem): string {
+export function itemPath(item: PageInboxItem): string {
   const page = item.page;
   if (item.thread_id) {
     if (page.kind === 'row' && page.parent_id) return `/p/${page.parent_id}?peek=${page.id}&thread=${item.thread_id}`;
@@ -313,10 +315,26 @@ export function itemPath(item: InboxItem): string {
   return `/p/${page.id}`;
 }
 
-/** Opens an item's place and marks it read. */
+/** Opens an item's place (a backup alert: Settings › Yedekler, Plan 9 Task 3) and marks it read. */
 export function openItem(item: InboxItem, store: InboxStore = inbox) {
-  navigate(itemPath(item));
+  if (item.kind === 'system') openSettings('backups');
+  else navigate(itemPath(item));
   if (!item.read) void store.setRead([item.id], true);
+}
+
+/**
+ * A backup alert's sentence from its snippet `<code>:<n>` (Plan 9 Task 3): "Gece yedeği 37 saattir
+ * alınamadı." An unknown code shows the snippet as it is.
+ */
+export function systemLine(item: SystemInboxItem, m: Messages = messages()): string {
+  const at = item.snippet.indexOf(':');
+  const code = at < 0 ? item.snippet : item.snippet.slice(0, at);
+  const n = at < 0 ? '' : item.snippet.slice(at + 1);
+  const lines = m.inbox.system;
+  if (code === 'backup_stale') return fillParams(lines.backup_stale, { hours: n });
+  if (code === 'backup_failed') return fillParams(lines.backup_failed, { code: n });
+  if (code === 'drill_due') return fillParams(lines.drill_due, { days: n });
+  return item.snippet;
 }
 
 /** The kinds the "⋯ › Göster" menu turns on and off together (comments and replies are one). */
@@ -344,13 +362,17 @@ export function withKinds(hidden: Set<InboxKind>, group: KindGroup, show: boolea
   return KIND_ORDER.filter((k) => next.has(k));
 }
 
-/** Items grouped by page, groups in the order of their newest item (the list is newest first). */
-export function groupByPage(items: InboxItem[]): { page: InboxItem['page']; items: InboxItem[] }[] {
-  const groups = new Map<string, { page: InboxItem['page']; items: InboxItem[] }>();
+/**
+ * Items grouped by page, groups in the order of their newest item (the list is newest first); the
+ * page-less backup alerts (Plan 9 Task 3) form one group whose `page` is null.
+ */
+export function groupByPage(items: InboxItem[]): { page: InboxPageRef | null; items: InboxItem[] }[] {
+  const groups = new Map<string | null, { page: InboxPageRef | null; items: InboxItem[] }>();
   for (const item of items) {
-    const g = groups.get(item.page.id);
+    const key = item.page?.id ?? null;
+    const g = groups.get(key);
     if (g) g.items.push(item);
-    else groups.set(item.page.id, { page: item.page, items: [item] });
+    else groups.set(key, { page: item.page, items: [item] });
   }
   return [...groups.values()];
 }

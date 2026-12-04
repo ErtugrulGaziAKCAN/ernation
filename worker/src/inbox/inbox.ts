@@ -19,21 +19,29 @@ export const COUNT_SCAN = 100;
 export const MAX_IDS = 100;
 /** Archived notifications older than this are deleted by the daily cron (F48). */
 export const ARCHIVE_KEEP_MS = 180 * 86_400_000;
-/** The notification kinds (migration 0023's CHECK). */
+/**
+ * The notification kinds a person may hide (migration 0023's CHECK; `prefs.inbox_hidden` and the
+ * Inbox's "Göster" menu). The page-less `system` kind (0040, Plan 9 Task 3, P9-R75) stays out, so the
+ * kinds pref refuses it as it refuses any unknown kind.
+ */
 export const INBOX_KINDS = ['mention', 'comment', 'reply', 'assigned', 'share'] as const;
 export type InboxKind = (typeof INBOX_KINDS)[number];
+/** The kinds the Inbox lists and counts: INBOX_KINDS and the owners' page-less backup alerts. */
+export type ListedKind = InboxKind | 'system';
 
 export type InboxView = 'inbox' | 'archive';
 
 /**
- * SQL true while notification `n` on page `p` may show to its owner ?1 (`my_acl` in scope). The
- * `+` keeps SQLite on the reader's notification index (newest first, stopping at the limit) instead
- * of driving the join from the ACL set.
+ * SQL true while notification `n` on page `p` (LEFT JOINed: no row for a page-less item) may show
+ * to its owner ?1 (`my_acl` in scope). A `system` item (Plan 9 Task 3: `page_id ''`) needs no page:
+ * it is listed and counted for its `user_id` only, which every query here already requires. Every
+ * other kind needs its page, alive and visible. The `+` keeps SQLite on the reader's notification
+ * index (newest first, stopping at the limit) instead of driving the join from the ACL set.
  */
-const VISIBLE = `p.trashed_at IS NULL
+const VISIBLE = `((n.kind = 'system' AND n.page_id = '') OR (p.id IS NOT NULL AND p.trashed_at IS NULL
   AND (n.thread_id IS NOT NULL OR (p.template = 0 AND p.under_template = 0))
   AND instr(',' || (SELECT COALESCE(hu.prefs ->> '$.inbox_hidden', '') FROM users hu WHERE hu.id = ?1) || ',', ',' || n.kind || ',') = 0
-  AND +p.acl_id IN (SELECT acl_id FROM my_acl)`;
+  AND +p.acl_id IN (SELECT acl_id FROM my_acl)))`;
 
 /** Unread rows the count walks at most, visible or not (review Minor 1): a reader cut off from a busy page pays for no more. */
 export const COUNT_RAW_SCAN = 300;
@@ -50,7 +58,7 @@ const UNREAD_COUNT = `(SELECT COUNT(*) FROM (
       SELECT n.page_id, n.thread_id, n.kind, n.created_at FROM notifications n INDEXED BY notifications_unread
       WHERE n.user_id = ?1 AND n.archived_at IS NULL AND n.read_at IS NULL
       ORDER BY n.created_at DESC LIMIT ${COUNT_RAW_SCAN}) n
-    JOIN pages p ON p.id = n.page_id
+    LEFT JOIN pages p ON p.id = n.page_id
     WHERE ${VISIBLE}
     LIMIT ${COUNT_SCAN}))`;
 
@@ -88,20 +96,22 @@ const VIA_LABEL = `CASE WHEN k.comment_id IS NOT NULL THEN (
     FROM comments cm WHERE cm.id = k.comment_id) END`;
 
 /**
- * The item JSON of a picked row `k` (page columns `p_*`) for reader ?1: the page with its parent
+ * The item JSON of a picked row `k` (page columns `p_*`) for reader ?1. A `system` item has `page`
+ * and `actor` null (its thread, comment, block, property and property name are null, `resolved` and
+ * `can_reply` false). Any other: the page with its parent
  * when the reader can see that parent now (else `parent_id` and `parent_title` are null, F3), the
  * actor as their account reads now, the people property's name for an assignment, the thread's
  * resolve state and whether the reader may reply there (`comment`; `edit` on template content,
  * P6-R68).
  */
 const ITEM_JSON = `json_object('id', k.id, 'kind', k.kind,
-    'page', json_object('id', k.page_id, 'title', k.p_title, 'icon', k.p_icon, 'kind', k.p_kind,
-      'parent_id', CASE WHEN pv.id IS NOT NULL THEN pv.id END, 'parent_title', CASE WHEN pv.id IS NOT NULL THEN pv.title END),
+    'page', json(CASE WHEN k.kind = 'system' THEN 'null' ELSE json_object('id', k.page_id, 'title', k.p_title, 'icon', k.p_icon, 'kind', k.p_kind,
+      'parent_id', CASE WHEN pv.id IS NOT NULL THEN pv.id END, 'parent_title', CASE WHEN pv.id IS NOT NULL THEN pv.title END) END),
     'thread_id', k.thread_id, 'comment_id', k.comment_id, 'block_id', k.block_id, 'property_id', k.property_id,
     'property_name', CASE WHEN k.kind = 'assigned' AND k.property_id IS NOT NULL THEN (
       SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
       WHERE d.page_id = k.p_parent AND j.value ->> '$.id' = k.property_id) END,
-    'actor', json_object('id', k.actor_id, 'name', COALESCE(a.name, ''), 'avatar', a.avatar, 'via', ${VIA_LABEL}),
+    'actor', json(CASE WHEN k.kind = 'system' THEN 'null' ELSE json_object('id', k.actor_id, 'name', COALESCE(a.name, ''), 'avatar', a.avatar, 'via', ${VIA_LABEL}) END),
     'snippet', k.snippet, 'created_at', k.created_at,
     'read', json(CASE WHEN k.read_at IS NULL THEN 'false' ELSE 'true' END),
     'archived', json(CASE WHEN k.archived_at IS NULL THEN 'false' ELSE 'true' END),
@@ -158,7 +168,7 @@ export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: bo
         SELECT ${rowid} AS rid, n.id, n.kind, n.page_id, n.thread_id, n.comment_id, n.block_id, n.property_id, n.actor_id, n.snippet,
                n.created_at, n.read_at, n.archived_at, p.title AS p_title, p.icon AS p_icon, p.kind AS p_kind,
                p.parent_id AS p_parent, p.parent_kind AS p_parent_kind, p.acl_id AS p_acl, p.template AS p_template, p.under_template AS p_under
-        FROM ${source} JOIN pages p ON p.id = n.page_id
+        FROM ${source} LEFT JOIN pages p ON p.id = n.page_id
         WHERE n.user_id = ?1 AND n.archived_at IS ${archive ? 'NOT ' : ''}NULL ${unreadOnly ? 'AND n.read_at IS NULL' : ''} ${after}
           AND ${VISIBLE}
         ORDER BY ${order} LIMIT ${INBOX_PAGE + 1}) k
@@ -178,7 +188,7 @@ export function parseIds(v: unknown): string[] {
 const bump = (db: D1Database, uid: string) => db.prepare('UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id = ?1 RETURNING inbox_seq').bind(uid);
 
 /** The caller's rows a scoped action changes: only items they can see now, in the Inbox (review Minor 2). */
-const visibleIds = (where: string) => `id IN (SELECT n.id FROM notifications n JOIN pages p ON p.id = n.page_id
+const visibleIds = (where: string) => `id IN (SELECT n.id FROM notifications n LEFT JOIN pages p ON p.id = n.page_id
   WHERE n.user_id = ?1 AND n.archived_at IS NULL ${where} AND ${VISIBLE})`;
 
 /** Runs `stmt` and the bump in one batch; the caller's new `inbox_seq`. */

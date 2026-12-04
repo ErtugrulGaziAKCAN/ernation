@@ -1,4 +1,4 @@
-import { Archive, CheckCheck, Inbox, MoreHorizontal } from 'lucide-react';
+import { Archive, CheckCheck, DatabaseBackup, Inbox, MoreHorizontal } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { api, type InboxItem, type InboxKind, type InboxView, type User } from '../api';
 import { useT } from '../i18n';
@@ -118,18 +118,31 @@ export function InboxPanel({ anchor, user, onClose }: { anchor: Anchor; user: Us
             {view === 'inbox' && <div className="empty-hint">{m.inbox.emptyHint}</div>}
           </div>
         )}
-        {groups.map((g) => (
-          <section key={g.page.id} className="inbox-group" data-testid="inbox-group" data-page={g.page.id} aria-label={g.page.title || m.untitled}>
-            <div className="inbox-group-head">
-              <span className="inbox-group-icon"><PageIcon icon={g.page.icon} size={16} /></span>
-              <span className="inbox-group-title">{g.page.title || m.untitled}</span>
-              {g.page.parent_title !== null && <span className="inbox-group-parent">{g.page.parent_title || m.untitled}</span>}
-            </div>
-            {g.items.map((item: InboxItem) => (
-              <InboxItemRow key={item.id} item={item} now={now} />
-            ))}
-          </section>
-        ))}
+        {groups.map((g) =>
+          g.page === null ? (
+            // The owners' backup alerts (Plan 9 Task 3): no page; they belong to Ayarlar › Yedekler.
+            <section key="system" className="inbox-group" data-testid="inbox-group" data-page="system" aria-label={m.settings.tabs.backups}>
+              <div className="inbox-group-head">
+                <span className="inbox-group-icon"><DatabaseBackup size={16} aria-hidden /></span>
+                <span className="inbox-group-title">{m.settings.tabs.backups}</span>
+              </div>
+              {g.items.map((item: InboxItem) => (
+                <InboxItemRow key={item.id} item={item} now={now} />
+              ))}
+            </section>
+          ) : (
+            <section key={g.page.id} className="inbox-group" data-testid="inbox-group" data-page={g.page.id} aria-label={g.page.title || m.untitled}>
+              <div className="inbox-group-head">
+                <span className="inbox-group-icon"><PageIcon icon={g.page.icon} size={16} /></span>
+                <span className="inbox-group-title">{g.page.title || m.untitled}</span>
+                {g.page.parent_title !== null && <span className="inbox-group-parent">{g.page.parent_title || m.untitled}</span>}
+              </div>
+              {g.items.map((item: InboxItem) => (
+                <InboxItemRow key={item.id} item={item} now={now} />
+              ))}
+            </section>
+          ),
+        )}
         <div ref={end} className="inbox-end" aria-hidden />
       </div>
       {menu && (

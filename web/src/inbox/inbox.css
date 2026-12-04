@@ -251,3 +251,12 @@
 .inbox-item:focus-within .inbox-dot {
   display: none;
 }
+
+/* An owner's backup alert (Plan 9 Task 3): its icon where a person's avatar would be. */
+.inbox-system-icon {
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  color: var(--icon-secondary);
+}

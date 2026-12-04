@@ -55,6 +55,8 @@ describe('Kalıcı olarak sil', () => {
     const dialog = confirmDialog()!;
     expect(dialog).not.toBeNull();
     expect(dialog.textContent).toContain('“Eski plan” ve altındaki her şey kalıcı olarak silinecek. Bu işlem geri alınamaz.');
+    // The encrypted nightly backups keep it for up to 6 months (Plan 9, F33).
+    expect(dialog.querySelector('[data-testid="purge-confirm-backups"]')?.textContent).toBe('Şifreli yedeklerde en çok 6 ay kalır; geri yükleme o geceye döner.');
     // The safe answer has the focus.
     expect(document.activeElement?.textContent).toBe('Vazgeç');
     await click(button(dialog, 'Vazgeç'));

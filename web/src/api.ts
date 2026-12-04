@@ -83,15 +83,16 @@ export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: num
 export type Changes = { epoch: string; seq: number; more: boolean; inbox?: number; changes: { seq: number; page_id: string; kind: string }[] };
 export type InboxKind = 'mention' | 'comment' | 'reply' | 'assigned' | 'share';
 export type InboxView = 'inbox' | 'archive';
+/** The page an Inbox item is about; `parent_id`/`parent_title` only when the reader can see the parent. */
+export type InboxPageRef = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
 /**
- * One Inbox item (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page they can
- * see now. `parent_id`/`parent_title` only when the reader can see the parent; `property_name` for
- * an assignment; `resolved` and `can_reply` for comment kinds.
+ * One Inbox item on a page (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page
+ * they can see now. `property_name` for an assignment; `resolved` and `can_reply` for comment kinds.
  */
-export type InboxItem = {
+export type PageInboxItem = {
   id: string;
   kind: InboxKind;
-  page: { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
+  page: InboxPageRef;
   thread_id: string | null;
   comment_id: string | null;
   block_id: string | null;
@@ -106,6 +107,29 @@ export type InboxItem = {
   resolved: boolean;
   can_reply: boolean;
 };
+/**
+ * An owner's backup alert (Plan 9 Task 3, P9-R75): no page, no actor; `snippet` is `<code>:<n>`
+ * (`backup_stale:<hours>`, `backup_failed:<code>`, `drill_due:<days>`). It opens Settings › Yedekler.
+ */
+export type SystemInboxItem = {
+  id: string;
+  kind: 'system';
+  page: null;
+  thread_id: null;
+  comment_id: null;
+  block_id: null;
+  property_id: null;
+  property_name: null;
+  actor: null;
+  snippet: string;
+  created_at: number;
+  read: boolean;
+  archived: boolean;
+  resolved: boolean;
+  can_reply: boolean;
+};
+/** One Inbox item (GET /api/inbox): a page item, or an owner's page-less `system` item. */
+export type InboxItem = PageInboxItem | SystemInboxItem;
 export type InboxPage = { items: InboxItem[]; unread: number; next_cursor: string | null };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
@@ -120,6 +144,18 @@ export type ImportStatus = {
   counts: { users: number; teamspaces: number; pages: number; databases: number; rows: number; threads: number; files: number };
   files_bytes: number;
   locked_pages: number;
+};
+/**
+ * GET /api/backup/status (Plan 9 Task 3; the owner only): the newest nightly backup, the newest failed
+ * one, the newest restore drill, and D1 Time Travel's window in days. `configured`: the backup tool
+ * has reported at least once.
+ */
+export type BackupStatus = {
+  configured: boolean;
+  last_ok: { at: number; manifest: string | null; bytes: number | null; files: number | null } | null;
+  last_failure: { at: number; code: string | null } | null;
+  last_drill: { at: number; ok: boolean } | null;
+  time_travel_days: number;
 };
 /** A new import key: shown once (the server keeps only its SHA-256). */
 export type ImportKey = { key: string; key_expires_at: number };
@@ -517,6 +553,7 @@ export const api = {
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   importStatus: () => request<ImportStatus>('GET', '/api/import/status'),
+  backupStatus: () => request<BackupStatus>('GET', '/api/backup/status'),
   openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
   newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
   closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),

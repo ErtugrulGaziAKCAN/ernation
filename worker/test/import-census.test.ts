@@ -175,6 +175,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/file': 'the import key’s own (Task 4): a file of a page of the run (run items only, F7), never a session or token',
   // Plan 9 (P9-R69/F14): the backup door takes only the backup key, never a session or token.
   'POST /api/backup/rows/:table/by-id': 'a read sent as POST (backup key only)',
+  'POST /api/backup/report': 'backup key only: a backup_runs row and the owners’ system Inbox items, never content (Plan 9 Task 3)',
   'POST /auth/desktop/cancel': 'sign-in',
   'POST /auth/desktop/redeem': 'sign-in',
   'POST /auth/join': 'sign-in',
