@@ -71,6 +71,7 @@ import { isZone } from './compute';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
 import type { ActorView } from './schema-ops';
 import { noTemplatesFor, type Caller } from './stub';
+import { unavailableSigner } from '../files/signed';
 
 // Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
 // sub-item scope, paging) and row reads, each answered as JSON text the Worker passes through.
@@ -1777,12 +1778,13 @@ function filePathsOf(schema: Schema, rows: Iterable<CachedRow>, keep: ReadonlySe
 /**
  * The NotionCtx `signedFile` of an answer naming file `paths` (Task 3/4 + Task 7, P7-R76): signed in
  * one pass by the DO's signer; none when no file is named. A production host without
- * FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+ * FILE_URL_SECRET gives no file address (P7-R89): each file object is null with its error, the
+ * answer still comes (P7-R113).
  */
 async function fileSignerOf(ctx: RowsCtx, origin: string, paths: string[]): Promise<DbResult<Pick<NotionCtx, 'signedFile'>>> {
   if (paths.length === 0 || !ctx.signFiles) return ok({});
   const signed = await ctx.signFiles(origin, paths);
-  if (!signed) return refuse(503, 'file_urls_unavailable');
+  if (!signed) return ok({ signedFile: unavailableSigner() });
   return ok({ signedFile: (path: string) => signed.get(path) });
 }
 

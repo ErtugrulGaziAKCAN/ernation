@@ -72,7 +72,8 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * one of `files`) replaced by its signed address, one signing pass for the ones it names. Addresses
  * the tables do not hold (text a query made up) stay unsigned, so a query cannot sign a file the
  * caller cannot see. Tables keep unsigned addresses: a cached table never serves an expired one.
- * A host without a signing key (P7-R89) answers 503 file_urls_unavailable when a file is named.
+ * A host without a signing key (P7-R89) leaves them as they are (plain addresses, which need the
+ * caller's credential), so the rest of the answer still comes (P7-R113).
  */
 async function signAnswer(text: string, files: Set<string>, opts: RunSqlOptions): Promise<DbResult<string>> {
   if (files.size === 0 || !text.includes('/api/files/')) return ok(text);
@@ -82,7 +83,7 @@ async function signAnswer(text: string, files: Set<string>, opts: RunSqlOptions)
   for (const m of text.matchAll(re)) if (files.has(m[1]!)) named.add(m[1]!);
   if (named.size === 0) return ok(text);
   const signed = opts.signFiles ? await opts.signFiles(opts.origin, [...named]) : null;
-  if (!signed) return refuse(503, 'file_urls_unavailable');
+  if (!signed) return ok(text);
   return ok(text.replace(re, (whole, path: string) => (files.has(path) ? (signed.get(path)?.url ?? whole) : whole)));
 }
 

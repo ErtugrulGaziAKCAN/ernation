@@ -18,7 +18,7 @@ import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type Ro
 import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
-import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
+import { fileSigner, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
 import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
@@ -1490,12 +1490,11 @@ export class PageRoom extends YServer {
   /**
    * The signer of the workspace files `blocks` show (P7-R76, the Task 5 + Task 7 merge): every file
    * object of a block answer is a signed address. None for blocks naming no file; a production host
-   * without FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+   * without FILE_URL_SECRET gives no file address (P7-R89): each file object null with its error (P7-R113).
    */
   private async blockFiles(blocks: Block[], origin: string): Promise<{ ok: true; signedFile?: FileSigner } | BlockRefusal> {
     const paths = filePathsIn(blocks);
     if (paths.length === 0) return { ok: true };
-    if (fileSigningKey(this.roomEnv, origin) === null) return { ok: false, status: 503, code: 'file_urls_unavailable' };
     const signedFile = await fileSigner(this.roomEnv, origin, paths);
     return { ok: true, ...(signedFile ? { signedFile } : {}) };
   }
@@ -1699,10 +1698,9 @@ export class PageRoom extends YServer {
     const plan = planBlockOps(current, ops, refView, (id) => refs.get(id)?.title);
     lap();
     if (!plan.ok) return plan;
-    // The answer's file objects are signed (P7-R76): a host that cannot sign refuses before anything
-    // is written (a synchronous check: nothing may run between the plan and its transaction).
+    // The answer's file objects are signed (P7-R76); a host that cannot sign answers them null with
+    // their error, after the write (P7-R113).
     const touched = plan.touched.flatMap((t) => t.blocks);
-    if (filePathsIn(touched).length > 0 && fileSigningKey(this.roomEnv, view.origin) === null) return { ok: false, status: 503, code: 'file_urls_unavailable' };
     // 3. One transaction, then D1 at once. The writer with its connection: a token's mentions use
     // that connection's notification budget (P7-C1).
     const origin = { uid: by.id, ...(by.connection ? { via: by.connection } : {}) };
