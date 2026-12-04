@@ -431,11 +431,11 @@ describe('load', () => {
     const night = await runLoad(ern, { clock: { t: NIGHT } });
     expect(night.settle).toBe('done');
     const calls = ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`);
-    expect(calls).toHaveLength(4); // three rows, two a call, two passes (Task 11)
+    expect(calls).toHaveLength(2); // three rows, two a call; a database related to no other settles in one pass (P8-R99)
     expect([...ern.settled.keys()].sort()).toEqual([IDS.row1, IDS.row2, IDS.row3].sort());
     // Settled for these rows: the next run does not settle again; --settle-now runs by day.
     await runLoad(ern, { clock: { t: NIGHT } });
-    expect(ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`)).toHaveLength(4);
+    expect(ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`)).toHaveLength(2);
     const ern2 = fake();
     const dir2 = runDir('now', base);
     await extracted({ into: dir2 });
@@ -940,6 +940,44 @@ describe('review round 1', () => {
     const before = settles.length;
     await runLoad(ern, { clock: { t: NIGHT } });
     expect(ern.requests.filter((q) => q.path.startsWith('/api/import/settle/')).length).toBe(before);
+  });
+
+  // P8-R99 (review 7): a component is settled pass after pass until a pass changes nothing, at most
+  // 10 passes; one that never settles is listed (settle_not_converged), never silent.
+  it('settle repeats a component\'s passes until one writes nothing, and lists a component that does not converge in 10', async () => {
+    const ws = workspace();
+    const { ALT_DB } = relatedInRow(ws);
+    await extracted({ ws });
+    // Values keep changing for 3 passes (a chain three databases deep), then hold.
+    const ern = fake({ settleWrites: (_db, pass, rows) => (pass <= 3 ? Math.max(rows, 1) : 0) });
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    const starts = (db: string) => ern.requests.filter((q, i) => q.path === `/api/import/settle/${db}` && ern.settleBodies[ern.requests.slice(0, i + 1).filter((x) => x.path.startsWith('/api/import/settle/')).length - 1] === null).length;
+    expect(starts(IDS.database)).toBe(4);
+    expect(starts(ALT_DB)).toBe(4);
+    expect(r.settleProblems).toEqual([]);
+
+    await rm(base, { recursive: true, force: true });
+    base = await mkdtemp(join(RUNS, 'load-'));
+    dir = runDir('r', base);
+    const again = workspace();
+    relatedInRow(again);
+    await extracted({ ws: again });
+    const never = fake({ settleWrites: (_db, _pass, rows) => Math.max(rows, 1) });
+    const r2 = await runLoad(never, { clock: { t: NIGHT } });
+    expect(r2.settle).toBe('done');
+    expect(never.requests.filter((q) => q.path === `/api/import/settle/${IDS.database}`).length).toBeGreaterThanOrEqual(10);
+    expect(r2.settleProblems.filter((p) => p.code === 'settle_not_converged').map((p) => p.db).sort()).toEqual([IDS.database, ALT_DB].sort());
+  });
+
+  it('a database related to no other is settled in one pass (its own rows are the server\'s passes)', async () => {
+    await extracted();
+    const ern = fake({ settleWrites: (_db, pass, rows) => (pass === 1 ? rows : 99) });
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    expect(r.settleProblems).toEqual([]);
+    const starts = ern.requests.filter((q, i) => q.path.startsWith('/api/import/settle/') && ern.settleBodies[ern.requests.slice(0, i + 1).filter((x) => x.path.startsWith('/api/import/settle/')).length - 1] === null);
+    expect(new Set(starts.map((q) => q.path)).size).toBe(starts.length);
   });
 
   it('M2: a change in one database settles every database of its relation component again', async () => {

@@ -67,6 +67,11 @@ export type FakeErnationOptions = {
   fileBusy?: number;
   /** The settle call with this number (from 1) answers 503 import_retry and computes nothing (Task 4). */
   settleRetryAt?: number;
+  /**
+   * Rows a settle pass of `db` changes (pass from 1: a call without a cursor starts one); default: the
+   * rows of the call in the first pass, none afterwards (values settle in one pass, as most do).
+   */
+  settleWrites?: (db: string, pass: number, rows: number) => number;
   /** Problems every settle call lists (`relation_target_missing` until close, Task 4). */
   settleProblems?: { row: string; property: string; code: string }[];
 };
@@ -96,6 +101,8 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   const files = new Map<string, { id: string; page: string; url: string; ref: string; size: number; name: string }>();
   const uploads: { url: string; name: string | null }[] = [];
   const settled = new Map<string, number>();
+  /** Settle passes started per database. */
+  const settlePasses = new Map<string, number>();
   const log: LogEntry[] = [];
   const requests: { method: string; path: string; status: number }[] = [];
   const batchSizes: number[] = [];
@@ -408,7 +415,10 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     const slice = rows.slice(start, start + step);
     for (const r of slice) settled.set(r, (settled.get(r) ?? 0) + 1);
     const done = start + step >= rows.length;
-    return json(200, { done, cursor: done ? null : slice[slice.length - 1] ?? null, rows_written: slice.length, steps_used: slice.length * 10, wall_ms: 20, problems: o.settleProblems ?? [] });
+    if (!body.cursor) settlePasses.set(db, (settlePasses.get(db) ?? 0) + 1);
+    const pass = settlePasses.get(db) ?? 1;
+    const written = o.settleWrites ? o.settleWrites(db, pass, slice.length) : pass === 1 ? slice.length : 0;
+    return json(200, { done, cursor: done ? null : slice[slice.length - 1] ?? null, rows_written: written, steps_used: slice.length * 10, wall_ms: 20, problems: o.settleProblems ?? [] });
   }
 
   const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
