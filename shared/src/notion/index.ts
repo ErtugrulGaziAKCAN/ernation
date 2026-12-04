@@ -44,6 +44,7 @@ export {
 } from './properties';
 export { fromNotionValue, MAX_INLINE_REFS, notionFile, notionUser, toNotionValue, type NotionValueResult, type NotionWriteCtx } from './values';
 export { rowValue, toNotionPage, type NotionRowInput, type PageMeta } from './page';
+export { sqlRows, sqlTable, type SqlColumn, type SqlTable } from './sql';
 export {
   fromNotionFilter,
   fromNotionSorts,

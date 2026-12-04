@@ -172,6 +172,15 @@ export const ERRORS = {
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 
+  // MCP query mode `sql` (Plan 7 Task 8)
+  sql_invalid: 'SQL sorgusu geçersiz: {message}',
+  sql_read_only: 'SQL kipi yalnız okur.',
+  sql_timeout: 'SQL sorgusu çok uzun sürdü.',
+  sql_too_many_tables: 'Bir sorguda en çok {max} veri kaynağı.',
+  sql_too_large: 'SQL değeri, tabloları ya da yanıtı çok büyük (en çok {max} bayt); sorguyu daraltın.',
+  sql_busy: 'Aynı anda çok sayıda SQL sorgusu çalışıyor; {seconds} sn sonra yeniden deneyin.',
+  sql_unavailable: 'SQL kipi şu an kullanılamıyor (sürüm geçişi); biraz sonra yeniden deneyin.',
+
   // Version history
   version_not_found: 'Sürüm bulunamadı.',
   restore_unsaved: 'Geri yükleme yapılmadı: sürüm geçmişi şu an kaydedilemiyor. Biraz sonra yeniden deneyin.',

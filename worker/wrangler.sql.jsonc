@@ -1,0 +1,19 @@
+{
+  // The `ernation-sql` Worker (src/sql/index.ts; Plan 7 Task 8, review round 3 P7-R110): the
+  // SqlRunner Durable Object of MCP `query` mode `sql`, in its own script so sql.js never shares an
+  // isolate with the main Worker's Workspace DO. The main Worker (wrangler.jsonc) binds it as
+  // SQL_RUNNER with `script_name: "ernation-sql"`. Deploy this script first, then the main Worker
+  // (docs/KURULUM.md §4–5): a binding to a class that does not exist yet is refused.
+  "name": "ernation-sql",
+  "main": "src/sql/index.ts",
+  "compatibility_date": "2026-08-22",
+  // No public route: only the main Worker's Workspace DO reaches it, through its binding.
+  "workers_dev": false,
+  "preview_urls": false,
+  // SQLite-backed (the free plan has no other kind); it never writes its storage. A new class needs
+  // a new tag (v2, ...); never edit an applied tag.
+  "durable_objects": {
+    "bindings": [{ "name": "SQL_RUNNER", "class_name": "SqlRunner" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SqlRunner"] }]
+}

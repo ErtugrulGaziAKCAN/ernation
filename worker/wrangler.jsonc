@@ -46,11 +46,15 @@
   // (src/rooms/page-room.ts), the file store (src/files/files-do.ts) and the one Workspace object
   // that owns every database write (src/databases/workspace-do.ts). `wrangler deploy` applies the
   // migrations itself. A new class needs a new tag (v3, ...); never edit an applied tag.
+  // SQL_RUNNER (MCP `query` mode `sql`) is the SqlRunner class of the separate Worker `ernation-sql`
+  // (wrangler.sql.jsonc, src/sql/; review round 3 P7-R110: SQL never runs in this script's isolates).
+  // It has its own migration there; deploy `ernation-sql` first (docs/KURULUM.md §4–5).
   "durable_objects": {
     "bindings": [
       { "name": "PAGE_ROOM", "class_name": "PageRoom" },
       { "name": "FILES", "class_name": "Files" },
-      { "name": "WORKSPACE", "class_name": "Workspace" }
+      { "name": "WORKSPACE", "class_name": "Workspace" },
+      { "name": "SQL_RUNNER", "class_name": "SqlRunner", "script_name": "ernation-sql" }
     ]
   },
   "migrations": [
