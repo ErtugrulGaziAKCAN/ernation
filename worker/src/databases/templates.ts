@@ -39,7 +39,7 @@ import { room, roomStub } from '../rooms/page-room';
 import { isRow, type CachedRow, type DbCache } from './cache';
 import { isZone } from './compute';
 import { ok, refuse, type DbResult } from './result';
-import { GRANT_ROWS_PER_PAIR } from './row-access';
+import { GRANT_ROWS_PER_PAIR, ROW_ACCESS_MAX_GRANTS, tooManyGrants } from './row-access';
 import {
   applyValues,
   catching,
@@ -241,6 +241,7 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
   // A use that copies sub-pages or files counts as a duplicate (F12): refused past the person's budget.
   if (counted) {
     // An inline database among the sub-pages that grants row access adds its grants to the hour (Plan 5b Task 5).
+    if (below && below.pairs > ROW_ACCESS_MAX_GRANTS) return stop(tooManyGrants(below.pairs) as ReturnType<typeof refuse>);
     const limited = opts.budget(below ? GRANT_ROWS_PER_PAIR * below.pairs : 0);
     if (limited) return stop(limited as ReturnType<typeof refuse>);
   }

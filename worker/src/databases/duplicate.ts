@@ -25,7 +25,7 @@ import {
 } from '../pages/duplicate';
 import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Scope } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { grantRefusal, type GrantBudget } from './row-access';
+import { grantRefusal, newGrantPairs, ROW_ACCESS_MAX_GRANTS, tooManyGrants, type GrantBudget } from './row-access';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
 import { guardWritable, importCapSql } from '../import/lock';
 import type { Caller } from './stub';
@@ -197,6 +197,7 @@ export async function duplicateRow(
   let nextNum = db.next_unique_id;
   const sub = db.schema.sub_items;
   const txn: Txn = { by, now, guard: '', subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), pages: [map.get(rowId)!] };
+  let rowPairs = 0;
   const relations: { id: string; changes: { prop: PropertyDef; before: string[]; after: string[] }[] }[] = [];
   for (const id of rows) {
     const src = db.rows.get(id)!;
@@ -217,7 +218,10 @@ export async function duplicateRow(
       .map((p) => ({ prop: p as PropertyDef, before: [] as string[], after: strings(values[p.id]) }))
       .filter((c) => c.after.length > 0);
     relations.push({ id: to, changes });
+    rowPairs += newGrantPairs(db.schema, values);
   }
+  // One duplicate, one cap: the copied rows' people and the inline databases' pairs are summed (P5b-R39).
+  if (rowPairs + below.pairs > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(rowPairs + below.pairs);
   if (uidProp) txn.uid.set(dbId, nextNum);
   // Partners not cached (in the trash, purged since) are read once for all (P4-R73 I1).
   const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.changes.flatMap((c) => c.after)));

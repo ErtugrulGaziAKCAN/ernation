@@ -108,7 +108,10 @@ export type GrantBudget = (extraRows: number) => DbResult<never> | null;
  * A copy of databases whose schema grants row access makes `pairs` grants (the triggers derive them
  * from the copied rows); they count against DUPLICATE_ROWS_PER_HOUR before the copy runs, at
  * GRANT_ROWS_PER_PAIR rows a pair (`countWrites` charges what the copy then wrote, grants included).
+ * Past ROW_ACCESS_MAX_GRANTS pairs the copy is refused (400 `too_many_steps`) before the budget is asked.
  */
 export function grantRefusal(budget: GrantBudget | undefined, pairs: number): DbResult<never> | null {
+  // The hard cap (P5b-R39) first, whether or not a budget is asked: one copy never makes more than ROW_ACCESS_MAX_GRANTS grants.
+  if (pairs > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(pairs);
   return budget && pairs > 0 ? budget(GRANT_ROWS_PER_PAIR * pairs) : null;
 }

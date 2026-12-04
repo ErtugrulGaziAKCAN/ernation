@@ -605,3 +605,151 @@ describe('the grant cap on template uses, row duplicates and moves out of a temp
     expect(await grants(t.inner.db)).toBe(3);
   });
 });
+
+describe('copies are hard-capped at ROW_ACCESS_MAX_GRANTS pairs (P5b-R39), before any write and before the hour budget', () => {
+  const setHour = (value: number | null) =>
+    runInDurableObject(ws(), (inst: Workspace) => {
+      const was = inst.duplicateRowsPerHour;
+      if (value !== null) inst.duplicateRowsPerHour = value;
+      return was;
+    });
+  const CAP = ROW_ACCESS_MAX_GRANTS;
+  /** Raw rows in `db` listing `pairs` pairs (100 accounts a row), `ut` = template content; then the spec goes on directly. */
+  async function fill(db: string, sorumlu: string, pairs: number, ut = 0, per = 100) {
+    // 100 people a row keeps the rows under the duplicate's page limit (700), 200 under a template's (50).
+    const crowd = await accounts(per);
+    const ids: { id: string; who: string[]; pos: string }[] = [];
+    for (let i = 0; i < Math.floor(pairs / per); i++) ids.push({ id: crypto.randomUUID(), who: crowd, pos: `c${String(i).padStart(6, '0')}` });
+    if (pairs % per) ids.push({ id: crypto.randomUUID(), who: crowd.slice(0, pairs % per), pos: 'c999999' });
+    const acl = (await e.DB.prepare('SELECT acl_id, space_kind, space_id FROM pages WHERE id = ?1').bind(db).first<{ acl_id: string; space_kind: string; space_id: string }>())!;
+    for (let i = 0; i < ids.length; i += 300) {
+      await e.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props, under_template)
+         SELECT j.value ->> '$.id', ?1, 'database', 'row', ?2, ?3, ?4, 'Satır', 'satir', '', j.value ->> '$.pos', ?5, ?6, ?5, ?6, json_object(?7, json(j.value -> '$.who')), ?8
+         FROM json_each(?9) j`,
+      ).bind(db, acl.space_kind, acl.space_id, acl.acl_id, owner.id, Date.now(), sorumlu, ut, JSON.stringify(ids.slice(i, i + 300))).run();
+    }
+    await rawSpec(db, sorumlu, 'view');
+  }
+  /** An inline database under `parent` holding `pairs` grant pairs. */
+  async function inlineWith(parent: string, pairs: number, ut = 0, per = 100) {
+    const res = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: parent }, title: 'Kapaklı', inline: true, properties: props(), subpage_block: false });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const out = await json(res);
+    const db = out.page.id as string;
+    await fill(db, pid(out.database.schema, 'Sorumlu'), pairs, ut, per);
+    return db;
+  }
+  const template = async (db: string) => {
+    const res = await send('POST', `/api/databases/${db}/templates`, owner, { title: 'Şablon' });
+    expect(res.status, await res.clone().text()).toBe(201);
+    return (await json(res)).template.id as string;
+  };
+  /** Runs `act` with an hour that has room for `pairs` (exactly the cap) or only 2 x the cap (the budget alone would refuse; an over-cap copy must still say too_many_steps). */
+  async function at(pairs: number, act: () => Promise<Response>) {
+    // The hour starts empty: the copies of the tests before wrote their grants into it.
+    await runInDurableObject(ws(), (_i: Workspace, state) => void state.storage.sql.exec('DELETE FROM duplicate_log'));
+    const was = await setHour(pairs <= CAP ? 1_000_000 : 2 * CAP);
+    try {
+      return await act();
+    } finally {
+      await setHour(was);
+    }
+  }
+  const over = async (res: Response, pairs: number) => expect(await refusal(res)).toEqual({ status: 400, code: 'too_many_steps', params: { steps: pairs, max: CAP } });
+  const count = async (sql: string) => Number(await e.DB.prepare(sql).first('n'));
+
+  for (const pairs of [CAP, CAP + 1]) {
+    const word = pairs > CAP ? 'refused' : 'allowed';
+    it(`database duplicate at ${pairs} pairs: ${word}`, async () => {
+      const f = await seeded(pairs, 'Kapak db', 100);
+      await rawSpec(f.db, f.sorumlu, 'view');
+      const before = await count('SELECT COUNT(*) AS n FROM databases');
+      const res = await at(pairs, () => send('POST', `/api/databases/${f.db}/duplicate`, owner, {}));
+      if (pairs > CAP) {
+        await over(res, pairs);
+        expect(await count('SELECT COUNT(*) AS n FROM databases')).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(201);
+      }
+    }, 120_000);
+
+    it(`page duplicate of an inline database at ${pairs} pairs: ${word}`, async () => {
+      const parent = await pageFor([[owner, 'full']]);
+      await inlineWith(parent, pairs);
+      const before = await count('SELECT COUNT(*) AS n FROM databases');
+      const res = await at(pairs, () => send('POST', `/api/pages/${parent}/duplicate`, owner, {}));
+      if (pairs > CAP) {
+        await over(res, pairs);
+        expect(await count('SELECT COUNT(*) AS n FROM databases')).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(201);
+      }
+    }, 120_000);
+
+    it(`row duplicate with an inline database at ${pairs} pairs: ${word}`, async () => {
+      const { id: db } = await newDb(owner, 'Kapak satır', props(), [[ed, 'edit']]);
+      const [row] = await rows(owner, db, [{ title: 'Asıl' }]);
+      await inlineWith(row.id, pairs);
+      const before = await count('SELECT COUNT(*) AS n FROM databases');
+      const res = await at(pairs, () => send('POST', `/api/databases/${db}/rows/${row.id}/duplicate`, owner, {}));
+      if (pairs > CAP) {
+        await over(res, pairs);
+        expect(await count('SELECT COUNT(*) AS n FROM databases')).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(201);
+      }
+    }, 120_000);
+
+    it(`from-template at ${pairs} pairs: ${word}`, async () => {
+      const { id: db } = await newDb(owner, 'Kapak şablon', props(), [[ed, 'edit']]);
+      const tpl = await template(db);
+      await inlineWith(tpl, pairs, 1, 200);
+      const before = await count('SELECT COUNT(*) AS n FROM databases');
+      const res = await at(pairs, () => send('POST', `/api/databases/${db}/rows/from-template`, owner, { template: tpl, tz: 'Europe/Istanbul' }));
+      if (pairs > CAP) {
+        await over(res, pairs);
+        expect(await count('SELECT COUNT(*) AS n FROM databases')).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(201);
+      }
+    }, 120_000);
+
+    it(`apply-template at ${pairs} pairs: ${word}`, async () => {
+      const { id: db } = await newDb(owner, 'Kapak uygula', props(), [[ed, 'edit']]);
+      const tpl = await template(db);
+      await inlineWith(tpl, pairs, 1, 200);
+      const [empty] = await rows(owner, db, [{ title: '' }]);
+      const before = await count('SELECT COUNT(*) AS n FROM databases');
+      const res = await at(pairs, () => send('POST', `/api/pages/${empty.id}/apply-template`, owner, { template: tpl, tz: 'Europe/Istanbul' }));
+      if (pairs > CAP) {
+        await over(res, pairs);
+        expect(await count('SELECT COUNT(*) AS n FROM databases')).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(200);
+      }
+    }, 120_000);
+  }
+
+  // The row's own copied people and its inline databases' pairs are one count (each alone is under the cap).
+  for (const inner of [CAP - 100, CAP - 99]) {
+    const total = inner + 100;
+    it(`a row duplicate sums its row values (100) and inline databases (${inner}) to ${total}: ${total > CAP ? 'refused' : 'allowed'}`, async () => {
+      const f = await fixture('view');
+      const crowd = await accounts(100);
+      const by = { id: owner.id, role: owner.role } as never;
+      const made1 = await ws().createRows(by, f.db, [{ title: 'Kök', values: { [f.sorumlu]: crowd } }]);
+      expect(made1.ok).toBe(true);
+      const rootId = (JSON.parse((made1 as { value: string }).value).rows[0] as { id: string }).id;
+      await inlineWith(rootId, inner);
+      const before = await grants(f.db);
+      const res = await at(total, () => send('POST', `/api/databases/${f.db}/rows/${rootId}/duplicate`, owner, {}));
+      if (total > CAP) {
+        await over(res, total);
+        expect(await grants(f.db)).toBe(before);
+      } else {
+        expect(res.status, await res.clone().text()).toBe(201);
+      }
+    }, 120_000);
+  }
+});
