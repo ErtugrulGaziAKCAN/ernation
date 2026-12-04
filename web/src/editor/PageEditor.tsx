@@ -51,6 +51,7 @@ import { BlockPresence, useRoomPresence } from './Presence';
 import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
+import { LegacyCopyNotice } from './LegacyCopyView';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
@@ -320,6 +321,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
   return (
     <div ref={setFrame} className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
       <StatusBanner room={state.room} />
+      <LegacyCopyNotice pageId={pageId} />
       <EditorPageContext.Provider value={pageId}>
         <BlockNoteView
           editor={editor}

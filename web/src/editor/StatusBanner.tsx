@@ -1,13 +1,26 @@
-import { Ban, CloudOff, TriangleAlert } from 'lucide-react';
+import { Ban, CloudOff, RefreshCw, TriangleAlert } from 'lucide-react';
 import { useT } from '../i18n';
 import type { RoomView } from '../page/page-state';
 
 // The line above the page body when the room needs saying something (spec §14): the socket is
 // reconnecting (edits wait locally and merge when it is back), the D1 copy stopped because the
-// page is too large, or the access ended (close 4403; final, no reconnecting).
+// page is too large, or the access ended (close 4403; final, no reconnecting). A room that needs a
+// newer editor (close 4426, P6-R77) says the tab reloads (editor/update-reload.ts), with a Reload
+// button for when it does not (it reloaded less than a minute ago).
 
 export function StatusBanner({ room }: { room: RoomView }) {
   const m = useT();
+  if (room.ended === 'update') {
+    return (
+      <div className="editor-banner" role="alert" data-testid="room-update">
+        <RefreshCw size={16} aria-hidden />
+        <span>{m.editor.update}</span>
+        <button type="button" className="lock-button" data-testid="room-update-reload" onClick={() => location.reload()}>
+          {m.editor.reload}
+        </button>
+      </div>
+    );
+  }
   if (room.ended) {
     return (
       <div className="editor-banner" role="alert" data-testid="room-ended">

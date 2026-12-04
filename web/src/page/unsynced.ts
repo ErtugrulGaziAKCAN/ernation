@@ -1,3 +1,4 @@
+import { EDITOR_SCHEMA_VERSION } from '@ernation/shared';
 import { useSyncExternalStore } from 'react';
 
 // Pages with edits the room does not hold yet (F2), for the shell. live-rooms.ts sets them:
@@ -17,8 +18,18 @@ let owner: string | null = null;
 let version = 0;
 
 const markerKey = (uid: string) => `ern.unsynced.${uid}`;
-/** The IndexedDB database of a page's local copy (live-rooms.ts), per account. */
-export const localCopyName = (uid: string, pageId: string) => `ern-page-${uid}-${pageId}`;
+/**
+ * The IndexedDB database of a page's local copy (live-rooms.ts), per account and per editor schema
+ * version (P6-R79 A): an older editor deletes the nodes and marks it does not know from any copy it
+ * opens, so a newer one never shares a copy with it. The name never starts with `ern-page-`, which
+ * Plan 5's bundle cleans up as its own at start.
+ */
+export const localCopyName = (uid: string, pageId: string) => `ern-v${EDITOR_SCHEMA_VERSION}-page-${uid}-${pageId}`;
+/** The names older editors gave the same copy: main's unversioned one (version 1), then `ern-v<N>-page-…` below the current version. */
+export const legacyCopyNames = (uid: string, pageId: string): string[] => [
+  `ern-page-${uid}-${pageId}`,
+  ...Array.from({ length: Math.max(EDITOR_SCHEMA_VERSION - 2, 0) }, (_, i) => `ern-v${i + 2}-page-${uid}-${pageId}`),
+];
 
 function readMarker(uid: string): Set<string> {
   try {
@@ -36,6 +47,78 @@ function writeMarker(uid: string, ids: Set<string>) {
   } catch {
     // Storage blocked: the edits are still sent while this window is open.
   }
+}
+
+const recoveryKey = (uid: string) => `ern.legacy.${uid}`;
+
+function readRecovery(uid: string): Record<string, string> {
+  try {
+    const v = JSON.parse(localStorage.getItem(recoveryKey(uid)) ?? '{}') as unknown;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+function writeRecovery(uid: string, copies: Record<string, string>) {
+  try {
+    if (Object.keys(copies).length) localStorage.setItem(recoveryKey(uid), JSON.stringify(copies));
+    else localStorage.removeItem(recoveryKey(uid));
+  } catch {
+    // Storage blocked: the notice shows again at the next look.
+  }
+}
+
+/**
+ * Device copies an older editor wrote that hold edits never sent (P6-R80): they are never merged into
+ * a room (an older editor's deletions of content it could not show would break the blocks a newer
+ * editor builds), only kept read-only under their old name for the person to re-apply by hand. Per
+ * account, page → copy name; the page shows a notice that opens the copy (editor/LegacyCopyView.tsx).
+ */
+export function keepForRecovery(uid: string, pageId: string, name: string) {
+  const copies = readRecovery(uid);
+  if (copies[pageId] === name) return;
+  copies[pageId] = name;
+  writeRecovery(uid, copies);
+  notify();
+}
+
+/** The old copy of page `pageId` kept for recovery for the signed-in account, or null. */
+export const recoveryCopyOf = (pageId: string): string | null => (owner ? (readRecovery(owner)[pageId] ?? null) : null);
+
+/**
+ * The old copy of `pageId` is gone ("Sil"): it leaves the list, and the page's unsynced mark goes too,
+ * unless this tab's own room still has edits of that page to deliver.
+ */
+export function forgetRecovery(pageId: string) {
+  if (!owner) return;
+  const copies = readRecovery(owner);
+  delete copies[pageId];
+  writeRecovery(owner, copies);
+  if (!marked.has(pageId)) {
+    const marker = readMarker(owner);
+    if (marker.delete(pageId)) writeMarker(owner, marker);
+  }
+  notify();
+}
+
+/** The old copy of `pageId` kept for recovery, followed (the page's notice). */
+export function useRecoveryCopy(pageId: string): string | null {
+  useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => version,
+    () => version,
+  );
+  return recoveryCopyOf(pageId);
+}
+
+function notify() {
+  version++;
+  for (const l of [...listeners]) l();
 }
 
 /**
@@ -151,20 +234,33 @@ export function deleteCopy(name: string): Promise<void> {
  * At start, for account `uid`: local copies no tab uses and not in its marker are deleted (a
  * window closed while everything was synced leaves one); the marked ones no tab has open are
  * opened in the background (live-rooms.ts, the editor chunk) until the room holds their edits.
- * Another tab's open copy is never touched.
+ * Another tab's open copy is never touched. Copies an older editor named (`legacyCopyNames`) are
+ * never sent (P6-R80): one of a marked page is kept for recovery (`keepForRecovery`), one already
+ * kept stays, any other is deleted.
  */
 export async function startUnsyncedFlush(uid: string, open = () => import('../editor/live-rooms')): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   const pending = readMarker(uid);
-  const prefix = localCopyName(uid, '');
+  const current = localCopyName(uid, '');
+  const legacy = legacyCopyNames(uid, '');
+  const kept = readRecovery(uid);
   const flush: string[] = [];
   try {
     const dbs = (await indexedDB.databases?.()) ?? [];
     for (const d of dbs) {
-      const id = d.name?.startsWith(prefix) ? d.name.slice(prefix.length) : null;
-      if (!id || marked.has(id)) continue;
-      if (pending.has(id)) await whileUnused(d.name!, () => void flush.push(id));
-      else await whileUnused(d.name!, () => deleteCopy(d.name!));
+      const name = d.name ?? '';
+      if (name.startsWith(current)) {
+        const id = name.slice(current.length);
+        if (!id || marked.has(id)) continue;
+        if (pending.has(id)) await whileUnused(name, () => void flush.push(id));
+        else await whileUnused(name, () => deleteCopy(name));
+        continue;
+      }
+      const prefix = legacy.find((p) => name.startsWith(p));
+      const id = prefix ? name.slice(prefix.length) : null;
+      if (!id || kept[id] === name) continue;
+      if (pending.has(id)) keepForRecovery(uid, id, name);
+      else await whileUnused(name, () => deleteCopy(name));
     }
   } catch {
     // No list of databases (an old browser): nothing to clean or send.

@@ -8,8 +8,10 @@ export const IDENTITY_HEADER = 'x-ern-identity';
  * Who a room connection belongs to, set by the Worker route (`x-ern-identity`) and kept as the
  * connection's state: `write` is the content-write right, `credential` the SHA-256 of the web
  * session that proved it (rechecked while the socket is open), `checkedAt` when the access was
- * last read from D1. Only the web session opens a room (P7-R113): an identity naming any other
- * credential (an access token's, stored before that rule) is no identity, so the room drops it.
+ * last read from D1, `schema` the editor schema version the client sent (P6-R77; the room refuses
+ * a connection without one, or below EDITOR_SCHEMA_VERSION). Only the web session opens a room
+ * (P7-R113): an identity naming any other credential (an access token's, stored before that rule)
+ * is no identity, so the room drops it.
  */
 export type RoomIdentity = {
   uid: string;
@@ -17,6 +19,7 @@ export type RoomIdentity = {
   write: boolean;
   credential: { kind: 'session'; hash: string };
   checkedAt: number;
+  schema?: number;
 };
 
 /**
@@ -49,7 +52,8 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   if (typeof o.uid !== 'string' || typeof o.name !== 'string' || typeof o.write !== 'boolean'
     || typeof o.checkedAt !== 'number' || !cred || typeof cred !== 'object'
     || cred.kind !== 'session' || typeof cred.hash !== 'string') return null;
-  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: 'session', hash: cred.hash }, checkedAt: o.checkedAt };
+  const schema = typeof o.schema === 'number' && Number.isSafeInteger(o.schema) ? { schema: o.schema } : {};
+  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: 'session', hash: cred.hash }, checkedAt: o.checkedAt, ...schema };
 }
 
 /** The active, enabled user still proved by the web session (`me.id`): ?2 is its hash, ?3 now. */

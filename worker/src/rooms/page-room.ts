@@ -1,5 +1,5 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, EDITOR_SCHEMA_VERSION, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -171,6 +171,12 @@ function connectionUid(connection: Connection): string | null {
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
 
+/** Whether the connection's editor knows the room's schema (P6-R77): its kept identity carries a version at least EDITOR_SCHEMA_VERSION. */
+function current(connection: Connection): boolean {
+  const schema = (connection.state as { schema?: unknown } | null)?.schema;
+  return typeof schema === 'number' && schema >= EDITOR_SCHEMA_VERSION;
+}
+
 /** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
   const e = encoding.createEncoder();
@@ -199,6 +205,37 @@ function awarenessMessage(update: Uint8Array): Uint8Array {
 function awarenessIdsOf(c: Connection): number[] {
   const ids = (c.state as Record<string, unknown> | null)?.[AWARENESS_IDS];
   return Array.isArray(ids) ? (ids as number[]) : [];
+}
+
+/** Mention authors a room keeps per D1 copy window at most (one entry per `<block>:<user>` key). */
+const MAX_MENTION_AUTHORS = 500;
+
+/**
+ * Records `uid` as the author of every user mention transaction `tr` inserted (P6-R78), by the
+ * `<block>:<user>` key blockRefs gives it: the mention elements among the items the transaction
+ * added (its clocks past `beforeState`), with their block, the nearest `blockContainer` (its id).
+ */
+function recordMentionAuthors(doc: Y.Doc, tr: Y.Transaction, uid: string, into: Record<string, string>): void {
+  for (const [client, after] of tr.afterState) {
+    const before = tr.beforeState.get(client) ?? 0;
+    if (after <= before) continue;
+    const structs = doc.store.clients.get(client);
+    if (!structs) continue;
+    for (let i = Y.findIndexSS(structs, before); i < structs.length && structs[i]!.id.clock < after; i++) {
+      const s = structs[i];
+      if (!(s instanceof Y.Item) || s.deleted || !(s.content instanceof Y.ContentType)) continue;
+      const el = s.content.type;
+      if (!(el instanceof Y.XmlElement) || el.nodeName !== 'mention') continue;
+      const user = el.getAttribute('id');
+      if ((el.getAttribute('kind') ?? 'user') !== 'user' || typeof user !== 'string' || user === '') continue;
+      let block: Y.AbstractType<unknown> | null = el.parent;
+      while (block && !(block instanceof Y.XmlElement && block.nodeName === 'blockContainer')) block = block.parent;
+      const id = block instanceof Y.XmlElement ? block.getAttribute('id') : undefined;
+      if (typeof id !== 'string') continue;
+      const k = `${id}:${user}`;
+      if (k in into || Object.keys(into).length < MAX_MENTION_AUTHORS) into[k] = uid;
+    }
+  }
 }
 
 /** Sends, ignoring a socket that is closing. */
@@ -404,6 +441,14 @@ export class PageRoom extends YServer {
     // Registered before the library's broadcast (onStart runs onLoad first): connections whose
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
+    // Who added each user mention (P6-R78): the mention elements a writer's transaction inserted.
+    this.document.on('afterTransaction', (tr: Y.Transaction) => {
+      const origin = tr.origin;
+      if (origin === SEED || origin === LOAD || origin === THREAD_OP) return;
+      const uid = this.editor ?? originUid(origin);
+      // The author is kept as a writer key (uid, plus the agent connection a server-side write came through, P7-C1).
+      if (uid !== null) recordMentionAuthors(this.document, tr, writerKey(uid, this.editor !== null ? null : originVia(origin)), this.clock.mentionBy);
+    });
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
       this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
@@ -488,6 +533,13 @@ export class PageRoom extends YServer {
       closeQuietly(connection, 1008, 'identity_required');
       return;
     }
+    // An editor older than the room's schema deletes the nodes and marks it does not know, and the
+    // deletion would sync to everyone (P6-R77): closed before anything is sent or read (no state, so
+    // onMessage drops whatever it sent meanwhile). The client reloads for the current bundle.
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
@@ -505,6 +557,14 @@ export class PageRoom extends YServer {
    * arriving meanwhile wait behind it. Other connections are not held up.
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    // A connection onConnect refused (no identity, an old editor schema) is never read. One kept
+    // from before the version rule (open across a deploy, its identity without `schema`) is closed now.
+    const identity = identityOf(connection);
+    if (identity === null) return;
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     const id = connection.id;
     const waiting = this.queues.get(id);
     if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
@@ -527,10 +587,11 @@ export class PageRoom extends YServer {
    */
   getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
     const all = super.getConnections<TState>(tag);
-    if (this.held.size === 0) return all;
     const held = this.held;
+    // A connection kept from before the version rule (P6-R77) never gets content or presence: an old
+    // editor that learned a new node or mark would delete it, in its tab and in its device copy (P6-R79 A).
     return (function* () {
-      for (const c of all) if (!held.has(c.id)) yield c;
+      for (const c of all) if (!held.has(c.id) && current(c)) yield c;
     })();
   }
 
@@ -912,11 +973,13 @@ export class PageRoom extends YServer {
       const covered = this.updates;
       // The editors of this window: back into the clock unless the copy lands (F19).
       const actors = c.flushActors;
+      const authors = c.mentionBy;
       c.flushActors = [];
+      c.mentionBy = {};
       const prevRefs = this.refState();
       const prevIndex = this.indexState();
       const prevPlaced = this.placementState();
-      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true, prevIndex, prevPlaced);
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, authors, now, opts.quiet === true, prevIndex, prevPlaced);
       if (out === null) {
         tooLarge = true;
         copy = 'refused';
@@ -957,7 +1020,10 @@ export class PageRoom extends YServer {
           }
         }
       }
-      if (!flushed) c.flushActors = [...new Set([...actors, ...c.flushActors])];
+      if (!flushed) {
+        c.flushActors = [...new Set([...actors, ...c.flushActors])];
+        c.mentionBy = { ...authors, ...c.mentionBy };
+      }
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -1024,14 +1090,14 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
-   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by their `authors`, else `actors`; none
    * when `quiet`) ride in the same batch; `refs` is what to store once it landed. So does the
    * difference of the page's container ids (block-index.ts, against `prevIndex`, Plan 7 Task 5);
    * `index` is what to store then. And the databases nested in blocks (db-parent.ts, against
    * `prevPlaced`, Task 9c): one statement only when they changed; `placed` is what to store then.
    */
   private d1Copy(
-    db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState, prevPlaced: PlacementState,
+    db: D1Database, prev: RefState, actors: string[], authors: Record<string, string>, now: number, quiet: boolean, prevIndex: IndexState, prevPlaced: PlacementState,
   ): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; idx: IndexStatements; placed: [string, string][] } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
@@ -1046,7 +1112,7 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet, authors });
     const index = containerIds(blocks);
     const idx = blockIndexStatements(db, this.name, index, prevIndex);
     const placed = nestedOwnBlocks(blocks);

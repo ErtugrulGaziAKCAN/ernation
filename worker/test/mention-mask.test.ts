@@ -13,12 +13,14 @@ const e = env as unknown as Env;
 let owner: Who;
 let ali: Who;
 let bea: Who;
+let misafir: Who;
 let ts = '';
 
 beforeAll(async () => {
   owner = await bootstrapOwner('sahip@bahsetme.test');
   ali = await newUser(owner, 'ali@bahsetme.test', 'member');
   bea = await newUser(owner, 'bea@bahsetme.test', 'member');
+  misafir = await newUser(owner, 'misafir@bahsetme.test', 'guest');
   ts = await createTeamspace(owner, 'Bahsetme alanı', 'closed');
 });
 
@@ -69,6 +71,26 @@ describe('hidden page mentions in rich text cells on /api', () => {
     expect((await json(await send('GET', `/api/pages/${row}/properties`, ali))).row.values[note]).toEqual(value);
     const stored = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(row).first<string>('props'))!) as Record<string, unknown>;
     expect(stored[note]).toEqual(value);
+  });
+});
+
+describe('mentions masked by real access, not by the export rule (P6-R79 C)', () => {
+  it('a guest who can view the mentioned page, and a member mentioning a template, see the mention whole', async () => {
+    const shared = await pageFor([[ali, 'full'], [misafir, 'view'], [bea, 'view']], 'Misafirin gördüğü');
+    const tpl = await pageFor([[ali, 'full'], [bea, 'view'], [misafir, 'view']], 'Şablon sayfa');
+    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl).run();
+    const { id: db, schema } = await newDb(ali, 'Misafir notları', [{ name: 'Not', type: 'rich_text' }], [[misafir, 'view'], [bea, 'view']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    const value = [text('Bkz. '), mention(shared, 'Misafirin gördüğü'), text(' ve '), mention(tpl, 'Şablon sayfa')];
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [note]: value } }] });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const row = (await json(made)).rows[0].id as string;
+    for (const who of [misafir, bea]) {
+      const q = await send('POST', `/api/databases/${db}/query`, who, {});
+      expect(q.status).toBe(200);
+      expect(((await q.json()) as { rows: { id: string; values: Record<string, unknown> }[] }).rows.find((r) => r.id === row)!.values[note]).toEqual(value);
+      expect((await json(await send('GET', `/api/pages/${row}/properties`, who))).row.values[note]).toEqual(value);
+    }
   });
 });
 

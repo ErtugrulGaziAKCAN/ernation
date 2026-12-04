@@ -61,7 +61,7 @@ import {
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
-import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL, visibleSql } from '../export/export';
 import { aclsOf, emailReadOf, refReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -1399,7 +1399,8 @@ export function exportRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
     const [flags, seen] = ids.length
       ? await ctx.d1.batch<Record<string, unknown>>([
           ctx.d1.prepare(rowFlagsSql(by.role)).bind(JSON.stringify(ids), by.id),
-          ...(mentioned.length ? [ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(mentioned), by.id)] : []),
+          // As the Markdown export's /visible (P6-R78): a guest's export names only pages they have full access to.
+          ...(mentioned.length ? [ctx.d1.prepare(visibleSql(by.role)).bind(JSON.stringify(mentioned), by.id, null)] : []),
         ])
       : [];
     const flagOf = new Map(((flags?.results ?? []) as { id: string; has_body: number; has_pages: number }[]).map((r) => [r.id, r]));

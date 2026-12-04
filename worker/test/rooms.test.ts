@@ -1,10 +1,10 @@
 import { createExecutionContext, env, listDurableObjectIds, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
-import { FRAGMENT, readBlocks, THREADS_MAP, writeBlocks, type Block, type Level } from '@ernation/shared';
+import { EDITOR_SCHEMA_VERSION, FRAGMENT, readBlocks, THREADS_MAP, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/index';
 import type { Env } from '../src/env';
-import { checkRoomAccess, parseIdentity } from '../src/rooms/access';
+import { checkRoomAccess, IDENTITY_HEADER, identityHeader, parseIdentity } from '../src/rooms/access';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import {
   bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, sha256Hex, type Who,
@@ -123,7 +123,7 @@ describe('GET /api/rooms/:id refusals', () => {
     const counting = countingDb(e.DB);
     const ctx = createExecutionContext();
     const res = await worker.fetch(
-      new Request(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', cookie: ali.cookie } }),
+      new Request(`${ORIGIN}/api/rooms/${page}?schema=${EDITOR_SCHEMA_VERSION}`, { headers: { upgrade: 'websocket', cookie: ali.cookie } }),
       { ...e, DB: counting.db } as never, ctx,
     );
     await waitOnExecutionContext(ctx);
@@ -223,10 +223,116 @@ describe('room write rights', () => {
 
   it('an OAuth access token of the MCP connector is refused', async () => {
     const page = await pageFor([[ali, 'edit']]);
-    const res = await SELF.fetch(`${ORIGIN}/api/rooms/${page}`, {
+    const res = await SELF.fetch(`${ORIGIN}/api/rooms/${page}?schema=${EDITOR_SCHEMA_VERSION}`, {
       headers: { upgrade: 'websocket', authorization: `Bearer ${ali.id}:grant:secret` },
     });
     expect(await errorOf(res)).toEqual({ status: 403, code: 'connector_only' });
+  });
+});
+
+describe('the editor schema version (P6-R77)', () => {
+  // A bundle older than the room's editor schema deletes the nodes and marks it does not know from the
+  // shared document (y-prosemirror), and that deletion syncs to everyone: it must never write.
+  const exists = async (page: string) => {
+    const target = e.PAGE_ROOM.idFromName(page);
+    return (await listDurableObjectIds(e.PAGE_ROOM)).some((id) => id.equals(target));
+  };
+
+  it('an upgrade without a version (the Plan 5 bundle) → 426 client_update_required, with no D1 read and no room', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const counting = countingDb(e.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', cookie: ali.cookie } }),
+      { ...e, DB: counting.db } as never, ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(await errorOf(res)).toEqual({ status: 426, code: 'client_update_required' });
+    expect(counting.calls()).toBe(0);
+    for (const bad of ['', 'x', '2.5', '-1', '1e3']) {
+      expect(await errorOf(await roomRequest(page, { cookie: ali.cookie, schema: null, query: `?schema=${bad}` })), bad).toEqual({ status: 426, code: 'client_update_required' });
+    }
+    expect(await exists(page)).toBe(false);
+  });
+
+  it('a client below the minimum is closed with 4426 before any of its messages is read; its edit never lands', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const res = await roomRequest(page, { cookie: ali.cookie, schema: EDITOR_SCHEMA_VERSION - 1 });
+    expect(res.status).toBe(101);
+    // Its sync step 1 goes out on accept, its edit right after: neither is read.
+    const old = attach(res.webSocket!);
+    type(old, 'Eski sürümden');
+    old.sendAwareness({ user: { name: 'Eski' } });
+    await until(() => old.closed !== null, 3000, 'the 4426 close');
+    expect(old.closed).toEqual({ code: 4426, reason: 'update' });
+    // Nothing came back either: no sync, no presence, no custom message.
+    expect(old.custom).toEqual([]);
+    expect(old.awareness.getStates().size).toBe(1);
+    expect(await roomText(page)).not.toContain('Eski sürümden');
+    // A current client in the same room writes, and sees nothing of the old one's edit.
+    const b = await open(page, bea);
+    type(b, 'Yeni sürümden');
+    await until(async () => (await roomText(page)).includes('Yeni sürümden'), 3000, 'the current edit');
+    await b.roundTrip();
+    expect(docText(b.doc)).not.toContain('Eski sürümden');
+    expect([...b.awareness.getStates().values()].some((s) => JSON.stringify(s).includes('Eski'))).toBe(false);
+    b.close();
+  });
+
+  it('a socket that reaches the room with an identity but no version is closed with 4426', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const stub = await room(e, page);
+    const identity = { uid: ali.id, name: 'Ali', write: true, credential: { kind: 'session' as const, hash: 'h' }, checkedAt: Date.now() };
+    const res = await stub.fetch(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', [IDENTITY_HEADER]: identityHeader(identity) } });
+    const c = attach(res.webSocket!);
+    type(c, 'Sürümsüz');
+    await until(() => c.closed !== null, 3000, 'close');
+    expect(c.closed).toEqual({ code: 4426, reason: 'update' });
+    expect(await roomText(page)).not.toContain('Sürümsüz');
+  });
+
+  it('a connection whose kept identity has no version (open across a deploy) is closed with 4426 at its next message', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const c = await connectRoom(page, { cookie: ali.cookie });
+    await c.synced;
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      for (const conn of inst.getConnections()) conn.setState((prev: unknown) => ({ ...(prev as object), schema: undefined }));
+    });
+    type(c, 'Konuşlandırmadan önce açık');
+    await until(() => c.closed !== null, 3000, 'the 4426 close');
+    expect(c.closed).toEqual({ code: 4426, reason: 'update' });
+    expect(await roomText(page)).not.toContain('Konuşlandırmadan önce açık');
+  });
+
+  it('a kept connection without a version gets nothing the room broadcasts (P6-R79 A: an old tab never learns new nodes or marks)', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const old = await connectRoom(page, { cookie: ali.cookie });
+    await old.synced;
+    const b = await open(page, bea);
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      for (const conn of inst.getConnections()) {
+        if ((conn.state as { uid?: string } | null)?.uid === ali.id) conn.setState((prev: unknown) => ({ ...(prev as object), schema: undefined }));
+      }
+    });
+    type(b, 'Yeni sekmeden yorumlu metin');
+    b.sendAwareness({ user: { name: 'Bea' } });
+    await until(async () => (await roomText(page)).includes('Yeni sekmeden yorumlu metin'), 3000, 'the current edit');
+    await b.roundTrip();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(docText(old.doc)).not.toContain('Yeni sekmeden yorumlu metin');
+    expect([...old.awareness.getStates().values()].some((st) => JSON.stringify(st).includes('Bea'))).toBe(false);
+    b.close();
+    old.close();
+  });
+
+  it('the current version connects and writes', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const c = await connectRoom(page, { cookie: ali.cookie, schema: EDITOR_SCHEMA_VERSION });
+    await c.synced;
+    type(c, 'Güncel');
+    await until(async () => (await roomText(page)).includes('Güncel'), 3000, 'the edit');
+    expect(c.closed).toBeNull();
+    c.close();
   });
 });
 

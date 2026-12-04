@@ -1106,6 +1106,45 @@ describe('D1 rows of an export (Plan 6 Task 9, spec §12)', () => {
   });
 });
 
+describe('D1 rows of a page open with backlinks (P6-R78, spec §12)', () => {
+  /** `n` pages of the open teamspace (the member sees them) or of the closed one (hidden from the member) linking to `to`. */
+  const linkers = (to: string, n: number, hidden: boolean) =>
+    env.DB.batch([
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO pages (id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, 'teamspace', 'teamspace', ?2, ?3, 'Bağlayan ' || i, '', '', ?4, ?5, ?4, ?5 + i FROM n`,
+      ).bind(n, hidden ? arsiv : genel, hidden ? `t:${arsiv}` : `t:${genel}`, owner.id, Date.now()),
+      env.DB.prepare(`INSERT INTO page_links (from_id, to_id) SELECT id, ?1 FROM pages WHERE title LIKE 'Bağlayan %' AND id NOT IN (SELECT from_id FROM page_links WHERE to_id = ?1) AND space_id = ?2`)
+        .bind(to, hidden ? arsiv : genel),
+    ]);
+
+  it('a hub page linked from 2,000 visible pages: the count stops at 100 ("99+"), and the open reads a bounded number of rows', async () => {
+    const hub = await insertPage({ title: 'Merkez', createdBy: owner.id, teamspace: genel });
+    await linkers(hub, 2000, false);
+    const { rows, body } = await rowsOf(`/api/pages/${hub}`, member);
+    expect(body.page.backlinks.count).toBe(100);
+    expect(body.page.backlinks.first).toHaveLength(20);
+    // The same page with nothing linking to it: what the open reads besides the backlinks.
+    const lone = await insertPage({ title: 'Yalnız', createdBy: owner.id, teamspace: genel });
+    const base = (await rowsOf(`/api/pages/${lone}`, member)).rows;
+    console.log(`page open, hub with 2,000 visible backlinks: ${rows} rows read (${base} without links)`);
+    // Measured 519 over the base: 100 links, their pages, a probe of the reader's ACLs each, then the
+    // capped set read twice (the count, the newest 20). It no longer grows with the links (2,000 read 4,058 before).
+    expect(rows - base).toBeLessThanOrEqual(600);
+  });
+
+  it('a hub page linked from 2,000 pages the reader cannot see: the open still reads a bounded number of rows and counts none', async () => {
+    const hub = await insertPage({ title: 'Gizli merkez', createdBy: owner.id, teamspace: genel });
+    await linkers(hub, 2000, true);
+    const { rows, body } = await rowsOf(`/api/pages/${hub}`, member);
+    expect(body.page.backlinks.count).toBe(0);
+    console.log(`page open, hub with 2,000 hidden backlinks: ${rows} rows read`);
+    // At most BACKLINKS_SCAN (500) links are looked at, each with its page: ≤ ~1,000 rows plus the open's own.
+    expect(rows).toBeLessThanOrEqual(1_200);
+  });
+});
+
 describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
   it('200 rows in the cells form read and write what Plan 5\'s rows form does (+ the listable people): ≤ 2,700 read, ≤ 9.1 written a row, 2 D1 calls warm; the Worker makes 1 D1 call and 1 DO call', async () => {
     const caller = { id: owner.id, role: owner.role };
