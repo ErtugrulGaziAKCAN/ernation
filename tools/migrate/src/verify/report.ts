@@ -127,7 +127,7 @@ export async function writeReport(dir: string, r: CompareResult, o: { accepted: 
   md.push('## Özet', '');
   md.push(`- Sonuç: ${v.exitCode === 0 ? 'geçti' : `geçmedi (${v.problems.join('; ')})`}`);
   for (const [k, val] of Object.entries(o.meta ?? {})) md.push(`- ${k}: ${val}`);
-  md.push(`- Karşılaştırılan: ${r.compared.rows} satır, ${r.compared.values} değer, ${r.compared.computed} formül/toplama, ${r.compared.bodies} sayfa gövdesi; Notion'un karşılaştırılabilir değer vermediği formül/toplama: ${r.uncompared}`);
+  md.push(`- Karşılaştırılan: ${r.compared.rows} satır, ${r.compared.values} değer, ${r.compared.computed} formül/toplama, ${r.compared.bodies} sayfa gövdesi, Notion biçiminde okunan ${r.compared.shapes} nesne; Notion'un karşılaştırılabilir değer vermediği formül/toplama: ${r.uncompared}`);
   md.push(`- Farklar: ${r.diffs.length}; zamana bağlı: ${r.timeDependent.length}; eşitlik kuralına duyarlı: ${r.paritySensitive.length}; Notion'da kesilmiş: ${r.notionTruncated.length}`);
   md.push('', '| Sayım | Notion | ErNation |', '|---|---:|---:|');
   for (const [k, c] of Object.entries(r.counts).filter(([k]) => !k.startsWith('rows:'))) md.push(`| ${k} | ${c.notion} | ${c.ernation} |`);

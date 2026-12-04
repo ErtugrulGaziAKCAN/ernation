@@ -41,6 +41,8 @@ describe('verify', () => {
     expect(r.counts.rows).toEqual({ notion: 3, ernation: 3 });
     expect(r.counts[`rows:${IDS.database}`]).toEqual({ notion: 3, ernation: 3 });
     expect(r.compared.rows).toBe(3);
+    // Every page, database and row was read back in Notion's shape (P8-R103).
+    expect(r.compared.shapes).toBe(r.counts.pages!.notion + r.counts.databases!.notion + r.counts.rows!.notion);
     expect(r.compared.computed).toBeGreaterThanOrEqual(9);
     expect(r.counts.files).toEqual({ notion: 1, ernation: 1 });
     expect(r.counts.comments).toEqual({ notion: 1, ernation: 1 });
@@ -359,7 +361,7 @@ describe('accepted.json', () => {
   const item = (what: ReportItem['what'], object = IDS.root): ReportItem => ({ kind: 'unsupported', object, what });
   const result = (unsupported: ReportItem[]): CompareResult => ({
     diffs: [], timeDependent: [], paritySensitive: [], notionTruncated: [], unsupported, dropped: [], mapped: [], people: { mapped: 0, placeholders: 0 }, counts: {},
-    listed: { settle: [], closeDropped: 0, skippedFavorites: [], pending: [] }, uncompared: 0, compared: { rows: 0, values: 0, computed: 0, bodies: 0 },
+    listed: { settle: [], closeDropped: 0, skippedFavorites: [], pending: [] }, uncompared: 0, compared: { rows: 0, values: 0, computed: 0, bodies: 0, shapes: 0 },
     toShare: [], unknownNotes: [],
   });
 

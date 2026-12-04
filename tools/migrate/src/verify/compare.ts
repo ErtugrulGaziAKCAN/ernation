@@ -60,7 +60,7 @@ export type CompareResult = {
   /** Formulas and rollups Notion gave no comparable value for (`incomplete`, `unsupported`). */
   uncompared: number;
   /** Rows, properties and formulas compared. */
-  compared: { rows: number; values: number; computed: number; bodies: number };
+  compared: { rows: number; values: number; computed: number; bodies: number; shapes: number };
   /**
    * Targets of lost items Notion did not show in its trash (P8-R99): a 404 is a deleted object or one
    * the connection cannot see, which look alike, so each is to be shared with the connection (or the
@@ -310,7 +310,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const paritySensitive: Diff[] = [];
   const notionTruncated: { row: string; property: string }[] = [];
   let uncompared = 0;
-  const compared = { rows: 0, values: 0, computed: 0, bodies: 0 };
+  const compared = { rows: 0, values: 0, computed: 0, bodies: 0, shapes: 0 };
   const counts: Record<string, { notion: number; ernation: number }> = {};
   const count = (k: string, notion: number, ernation: number) => {
     const c = (counts[k] ??= { notion: 0, ernation: 0 });
@@ -388,7 +388,12 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const cleanTitle = (t: string) => Array.from(stripInvisible(t).trim()).slice(0, MAX_TITLE).join('');
   for (const [id, kind] of expected.kinds) {
     const it = shaped.get(id);
-    if (!it) continue;
+    if (!it) {
+      // In the manifest but not readable in Notion's shape: nothing of it could be compared.
+      if (manifest.has(id)) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'missing', notion: 'shape', ernation: null });
+      continue;
+    }
+    compared.shapes++;
     // Title (pages and databases; a row's title is its title value).
     if (kind !== 'row') {
       let want: string | null = null;
