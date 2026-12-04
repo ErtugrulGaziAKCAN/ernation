@@ -376,29 +376,30 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const notionName = new Map<string, string>();
   for (const u of readDir<{ id: string; name?: string | null } | { id: string; name?: string | null }[]>(dir, 'users').values()) for (const x of Array.isArray(u) ? u : [u]) if (x.name) notionName.set(x.id, x.name);
   const notionOf = new Map([...people].map(([n, e]) => [e, n]));
-  /** ErNation's page or person list as the text Notion gives a formula that returns one (titles, names). */
-  const asNames = (v: Canon): string[] | null => {
+  /** ErNation's page or person list as the names Notion writes for it (titles, people's Notion names), with which. */
+  const asNames = (v: Canon): { kind: 'p' | 'u'; names: string[] } | null => {
     const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : null;
     if (!list || list.length === 0 || !list.every((x) => typeof x === 'string' && /^[pu]:/.test(x))) return null;
-    return (list as string[]).map((x) => (x.startsWith('p:') ? (titleOf.get(x.slice(2)) ?? '') : (notionName.get(notionOf.get(x.slice(2)) ?? '') ?? ''))).sort();
+    const kinds = new Set((list as string[]).map((x) => x[0]));
+    if (kinds.size !== 1) return null;
+    const kind = (list[0] as string)[0] as 'p' | 'u';
+    const names = (list as string[]).map((x) => (x.startsWith('p:') ? (titleOf.get(x.slice(2)) ?? '') : (notionName.get(notionOf.get(x.slice(2)) ?? '') ?? ''))).sort();
+    return { kind, names };
   };
   /**
-   * Notion's text for a page or person list: the names joined by `,` (people) or by a space (pages,
-   * as the rehearsal's API answers showed). Joined by a space, the names are found longest first
-   * and what is left must be the separators alone.
+   * Notion's text of a formula's page or person list against ErNation's list: people joined by a
+   * comma, pages by a space (the rehearsal's API answers; review 10). Pages whose titles hold a space
+   * cannot be split back: 'ambiguous' (counted as uncompared, never equal).
    */
-  const sameAsText = (n: Canon, e: Canon): boolean => {
+  const sameAsText = (n: Canon, e: Canon): boolean | 'ambiguous' => {
     if (typeof n !== 'string') return false;
-    const names = asNames(e);
-    if (names === null) return false;
-    if (JSON.stringify(n.split(',').map((x) => x.trim()).sort()) === JSON.stringify(names.map((x) => x.trim()))) return true;
-    let rest = n;
-    for (const name of [...names].sort((a, b) => b.length - a.length)) {
-      const at = rest.indexOf(name);
-      if (name === '' || at < 0) return false;
-      rest = `${rest.slice(0, at)}\u0000${rest.slice(at + name.length)}`;
-    }
-    return rest === Array(names.length).fill('\u0000').join(' ');
+    const got = asNames(e);
+    if (got === null) return false;
+    const { kind, names } = got;
+    if (kind === 'u') return JSON.stringify(n.split(',').map((x) => x.trim()).sort()) === JSON.stringify(names.map((x) => x.trim()));
+    if (names.length === 1) return n === names[0];
+    if (names.some((x) => x.includes(' ') || x === '')) return 'ambiguous';
+    return JSON.stringify(n.split(' ').sort()) === JSON.stringify(names);
   };
   const dsProp = (ds: string, prop: string): DsProp | undefined => Object.values(dataSources.get(ds)?.properties ?? {}).find((p) => sameId(p.id, prop));
   /** Data source of an ErNation database id. */
@@ -530,7 +531,13 @@ export async function compare(dir: string, target: string, key: string, opts: Co
             notionTruncated.push({ row: want.id, property: prop.id });
             continue;
           }
-          if (sameCanon(n.value, e.value) || sameAsText(n.value, e.value)) continue;
+          if (sameCanon(n.value, e.value)) continue;
+          const asText = sameAsText(n.value, e.value);
+          if (asText === true) continue;
+          if (asText === 'ambiguous') {
+            uncompared++;
+            continue;
+          }
           const t = traits(ds, prop.id);
           if (t.volatile) {
             const read = ledger.get(`extract:page:${want.id}`)?.read;

@@ -299,6 +299,30 @@ describe('verify', () => {
     expect((await run(m)).diffs.filter((d) => d.kind === 'computed')).toMatchObject([{ row: IDS.row1, property: 'Ls' }]);
   });
 
+  // Review 10: the space join is for pages only, and titles holding a space cannot be split back.
+  it('a page list whose titles hold a space is not compared (uncompared), and a comma-joined page list is not equal', async () => {
+    const { ws } = extended();
+    Object.assign(ws.dataSources.get(IDS.dataSource)!.properties, { Liste: { id: 'Ls', name: 'Liste', type: 'formula', formula: { expression: 'prop("Bağlı")' } } });
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3, IDS.trashedRow]) Object.assign(ws.pages.get(rid)!.properties, { Liste: { id: 'Ls', type: 'formula', formula: { type: 'string', string: null } } });
+    (ws.pages.get(IDS.row2)!.properties.Ad as unknown as { title: unknown }).title = text('İki kelime');
+    (ws.pages.get(IDS.row3)!.properties.Ad as unknown as { title: unknown }).title = text('Üç');
+    Object.assign(ws.pages.get(IDS.row1)!.properties, {
+      Bağlı: { id: PROPS.link, type: 'relation', relation: [{ id: IDS.row3 }, { id: IDS.row2 }], has_more: false },
+      Liste: { id: 'Ls', type: 'formula', formula: { type: 'string', string: 'Üç İki kelime' } },
+    });
+    await extracted(ws);
+    const m = mirror();
+    rowOf(m, IDS.row1).computed.Ls = { t: 'list', v: [{ t: 'page', v: IDS.row3 }, { t: 'page', v: IDS.row2 }] };
+    const r = await run(m);
+    expect(r.diffs.filter((d) => d.kind === 'computed')).toEqual([]);
+    expect(r.uncompared).toBe(1);
+    // Commas are a people list's join, never a page list's.
+    (ws.pages.get(IDS.row2)!.properties.Ad as unknown as { title: unknown }).title = text('İki');
+    (ws.pages.get(IDS.row1)!.properties.Liste as unknown as { formula: { string: string } }).formula.string = 'Üç, İki';
+    await extracted(ws);
+    expect((await run(m)).diffs.filter((d) => d.kind === 'computed')).toMatchObject([{ row: IDS.row1, property: 'Ls' }]);
+  });
+
   it('a round() formula that differs is listed under the round rule', async () => {
     await extracted(extended().ws);
     const m = mirror();
