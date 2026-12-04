@@ -6,7 +6,7 @@ Notion çalışma alanını ErNation'a bir kez taşıyan yerel komut satırı ar
 npm run migrate -w tools/migrate -- <komut> --run <ad> [--target local|staging|production]
 ```
 
-Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. `extract`, `load`, `delta` ve `clean` çalışır; `preflight`, `verify` ve `rehearse-sql` Plan 8'in sonraki görevlerinde gelir (şimdilik 69 koduyla çıkarlar).
+Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. `extract`, `load`, `delta`, `verify` ve `clean` çalışır; `preflight` ve `rehearse-sql` Plan 8'in sonraki görevinde gelir (şimdilik 69 koduyla çıkarlar).
 
 ## Yükleme (`load`) ve fark (`delta`)
 
@@ -23,6 +23,19 @@ Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `cl
 `delta`, son bitmiş okumadan bu yana değişenleri okur, yalnız değişen kayıtları gönderir (taşınan sayfa ve başka veri kaynağına geçen satır taşınır), paylaşımı değişen kök için `share` kaydı yollar, Notion'da artık olmayan satırları ve çöpe atılan, silinen ya da köklerin dışına taşınan sayfa ve veritabanlarını çöpe gönderir (`report/delta-gone.json`); köklerin dışında değişen sayfaları `report/delta-unreached.json`'a yazar. Notion'da geri getirilen bir öğe ve Notion'da artık olmayan bir yorum dizisi raporlanır (`item:restored`, `thread:gone`; içe aktarma bunları geri alamaz). Geçiş günü `--comments-sweep` her sayfanın yorumlarını yeniden okur.
 
 Yükleme `report/load-items.jsonl` (yüklemenin kestikleri ve düşürdükleri), `report/load-failures.json`, `report/load-pending.json`, `map/users.json`, `map/grants.json`, `map/positions.json`, `map/threads.json` ve `map/settle.json` yazar; içlerinde yalnız kimlikler vardır.
+
+## Doğrulama (`verify`)
+
+`verify`, okunanı ErNation'ın içe aktarma anahtarıyla verdiği okumalarla (`/api/import/manifest`, `/api/import/values/:db`) karşılaştırır ve `report/report.md` (Türkçe) ile `report/report.json` yazar. Veritabanı başına satır sayısı; satır ve özellik başına değer (zengin metin yazı ve biçimiyle, çoklu seçim küme olarak, tarihler an olarak, kişiler ve ilişkiler kimlik kümesi olarak, seçenekler seçenek eşlemesiyle); satır başına benzersiz numara, yazar ve zamanlar; her formül ve toplama (Notion'un okunan değeri ile ErNation'ın hesapladığı); sayfa başına gövde uzunluğu (ErNation'ın sakladığı arama metni), açık yorum dizileri ve yorumlar, dosya sayısı ve baytı karşılaştırılır.
+
+- `now()` okuyan formül, satırın okunduğu anda yeniden hesaplanır (`values?at=`); yine uyuşmazsa (10 dakika payla) *Zamana bağlı formüller* altına yazılır.
+- `round`, `not`/`^` ya da karşılaştırma kullanan formülün farkı kendi kuralının altına yazılır; ErNation'da hücre hatası veren formül her zaman farktır.
+- Notion'un sayfa nesnesinde 25'te kesilmiş bir listeyi okuyan ve özellik öğesi çekilmemiş değer *Notion'da kesilmiş* listesine girer (yeniden çekilir).
+- Raporun anahtarları sınıflarıyla okunur: `mapped` bilgidir; `dropped` farktır (hedefi Notion'da çöpte ya da yoksa değil: Notion'a yalnız okumak için sorulur); `api_unavailable` ve `phase2` öğeleri sahibin yazdığı `accepted.json`'da (ya da `--accept <dosya>`) adıyla kabul edilmelidir. `mapped` ya da `dropped` bir anahtarı kabul eden dosya reddedilir.
+- Çıkış 0 yalnız fark ve eşitlik kuralına duyarlı fark yokken ve her desteklenmeyen öğe kabul edilmişken; yoksa 3. `--strict` zamana bağlı ve kesilmiş değerlerde de 3 verir.
+- Rapor yalnız kimlik, anahtar ve sayı içerir; değer, başlık ya da metin içermez.
+
+`npm run test:e2e -w tools/migrate` aynı akışı yerel bir Worker'a karşı çalıştırır (`e2e/serve.mjs`'in `startLocalWorker`'ı; `E2E_PORT`, `E2E_STATE`).
 
 ## Anahtarlar
 

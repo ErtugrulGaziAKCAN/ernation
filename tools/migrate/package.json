@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
+    "test:e2e": "MIGRATE_E2E=1 vitest run test/e2e-local.test.ts",
     "typecheck": "tsc -p tsconfig.json",
     "migrate": "tsx src/cli.ts"
   },
