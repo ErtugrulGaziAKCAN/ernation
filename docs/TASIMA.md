@@ -271,6 +271,8 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
 ## 7. Geri dönüş
 
+(Şimdilik geri sarmanın tek rehberi §7.2'dir; Plan 9 genel bir geri yükleme rehberi getirince §7.2 ona işaret edecek.)
+
 **Kural: yorumlar (ya da ErNation'da yazılan başka içerik) oluştuktan sonra geri alınmaz, ileri düzeltilir.** D1 Time Travel o andan sonraki bütün yazmaları siler; ekip ErNation'da çalışmaya başladıysa sorun bir düzeltme dağıtımıyla giderilir. Her adım Cloudflare'de ya da ErNation'da durum değiştirir: **(kullanıcı)** onaylar.
 
 ### 7.1 Kapatmadan önce: taşımayı atma (tercih edilen)
@@ -295,13 +297,13 @@ Notion hâlâ kaynaktır; sıradan ErNation düzenlemeleri korunur.
    npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
    ```
 
-3. **(kullanıcı)** Oda dönemi (cihazlardaki eski kopyalar ve açık sayfalar odaya yazamaz, F24):
+3. **(kullanıcı)** Oda dönemi (cihazlardaki eski kopyalar ve açık sayfalar odaya yazamaz, F24). Yeni değer **her zaman rastgeledir, asla `+1` değil** (P9-R57): geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar. Kapatma ve atma da aynı biçimde rastgele değer yazar (`bumpRoomsEpoch`):
 
    ```sh
-   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'"
+   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'"
    ```
 
-4. **(kullanıcı) Odaları D1'den yeniden yükleme:** önce herkes ErNation sekmelerini kapatır; sonra Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; içe aktarma anahtarı ve erişim anahtarları reddedilir). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz, bu adım olmadan geri alınmış bir sayfayı açan ilk düzenleme odanın eski gövdesini D1'e geri yazar. İlk çağrı Workspace DO'sunun önbelleğini de bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); sonra her sayfanın odası sırayla boşalır (çağrı başına 40, pencere bitene dek sürdürür, yarıda kalırsa yeniden basılır).
+4. **(kullanıcı) Odaları D1'den yeniden yükleme:** önce herkes ErNation sekmelerini kapatır; sonra Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; içe aktarma anahtarı ve erişim anahtarları reddedilir). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz, bu adım olmadan geri alınmış bir sayfayı açan ilk düzenleme odanın eski gövdesini D1'e geri yazar. İlk çağrı Workspace DO'sunun önbelleğini de bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); sonra her sayfanın odası sırayla boşalır (çağrı başına 40, pencere bitene dek sürdürür, yarıda kalırsa yeniden basılır). **Bilinen boşluk (P9 F7):** oda D1'den yeniden yüklenirken metindeki yorum işaretleri (vurgular ve odanın yorum dizisi eşlemesi) yeniden kurulmaz. Yorum dizileri (yorum paneli, yanıtlar, çözme) çalışmaya devam eder, ama metindeki vurguları kaybolur; Plan 9 Task 2 onları yeniden kuracak.
 5. **Dosyalar:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, D1'deki `files` satırları ve shard sayaçları geri döner. Bu parçalar sahipsiz kalır: hiçbir sayfa onları göstermez, kotaya sayılmazlar; bir sonraki temizliğe (çöpten kalıcı silme ve günlük cron) kadar yer tutarlar. Elle bir şey yapılmaz.
 6. Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
 

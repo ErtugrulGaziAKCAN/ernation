@@ -3,7 +3,7 @@ import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { randomToken, sha256Hex } from '../auth/crypto';
 import { errorBody, fail, jsonBody, requireJson, UUID } from '../auth/http';
-import { bumpEpoch } from '../changes';
+import { bumpEpoch, bumpRoomsEpoch } from '../changes';
 import { unwrap } from '../databases/result';
 import { workspace } from '../databases/stub';
 import { isZone } from '../databases/compute';
@@ -212,7 +212,7 @@ importRoutes.post('/runs/:id/close', async (c) => {
     bumpEpoch(db, closing, [id]),
     // The rooms epoch (Plan 8 Task 5, P8-R86): in this batch, so a retry from 'closing' that bumped nothing
     // bumps it now and a closed run never does; a room refuses sockets of the old epoch (4410).
-    db.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch' AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'closing')`).bind(id),
+    bumpRoomsEpoch(db, closing, [id]),
     db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?2 WHERE id = ?1 AND state = 'closing'`).bind(id, now),
   ]);
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
@@ -297,7 +297,7 @@ importRoutes.post('/runs/:id/discard', async (c) => {
     db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT target_id FROM import_items WHERE run_id = ?1) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(id),
     db.prepare(`DELETE FROM import_items WHERE run_id = ?1 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),
     bumpEpoch(db, discarding, [id]),
-    db.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch' AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),
+    bumpRoomsEpoch(db, discarding, [id]),
     db.prepare(`UPDATE import_runs SET state = 'discarded' WHERE id = ?1 AND state = 'discarding'`).bind(id),
   ]);
   return c.json({ done: true, ...left, run: { id, state: 'discarded' } });

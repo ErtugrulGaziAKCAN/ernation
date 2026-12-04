@@ -26,7 +26,7 @@ function bumpEpoch() {
   const run = spawnSync(
     join(root, 'node_modules', '.bin', 'wrangler'),
     ['d1', 'execute', 'DB', '--local', '--persist-to', join(stateDir(), 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'),
-      '--command', "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'"],
+      '--command', "UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'"],
     { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1' } },
   );
   if (run.status !== 0) throw new Error(`wrangler d1 execute: ${run.stderr}`);

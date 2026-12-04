@@ -99,7 +99,8 @@ describe('POST /api/import/runs/:id/discard', () => {
     expect(left).toEqual([]);
     // Every client reads its tree again; device copies of the run's pages are refused.
     expect(await meta('epoch')).not.toBe(epoch);
-    expect(await meta('rooms_epoch')).toBe('1');
+    // A fresh random value, never `+1` (Plan 9 pre-flight F2, P9-R57).
+    expect(await meta('rooms_epoch')).toMatch(/^[0-9a-f]{16}$/);
     expect((await json(await send('GET', '/api/import/status', owner))).run).toMatchObject({ id: fx.run, state: 'discarded' });
     // An ordinary row's relation into the run's rows is cleaned (the Workspace DO's purge cleanup).
     expect((await send('GET', `/api/pages/${fx.S}/properties`, owner)).status).toBe(200);
