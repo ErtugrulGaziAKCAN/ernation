@@ -799,6 +799,37 @@ describe('review round 1', () => {
     expect(links.find((l) => l.block === LINKED)?.views.map((v) => v.name)).toEqual(['Bağlı tablo']);
   });
 
+  // Task 11b (P8-R95 f): a linked database that is itself a root has no host page to sit on; it
+  // becomes a page (its title, icon and place) holding one linked view of the data source's database.
+  it('a linked database that is an inventory root loads as a page holding a linked view', async () => {
+    const ws = workspace();
+    const LINKED = id(0x360);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(LINKED, {
+      ...ws.databases.get(IDS.database)!,
+      id: LINKED,
+      parent: { type: 'workspace', workspace: true },
+      title: text('Görevler (kök bağlı)'),
+      icon: { type: 'emoji', emoji: '📌' },
+      data_sources: [{ id: IDS.dataSource, name: 'Görevler' }],
+    });
+    ws.views.set(LINKED, [{ object: 'view', id: id(0x361), name: 'Kök tablo', type: 'table', data_source_id: IDS.dataSource }]);
+    const inv = withFavorite(inventory());
+    inv.roots.push({ id: LINKED, kind: 'database', owner: IDS.ayse, space: { kind: 'private', owner: IDS.ayse } });
+    await extracted({ ws, inv, viewsEndpoint: true });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    const page = ern.nodes.get(LINKED)!.record as { kind: string; title: string; icon: unknown; parent: unknown; content: { id: string; type: string; props: { databaseId: string; linkId: string } }[] };
+    expect(page).toMatchObject({ kind: 'page', title: 'Görevler (kök bağlı)', icon: '📌', parent: { kind: 'private', owner: ERN.ayse } });
+    expect(page.content).toHaveLength(1);
+    expect(page.content[0]).toMatchObject({ type: 'database', props: { databaseId: IDS.database } });
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
+    const link = [...ern.links.values()].find((l) => l.host === LINKED) as { block: string; database: string; views: { name: string }[] };
+    expect(link).toMatchObject({ block: page.content[0]!.id, database: IDS.database });
+    expect(link.views.map((v) => v.name)).toEqual(['Kök tablo']);
+  });
+
   it('I5: rows keep Notion\'s query order, and a row added in the middle is the only row sent again', async () => {
     const ws = workspace();
     // Notion lists row 2, row 3, then row 1 (all created at the same time).

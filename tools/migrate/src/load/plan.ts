@@ -268,13 +268,39 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const rootIds = new Set(inventory.roots.map((r) => r.id));
   for (const db of databases.values()) {
     const refs = db.data_sources ?? [];
-    if (refs.length !== 1 || rootIds.has(db.id)) continue;
+    if (refs.length !== 1) continue;
     const ds = dataSources.get(refs[0]!.id) ?? dataSources.get(uuidOf(refs[0]!.id) ?? '');
     const ownRaw = (ds?.parent as { database_id?: unknown } | undefined)?.database_id;
     const own = typeof ownRaw === 'string' ? (uuidOf(ownRaw) ?? ownRaw) : null;
     if (!ds || own === null || own === db.id) continue;
     const owner = databases.get(own);
     if (owner && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === ds.id)) linkedCopies.set(db.id, ds.id);
+  }
+  // A linked database that is itself a root (Task 11b, P8-R95 f) has no host page: it becomes a page
+  // of its own (its title, icon, cover and place) whose body is one linked view block.
+  const linkBlockOf = new Map<string, string>();
+  for (const dbId of linkedCopies.keys()) {
+    if (!rootIds.has(dbId)) continue;
+    const db = databases.get(dbId)!;
+    const block = uuidv5(`${dbId}:linked-root-view`);
+    linkBlockOf.set(dbId, block);
+    const author = (u: unknown) => (typeof (u as { id?: unknown } | undefined)?.id === 'string' ? (u as { id: string }) : { object: 'user' as const, id: inventory.roots.find((r) => r.id === dbId)!.owner });
+    pages.set(dbId, {
+      object: 'page',
+      id: dbId,
+      parent: db.parent,
+      icon: db.icon,
+      cover: db.cover,
+      created_time: db.created_time,
+      created_by: author(db.created_by) as ExtractPage['created_by'],
+      last_edited_time: db.last_edited_time,
+      last_edited_by: author(db.last_edited_by ?? db.created_by) as ExtractPage['last_edited_by'],
+      in_trash: db.in_trash === true,
+      is_locked: db.is_locked === true,
+      properties: { title: { id: 'title', type: 'title', title: db.title ?? [] } as ExtractPage['properties'][string] },
+    });
+    const at = { created_time: db.created_time, last_edited_time: db.last_edited_time };
+    trees.set(dbId, [{ object: 'block', id: block, type: 'child_database', has_children: false, in_trash: false, ...at, child_database: { title: titleText(db.title) }, children: [] } as unknown as ExtractTree]);
   }
 
   // Databases: one ErNation database per data source (P8-R88).
@@ -379,10 +405,11 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const linkedOverrides: Record<string, { type: 'linked_view'; data_source_id: string }> = {};
   const linkedViewDefs: Record<string, object[]> = {};
   for (const [dbId, ds] of linkedCopies) {
-    linkedOverrides[dbId] = { type: 'linked_view', data_source_id: ds };
+    const block = linkBlockOf.get(dbId) ?? dbId;
+    linkedOverrides[block] = { type: 'linked_view', data_source_id: ds };
     const v = viewFiles.get(dbId);
     if (v?.views) {
-      linkedViewDefs[dbId] = v.views;
+      linkedViewDefs[block] = v.views;
       if (v.source !== 'mcp') restViews.add(v.views);
     }
   }
