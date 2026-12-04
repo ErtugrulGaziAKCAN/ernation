@@ -49,7 +49,7 @@ describe('rollup functions', () => {
     { id: 'c', name: 'Tamam', type: 'checkbox', config: {} },
     { id: 's', name: 'Durum', type: 'status', config: { options: [{ id: 'o1', name: 'A', color: 'default' }], groups: [{ id: 'to_do', option_ids: ['o1'] }, { id: 'in_progress', option_ids: [] }, { id: 'complete', option_ids: [] }], default: 'o1' } },
     { id: 'fn', name: 'İki kat', type: 'formula', config: { expression: 'prop("Bütçe") * 2' } },
-    { id: 'fb', name: 'Bitti mi', type: 'formula', config: { expression: 'prop("Tamam")' } },
+    { id: 'fb', name: 'Onaylı mı', type: 'formula', config: { expression: 'prop("Tamam")' } },
     { id: 'ft', name: 'Etiket', type: 'formula', config: { expression: '"x"' } },
   ];
   const schema: Schema = { properties: props, sub_items: null };
