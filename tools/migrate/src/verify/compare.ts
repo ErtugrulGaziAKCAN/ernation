@@ -9,7 +9,7 @@
 // must be accepted by name (accepted.json). Values never leave this module: the report keeps ids.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { blocksToSearchText, type Block, type Computed, type PropertyDef, type Schema } from '@ernation/shared';
+import { type Computed, type PropertyDef, type Schema } from '@ernation/shared';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 import { INVENTORY_FILE, readInventory } from '../inventory';

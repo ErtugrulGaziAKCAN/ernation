@@ -1,22 +1,13 @@
-import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { blocksToSearchText, type Block, type Computed } from '@ernation/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEFAULT_CONFIG } from '../src/config';
-import { extract } from '../src/extract/walk';
-import { INVENTORY_FILE, readInventory } from '../src/inventory';
-import { Ledger } from '../src/ledger';
-import { FileResolver, fileKeys, filePage, swapFiles } from '../src/load/files';
-import { buildRecords, type LoadRecord } from '../src/load/plan';
-import { ReportSink, type ReportItem } from '../src/report-keys';
+import { type ReportItem } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { mapOptionId } from '../src/transform/options';
 import { compare, type CompareResult, type Probe } from '../src/verify/compare';
 import { readAccepted, verdict, writeReport } from '../src/verify/report';
-import { fakeNotion } from './fake-notion';
-import { id, IDS, inventory, PROP, RELATED, text, workspace, type FakeWorkspace } from './fixtures/workspace';
+import { id, IDS, PROP, RELATED, text } from './fixtures/workspace';
 
 // Plan 8 Task 11: the verify report. The invented workspace (fixtures/workspace.ts) is extracted by
 // Task 7's walk over the in-memory Notion; "ErNation" is a mirror built from the records the load
@@ -24,7 +15,7 @@ import { id, IDS, inventory, PROP, RELATED, text, workspace, type FakeWorkspace 
 // read-backs (manifest, values). Each test changes the mirror or the workspace in one way.
 // Nothing here reaches a network, the Keychain, Notion or a real ErNation.
 
-import { AT_READ, ERN, extended, extracted, KEY, kinds, marker, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, RUNS, serve, setDir, token, trashed, type Mirror } from './verify-fixture';
+import { AT_READ, ERN, extended, extracted, KEY, kinds, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, RUNS, serve, setDir } from './verify-fixture';
 
 let base: string;
 let dir: string;

@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { blocksToSearchText, type Block, type Computed } from '@ernation/shared';
 import { expect } from 'vitest';
@@ -10,13 +9,10 @@ import { INVENTORY_FILE, readInventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { FileResolver, fileKeys, filePage, swapFiles } from '../src/load/files';
 import { buildRecords, type LoadRecord } from '../src/load/plan';
-import { ReportSink, type ReportItem } from '../src/report-keys';
-import { runDir } from '../src/run-dir';
-import { mapOptionId } from '../src/transform/options';
+import { ReportSink } from '../src/report-keys';
 import { compare, type CompareResult, type Probe } from '../src/verify/compare';
-import { readAccepted, verdict, writeReport } from '../src/verify/report';
 import { fakeNotion } from './fake-notion';
-import { id, IDS, inventory, PROP, RELATED, text, workspace, type FakeWorkspace } from './fixtures/workspace';
+import { id, IDS, inventory, PROP, text, workspace, type FakeWorkspace } from './fixtures/workspace';
 
 // Plan 8 Task 11: the verify report. The invented workspace (fixtures/workspace.ts) is extracted by
 // Task 7's walk over the in-memory Notion; "ErNation" is a mirror built from the records the load
