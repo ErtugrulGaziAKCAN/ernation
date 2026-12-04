@@ -1,4 +1,4 @@
-import { atLeast, effectiveLevel, isLevel, type Level } from '@ernation/shared';
+import { atLeast, effectiveLevel, isLevel, type GrantLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { hasCapability, isAgent, type AuthUser } from '../auth/session';
@@ -39,7 +39,15 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
      GROUP BY email ORDER BY email`,
   ).bind(pageId, Date.now());
-  const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
+  // Row pages only (the page is a row of a database): the people properties that grant row access, in
+  // schema order. Names and levels of the properties, never the people in them.
+  const rowAccess = db.prepare(
+    `SELECT pr.value ->> '$.name' AS property, s.value ->> 1 AS level
+     FROM pages r JOIN databases d ON d.page_id = r.parent_id
+       JOIN json_each(d.row_access_spec) s JOIN json_each(d.schema, '$.properties') pr ON pr.value ->> '$.id' = s.value ->> 0
+     WHERE r.id = ?1 AND r.kind = 'row' ORDER BY pr.key`,
+  ).bind(pageId);
+  const { access: found, extra } = await pageAccess(db, me, pageId, [pending, rowAccess]);
   const access = liveLevel(found, 'view');
   // What the menu shows is a read: the level without the import cap (P8-R74); every change is refused.
   // The `full` branch goes by the ACL level alone: a row grant never shares (R10/F5, D10).
@@ -48,7 +56,15 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.
   const shown = (level === 'full' ? grants : grants.filter(mine)).map((g) => (g.name === null && g.principal === `u:${me.id}` ? { ...g, name: me.name } : g));
-  const state = { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
+  // A reader without ACL access reaches the row through a grant alone: the state must not name the
+  // database's teamspace or the page it inherits from (R10/F5, R20/F15); their own entry is theirs.
+  const rowLevels = ((extra[1]?.results ?? []) as { property: string; level: GrantLevel }[]).map(({ property, level }) => ({ property, level }));
+  const state = {
+    custom: page.perm_custom === 1,
+    inherited_from: level === 'none' ? null : inheritedFrom(page),
+    grants: shown,
+    ...(rowLevels.length > 0 ? { row_access: rowLevels } : {}),
+  };
   if (level !== 'full') return state;
   const teamspace = page.space_kind === 'teamspace' ? { id: page.space_id, name: page.ts_name, access: page.ts_access } : null;
   // A private page's owner keeps full access whatever is changed; the menu shows their row read-only.

@@ -133,6 +133,12 @@ export type ShareState = {
   /** `u:<id>` of a private page's owner (always full; their row is read-only), null on teamspace pages. */
   owner?: string | null;
   pending?: { id: string; email: string; level: Level }[];
+  /**
+   * A row page whose database has people properties that grant row access, in schema order: the
+   * property names and levels, never the people in them. A reader who sees the row only through a
+   * grant gets `inherited_from: null` and no `grants` of the database.
+   */
+  row_access?: { property: string; level: Level }[];
 };
 export type Person = { id: string; name: string; email: string; role: Role; avatar?: string | null };
 /**

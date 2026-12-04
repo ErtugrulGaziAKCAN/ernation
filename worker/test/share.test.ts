@@ -1,6 +1,7 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
+import { dbHelpers, json, ops, pid, rows } from './db-helpers';
 import {
   UUID_V4,
   aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, mintToken, newUser, NOT_FOUND, send, share, type Who,
@@ -329,4 +330,65 @@ describe('share requests', () => {
 // Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
 it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
   expect(await aclInvariantViolations()).toEqual([]);
+});
+
+// Row access in the share menu (Plan 5b Task 8): the share state lists the people properties that
+// grant row access (names, not holders), and a reader who sees the row only through a grant learns
+// nothing of the database around it (R10/F5, R20/F15).
+describe('share state of a row with row access', () => {
+  type Fx = { db: string; a: string; b: string; plain: string };
+  let fx: Fx;
+  let g: Who;
+  let viewer: Who;
+  const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+
+  beforeAll(async () => {
+    g = await newUser(owner, 'misafir@share.test', 'guest');
+    viewer = await newUser(owner, 'izleyen@share.test', 'member');
+    const { id: db, schema } = await newDb(owner, 'Görevler', [{ name: 'Sorumlu', type: 'people' }, { name: 'Ekip', type: 'people' }], [[viewer, 'view']]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    await ops(owner, db, [{ op: 'update', id: sorumlu, config: { row_access: 'edit' } }]);
+    const [a, b] = await rows(owner, db, [{ title: 'A satırı', values: { [sorumlu]: [g.id] } }, { title: 'B satırı', values: {} }]);
+    const plain = await insertPage({ title: 'Düz sayfa', createdBy: owner.id, teamspace: ts });
+    fx = { db, a: a.id, b: b.id, plain };
+  });
+
+  it('share state lists the row access properties', async () => {
+    const row = (await share(owner, fx.a)).body as { row_access?: unknown };
+    expect(row.row_access).toEqual([{ property: 'Sorumlu', level: 'edit' }]);
+    expect(((await share(owner, fx.b)).body as { row_access?: unknown }).row_access).toEqual([{ property: 'Sorumlu', level: 'edit' }]);
+    expect('row_access' in ((await share(owner, fx.plain)).body as object)).toBe(false);
+    expect('row_access' in ((await share(owner, fx.db)).body as object)).toBe(false);
+  });
+
+  it('share state of a grant-only reader names no teamspace, page or grant', async () => {
+    await ops(owner, fx.db, [{ op: 'update', id: (await send('GET', `/api/databases/${fx.db}`, owner).then(json)).database.schema.properties.find((p: any) => p.name === 'Sorumlu').id, config: { row_access: 'full' } }]);
+    const expected = { custom: false, inherited_from: null, grants: [], row_access: [{ property: 'Sorumlu', level: 'full' }] };
+    expect((await share(g, fx.a)).body).toEqual(expected);
+    // The database has its own permissions: the state still names neither it nor its ancestors.
+    expect((await put(owner, fx.db, `u:${viewer.id}`, 'edit')).status).toBe(200);
+    expect((await share(g, fx.a)).body).toEqual(expected);
+    // Hidden is missing: the grant never reaches the database or the other row.
+    expect(await share(g, fx.db)).toEqual({ status: 404, body: NOT_FOUND });
+    expect(await share(g, fx.b)).toEqual({ status: 404, body: NOT_FOUND });
+  });
+
+  it('a reader with a lower ACL level and a full row grant gets no full branch', async () => {
+    const sorumlu = (await send('GET', `/api/databases/${fx.db}`, owner).then(json)).database.schema.properties.find((p: any) => p.name === 'Sorumlu').id;
+    const [own] = await rows(owner, fx.db, [{ title: 'Viewer satırı', values: { [sorumlu]: [viewer.id] } }]);
+    const state = (await share(viewer, own.id)).body as Record<string, unknown>;
+    expect(Object.keys(state).sort()).toEqual(['custom', 'grants', 'inherited_from', 'row_access']);
+  });
+
+  it('a full grant cannot share, move or trash the row', async () => {
+    const before = await grantsOf(`c:${fx.a}`);
+    expect((await put(g, fx.a, `u:${g.id}`, 'edit')).status).toBe(403);
+    expect((await put(g, fx.a, `u:${viewer.id}`, 'view')).status).toBe(403);
+    expect([403, 404]).toContain((await send('POST', `/api/pages/${fx.a}/move`, g, { parent: { kind: 'private', id: g.id } })).status);
+    expect([403, 404]).toContain((await send('DELETE', `/api/pages/${fx.a}`, g)).status);
+    expect(await grantsOf(`c:${fx.a}`)).toEqual(before);
+    expect((await send('GET', `/api/pages/${fx.a}`, g)).status).toBe(200);
+    const row = await env.DB.prepare('SELECT trashed_at, parent_id FROM pages WHERE id = ?').bind(fx.a).first<{ trashed_at: number | null; parent_id: string }>();
+    expect(row).toEqual({ trashed_at: null, parent_id: fx.db });
+  });
 });

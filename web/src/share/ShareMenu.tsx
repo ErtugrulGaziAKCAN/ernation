@@ -93,6 +93,7 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
           )}
           {inviteUrl && <InviteLink url={inviteUrl} />}
           <InheritNote state={state} parentTitle={parent ? parent.title || m.untitled : null} canShare={canShare} onReset={() => void change(() => api.resetShare(page.id))} />
+          {state.row_access && <RowAccessLines lines={state.row_access} />}
           <div className="share-section-label">{m.share.people}</div>
           <div className="share-list" data-testid="share-list" role="list">
             {listed!.rows.map((g, i) => (
@@ -305,6 +306,26 @@ function InheritNote(props: { state: ShareState; parentTitle: string | null; can
           {m.share.reset}
         </button>
       )}
+    </div>
+  );
+}
+
+/** The people of each granting property of a row, with the level they get: read-only, linking nowhere. */
+function RowAccessLines({ lines }: { lines: NonNullable<ShareState['row_access']> }) {
+  const m = useT();
+  return (
+    <div className="share-list" role="list" data-testid="share-row-access">
+      {lines.map((l) => (
+        <div key={l.property} className="share-row" role="listitem" data-testid="share-row-access-line" data-property={l.property}>
+          <GroupBadge>
+            <Users size={14} />
+          </GroupBadge>
+          <span className="share-row-text">
+            <span className="share-row-name">{m.share.rowAccessFrom(l.property)}</span>
+          </span>
+          <span className="share-row-level">{m.levels[l.level]}</span>
+        </div>
+      ))}
     </div>
   );
 }
