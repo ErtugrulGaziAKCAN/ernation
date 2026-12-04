@@ -42,6 +42,8 @@ type PageRow = {
   created_at: number; created_by: string; edited_at: number; edited_by: string; grants: string; members: string; parent_seen: number; has_body: number;
   /** The caller's stored row grant on the page (`row_access`), null without one. */
   row_grant: Level | null;
+  /** A row's database ACL (`rowGrantApplies`, P5b-R1); null for any other page. */
+  parent_acl_id: string | null;
   /** Plan 8's import lock: set while the page belongs to the open Notion import run. */
   import_run: string | null;
 };
@@ -66,6 +68,7 @@ function locateStmt(db: D1Database, me: AuthUser, id: string, parent: boolean): 
               (SELECT json_group_array(json_array(g.principal, g.level)) FROM acl_grants g WHERE g.acl_id = p.acl_id) AS grants,
               (SELECT json_group_array(json_array(m.teamspace_id, m.role)) FROM teamspace_members m WHERE m.user_id = ?2) AS members,
               (SELECT level FROM row_access WHERE page_id = p.id AND user_id = ?2) AS row_grant,
+              CASE WHEN p.kind = 'row' AND p.space_kind = 'private' THEN (SELECT acl_id FROM pages WHERE id = p.parent_id) END AS parent_acl_id,
               ${seen} AS parent_seen, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
        FROM pages p LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
        WHERE p.id = (SELECT id FROM pages WHERE id = ?1 UNION ALL SELECT page_id FROM block_index WHERE block_id = ?1 LIMIT 1)`,

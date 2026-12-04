@@ -1,4 +1,4 @@
-import { env } from 'cloudflare:test';
+import { env, SELF } from 'cloudflare:test';
 import { ALL_CAPABILITIES } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { runTool } from '../src/mcp/tools';
@@ -19,7 +19,7 @@ import {
 } from '../src/acl/acl';
 import type { Env } from '../src/env';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 
 // The permission engine learns row grants (Plan 5b Task 2): a person listed in a people property
 // whose config has `row_access` gets that level on the row's page (`row_access`, Task 1). The
@@ -254,6 +254,46 @@ describe('row grants in the permission engine (Plan 5b Task 2)', () => {
       await e.DB.prepare('UPDATE users SET disabled_at = NULL WHERE id = ?1').bind(g.id).run();
     }
     expect(await grantRank(g, live.id)).toBe(4);
+  });
+
+  it('a row shared alone in a never-shared private database grants nobody through the database (P5b-R1, final review H2)', async () => {
+    const y = await newUser(owner, 'adlanan@satiracl.test', 'member');
+    const section = await insertPage({ title: 'Özel H2', createdBy: n.id, privateOf: n.id });
+    const priv = await newDb(n, 'Özel H2 görevler', PROPS, [], { parent: section });
+    const psorumlu = pid(priv.schema, 'Sorumlu');
+    await ops(n, priv.id, [{ op: 'update', id: psorumlu, config: { row_access: 'edit' } }]);
+    const [pr] = await rows(n, priv.id, [{ title: 'Yalnız paylaşılan satır' }]);
+    await listIn(pr.id, psorumlu, [y]);
+    expect(await status(y, `/api/pages/${pr.id}`)).toBe(404);
+
+    // The owner shares the row alone with X: the row is c:<row>, the database stays p:.
+    expect((await send('PUT', `/api/pages/${pr.id}/share`, n, { principal: `u:${x.id}`, level: 'view' })).status).toBe(200);
+    expect((await e.DB.prepare('SELECT acl_id FROM pages WHERE id = ?1').bind(priv.id).first<string>('acl_id'))).toBe(`p:${n.id}`);
+    expect(await status(x, `/api/pages/${pr.id}`)).toBe(200);
+
+    // Y, named only in the granting property, still finds nothing, on every surface of the rule.
+    expect(await status(y, `/api/pages/${pr.id}`)).toBe(404);
+    expect(await status(y, `/api/pages/${pr.id}/properties`)).toBe(404);
+    expect(await grantRank(y, pr.id)).toBe(0);
+    expect(await rankOn(y, pr.id)).toBe(0);
+    const got = await access(y, pr.id);
+    expect([got.level, got.rowGrant]).toEqual(['none', null]);
+    expect((await aclSet(myAclsSql('?1'), y.id)).filter((r) => r.acl_id === `r:${pr.id}`)).toEqual([]);
+    const row = await e.DB.prepare(`WITH s AS MATERIALIZED (${myAclsSql('?1')}) SELECT ${pageSeenSql('p', 's')} AS seen, ${pageRankInSql('p', 's')} AS rin FROM pages p WHERE p.id = ?2`)
+      .bind(y.id, pr.id).first<{ seen: number; rin: number }>();
+    expect([row!.seen ? 1 : 0, row!.rin]).toEqual([0, 0]);
+    // The /v1 block reads rank in TypeScript (levelFrom): the same answer.
+    const token = await mintToken(y);
+    const v1Read = () => SELF.fetch(`${ORIGIN}/v1/blocks/${pr.id}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+    expect((await v1Read()).status).toBe(404);
+
+    // Once the owner shares the database itself (c:<db> on the database; the row keeps its own c:), the grant counts.
+    expect((await send('PUT', `/api/pages/${priv.id}/share`, n, { principal: `u:${x.id}`, level: 'view' })).status).toBe(200);
+    expect(await grantRank(y, pr.id)).toBe(4);
+    expect(await rankOn(y, pr.id)).toBe(4);
+    expect((await access(y, pr.id)).level).toBe('edit');
+    expect(await status(y, `/api/pages/${pr.id}`)).toBe(200);
+    expect((await v1Read()).status).toBe(200);
   });
 
   it('a grant on a row stamped with import_run gives at most view (409 import_locked on write)', async () => {

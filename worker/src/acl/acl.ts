@@ -285,14 +285,17 @@ export async function pageAccess(
 /**
  * Whether a row grant counts on `page` (the TypeScript twin of `rowGrantAppliesSql`): a database
  * row, no template and not under one (R22/F17), not under an implicit `p:` ACL (P5b-R1), and a
- * private page (then shared: c:) or a page of a live teamspace. A disabled account never gets
- * here (`requireUser` refuses it).
+ * private page whose database is shared too (its ACL no `p:`: a row shared alone in a never-shared
+ * private database grants only through its own ACL, final review H2) or a page of a live teamspace.
+ * A disabled account never gets here (`requireUser` refuses it).
  */
 export function rowGrantApplies(page: {
   kind: string;
   template?: number;
   under_template?: number;
   acl_id: string;
+  /** The ACL of the row's parent (its database); null when it is missing. */
+  parent_acl_id: string | null;
   space_kind: string;
   ts_exists: number;
   ts_archived_at: number | null;
@@ -302,7 +305,9 @@ export function rowGrantApplies(page: {
     page.template === 0 &&
     page.under_template === 0 &&
     !page.acl_id.startsWith('p:') &&
-    (page.space_kind === 'private' || (!!page.ts_exists && page.ts_archived_at === null))
+    (page.space_kind === 'private'
+      ? page.parent_acl_id !== null && !page.parent_acl_id.startsWith('p:')
+      : !!page.ts_exists && page.ts_archived_at === null)
   );
 }
 
@@ -315,7 +320,7 @@ export function rowGrantApplies(page: {
  * The import cap is the caller's to apply after (`pageAccess`).
  */
 export function levelFrom<G extends { principal: string; level: Level; name?: string | null }>(
-  page: { kind: string; template?: number; under_template?: number; space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null },
+  page: { kind: string; template?: number; under_template?: number; space_kind: string; space_id: string; acl_id: string; parent_acl_id: string | null; ts_exists: number; ts_archived_at: number | null },
   user: { id: string },
   stored: G[],
   principals: string[],
@@ -454,7 +459,19 @@ export function pageRankInSql(p: string, set: string): string {
  */
 export function rowGrantAppliesSql(p: string): string {
   return `(+${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
-    AND (${p}.space_kind = 'private' OR EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL)))`;
+    AND ${rowGrantSpaceSql(p)})`;
+}
+
+/**
+ * SQL true when the space of row alias `p` lets a row grant count (`rowGrantApplies`'s last term):
+ * a private row whose database is shared (its ACL no `p:`, P5b-R1: a row shared alone in a
+ * never-shared private database grants only through its own ACL, final review H2), or a row of a
+ * live teamspace. One primary-key read: the database for a private row, the teamspace otherwise.
+ */
+function rowGrantSpaceSql(p: string): string {
+  return `(CASE WHEN ${p}.space_kind = 'private'
+      THEN EXISTS (SELECT 1 FROM pages gd WHERE gd.id = ${p}.parent_id AND substr(gd.acl_id, 1, 2) <> 'p:')
+      ELSE EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL) END)`;
 }
 
 /** The rank of `uid`'s stored row grant on page alias `p` (0 without one), not checking whether it applies. */
@@ -474,7 +491,7 @@ const enabledSql = (uid: string) => `EXISTS (SELECT 1 FROM users ru WHERE ru.id 
  */
 export function rowGrantRankSql(p: string, uid: string): string {
   return `(CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
-    THEN COALESCE((SELECT CASE WHEN (${p}.space_kind = 'private' OR EXISTS (SELECT 1 FROM teamspaces gt WHERE gt.id = ${p}.space_id AND gt.archived_at IS NULL))
+    THEN COALESCE((SELECT CASE WHEN ${rowGrantSpaceSql(p)}
         AND ${enabledSql(uid)} THEN ${rankSql('ga.level')} ELSE 0 END
       FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid} AND ga.database_id = ${p}.parent_id), 0)
     ELSE 0 END)`;
@@ -498,13 +515,20 @@ export function rankOnPageSql(p: string, uid: string): string {
   // The row grant once the space is known to allow one (rowGrantAppliesSql's other terms).
   const grant = `CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
       THEN ${rowGrantProbeSql(p, uid)} ELSE 0 END`;
+  // In a private section, the grant counts only once the database is shared too (P5b-R1, final
+  // review H2); the database is read only for a row that holds a grant.
+  const privateGrant = `CASE WHEN +${p}.kind = 'row' AND +${p}.template = 0 AND +${p}.under_template = 0 AND substr(${p}.acl_id, 1, 2) <> 'p:'
+      THEN COALESCE((SELECT CASE WHEN EXISTS (SELECT 1 FROM pages gd WHERE gd.id = ${p}.parent_id AND substr(gd.acl_id, 1, 2) <> 'p:')
+          THEN ${rankSql('ga.level')} ELSE 0 END
+        FROM row_access ga WHERE ga.page_id = ${p}.id AND ga.user_id = ${uid} AND ga.database_id = ${p}.parent_id), 0)
+      ELSE 0 END`;
   return importCapSql(
     p,
     `(CASE
     WHEN NOT ${enabledSql(uid)} THEN 0
     WHEN ${p}.space_kind = 'private' THEN CASE
       WHEN ${p}.space_id = ${uid} THEN 5
-      WHEN substr(${p}.acl_id, 1, 2) = 'c:' THEN MAX(${max(`rg.principal = 'u:' || ${uid}`)}, ${grant})
+      WHEN substr(${p}.acl_id, 1, 2) = 'c:' THEN MAX(${max(`rg.principal = 'u:' || ${uid}`)}, ${privateGrant})
       ELSE 0 END
     WHEN EXISTS (SELECT 1 FROM teamspaces rt WHERE rt.id = ${p}.space_id AND rt.archived_at IS NULL)
       THEN MAX(${max(principalMatchSql('rg.principal', uid))}, ${grant})
