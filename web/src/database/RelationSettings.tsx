@@ -72,7 +72,7 @@ export type RelationDraft = { target: string | null; limit: 1 | null; two_way: b
 /**
  * The two-way part of a new relation's input (a schema `add` or `change_type`): `two_way` and the
  * typed partner name. For a self relation the name makes a second property of this database, each
- * the other's partner (P7-R78: "Bağımlı Olduğu" ↔ "Bunu Bekleyen"); left empty, the relation is its
+ * the other's partner (P7-R78: "Önce" ↔ "Sonra"); left empty, the relation is its
  * own other side.
  */
 export function relationSides(value: RelationDraft): { two_way?: true; partner_name?: string } {

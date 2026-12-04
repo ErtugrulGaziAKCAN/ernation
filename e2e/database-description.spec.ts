@@ -32,7 +32,7 @@ test.beforeAll(async ({ browser }) => {
   watch(owner, 'owner');
   await signInViaUi(owner, OWNER);
   const ts = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Açıklama Ekibi', access: 'closed' })).teamspace.id;
-  db = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Mekanikler', properties: [] })).page.id;
+  db = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Görevler', properties: [] })).page.id;
 });
 
 test.afterAll(async () => {
@@ -48,20 +48,20 @@ test('the owner adds, changes and removes the description in place', async () =>
   await add.click();
   const field = owner.getByRole('textbox', { name: 'Açıklama' });
   await expect(field).toBeFocused();
-  await field.fill('Numaralı GDD mekaniklerinin uygulama durumu.');
+  await field.fill('Numaralı görevlerin durumu.');
   let saved = described(owner);
   await field.press('Enter');
   await saved;
-  await expect(owner.getByTestId('db-description')).toHaveText('Numaralı GDD mekaniklerinin uygulama durumu.');
-  expect(await stored()).toEqual([text('Numaralı GDD mekaniklerinin uygulama durumu.')]);
+  await expect(owner.getByTestId('db-description')).toHaveText('Numaralı görevlerin durumu.');
+  expect(await stored()).toEqual([text('Numaralı görevlerin durumu.')]);
 
   // It stays after a reload; a click edits it, Escape leaves it as it was.
   await openDb(owner);
   await owner.getByRole('button', { name: 'Açıklamayı düzenle' }).click();
-  await expect(field).toHaveValue('Numaralı GDD mekaniklerinin uygulama durumu.');
+  await expect(field).toHaveValue('Numaralı görevlerin durumu.');
   await field.fill('Vazgeçilen');
   await field.press('Escape');
-  await expect(owner.getByTestId('db-description')).toHaveText('Numaralı GDD mekaniklerinin uygulama durumu.');
+  await expect(owner.getByTestId('db-description')).toHaveText('Numaralı görevlerin durumu.');
 
   // Shift+Enter starts a line; leaving the field saves.
   await owner.getByRole('button', { name: 'Açıklamayı düzenle' }).click();

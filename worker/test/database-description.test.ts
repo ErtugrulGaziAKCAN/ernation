@@ -65,8 +65,8 @@ const rawPatch = (who: Who, db: string, body: string) =>
 
 describe('database description', () => {
   it('POST /api/databases takes a description; GET /api/databases/:id returns it; none reads null', async () => {
-    const desc = [text('Numaralı GDD mekaniklerinin '), text('uygulama durumu', { bold: true }), text('.')];
-    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: await pageFor([[ali, 'full']]) }, title: 'Mekanikler', description: desc });
+    const desc = [text('Numaralı görevlerin '), text('durumu', { bold: true }), text('.')];
+    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: await pageFor([[ali, 'full']]) }, title: 'Görevler', description: desc });
     expect(res.status, await res.clone().text()).toBe(201);
     const id = (await json(res)).page.id as string;
     expect(await stored(id)).toEqual(desc);
@@ -91,7 +91,7 @@ describe('database description', () => {
   });
 
   it('PATCH /api/databases/:id/description sets, replaces and clears it with edit access; logs the change, moves edited_at and schema_version', async () => {
-    const { id: db } = await newDb(ali, 'Ekranlar', [], [[bea, 'edit'], [can, 'view']]);
+    const { id: db } = await newDb(ali, 'Öğeler', [], [[bea, 'edit'], [can, 'view']]);
     const before = await read(ali, db);
     const changes = async () => (await e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ?`).bind(db).first<number>('n'))!;
     const logged = await changes();

@@ -830,26 +830,26 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(row.breadcrumb.map((c: { id: string }) => c.id)).toEqual([gorevler()]);
   });
 
-  it('a prefix with hyphens (TCH-TST, P7-R78): rows read TCH-TST-n, and fetch, relation values and filters resolve TCH-TST-12', async () => {
+  it('a prefix with hyphens (ABC-DEF, P7-R78): rows read ABC-DEF-n, and fetch, relation values and filters resolve ABC-DEF-12', async () => {
     const bugs = await ok(memberToken, 'create-database', {
-      parent: { type: 'teamspace', id: genel }, title: 'Hatalar', properties: [{ name: 'Kod', type: 'unique_id', prefix: 'TCH-TST' }],
+      parent: { type: 'teamspace', id: genel }, title: 'Hatalar', properties: [{ name: 'Kod', type: 'unique_id', prefix: 'ABC-DEF' }],
     });
-    expect(bugs.properties.find((p: { name: string }) => p.name === 'Kod')).toMatchObject({ type: 'unique_id', prefix: 'TCH-TST' });
+    expect(bugs.properties.find((p: { name: string }) => p.name === 'Kod')).toMatchObject({ type: 'unique_id', prefix: 'ABC-DEF' });
     await ok(memberToken, 'update-database', { id: bugs.page.id, changes: [{ add: { name: 'Bağlı', type: 'relation', relation: { database: bugs.page.id } } }] });
     const made = (await ok(memberToken, 'create-pages', {
       parent: { type: 'database', id: bugs.page.id }, pages: Array.from({ length: 12 }, (_, i) => ({ title: `Hata ${i + 1}` })),
     })).pages as { id: string; unique_id: string }[];
-    expect(made.map((r) => r.unique_id)).toEqual(Array.from({ length: 12 }, (_, i) => `TCH-TST-${i + 1}`));
-    expect((await ok(memberToken, 'fetch', { id: 'TCH-TST-12' })).id).toBe(made[11]!.id);
-    expect((await ok(memberToken, 'fetch', { id: 'tch-tst-012' })).id).toBe(made[11]!.id);
-    expect((await ok(memberToken, 'fetch', { id: made[0]!.id })).properties.Kod).toEqual({ prefix: 'TCH-TST', number: 1 });
-    expect(await refused(memberToken, 'fetch', { id: 'TCH-TST-99' })).toBe('page_not_found');
+    expect(made.map((r) => r.unique_id)).toEqual(Array.from({ length: 12 }, (_, i) => `ABC-DEF-${i + 1}`));
+    expect((await ok(memberToken, 'fetch', { id: 'ABC-DEF-12' })).id).toBe(made[11]!.id);
+    expect((await ok(memberToken, 'fetch', { id: 'abc-def-012' })).id).toBe(made[11]!.id);
+    expect((await ok(memberToken, 'fetch', { id: made[0]!.id })).properties.Kod).toEqual({ prefix: 'ABC-DEF', number: 1 });
+    expect(await refused(memberToken, 'fetch', { id: 'ABC-DEF-99' })).toBe('page_not_found');
     // A relation value and a filter value by address.
-    await ok(memberToken, 'update-page', { id: made[0]!.id, properties: { Bağlı: ['TCH-TST-12', 'TCH-TST-2'] } });
+    await ok(memberToken, 'update-page', { id: made[0]!.id, properties: { Bağlı: ['ABC-DEF-12', 'ABC-DEF-2'] } });
     expect(sortedIds((await ok(memberToken, 'fetch', { id: made[0]!.id })).properties.Bağlı)).toEqual(sortedIds([made[11]!.id, made[1]!.id]));
-    const q = await ok(memberToken, 'query', { database: bugs.page.id, filter: { property: 'Bağlı', condition: 'contains', value: 'TCH-TST-12' } });
-    expect(q.rows.map((r: { id: string; unique_id: string }) => [r.id, r.unique_id])).toEqual([[made[0]!.id, 'TCH-TST-1']]);
-    const res = await send('GET', '/api/resolve/TCH-TST-12', member);
+    const q = await ok(memberToken, 'query', { database: bugs.page.id, filter: { property: 'Bağlı', condition: 'contains', value: 'ABC-DEF-12' } });
+    expect(q.rows.map((r: { id: string; unique_id: string }) => [r.id, r.unique_id])).toEqual([[made[0]!.id, 'ABC-DEF-1']]);
+    const res = await send('GET', '/api/resolve/ABC-DEF-12', member);
     expect(await res.json()).toEqual({ id: made[11]!.id });
     // A date is never a row address (P7-R92): a prefix starts with a letter.
     expect(addressOf('2026-11-19')).toBeNull();
@@ -859,23 +859,23 @@ describe('databases (Plan 4 Task 8)', () => {
   });
 
   it('a self relation with a separate partner (P7-R78): update-database makes the pair, fetch names each side\'s partner, values mirror', async () => {
-    const mech = await ok(memberToken, 'create-database', { parent: { type: 'teamspace', id: genel }, title: 'Mekanikler' });
+    const mech = await ok(memberToken, 'create-database', { parent: { type: 'teamspace', id: genel }, title: 'Görevler' });
     const made = await ok(memberToken, 'update-database', {
       id: mech.page.id,
       changes: [
-        { add: { name: 'Bağımlı Olduğu', type: 'relation', relation: { database: mech.page.id, two_way: true, partner: 'Bunu Bekleyen' } } },
+        { add: { name: 'Önce', type: 'relation', relation: { database: mech.page.id, two_way: true, partner: 'Sonra' } } },
         { add: { name: 'İlgili', type: 'relation', relation: { database: mech.page.id, two_way: true } } },
       ],
     });
     const rel = (name: string) => made.properties.find((p: { name: string }) => p.name === name)?.relation;
-    expect(rel('Bağımlı Olduğu')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Bunu Bekleyen' });
-    expect(rel('Bunu Bekleyen')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Bağımlı Olduğu' });
+    expect(rel('Önce')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Sonra' });
+    expect(rel('Sonra')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Önce' });
     expect(rel('İlgili')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'İlgili' });
     const [m001, m027] = (await ok(memberToken, 'create-pages', { parent: { type: 'database', id: mech.page.id }, pages: [{ title: '001' }, { title: '027' }] })).pages as { id: string }[];
-    await ok(memberToken, 'update-page', { id: m027!.id, properties: { 'Bağımlı Olduğu': [m001!.id] } });
+    await ok(memberToken, 'update-page', { id: m027!.id, properties: { 'Önce': [m001!.id] } });
     const f001 = await ok(memberToken, 'fetch', { id: m001!.id });
-    expect(sortedIds(f001.properties['Bağımlı Olduğu'])).toEqual([]);
-    expect(sortedIds(f001.properties['Bunu Bekleyen'])).toEqual([m027!.id]);
+    expect(sortedIds(f001.properties['Önce'])).toEqual([]);
+    expect(sortedIds(f001.properties['Sonra'])).toEqual([m027!.id]);
   });
 
   it('query with a filter by property name and a sort returns properties by name, page_size 2 and next_cursor', async () => {

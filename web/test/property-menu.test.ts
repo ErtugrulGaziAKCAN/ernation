@@ -88,8 +88,8 @@ describe('relation sides (P7-R78)', () => {
     expect(relationSides({ target: 'b', limit: null, two_way: true })).toEqual({ two_way: true });
     expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: '  ' })).toEqual({ two_way: true });
     expect(relationSides({ target: 'b', limit: null, two_way: true, partner_name: ' Görevler ' })).toEqual({ two_way: true, partner_name: 'Görevler' });
-    // A self relation: a name makes "Bağımlı Olduğu" ↔ "Bunu Bekleyen"; none keeps one property its own other side.
-    expect(relationSides({ target: 'a', limit: null, two_way: true, partner_name: 'Bunu Bekleyen' })).toEqual({ two_way: true, partner_name: 'Bunu Bekleyen' });
+    // A self relation: a name makes "Önce" ↔ "Sonra"; none keeps one property its own other side.
+    expect(relationSides({ target: 'a', limit: null, two_way: true, partner_name: 'Sonra' })).toEqual({ two_way: true, partner_name: 'Sonra' });
     expect(relationSides({ target: 'a', limit: null, two_way: true })).toEqual({ two_way: true });
   });
 });

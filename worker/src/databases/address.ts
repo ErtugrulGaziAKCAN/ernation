@@ -19,7 +19,7 @@ export function addressOf(s: string): string | null {
  * Rows `{ a, id, parent_id, kind, trashed_at, acl_id, r }` for the canonical `addresses` the
  * caller (?2) can see (rank `r` > 0); others are left out. The JSON list drives the walk: each
  * address is one `databases_uid_prefix` lookup and one `pages_unique_num` lookup. The Worker splits
- * each address at its last hyphen (a prefix may hold hyphens: `TCH-TST-12`, P7-R78), so D1 reads
+ * each address at its last hyphen (a prefix may hold hyphens: `ABC-DEF-12`, P7-R78), so D1 reads
  * `[address, prefix, n]` triples; a string that is no address is left out.
  *
  * `dataSourceIds` (Plan 7 Task 3, P7-R14/F7): Notion data source ids, each mapped in the same

@@ -73,11 +73,11 @@ describe('validateSchema', () => {
     expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id' }, { id: 'u2', name: 'K2', type: 'unique_id' }])).code)
       .toBe('unique_id_exists');
     // Notion's characters (P7-R78): capital letters, digits and hyphens, a letter first (P7-R92: `2026-11-19` is never an address), no hyphen last, at most 10.
-    for (const prefix of ['grv', 'Tch-TST', 'ABCDEFGHIJK', 'ABCD-EFGHIJ', '-AB', 'AB-', '-', 'A_B', 'A B', 'ÇAĞ', '', '1AB', '2026-11', '9']) {
+    for (const prefix of ['grv', 'Abc-DEF', 'ABCDEFGHIJK', 'ABCD-EFGHIJ', '-AB', 'AB-', '-', 'A_B', 'A B', 'ÇAĞ', '', '1AB', '2026-11', '9']) {
       expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).code, prefix)
         .toBe('invalid_unique_id_prefix');
     }
-    for (const prefix of ['A123456789', 'TCH-TST', 'A-B', 'A--B', 'X', 'AB-CD-EF-G', 'A1-2']) {
+    for (const prefix of ['A123456789', 'ABC-DEF', 'A-B', 'A--B', 'X', 'AB-CD-EF-G', 'A1-2']) {
       expect(ok(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).properties[1]!.config, prefix)
         .toEqual({ prefix });
     }

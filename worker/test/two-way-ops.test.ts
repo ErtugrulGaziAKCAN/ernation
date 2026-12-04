@@ -319,25 +319,25 @@ describe('fix round 1 (P5-R55)', () => {
   });
 });
 
-describe('a self relation with a separate partner property (P7-R78, Atlas: Bağımlı Olduğu ↔ Bunu Bekleyen)', () => {
+describe('a self relation with a separate partner property (P7-R78: Önce ↔ Sonra)', () => {
   const writeValues = async (row: string, values: Record<string, unknown>) => {
     const res = await send('PATCH', `/api/pages/${row}/properties`, ali, { values });
     expect(res.status, await res.clone().text()).toBe(200);
   };
-  /** Mekanikler with "Bağımlı Olduğu" ↔ "Bunu Bekleyen" and the rows 001, 014, 027. */
+  /** Görevler with "Önce" ↔ "Sonra" and the rows 001, 014, 027. */
   async function mechanics() {
-    const { id: db } = await newDb(ali, 'Mekanikler');
-    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Bunu Bekleyen' } }]);
-    const [deps, waiting] = [pid(s, 'Bağımlı Olduğu'), pid(s, 'Bunu Bekleyen')];
-    const [m001, m014, m027] = await rows(ali, db, [{ title: '001 · Kulüp Finansı' }, { title: '014 · Sponsorluk' }, { title: '027 · Scout Ağı' }]);
+    const { id: db } = await newDb(ali, 'Görevler');
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Sonra' } }]);
+    const [deps, waiting] = [pid(s, 'Önce'), pid(s, 'Sonra')];
+    const [m001, m014, m027] = await rows(ali, db, [{ title: '001 · Birinci' }, { title: '014 · İkinci' }, { title: '027 · Üçüncü' }]);
     return { db, s, deps, waiting, m001: m001.id as string, m014: m014.id as string, m027: m027.id as string };
   }
 
   it('add with partner_name makes two properties of this database, each the other\'s partner; no partner_name keeps one property its own partner', async () => {
     const { db, s, deps, waiting } = await mechanics();
     expect(relationsOf(s)).toEqual([
-      { id: deps, name: 'Bağımlı Olduğu', type: 'relation', config: { target: db, partner: waiting, limit: null } },
-      { id: waiting, name: 'Bunu Bekleyen', type: 'relation', config: { target: db, partner: deps, limit: null } },
+      { id: deps, name: 'Önce', type: 'relation', config: { target: db, partner: waiting, limit: null } },
+      { id: waiting, name: 'Sonra', type: 'relation', config: { target: db, partner: deps, limit: null } },
     ]);
     expect(relationsOf(await schemaOf(db))).toEqual(relationsOf(s));
     // The single self-partner stays what a self two-way relation without a partner name is.
@@ -349,11 +349,11 @@ describe('a self relation with a separate partner property (P7-R78, Atlas: Bağ�
     expect(relationsOf(same)).toHaveLength(4);
     // The partner's name is checked as any property name: taken → refused, nothing written.
     const before = (await dbRow(db))!.schema;
-    expect(await refusal(await patch(ali, db, [{ op: 'add', property: { name: 'Alt Ekranlar', type: 'relation', config: { target: db }, two_way: true, partner_name: 'İlgili' } }])))
+    expect(await refusal(await patch(ali, db, [{ op: 'add', property: { name: 'Alt öğeler', type: 'relation', config: { target: db }, two_way: true, partner_name: 'İlgili' } }])))
       .toEqual({ status: 409, code: 'property_name_taken', params: { property: 'İlgili' } });
     expect((await dbRow(db))!.schema).toBe(before);
     // A partner name without two_way names nothing.
-    expect(await refusal(await patch(ali, db, [{ op: 'add', property: { name: 'Alt Ekranlar', type: 'relation', config: { target: db }, partner_name: 'Üst Ekran' } }])))
+    expect(await refusal(await patch(ali, db, [{ op: 'add', property: { name: 'Alt öğeler', type: 'relation', config: { target: db }, partner_name: 'Üst öğe' } }])))
       .toEqual({ status: 400, code: 'invalid_request' });
   });
 
@@ -413,7 +413,7 @@ describe('a self relation with a separate partner property (P7-R78, Atlas: Bağ�
     const { db, deps, waiting, m001, m027 } = await mechanics();
     const s = await ops(ali, db, [
       { op: 'add', property: { name: 'Bekleyen sayısı', type: 'rollup', config: { relation: waiting, target: 'title', function: 'count' } } },
-      { op: 'add', property: { name: 'Bağımlılık', type: 'formula', config: { expression: 'prop("Bağımlı Olduğu").length()' } } },
+      { op: 'add', property: { name: 'Bağımlılık', type: 'formula', config: { expression: 'prop("Önce").length()' } } },
     ]);
     await writeValues(m027, { [deps]: [m001] });
     const read = async (row: string) => (await json(await send('GET', `/api/pages/${row}/properties`, ali))).row.values as Record<string, unknown>;
@@ -426,23 +426,23 @@ describe('a self relation with a separate partner property (P7-R78, Atlas: Bağ�
   });
 
   it('switching a one-way self relation on with partner_name makes the partner and fills it from the stored links; off deletes it and its values', async () => {
-    const { id: db } = await newDb(ali, 'Ekranlar');
-    const alt = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Alt Ekranlar', type: 'relation', config: { target: db } } }]), 'Alt Ekranlar');
-    const [tm, t1, t2, solo] = await rows(ali, db, [{ title: 'Transfer Merkezi' }, { title: 'Liste' }, { title: 'Teklif' }, { title: 'Tek' }]);
+    const { id: db } = await newDb(ali, 'Öğeler');
+    const alt = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Alt öğeler', type: 'relation', config: { target: db } } }]), 'Alt öğeler');
+    const [tm, t1, t2, solo] = await rows(ali, db, [{ title: 'Merkez' }, { title: 'Liste' }, { title: 'Teklif' }, { title: 'Tek' }]);
     await setProps(tm.id, { [alt]: [t1.id, t2.id] });
     await setProps(t1.id, { [alt]: [t2.id] });
-    const s = await ops(ali, db, [{ op: 'update', id: alt, two_way: true, partner_name: 'Üst Ekran' }]);
-    const ust = pid(s, 'Üst Ekran');
+    const s = await ops(ali, db, [{ op: 'update', id: alt, two_way: true, partner_name: 'Üst öğe' }]);
+    const ust = pid(s, 'Üst öğe');
     expect(s.properties.find((p) => p.id === alt)!.config).toEqual({ target: db, partner: ust, limit: null });
     expect(s.properties.find((p) => p.id === ust)!.config).toEqual({ target: db, partner: alt, limit: null });
-    // The parent keeps its children and gains no parent (Atlas: "Transfer Merkezi".parent was its 3 children).
+    // The parent keeps its children and gains no parent (a parent row keeps its children as they were).
     expect(await propsOf(tm.id)).toEqual({ [alt]: [t1.id, t2.id] });
     expect(await propsOf(t1.id)).toEqual({ [alt]: [t2.id], [ust]: [tm.id] });
     expect(sorted((await propsOf(t2.id))[ust])).toEqual(sorted([tm.id, t1.id]));
     expect(await propsOf(solo.id)).toEqual({});
     // Off: the partner goes with its values; this side keeps its links one-way.
     const off = await ops(ali, db, [{ op: 'update', id: alt, two_way: false }]);
-    expect(off.properties.map((p) => p.name)).toEqual(['Ad', 'Alt Ekranlar']);
+    expect(off.properties.map((p) => p.name)).toEqual(['Ad', 'Alt öğeler']);
     expect(off.properties[1]!.config).toEqual({ target: db, partner: null, limit: null });
     expect(await propsOf(tm.id)).toEqual({ [alt]: [t1.id, t2.id] });
     expect(await propsOf(t1.id)).toEqual({ [alt]: [t2.id] });
@@ -483,8 +483,8 @@ describe('a self relation with a separate partner property (P7-R78, Atlas: Bağ�
     expect(relationsOf(cs).map((p) => [p.id, p.config.target, p.config.partner])).toEqual([[deps, copy, waiting], [waiting, copy, deps]]);
     const copied = (await e.DB.prepare(`SELECT id, title, props FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(copy).all<{ id: string; title: string; props: string }>()).results;
     const byTitle = new Map(copied.map((r) => [r.title, { id: r.id, props: JSON.parse(r.props ?? '{}') }]));
-    const c001 = byTitle.get('001 · Kulüp Finansı')!;
-    const c027 = byTitle.get('027 · Scout Ağı')!;
+    const c001 = byTitle.get('001 · Birinci')!;
+    const c027 = byTitle.get('027 · Üçüncü')!;
     expect(c027.props).toEqual({ [deps]: [c001.id] });
     expect(c001.props).toEqual({ [waiting]: [c027.id] });
     // A row copy: the copy depends on 001, so 001 waits for it too.
