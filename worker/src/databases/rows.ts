@@ -1081,7 +1081,7 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * must then be exactly the stored ones, in order (none for a new row), and an id-less page mention
  * (a placeholder that reached the store) is forged. url and files follow the same rules as above.
  */
-function hiddenPlan(
+export function hiddenPlan(
   schema: Schema,
   stored: Record<string, unknown> | null,
   input: Record<string, unknown>,
@@ -1175,7 +1175,7 @@ function hiddenPlan(
  * The pages of `ids` `by` sees: one D1 call, none for no ids. An agent never sees template content
  * (P7-R68); a web session's write (`session`) sees what its reads showed (P7-R92 F5).
  */
-async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>, session = false): Promise<Set<string>> {
+export async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>, session = false): Promise<Set<string>> {
   const seen = new Set<string>();
   if (ids.size === 0) return seen;
   const r = await ctx.d1.prepare(session && !by.noTemplates ? VISIBLE_SQL : VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();

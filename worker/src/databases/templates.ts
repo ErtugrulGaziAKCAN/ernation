@@ -52,7 +52,9 @@ import {
   refStatements,
   refsOf,
   SchemaDraft,
+  hiddenPlan,
   schemaLock,
+  seenPages,
   stageMirrors,
   stop,
   type Refs,
@@ -422,11 +424,18 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
       const [current] = await present(ctx, by, db, [row], vouched, known, people);
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: current!.values } };
     }
+    // A template's cells read masked as a row's do: the write takes the hidden references back the
+    // same way (rich text placeholders, a url read as none, files left out; P7-R103), and refuses a
+    // new one to a page the writer cannot see.
+    const plan = hiddenPlan(db.schema, row.values, raw as Record<string, unknown>, ctx.origin ?? '', tplId, 'ids');
+    const kept = plan.apply(await seenPages(ctx, by, plan.ids, true));
+    if (!kept.ok) return kept;
+    const input = kept.value;
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const convert = (prop: PropertyDef, value: unknown, r: Refs, current: unknown) =>
       normalizeTemplateValue(prop, value, { newId: randomId, isUser: (uid) => r.users.has(uid) || (Array.isArray(current) && current.includes(uid)) });
-    const applied = applyValues(draft, row, raw, refs, relations, convert);
+    const applied = applyValues(draft, row, input, refs, relations, convert);
     const now = Date.now();
     const changedValues = JSON.stringify(applied.values) !== JSON.stringify(row.values);
     const changedTitle = applied.title !== row.title;

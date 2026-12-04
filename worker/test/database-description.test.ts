@@ -382,3 +382,110 @@ describe('url and files values on /api (P7-R99): a hidden page reads as a missin
   });
 });
 
+describe('computed values over references to hidden pages (P7-R103)', () => {
+  it('a formula reading a rich text cell or a url that names a hidden page is restricted for an outsider on /api, /v1 and MCP; shown to whom sees the page', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db, schema } = await newDb(ali, 'Formüllü', [{ name: 'Not', type: 'rich_text' }, { name: 'Adres', type: 'url' }], [[bea, 'edit']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    const url = schema.properties.find((p) => p.name === 'Adres')!.id;
+    const s2 = await (await import('./db-helpers')).ops(ali, db, [
+      { op: 'add', property: { name: 'Metin', type: 'formula', config: { expression: 'prop("Not") + "!"' } } },
+      { op: 'add', property: { name: 'Bağ', type: 'formula', config: { expression: 'prop("Adres")' } } },
+    ]);
+    const f = s2.properties.find((p) => p.name === 'Metin')!.id;
+    const g = s2.properties.find((p) => p.name === 'Bağ')!.id;
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [note]: [text('Bkz. '), pageMention(secret, 'Gizli plan')], [url]: `${ORIGIN}/p/${secret}` } }] });
+    const row = (await json(made)).rows[0].id as string;
+    // The writer sees the page: the values are shown.
+    const aliRow = (await json(await send('GET', `/api/pages/${row}/properties`, ali))).row.values as Record<string, unknown>;
+    expect(aliRow[f]).toEqual({ t: 'text', v: 'Bkz. Gizli plan!' });
+    expect(aliRow[g]).toEqual({ t: 'text', v: `${ORIGIN}/p/${secret}` });
+    // The outsider: restricted, neither the title nor the id, on every /api read.
+    const restricted = { t: 'error', code: 'restricted' };
+    for (const res of [await send('POST', `/api/databases/${db}/query`, bea, {}), await send('GET', `/api/pages/${row}/properties`, bea)]) {
+      const body = await res.text();
+      expect(res.status, body).toBe(200);
+      expect(body).not.toContain('Gizli plan');
+      expect(body).not.toContain(secret);
+      const parsed = JSON.parse(body) as { rows?: { values: Record<string, unknown> }[]; row?: { values: Record<string, unknown> } };
+      const values = parsed.row?.values ?? parsed.rows![0]!.values;
+      expect(values[f]).toEqual(restricted);
+      expect(values[g]).toEqual(restricted);
+    }
+    // /v1 and MCP alike.
+    const token = await mintToken(bea);
+    const v1 = await SELF.fetch(`${ORIGIN}/v1/pages/${row}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+    const v1Text = await v1.text();
+    expect(v1.status, v1Text).toBe(200);
+    expect(v1Text).not.toContain('Gizli plan');
+    expect(v1Text).not.toContain(secret);
+    const mcp = JSON.stringify(await mcpOk(token, 'query', { database: db }));
+    expect(mcp).not.toContain('Gizli plan');
+    expect(mcp).not.toContain(secret);
+  });
+
+  it('D1 cost: a response whose computed values read no page reference makes no extra call; one that does makes one', async () => {
+    const other = await pageFor([[ali, 'full'], [bea, 'view']], 'Açık sayfa');
+    const { id: db, schema } = await newDb(ali, 'Ölçülen formül', [{ name: 'Not', type: 'rich_text' }], [[bea, 'edit']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    await (await import('./db-helpers')).ops(ali, db, [{ op: 'add', property: { name: 'Metin', type: 'formula', config: { expression: 'prop("Not")' } } }]);
+    const [plain, named] = (await json(await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Düz', values: { [note]: [text('metin')] } }, { title: 'Bahsetmeli', values: { [note]: [text('Bkz. ')] } }] }))).rows as { id: string }[];
+    const ws = e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+    const caller = { id: bea.id, role: bea.role };
+    const calls = async (id: string) =>
+      runInDurableObject(ws, async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const c = countingDb(real.DB);
+        holder.env = { ...real, DB: c.db };
+        try {
+          unwrapDb(await inst.rows(caller, [id], { one: true, origin: ORIGIN }));
+          return c.calls();
+        } finally {
+          holder.env = real;
+        }
+      });
+    await calls(plain!.id); // warm
+    const none = await calls(plain!.id);
+    // The same read over a value that mentions a page (not a row the DO knows): one lookup.
+    expect((await send('PATCH', `/api/pages/${named!.id}/properties`, ali, { values: { [note]: [text('Bkz. '), pageMention(other, 'Açık sayfa')] } })).status).toBe(200);
+    await calls(named!.id);
+    const one = await calls(named!.id);
+    // Without one: the row read's own access call only. With one: a single lookup for the cell and the formula that reads it.
+    const { id: bare } = await newDb(ali, 'Formülsüz', [{ name: 'Not', type: 'rich_text' }], [[bea, 'edit']]);
+    const [b] = (await json(await send('POST', `/api/databases/${bare}/rows`, ali, { rows: [{ title: 'Düz', values: {} }] }))).rows as { id: string }[];
+    await calls(b!.id);
+    const baseline = await calls(b!.id);
+    console.log(`row read: ${baseline} D1 calls with no formula, ${none} with a formula over plain text, ${one} over a page mention`);
+    expect(none).toBe(baseline);
+    expect(one).toBe(baseline + 1);
+  });
+});
+
+describe('template cells keep hidden references through a web edit (P7-R103)', () => {
+  it('a template cell written back keeps its hidden mention, url and file', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db, schema } = await newDb(ali, 'Şablonlu hücre', [{ name: 'Not', type: 'rich_text' }, { name: 'Adres', type: 'url' }, { name: 'Ekler', type: 'files' }], [[bea, 'edit']]);
+    const pid = (n: string) => schema.properties.find((p) => p.name === n)!.id;
+    const tpl = (await json(await send('POST', `/api/databases/${db}/templates`, ali, { title: 'Şablon' }))).template.id as string;
+    const hiddenFile = { name: 'gizli.pdf', url: `${ORIGIN}/p/${secret}` };
+    const value = { [pid('Not')]: [text('Bkz. '), pageMention(secret, 'Gizli plan')], [pid('Adres')]: `${ORIGIN}/p/${secret}`, [pid('Ekler')]: [hiddenFile] };
+    const w = await send('PATCH', `/api/pages/${tpl}/properties`, ali, { values: value });
+    expect(w.status, await w.clone().text()).toBe(200);
+    const read = await send('GET', `/api/pages/${tpl}/properties`, bea);
+    const readText = await read.text();
+    expect(readText).not.toContain(secret);
+    const shown = (JSON.parse(readText) as { row: { values: Record<string, unknown> } }).row.values;
+    expect(shown[pid('Not')]).toEqual([text('Bkz. '), masked]);
+    const back = await send('PATCH', `/api/pages/${tpl}/properties`, bea, { values: { [pid('Not')]: [text('Bakınız: '), masked], [pid('Adres')]: null, [pid('Ekler')]: [] } });
+    const backText = await back.text();
+    expect(back.status, backText).toBe(200);
+    expect(backText).not.toContain(secret);
+    const stored = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(tpl).first<string>('props'))!) as Record<string, unknown>;
+    expect(stored[pid('Not')]).toEqual([text('Bakınız: '), pageMention(secret, 'Gizli plan')]);
+    expect(stored[pid('Adres')]).toBe(`${ORIGIN}/p/${secret}`);
+    expect(stored[pid('Ekler')]).toEqual([hiddenFile]);
+    expect(await refusal(await send('PATCH', `/api/pages/${tpl}/properties`, bea, { values: { [pid('Not')]: [text('yok')] } }))).toMatchObject({ status: 409, code: 'hidden_reference_changed' });
+  });
+});
+
