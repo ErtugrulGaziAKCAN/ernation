@@ -196,6 +196,8 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
    $M preflight --run canli --target production
    ```
 
+   **Paylaşılacak sayfalar** (Task 11c'den, P8-R106): preflight okumanın dışında kalan ilişki değerlerini, sayfa ve veritabanı bahsetmelerini ve sayfa bağlantılarını `report/preflight-share.json`'a yalnız kimlikleriyle yazar ("shares" denetimi; uyarıdır, durdurmaz). **(kullanıcı)** bu sayfaları Notion'da "ErNation taşıma" bağlantısıyla paylaşır ve `extract` yeniden çalıştırılır, ya da bu bağlantıların düşmesini kabul eder (verify onları fark olarak listeler).
+
 5. **(kullanıcı) Her yükleme gününden ve kapatmadan önce Time Travel yer imi:** geri dönüşün (§7) hangi ana döneceği hafızaya bırakılmaz. Çıktıdaki yer imini (bookmark) ve saati `$RUN/canli/bookmarks.txt`'e ekleyin:
 
    ```sh
@@ -204,31 +206,39 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
    İlk yer imi taşımayı başlatmadan hemen önce (§4.3'ten önce) alınır.
 6. **Her yükleme gününden önce (kullanıcı):** Cloudflare paneli › Storage & databases › D1 › her veritabanının Metrics sekmesi: son 3 günün "Rows written" değerleri (ErNation ve Atlas'ın D1'i, staging duruyorsa o da). Denetleyici en yüksek günün, içe aktarmanın kendi yazmaları çıkarılmış toplamını `otherWritesPerDay`'e yazar (F30); bütçe `min(70.000, 100.000 − otherWritesPerDay − 10.000)` olur.
-7. Her gün, bitene dek (bütçe dolunca 75 koduyla durur; 03:00 TSİ'den sonra aynı komut kaldığı yerden sürer; hesaplama 00:00–07:00 penceresinde kendiliğinden):
+7. **Yükleme takvimi (P8-R106).** D1'in günlük yazma sınırı 00:00 UTC'de, yani **03:00 TSİ**'de sıfırlanır; günlük, satırları UTC gününe göre sayar. Yükleme bir UTC gününün akşamı (~20:00 TSİ) başlatılır: önce o günün kalan bütçesini kullanır, bütçe dolunca çıkmaz, 03:05 TSİ'yi (00:00 UTC + 5 dk pay) bekler ve ertesi günün bütçesiyle kendiliğinden sürer. ~112.000 satırlık yükleme böylece iki UTC gününün bütçesiyle tek bir gecede biter. Mac güç adaptörüne takılı, kapağı açık; `caffeinate -dims` ekranı, diski ve sistemi uyutmaz:
 
    ```sh
-   $M load --run canli --target production
+   caffeinate -dims $M load --run canli --target production
    ```
+
+   Hesaplama 00:00–07:00 TSİ penceresinde kendiliğinden çalışır (03:00'ten sonra yeni günün bütçesiyle). Durdurulursa (Ctrl-C) aynı komut kaldığı yerden sürer. `--no-wait` eski davranıştır: bütçe dolunca 75 koduyla çıkar, 03:00 TSİ'den sonra aynı komut kaldığı yerden sürer.
 
    Sonra `$M verify --run canli --accept "$RUN/canli/accepted.json"`.
 8. Her sabah: `GET /api/import/status` (Ayarlar'daki sayılar) "Salt okunur sayfa"nın büyüdüğünü, Worker günlüklerinde `import_locked`'ın yalnız taşınan kimliklerde olduğunu gösterir (`npx wrangler tail ernation --format json --config worker/wrangler.jsonc`); sıradan bir yazma reddedilmez.
 
 ## 5. Geçiş (bir gece)
 
-`blockComments: all` (§4.2, P8-R98) satırlardaki her blok yorumunu okur: son farkın yorum taraması ~63.000 Notion çağrısıdır, 2,5 istek/sn ile **~7 saat**. Bu taramayı Task 11c'nin `delta --comments-sweep`'i yapar (P8-R99: her sayfanın ve her satır bloğunun yorumları baştan okunur); bu dalın `delta`'sı yalnız sayfa düzeyindeki yorumları yeniden okur, geçişten önce Task 11c birleşmiş olmalı. Geçiş bu yüzden bir gece sürer: akşam dondurulur, gece okunur ve yüklenir, sabah doğrulanıp kapatılır. Beklenen süreler:
+`blockComments: all` (§4.2, P8-R98) satırlardaki her blok yorumunu okur: son farkın yorum taraması ~60.000 Notion çağrısıdır, 2,5 istek/sn ile **~6 sa 40 dk** (Task 11c'nin ölçümü). Bu taramayı Task 11c'nin `delta --comments-sweep`'i yapar (P8-R99: her sayfanın ve her satır bloğunun yorumları baştan okunur); bu dalın `delta`'sı yalnız sayfa düzeyindeki yorumları yeniden okur, geçişten önce Task 11c birleşmiş olmalı. Geçiş bu yüzden bir gece sürer: akşam dondurulur, gece okunur ve yüklenir, sabah doğrulanıp kapatılır. Beklenen süreler:
 
 | Adım | Ne zaman | Süre |
 |---|---|---|
 | Duyuru | bir gün önce | — |
 | Notion ve ErNation dondurma | akşam ~19:00 | 15 dk |
-| Son fark: okuma (her sayfa ve her satır bloğunun yorumları) | 19:15 → ~02:30 | ~7 sa |
-| Son fark: yükleme ve hesaplama (gece penceresi) | ~02:30 → ~03:30 | ≤ 1 sa |
+| Son fark: okuma (her sayfa ve her satır bloğunun yorumları) | 19:15 → ~02:00 | ~6 sa 40 dk |
+| Son fark: yükleme ve hesaplama (gece penceresi; bütçe biterse 03:05 TSİ'de yeni günle sürer) | ~02:00 → ~03:30 | ≤ 1,5 sa |
 | Doğrulama | sabah ~08:00 | 15–30 dk |
 | Kapatma ve kapatma yanıtı | ~08:30 | 5–10 dk |
 | ErNation'ı açma | ~09:00 | — |
 
 1. **(kullanıcı)** geçiş gecesini seçer ve ekibe bir gün önce duyurur: akşam 19:00'dan sabah ErNation açılana dek Notion'da da ErNation'da da düzenleme yapılmaz (kapatma oda dönemini değiştirir, dönemin üstünden açık kalan sekmenin gönderilmemiş düzenlemesi kaybolur, P8-R84).
-2. **(kullanıcı)** akşam dondurma: Notion'da her üst düzey sayfa ve veritabanında ••• › Kilitle, teamspace'in varsayılan erişimi "Görüntüleyebilir"; ErNation'ın açık bütün sekmeleri ve masaüstü pencereleri kapatılır. Kilitle yorumları durdurmaz: yorum dondurması duyuruya ve görüntüleme erişimine dayanır. Kapatmadan önceki son yer imi alınır (§4.5).
+2. **(kullanıcı)** akşam dondurma, **`migrate freeze` ile başlar** (Task 11c): dondurmanın başladığı an çalıştırmaya yazılır (`map/freeze.json`); yorum taraması yalnız bundan sonra başlamış yarım bir geçişi sürdürür, önceki bir taramanın yarısını değil:
+
+   ```sh
+   $M freeze --run canli
+   ```
+
+   Sonra Notion'da her üst düzey sayfa ve veritabanında ••• › Kilitle, teamspace'in varsayılan erişimi "Görüntüleyebilir"; ErNation'ın açık bütün sekmeleri ve masaüstü pencereleri kapatılır. Kilitle yorumları durdurmaz: yorum dondurması duyuruya ve görüntüleme erişimine dayanır. Kapatmadan önceki son yer imi alınır (§4.5).
 3. **(kullanıcı)** Gece: son fark, her sayfanın ve satır bloğunun yorumlarıyla (Task 11c'nin tam taraması). Mac'in güç adaptörü takılı, kapağı açık kalır; `caffeinate -dims` ekranı, diski ve sistemi uyutmaz (kapak kapanınca `-i` Mac'i uyanık tutmaz):
 
    ```sh
@@ -281,13 +291,13 @@ Notion hâlâ kaynaktır; sıradan ErNation düzenlemeleri korunur.
 
 1. **Önce yükleme durur:** çalışan `load` ya da `delta` bitirilir ya da durdurulur (Ctrl-C; günlüğü kaldığı yeri tutar) ve yeniden başlatılmaz. Atma anahtarları iptal eder; süren bir yükleme 401 alır.
 2. **(kullanıcı)** Ayarlar › Notion'dan taşıma › **Taşımayı at**. Onay penceresi silinecek öğe sayısını söyler. Taşımanın getirdiği her sayfa, veritabanı ve satır, dosyaları, yorumları ve odalarıyla kalıcı olarak silinir ("Kalıcı olarak sil"in yoluyla, `POST /api/import/runs/:id/discard`; sahibin web oturumu ister, içe aktarma anahtarı ve erişim anahtarları reddedilir). Pencere çağrıları bitene dek sürdürür; üç çağrı üst üste ilerlemezse durur ve hatayı söyler, yeniden basınca kaldığı yerden sürer. Odalar sıfırlanarak boşaltılır, Workspace DO taşımanın veritabanlarını unutur. Bitince değişiklik günlüğünün ve oda döneminin ikisi de değişir, taşıma "atıldı" olur ve bir daha açılmaz.
-3. **D1 maliyeti** (ölçülen, 6.000 satır ve 50 sayfa, `worker/test/import-discard-cost.test.ts`): ~148 çağrı, **~678.000 satır okuma, ~36.500 satır yazma** (sayfa başına ~6: sayfa, dizinleri, arama satırları, oda kuyruğunun girişi ve çıkışı). Günün yazma bütçesine (§4.6) sığmalı: yükleme gününde atılacaksa o günün yüklemesi yapılmaz.
+3. **D1 maliyeti ve günler** (ölçülen, `worker/test/import-discard-cost.test.ts`, P8-R105): provanın boyunda, içerikli bir taşıma (20 veritabanında 6.000 satır, 50 sayfa; her nesnenin içe aktarma kaydı, ~200 dosya ve kayıtları, 4.400 gövde kabı, 6.000 sayfa bağlantısı, sürümler, 24 yorum dizisi ve 48 yorum, aranabilir metin): **149 çağrı, ~754.000 satır okuma, ~54.000 satır yazma** (sayfa başına ~9). Atma günde en çok **60.000 satır yazar, 2,5 M satır okur** (D1'in ücretsiz planı 100.000 / 5 M; bir çağrı en çok ~20.000 yazar, ekibe en az 20.000 kalır). Sınıra gelince pencere "Bugünün D1 payı doldu" der ve durur, hiçbir şey baştan başlamaz; **03:00 TSİ'den (00:00 UTC) sonra** yeniden "Taşımayı at"a basılır, kaldığı yerden sürer. Beklenen süre tam boy bir taşıma için **bir gün** (~54.000 yazma); gövdeleri daha ağır bir taşımada iki gün. Yükleme gününde atılacaksa o günün yüklemesi yapılmaz (ikisi aynı bütçeyi paylaşır).
 4. Notion kaynak olarak kalır; istenirse sonra yeni bir taşıma başlatılır (§4.3): Notion kimlikleri yeni taşıma için yenidir.
 5. Taşımanın oluşturduğu teamspace'ler boşalır ama kalır; **(kullanıcı)** Ayarlar'dan arşivler. Yer tutucu kişiler kalır (listelenmez).
 
 ### 7.2 Kapatmadan sonra: D1 Time Travel (yalnız 7 gün içinde, kurala göre)
 
-Sıra değişmez (P8-R101): **bakım açık → D1 geri yükleme → oda sıfırlama (sonunda oda dönemi) → dosya parçaları → bakım kapalı.** Bakım açıkken her yazma (uygulama, AI'lar, `/v1`, MCP, taşıma aracı) 503 `maintenance` ile bekler, okumak serbesttir; odalar bağlantı almaz, açık bağlantılar bir sonraki erişim denetiminde kapanır ve hiçbir oda D1'e gövde yazamaz. Böylece geri yüklemeden sonra eski belgeyi tutan bir oda geri alınmış D1'e yazamaz.
+Sıra değişmez (P8-R101): **bakım açık → D1 geri yükleme → oda sıfırlama (sonunda oda dönemi) → dosya parçaları → bakım kapalı.** Bakım açıkken her yazma (uygulama, AI'lar, `/v1`, MCP, taşıma aracı) 503 `maintenance` ile bekler, okumak serbesttir (`/v1`'in POST okumaları dahil: veri kaynağı sorgusu, arama); odalar bağlantı almaz (1013), açık bağlantılar bir sonraki erişim denetiminde kapanır ve hiçbir oda D1'e gövde yazamaz. Arka planda kendiliğinden yazanlar da bekler (P8-R105): günlük cron'un hiçbir işi çalışmaz, Workspace DO'nun alarmı (veritabanı sürümleri, ilişki temizliği, dolum, yeniden hesaplama) 5 dakikada bir yeniden bakar, odaların otomatik sürümleri, okumayla yazılan `block_index` kayıtları ve yorum kimliği taşımaları reddedilir. Açık sekmeler 1013'te hemen yeniden bağlanmaz: 1 sn'den başlayıp ikiye katlanarak 30 sn'ye kadar bekler ve sayfada "Bakım yapılıyor" yazar. Böylece geri yüklemeden sonra eski belgeyi ya da önbelleği tutan hiçbir şey geri alınmış D1'e yazamaz. Odaları yeniden yükleme ve dosya parçalarını temizleme **yalnız bakım açıkken** çalışır (yoksa 409 `maintenance_required`; Ayarlar'daki düğmeler bakım kapalıyken pasiftir ve nedenini söyler).
 
 0. **(kullanıcı)** Ekibe duyurulur; açık bütün ErNation sekmeleri ve masaüstü pencereleri kapatılır, AI ajanları, `/chairman-memory` becerisi ve Atlas durdurulur.
 1. **(kullanıcı) Bakımı aç:** Ayarlar › Notion'dan taşıma › Bakım › **Bakımı aç**. En az bir dakika beklenir (`ROOM_RECHECK_MS`: açık odalar bu sürede kapanır; odaların son kopyaları en çok 30 sn sonra yazılmak istenir ve reddedilir).
@@ -298,14 +308,14 @@ Sıra değişmez (P8-R101): **bakım açık → D1 geri yükleme → oda sıfır
      && npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "INSERT INTO meta (key, value) VALUES ('maintenance', '1') ON CONFLICT (key) DO UPDATE SET value = '1'; UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
    ```
 
-3. **(kullanıcı) Odaları D1'den yeniden yükle:** Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; bakımda açıktır). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz. İlk çağrı Workspace DO'sunun önbelleğini bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); her çağrı sıradaki 40 sayfanın odasını boşaltır, açık bağlantılarını 4410 (`stale`) ile kapatır (cihaz kopyasını bırakıp yeniden yükler, "silindi" demez) ve yerini sunucuda tutar: hata olursa yeniden basınca kaldığı yerden sürer, üç çağrı üst üste ilerlemezse pencere durur ve söyler. **Son çağrı oda dönemini yeni, rastgele bir değere taşır** (`bumpRoomsEpoch`; asla `+1` değil, P9-R57: geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar). Sıfırlama yarıda kalır ve elle dönem gerekirse:
+3. **(kullanıcı) Odaları D1'den yeniden yükle:** Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; yalnız bakım açıkken, P8-R105: bakım kapalıyken geri yüklenen dönemi taşıyan bir cihaz kopyası, son dönem değişmeden sıfırlanmış bir odaya bağlanıp geri alınan düzenlemeleri geri getirebilirdi). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz. İlk çağrı Workspace DO'sunun önbelleğini bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); her çağrı sıradaki 40 sayfanın odasını boşaltır, açık bağlantılarını 4410 (`stale`) ile kapatır (cihaz kopyasını bırakıp yeniden yükler, "silindi" demez) ve yerini sunucuda tutar: hata olursa yeniden basınca kaldığı yerden sürer, üç çağrı üst üste ilerlemezse pencere durur ve söyler. **Son çağrı oda dönemini yeni, rastgele bir değere taşır** (`bumpRoomsEpoch`; asla `+1` değil, P9-R57: geri sarılmış bir D1'de `+1`, geri sarılan andan sonra yapılmış cihaz kopyalarının zaten taşıdığı değere düşer ve onların eski düzenlemeleri odaya geri akar). Sıfırlama yarıda kalır ve elle dönem gerekirse:
 
    ```sh
    npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'"
    ```
 
    **Bilinen boşluk (P9 F7):** oda D1'den yeniden yüklenirken metindeki yorum işaretleri (vurgular ve odanın yorum dizisi eşlemesi) yeniden kurulmaz. Yorum dizileri (yorum paneli, yanıtlar, çözme) çalışmaya devam eder, ama metindeki vurguları kaybolur; Plan 9 Task 2 onları yeniden kuracak.
-4. **(kullanıcı) Sahipsiz dosya parçaları:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, `files` satırları geri yüklemeyle gider; hiçbir temizlik onlara ulaşmaz (D1'de olmayan bir sayfayı hiçbir çöp ya da cron silmez), kendiliğinden hiç gitmezler. Ayarlar › Bakım › **Sahipsiz dosya parçalarını temizle** (`POST /api/workspace/files/reconcile`; yalnız bakım açıkken, sahibin web oturumu, çağrı başına en çok 6.000 dosya kimliği, kaldığı yerden sürer) D1'de satırı olmayan dosyaların parçalarını siler. Shard sayaçları D1'den gelir, geri yüklemeyle zaten doğrudur.
+4. **(kullanıcı) Sahipsiz dosya parçaları:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, `files` satırları geri yüklemeyle gider; hiçbir temizlik onlara ulaşmaz (D1'de olmayan bir sayfayı hiçbir çöp ya da cron silmez), kendiliğinden hiç gitmezler. Ayarlar › Bakım › **Sahipsiz dosya parçalarını temizle** (`POST /api/workspace/files/reconcile`; yalnız bakım açıkken, sahibin web oturumu, çağrı başına en çok 6.000 dosya kimliği, kaldığı yerden sürer) D1'de satırı olmayan dosyaların parçalarını siler. Sekiz shard'ın hepsini tarar (P8-R105): yer iminden sonra ilk kez kullanılan bir shard geri yüklenen `file_shards`'ta yoktur. Shard sayaçları D1'den gelir, geri yüklemeyle zaten doğrudur.
 5. **(kullanıcı) Bakımı kapat:** Ayarlar › Bakım › **Bakımı kapat**. Sonra ekibe duyurulur; AI'lar ve Atlas yeniden başlatılır.
 6. Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
 

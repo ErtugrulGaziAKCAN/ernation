@@ -47,12 +47,20 @@ describe('POST /api/workspace/rooms/reset', () => {
     expect(await stored(pages[0]!)).toEqual(['eski-kopya']);
   });
 
+  it('needs maintenance on (P8-R105): without it a device copy carrying the restored epoch could reach a room already reset', async () => {
+    expect(await codeOf(await reset(owner))).toEqual({ status: 409, code: 'maintenance_required' });
+    expect(await stored(pages[0]!)).toEqual(['eski-kopya']);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM meta WHERE key = 'room_reset_cursor'`).first('n')).toBe(0);
+  });
+
   it('empties every room in id order over calls that keep their place, closes sockets as stale (4410), forgets the cache, and bumps the rooms epoch at the end', async () => {
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.get(db) !== undefined)).toBe(true);
     const epochBefore = await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value');
     // An open page: its socket is closed as stale (the device drops its copy and reloads), never as deleted.
     const open = await connectRoom(pages[2]!, { cookie: owner.cookie, query: '?epoch=new' });
     await open.synced;
+    // Maintenance on (the reset requires it); the socket stays until its next recheck or the reset.
+    expect((await send('POST', '/api/workspace/maintenance', owner, { on: true })).status).toBe(200);
     let total = 0;
     let calls = 0;
     const cursors: (string | null)[] = [];

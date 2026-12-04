@@ -23,6 +23,12 @@ export const maintenanceIn = (r: D1Result | undefined): boolean => (r?.results[0
  */
 export const MAINTENANCE_ABORT_SQL = `SELECT CASE WHEN EXISTS (SELECT 1 FROM meta WHERE key = 'maintenance' AND value = '1') THEN json('maintenance') END`;
 
+/**
+ * When a background writer that found the flag on looks again (the Workspace DO's alarm, P8-R105):
+ * its due work waits, never runs early from a cache the restore made stale.
+ */
+export const MAINTENANCE_RETRY_MS = 5 * 60_000;
+
 /** Writes the owner needs during maintenance. */
 const OPEN_DURING_MAINTENANCE = new Set(['/api/workspace/maintenance', '/api/workspace/rooms/reset', '/api/workspace/files/reconcile']);
 

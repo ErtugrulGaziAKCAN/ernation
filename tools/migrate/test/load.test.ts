@@ -9,6 +9,7 @@ import { deltaSince, extract } from '../src/extract/walk';
 import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
+import { loadWaiting, ROLLOVER_MARGIN_MS } from '../src/load/wait';
 import { delta } from '../src/load/delta';
 import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
 import { BatchSizer, ErnationClient, LoadStop, load, packRecords, recordCloseAnswer, sendRecords, type LoadResult } from '../src/load/send';
@@ -310,6 +311,38 @@ describe('load', () => {
       expect((await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten).toBeLessThanOrEqual(40);
     }
     expect(days).toBeGreaterThan(1);
+    for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
+  });
+
+  it('P8-R106: at the day\'s budget `load` waits for 00:00 UTC (03:00 TSİ) and goes on in the same run, never exiting; --no-wait exits 75', async () => {
+    await extracted();
+    const ern = fake({ rowsWritten: () => 2 });
+    // The evening of a UTC day (21:00 TSİ): the load starts on that day's budget.
+    const clock = { t: Date.parse('2026-11-26T18:00:00.000Z') };
+    const budget = { d1WriteBudget: 40, batchWriteReserve: 26 };
+    const wakes: number[] = [];
+    const lines: string[] = [];
+    const wait = (on: boolean) =>
+      loadWaiting(() => runLoad(ern, { clock, config: budget }), {
+        wait: on,
+        now: () => clock.t,
+        sleep: async (ms) => {
+          wakes.push(clock.t + ms);
+          clock.t += ms;
+        },
+        log: (line) => lines.push(line),
+      });
+    // --no-wait: as before, one day's share and exit 75.
+    expect(await wait(false)).toMatchObject({ exitCode: 75, stoppedForBudget: true });
+    expect(wakes).toEqual([]);
+    // Waiting: it sleeps to each UTC rollover (plus a margin), then goes on, until everything is loaded.
+    const done = await wait(true);
+    expect(done.exitCode).toBe(0);
+    expect(wakes.length).toBeGreaterThan(0);
+    // Each wake is a UTC rollover plus the margin: the first at 03:05 TSİ the next morning.
+    expect(wakes[0]).toBe(Date.parse('2026-11-27T00:00:00.000Z') + ROLLOVER_MARGIN_MS);
+    for (const at of wakes) expect(at % 86_400_000).toBe(ROLLOVER_MARGIN_MS);
+    expect(lines.some((l) => l.includes('00:00 UTC'))).toBe(true);
     for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
   });
 

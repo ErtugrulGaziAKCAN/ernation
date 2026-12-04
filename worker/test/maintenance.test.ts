@@ -22,6 +22,10 @@ const e = env as unknown as Env;
 let owner: Who;
 let member: Who;
 let page = '';
+/** A page whose room nothing opened before the refusal test (so no recheck can close it in its place). */
+let fresh = '';
+/** A database (its data source id is its id): /v1's POST query is a read. */
+let table = '';
 let token = '';
 let importKey = '';
 
@@ -38,6 +42,8 @@ beforeAll(async () => {
   member = await newUser(owner, 'uye@bakim.test', 'member');
   const ts = await createTeamspace(owner, 'Bakım', 'open');
   page = await insertPage({ title: 'Bakım sayfası', createdBy: owner.id, teamspace: ts });
+  fresh = await insertPage({ title: 'Hiç açılmamış', createdBy: owner.id, teamspace: ts });
+  table = (await json(await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Bakım tablosu', properties: [] }))).page.id;
   token = await mintToken(owner);
   importKey = (await json(await send('POST', '/api/import/runs', owner, {}))).key;
 });
@@ -47,6 +53,9 @@ describe('maintenanceApplies (the write rows of the capability table)', () => {
     expect(maintenanceApplies('PATCH', `/api/pages/${page}`)).toBe(true);
     expect(maintenanceApplies('POST', '/api/import/batch')).toBe(true);
     expect(maintenanceApplies('POST', '/v1/pages')).toBe(true);
+    // /v1's POST reads have read rows (P8-R105).
+    expect(maintenanceApplies('POST', `/v1/data_sources/${page}/query`)).toBe(false);
+    expect(maintenanceApplies('POST', '/v1/search')).toBe(false);
     expect(maintenanceApplies('GET', `/api/pages/${page}`)).toBe(false);
     expect(maintenanceApplies('POST', '/api/search')).toBe(false);
     expect(maintenanceApplies('POST', `/api/databases/${page}/query`)).toBe(false);
@@ -93,6 +102,8 @@ describe('POST /api/workspace/maintenance', () => {
     expect((await send('GET', `/api/pages/${page}`, owner)).status).toBe(200);
     expect((await send('POST', '/api/search', owner, { q: 'bakım' })).status).toBe(200);
     expect((await v1('GET', `/pages/${page}`)).status).toBe(200);
+    expect((await v1('POST', `/data_sources/${table}/query`, {})).status).toBe(200);
+    expect((await v1('POST', '/search', { query: 'bakım' })).status).toBe(200);
     expect((await runTool(ctx, 'fetch', { id: page })).isError).toBe(false);
     expect((await send('GET', '/auth/me', owner)).status).toBe(200);
     // The import key's writes wait too (its reads go on).
@@ -100,8 +111,9 @@ describe('POST /api/workspace/maintenance', () => {
     expect(await codeOf(await send('POST', '/api/import/runs', owner, {}))).toEqual({ status: 503, code: 'maintenance' });
     expect(await codeOf(await SELF.fetch(`${ORIGIN}/api/import/users`, { method: 'POST', headers: { authorization: `Bearer ${importKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ users: [] }) }))).toEqual({ status: 503, code: 'maintenance' });
     expect((await SELF.fetch(`${ORIGIN}/api/import/status`, { headers: { authorization: `Bearer ${importKey}` } })).status).toBe(200);
-    // Rooms refuse a connection (1013, try again later).
-    const c = await connectRoom(page, { cookie: owner.cookie, query: '?epoch=new' });
+    // Rooms refuse a connection at connect (1013, try again later): a room nothing opened before, so
+    // its access recheck (60 s) cannot be what closes it.
+    const c = await connectRoom(fresh, { cookie: owner.cookie, query: '?epoch=new' });
     await until(() => c.closed !== null, 3000, 'the close');
     expect(c.closed).toMatchObject({ code: 1013, reason: 'maintenance' });
     // A room's D1 copy is refused: the batch aborts and the body stays.

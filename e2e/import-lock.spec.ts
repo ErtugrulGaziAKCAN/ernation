@@ -152,18 +152,25 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   // runs to the end, and the page then loads from D1 and edits.
   await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   await win.getByRole('tab', { name: 'Notion\'dan taşıma' }).click();
-  // The maintenance flag (P8-R101): on, writes wait; off again.
+  // The maintenance flag (P8-R101): the reset and the chunk reconcile wait for it, and say why (P8-R105).
   const maint = panel.getByTestId('maintenance-state');
   await expect(maint).toHaveText('Bakım kapalı.');
+  await expect(panel.getByRole('button', { name: "Odaları D1'den yeniden yükle" })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Sahipsiz dosya parçalarını temizle' })).toBeDisabled();
+  await expect(panel.getByTestId('maintenance-needed')).toBeVisible();
   await panel.getByRole('button', { name: 'Bakımı aç' }).click();
   await expect(maint).toHaveText('Bakım açık: yazmalar bekliyor.');
-  await panel.getByRole('button', { name: 'Bakımı kapat' }).click();
-  await expect(maint).toHaveText('Bakım kapalı.');
+  await expect(panel.getByTestId('maintenance-needed')).toHaveCount(0);
   await panel.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
   const reset = owner.getByRole('dialog', { name: "Odaları D1'den yeniden yükle" });
   await expect(reset).toContainText('Yalnız D1 geri yüklemesinden sonra yapın.');
   await reset.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
   await expect(owner.getByText(/^Odalar sıfırlandı: \d+\.$/)).toBeVisible({ timeout: 15_000 });
+  // The page open behind Settings reopened in place and the room refused it (1013): it says so and
+  // backs off instead of reconnecting every 100 ms.
+  await expect(owner.getByTestId('room-maintenance')).toHaveCount(1, { timeout: 15_000 });
+  await panel.getByRole('button', { name: 'Bakımı kapat' }).click();
+  await expect(maint).toHaveText('Bakım kapalı.');
   await owner.keyboard.press('Escape');
   await open(owner, P);
   await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });

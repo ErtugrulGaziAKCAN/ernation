@@ -215,6 +215,37 @@ describe('room.ts and the rooms epoch', () => {
     expect(provider.connects).toBe(3);
   });
 
+  it('a 1013 close (the owner\'s maintenance, P8-R105) backs off as a 1011 does, never the library\'s 100 ms; the room says maintenance until a hello', async () => {
+    const { room, provider } = await open(false);
+    expect(room.maintenance.get()).toBe(false);
+    // The room accepts the socket, then closes it: the library would retry at once.
+    provider.emit('connection-close', { code: 1013 });
+    expect(provider.shouldConnect).toBe(false);
+    expect(room.maintenance.get()).toBe(true);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(provider.connects).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(provider.connects).toBe(1);
+    // Refused again at once on its connect: the wait doubles (2 s, then 4 s), so a long maintenance
+    // costs one try every 30 s at most.
+    provider.emit('connection-close', { code: 1013 });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(provider.connects).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(provider.connects).toBe(2);
+    for (let i = 0; i < 8; i++) {
+      provider.emit('connection-close', { code: 1013 });
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(provider.connects).toBe(10);
+    provider.emit('connection-close', { code: 1013 });
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(provider.connects).toBe(10);
+    // Maintenance over: the hello clears the notice and the schedule starts over.
+    hello(provider, '0');
+    expect(room.maintenance.get()).toBe(false);
+  });
+
   it('another close code retries nothing by itself and a destroyed room never reconnects', async () => {
     const { room, provider } = await open(false);
     provider.emit('connection-close', { code: 1006 });

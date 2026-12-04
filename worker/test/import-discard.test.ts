@@ -8,6 +8,7 @@ import { bootstrapOwner, mintToken, newUser, ORIGIN, send, type Who } from './he
 import { codeOf, importFixture, stampImported, uploadText, workspaceStub, type ImportFixture } from './import-helpers';
 import { countingEnv } from './helpers';
 import type { Workspace } from '../src/databases/workspace-do';
+import { connectRoom, until } from './room-client';
 
 // Throwing an open import run away before close (Plan 8 Task 12, P8-R97): the owner's web session
 // only; every page, database and row the run made goes for good through the trash purge's own
@@ -19,6 +20,8 @@ let owner: Who;
 let member: Who;
 let fx: ImportFixture;
 let key = '';
+/** A database of the run that nothing relates to: no cleanup reads it, so only `forget` evicts it. */
+let lone = '';
 /** Pages one call deletes here (IMPORT_DISCARD_BATCH below), and rows the run made besides R: several calls delete. */
 const BATCH = 60;
 const EXTRA = 100;
@@ -70,6 +73,11 @@ beforeAll(async () => {
   // An ordinary row's one-way relation into the run's row (made before the run locked it).
   expect((await send('PATCH', `/api/pages/${fx.S}/properties`, owner, { values: { [fx.tek]: [fx.R] } })).status).toBe(200);
   await stampImported(fx);
+  lone = (await json(await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: fx.teamspace }, title: 'Yalnız', properties: [] }))).page.id;
+  await e.DB.batch([
+    e.DB.prepare('UPDATE pages SET import_run = ?2 WHERE id = ?1').bind(lone, fx.run),
+    e.DB.prepare(`INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at) VALUES (?1, 'database', ?2, 'h', ?3, 1)`).bind(`notion-${lone}`, lone, fx.run),
+  ]);
   await e.DB.prepare(
     `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
      INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, import_run)
@@ -88,12 +96,30 @@ describe('POST /api/import/runs/:id/discard', () => {
     const token = await mintToken(owner);
     expect(await codeOf(await discard(null, fx.run, { authorization: `Bearer ${token}` }))).toEqual({ status: 403, code: 'import_session_required' });
     expect((await discard(null, fx.run, { authorization: `Bearer ${key}` })).status).toBe(401);
-    expect(await count('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1', fx.run)).toBe(EXTRA + 3);
+    expect(await count('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1', fx.run)).toBe(EXTRA + 4);
     expect(await meta('rooms_epoch')).toBe('0');
   });
 
   it('deletes every page of the run in resumable calls, drains their rooms, keeps ordinary content, then moves both epochs and marks the run discarded', async () => {
     const epoch = await meta('epoch');
+    // The Workspace DO holds the run's databases (a read loads them), so their eviction below means something.
+    for (const d of [fx.D, lone]) {
+      expect((await send('POST', `/api/databases/${d}/query`, owner, { page_size: 1, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' })).status).toBe(200);
+      expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.get(d) !== undefined)).toBe(true);
+    }
+    // The imported page's room is in memory with a socket: the drain's reset must end that instance.
+    const open = await connectRoom(fx.P, { cookie: owner.cookie, query: '?epoch=new' });
+    await open.synced;
+    // The day's D1 budget for discards is spent (P8-R105): the call deletes nothing and says when it
+    // may go on (00:00 UTC); nothing is restarted.
+    const today = new Date().toISOString().slice(0, 10);
+    await e.DB.prepare(`INSERT INTO meta (key, value) VALUES ('discard_day', ?1)`).bind(JSON.stringify({ day: today, read: 0, written: 60_000 })).run();
+    const paused = (await (await discard(owner, fx.run)).json()) as { done: boolean; paused?: boolean; resume_at?: number; deleted: number; drained: number; pages_left: number };
+    const midnight = new Date(`${today}T00:00:00Z`).getTime() + 86_400_000;
+    expect(paused).toMatchObject({ done: false, paused: true, resume_at: midnight, deleted: 0, drained: 0, pages_left: EXTRA + 4 });
+    expect(await count('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1', fx.run)).toBe(EXTRA + 4);
+    // The next UTC day: it goes on, and every call adds its rows to that day's tally.
+    await e.DB.prepare(`UPDATE meta SET value = ?1 WHERE key = 'discard_day'`).bind(JSON.stringify({ day: '2000-01-01', read: 0, written: 99_999 })).run();
     const calls: { done: boolean; pages_left: number; rooms_left: number }[] = [];
     for (let i = 0; i < 30; i++) {
       const res = await discard(owner, fx.run);
@@ -106,6 +132,10 @@ describe('POST /api/import/runs/:id/discard', () => {
       }
     }
     expect(calls.length).toBeGreaterThan(1);
+    const tally = JSON.parse((await meta('discard_day'))!) as { day: string; read: number; written: number };
+    expect(tally.day).toBe(today);
+    expect(tally.written).toBeGreaterThan(EXTRA);
+    expect(tally.read).toBeGreaterThan(0);
     expect(calls[0]!.pages_left).toBeGreaterThan(0);
     expect(calls.at(-1)).toMatchObject({ done: true, pages_left: 0, rooms_left: 0 });
     // The run's pages, files, items and queue entries are gone; the ordinary ones stay.
@@ -117,8 +147,14 @@ describe('POST /api/import/runs/:id/discard', () => {
     expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE run_id = ?1', fx.run)).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM room_purge_queue')).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM databases WHERE page_id = ?1', fx.D)).toBe(0);
-    const left = await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(fx.P)), async (_i: PageRoom, state) => [...(await state.storage.list()).keys()]);
-    expect(left).toEqual([]);
+    await until(() => open.closed !== null, 3000, 'the page_deleted close');
+    // Reset, not a plain purge (P8-R101): the instance that held the page ended itself, so a re-import
+    // of the same id reaches a fresh one; a plain purge would leave it `purged` until evicted.
+    const left = await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(fx.P)), async (inst: PageRoom, state) => ({
+      keys: [...(await state.storage.list()).keys()],
+      purged: (inst as unknown as { purged: boolean }).purged,
+    }));
+    expect(left).toEqual({ keys: [], purged: false });
     // Every client reads its tree again; device copies of the run's pages are refused.
     expect(await meta('epoch')).not.toBe(epoch);
     // A fresh random value, never `+1` (Plan 9 pre-flight F2, P9-R57).
@@ -129,7 +165,8 @@ describe('POST /api/import/runs/:id/discard', () => {
     expect(sProps[fx.tek] ?? []).not.toContain(fx.R);
     expect((await send('GET', `/api/pages/${fx.S}/properties`, owner)).status).toBe(200);
     // The Workspace DO forgot the run's database (P8-R101).
-    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.get(fx.D) === undefined)).toBe(true);
+    // `lone` too: no relation cleanup reads it, so only `forget` takes it out.
+    for (const d of [fx.D, lone]) expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.get(d) === undefined)).toBe(true);
     // Every call stayed within the free plan's 50 subrequests.
     expect(Math.max(...subrequests)).toBeLessThanOrEqual(50);
     // The drain used its share: the calls ran near the limit, so the bound means something.

@@ -140,6 +140,8 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/inbox/archive', WRITE],
   // The Notion-shaped API (/v1, Plan 7). Task 6: search, comments.
   ['POST', '/v1/search', READ],
+  // A POST that reads (P8-R105): it stays open during the owner's maintenance, as every read does.
+  ['POST', '/v1/data_sources/:id/query', READ],
   ['GET', '/v1/comments', ['read_comments']],
   ['POST', '/v1/comments', WRITE_COMMENTS],
   ['PATCH', '/v1/comments/:id', WRITE_COMMENTS],

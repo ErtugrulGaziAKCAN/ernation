@@ -39,6 +39,9 @@ export interface Env {
   ROOM_FLUSH_MS?: string;
   /** Tests only: pages one import discard call deletes (default DISCARD_BATCH, import/routes.ts). */
   IMPORT_DISCARD_BATCH?: string;
+  /** Tests only: the discard's daily D1 caps (DISCARD_DAY_WRITES, DISCARD_DAY_READS). */
+  IMPORT_DISCARD_DAY_WRITES?: string;
+  IMPORT_DISCARD_DAY_READS?: string;
   ROOM_SNAPSHOT_IDLE_MS?: string;
   ROOM_SNAPSHOT_MAX_MS?: string;
   ROOM_RECHECK_MS?: string;

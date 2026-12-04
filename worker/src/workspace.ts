@@ -4,7 +4,7 @@ import { isAgent, requireUser } from './auth/session';
 import { bumpRoomsEpoch, bumpSeq, changeRows } from './changes';
 import type { AppEnv } from './env';
 import { WORKSPACE_JSON } from './pages/tree';
-import { FILES_TOTAL_BYTES } from './files/routes';
+import { FILES_MAX_SHARDS, FILES_TOTAL_BYTES } from './files/routes';
 import { D1_DATABASE_LIMIT_BYTES, THIN_AT } from './history/thin';
 import { workspace as workspaceDo } from './databases/stub';
 import { ROOM_RESET } from './rooms/page-room';
@@ -127,7 +127,9 @@ workspace.post('/maintenance', async (c) => {
  * its sockets close with 4410 `stale`, so devices drop their copy and reload) and keeps its place in
  * `meta.room_reset_cursor`, so a retry resumes there. The last call moves the rooms epoch to a fresh
  * random value (bumpRoomsEpoch) and forgets the place: `{ done, reset, cursor }`. Files are not
- * touched. Open during maintenance; the import key is no session (401).
+ * touched. Only while maintenance is on (409 maintenance_required, P8-R105): with it off, a device
+ * whose copy carries the restored epoch could connect to a room already reset before the final bump
+ * and merge the rolled-back edits back in. The import key is no session (401).
  */
 workspace.post('/rooms/reset', async (c) => {
   requireJson(c);
@@ -137,10 +139,12 @@ workspace.post('/rooms/reset', async (c) => {
   const db = c.env.DB;
   const restart = b.restart === true;
   const from = restart ? `''` : `COALESCE((SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'), '')`;
-  const [saved, picked] = await db.batch([
+  const [flag, saved, picked] = await db.batch([
+    db.prepare(MAINTENANCE_SQL),
     db.prepare(`SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'`),
     db.prepare(`SELECT id FROM pages WHERE id > ${from} ORDER BY id LIMIT ?1`).bind(ROOM_RESET_BATCH),
   ]);
+  if (!maintenanceIn(flag)) fail(409, 'maintenance_required');
   const cursor = restart ? null : ((saved?.results[0] as { value: string } | undefined)?.value ?? null);
   if (cursor === null) await workspaceDo(c.env).dropCache();
   const ids = ((picked?.results ?? []) as { id: string }[]).map((r) => r.id);
@@ -170,7 +174,8 @@ workspace.post('/rooms/reset', async (c) => {
  * maintenance is on, else 409 maintenance_required; Plan 8 Task 12, P8-R101): after a D1 Time Travel
  * restore, chunks of files uploaded after the bookmark stay in the Files DOs with no `files` row
  * (no purge ever reaches them). Each call reads up to RECONCILE_ROUNDS × RECONCILE_PAGE file ids of
- * the shards in order, deletes the chunks of those D1 does not hold (staged uploads have their `files`
+ * every shard in order (0 to FILES_MAX_SHARDS − 1, P8-R105: a shard first used after the bookmark is
+ * not in the restored `file_shards`), deletes the chunks of those D1 does not hold (staged uploads have their `files`
  * row too) and keeps its place in `meta.files_reconcile_cursor`: `{ done, scanned, deleted }`.
  * Maintenance keeps uploads from racing it.
  */
@@ -180,13 +185,12 @@ workspace.post('/files/reconcile', async (c) => {
   const b = await jsonBody(c, 1024);
   if (b.restart !== undefined && typeof b.restart !== 'boolean') fail(400, 'invalid_request');
   const db = c.env.DB;
-  const [flag, saved, shardRows] = await db.batch([
+  const [flag, saved] = await db.batch([
     db.prepare(MAINTENANCE_SQL),
     db.prepare(`SELECT value FROM meta WHERE key = '${RECONCILE_KEY}'`),
-    db.prepare('SELECT shard FROM file_shards ORDER BY shard'),
   ]);
   if (!maintenanceIn(flag)) fail(409, 'maintenance_required');
-  const shards = [...new Set([0, ...((shardRows?.results ?? []) as { shard: number }[]).map((r) => r.shard)])].sort((x, y) => x - y);
+  const shards = Array.from({ length: FILES_MAX_SHARDS }, (_, n) => n);
   const stored = b.restart === true ? null : ((saved?.results[0] as { value: string } | undefined)?.value ?? null);
   let place = stored ? (JSON.parse(stored) as { shard: number; after: string }) : { shard: shards[0]!, after: '' };
   let scanned = 0;

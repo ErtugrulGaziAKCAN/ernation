@@ -1,7 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
-import type { Files } from '../src/files/files-do';
+import { filesStub, type Files } from '../src/files/files-do';
 import { json } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
 import { codeOf, uploadText } from './import-helpers';
@@ -16,7 +16,9 @@ let member: Who;
 let live = '';
 let orphan = '';
 
-const shardFiles = () => runInDurableObject(e.FILES.get(e.FILES.idFromName('files')), (inst: Files) => inst.listFiles('', 1000));
+const shardFiles = (n = 0) => runInDurableObject(filesStub(e, n), (inst: Files) => inst.listFiles('', 1000));
+/** A file id whose chunks sit in shard 5: a shard first used after the bookmark, so the restored `file_shards` does not list it (P8-R105). */
+const late = crypto.randomUUID();
 const reconcile = (who: Who | null, headers: Record<string, string> = {}) => send('POST', '/api/workspace/files/reconcile', who, {}, headers);
 
 beforeAll(async () => {
@@ -28,6 +30,11 @@ beforeAll(async () => {
   orphan = await uploadText(owner, page, 'giden.txt', 'gider');
   // The restore took the second file's row away; its chunks stayed.
   await e.DB.prepare('DELETE FROM files WHERE id = ?1').bind(orphan).run();
+  await runInDurableObject(filesStub(e, 5), async (inst: Files) => {
+    const bytes = new TextEncoder().encode('geç parça');
+    await inst.put(late, page, new Blob([bytes]).stream(), bytes.byteLength);
+  });
+  expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM file_shards WHERE shard = 5').first('n')).toBe(0);
 });
 
 describe('POST /api/workspace/files/reconcile', () => {
@@ -47,10 +54,12 @@ describe('POST /api/workspace/files/reconcile', () => {
       deleted += out.deleted;
       if (out.done) break;
     }
-    expect(deleted).toBe(1);
+    // Every shard is read (0 to FILES_MAX_SHARDS − 1), not only those `file_shards` lists.
+    expect(deleted).toBe(2);
     const left = await shardFiles();
     expect(left).toContain(live);
     expect(left).not.toContain(orphan);
+    expect(await shardFiles(5)).toEqual([]);
     expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM meta WHERE key = 'files_reconcile_cursor'`).first('n')).toBe(0);
     expect((await send('POST', '/api/workspace/maintenance', owner, { on: false })).status).toBe(200);
   });

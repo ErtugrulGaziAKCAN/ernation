@@ -234,6 +234,9 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
     checks.push(checkSchemas(ctx.dir, dbList, ctx.config, inventory, users));
     checks.push(checkValues(ctx.dir));
   }
+  // 7b. The pages to share with the connection (Task 11c carry, P8-R106).
+  if (extracted) checks.push(await checkShares(ctx.dir));
+  else add('shares', false, NO_EXTRACT);
 
   // 8. Views (F20).
   checks.push(await checkViews(ctx.dir, notion, inventory, searched, extracted));
@@ -379,6 +382,57 @@ function checkSchemas(dir: string, live: LiveSet, config: MigrateConfig, invento
     ok,
     detail: ok ? `${full.size} veritabanının şeması ve formülleri geçiyor.` : listed([`${problems.length} sorun. ${hint}`, ...problems]),
     ...(outside.length > 0 ? { warnings: outside } : {}),
+  };
+}
+
+export const SHARE_FILE = 'preflight-share.json';
+
+/**
+ * Notion objects the extract names but did not read (Task 11c carry, P8-R106): relation values (in
+ * pages and in the property items read in full), page and database mentions in rich text (bodies,
+ * properties, comments) and link_to_page blocks whose target is no page, database or data source of
+ * the extract. The connection cannot see them, so the load drops those links (verify then lists them
+ * as differences): the owner shares them with the connection before the next extract, or accepts the
+ * loss. Ids only, in `report/preflight-share.json` with how each is named (`relation`, `mention`,
+ * `link`); a warning, not a failure.
+ */
+async function checkShares(dir: string): Promise<PreflightCheck> {
+  const known = new Set<string>();
+  for (const kind of ['pages', 'databases', 'data_sources']) for (const id of readAll<unknown>(dir, kind).keys()) known.add(uuidOf(id) ?? id);
+  const found = new Map<string, Set<string>>();
+  const note = (raw: unknown, via: string) => {
+    const id = uuidOf(raw);
+    if (id === null || known.has(id)) return;
+    found.set(id, (found.get(id) ?? new Set()).add(via));
+  };
+  const walk = (v: unknown): void => {
+    if (Array.isArray(v)) {
+      for (const x of v) walk(x);
+      return;
+    }
+    if (typeof v !== 'object' || v === null) return;
+    const o = v as Record<string, unknown>;
+    if (o.type === 'relation' && Array.isArray(o.relation)) for (const r of o.relation) note((r as { id?: unknown }).id, 'relation');
+    if (o.type === 'relation' && typeof o.relation === 'object' && o.relation !== null && !Array.isArray(o.relation)) note((o.relation as { id?: unknown }).id, 'relation');
+    if (o.type === 'mention' && typeof o.mention === 'object' && o.mention !== null) {
+      const m = o.mention as Record<string, { id?: unknown } | undefined> & { type?: string };
+      if (m.type === 'page' || m.type === 'database') note(m[m.type]?.id, 'mention');
+    }
+    if (o.type === 'link_to_page' && typeof o.link_to_page === 'object' && o.link_to_page !== null) {
+      const l = o.link_to_page as { page_id?: unknown; database_id?: unknown };
+      note(l.page_id ?? l.database_id, 'link');
+    }
+    for (const x of Object.values(o)) walk(x);
+  };
+  for (const kind of ['pages', 'blocks', 'property_items', 'comments']) for (const v of readAll<unknown>(dir, kind).values()) walk(v);
+  const share = [...found].map(([id, via]) => ({ id, via: [...via].sort() })).sort((a, b) => a.id.localeCompare(b.id));
+  await writePrivate(join(dir, 'report', SHARE_FILE), `${JSON.stringify({ share }, null, 2)}\n`);
+  if (share.length === 0) return { name: 'shares', ok: true, detail: 'Okumanın dışında kalan ilişki, bahsetme ya da sayfa bağlantısı hedefi yok.' };
+  return {
+    name: 'shares',
+    ok: true,
+    detail: `${share.length} sayfa ya da veritabanı okumanın dışında (report/${SHARE_FILE}): bağlantıyla paylaşıp yeniden okuyun ya da bağlantıların düşmesini kabul edin.`,
+    warnings: share.map((x) => `${x.id} ${x.via.join(',')}`),
   };
 }
 

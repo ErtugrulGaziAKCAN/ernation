@@ -180,6 +180,8 @@ export type Room = {
   ackDropped(): void;
   /** A copy found stale after it was open (the room was rolled back while this page was open): the page must reload. */
   stale: Store<boolean>;
+  /** The room refused this socket for the owner's maintenance (close 1013, P8-R105) and no hello came since: the page says so. */
+  maintenance: Store<boolean>;
   /** Resolves once the IndexedDB copy (if any) is in the document. */
   loaded: Promise<void>;
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
@@ -379,6 +381,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   const persistAs = opts.persistAs;
   const dropped = createStore(!!persistAs && hasNotice(persistAs));
   const stale = createStore(false);
+  const maintenance = createStore(false);
   // The room's hello (its rooms epoch) decides whether the device's copy may open (room-epoch.ts).
   let gotHello: (epoch: string) => void = () => {};
   const hello = new Promise<string | null>((resolve) => (gotHello = resolve));
@@ -469,10 +472,16 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     markStale: () => stale.set(true),
   });
   const retry = createRetry(provider as unknown as { shouldConnect: boolean; connect(): unknown }, () => !closed);
-  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch (back off).
+  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch; 1013: the
+  // owner's maintenance (P8-R105). The room accepted the socket before closing it, so the library would
+  // try again within 100 ms: both back off (1 s doubling up to 30 s) until a hello.
   const onClose = (e: { code?: number } | null) => {
     if (e?.code === 4410) goStale();
     else if (e?.code === 1011) retry.failed();
+    else if (e?.code === 1013) {
+      maintenance.set(true);
+      retry.failed();
+    }
   };
   provider.on('connection-close', onClose as never);
   const onMessage = (text: string) => {
@@ -481,6 +490,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
     if (msg.type === 'hello') {
       retry.ok();
+      maintenance.set(false);
       gotHello(msg.roomsEpoch);
       rememberEpoch(opts.account ?? null, msg.roomsEpoch);
       // The copy is open already (offline start, or the room was rolled back while this page was
@@ -528,6 +538,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       dropped.set(false);
     },
     stale,
+    maintenance,
     keepsLocal: () => tracker.unsynced.get() && !refusedFull && !stale.get(),
     async rereadLocal() {
       await loaded;

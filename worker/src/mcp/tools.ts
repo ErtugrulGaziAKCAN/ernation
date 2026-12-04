@@ -1204,8 +1204,9 @@ function rollupTargets(schema: Schema, changes: Change[], ids: Ids): string[] {
  * The free plan allows 50 subrequests (D1 and Durable Object calls) per request (spec §12). Tools
  * that take several steps plan theirs and refuse up front beyond this. The 10 kept back cover what
  * the plans do not count: the connection's authentication (the token or grant read and the
- * person, ~2–3), resolveIds' row-address read (1, only when an argument is an address) and
- * update-database's access read (1); keep that reserve honest when a plan changes. The D1 calls a
+ * person, ~2–3), a write tool's read of the owner's maintenance flag (1, `runValidated`, P8-R101),
+ * resolveIds' row-address read (1, only when an argument is an address) and update-database's access
+ * read (1): ~6 of 10; keep that reserve honest when a plan changes. The D1 calls a
  * Durable Object makes inside one call (about 4–6 per updateSchema) run under that DO
  * invocation's own subrequest limit, not this request's: each DO call counts once here.
  */

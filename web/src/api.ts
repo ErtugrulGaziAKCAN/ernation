@@ -526,9 +526,14 @@ export const api = {
   newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
   closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
   /** One step of throwing the open run away; call again until `done` (Plan 8 Task 12). */
-  discardImport: (run: string) => request<{ done: boolean; pages_left: number; rooms_left: number; deleted: number; drained: number }>('POST', `/api/import/runs/${run}/discard`, {}),
-  /** One step of the room reset after a D1 restore; call again with `cursor` until `done` (Plan 8 Task 12). */
-  /** The server keeps the reset's place between calls: a retry after an error resumes there (P8-R101). */
+  /**
+   * One step of the discard (Plan 8 Task 12); call again until `done`. `paused`: the day's D1 budget
+   * for it is spent; the next call after `resume_at` (00:00 UTC) goes on where it stopped (P8-R105).
+   * `rooms_more`: more rooms are left than `rooms_left` counts.
+   */
+  discardImport: (run: string) =>
+    request<{ done: boolean; paused?: boolean; resume_at?: number; pages_left: number; rooms_left: number; rooms_more?: boolean; deleted: number; drained: number }>('POST', `/api/import/runs/${run}/discard`, {}),
+  /** One step of the room reset after a D1 restore (maintenance on); call again until `done`. The server keeps its place (P8-R101). */
   resetRooms: () => request<{ done: boolean; cursor: string | null; reset: number }>('POST', '/api/workspace/rooms/reset', {}),
   maintenance: () => request<{ on: boolean }>('GET', '/api/workspace/maintenance'),
   setMaintenance: (on: boolean) => request<{ on: boolean }>('POST', '/api/workspace/maintenance', { on }),

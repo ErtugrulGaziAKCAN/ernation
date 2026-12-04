@@ -218,10 +218,21 @@ importRoutes.post('/runs/:id/close', async (c) => {
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
 });
 
-/** The rooms left a discard answer counts at most (`rooms_left`; more reads as this many). */
+/** The rooms left a discard answer counts at most (`rooms_left`; `rooms_more` when more are left). */
 export const DISCARD_ROOMS_COUNTED = 500;
 /** Pages one discard call deletes at most (as one "Kalıcı olarak sil"). */
 export const DISCARD_BATCH = PURGE_MAX_PAGES;
+/**
+ * The D1 rows discard calls may write and read in one UTC day (D1's free plan: 100,000 written and
+ * 5,000,000 read a day, reset at 00:00 UTC; P8-R105). A call starts only while the day's tally is under
+ * these, and one call writes ~20,000 rows at most (1,000 content-bearing pages), so the team keeps
+ * ≥ 20,000 writes for its own work on a discard day. Past them a call answers `paused`; the next call
+ * after 00:00 UTC goes on where it stopped.
+ */
+export const DISCARD_DAY_WRITES = 60_000;
+export const DISCARD_DAY_READS = 2_500_000;
+/** Where the day's tally is kept: `{ day: 'YYYY-MM-DD' (UTC), read, written }`. */
+const DISCARD_DAY_KEY = 'discard_day';
 /**
  * A discard call's own subrequests besides its drain (≤ 50 in all, P8-R101): the session and the run
  * batch; the purge batch and the Workspace DO's relation cleanup when it deletes pages; after the
@@ -229,19 +240,38 @@ export const DISCARD_BATCH = PURGE_MAX_PAGES;
  */
 const DISCARD_CALLS = { always: 2, purging: 2, after: 4 };
 
+type DayTally = { day: string; read: number; written: number };
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+/** 00:00 UTC after `ms`: when D1's daily limits reset. */
+const nextUtcMidnight = (ms: number) => {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+};
+/** Adds a call's rows to the day's tally (a new day starts from them). */
+const tallyStatement = (db: D1Database, day: string, read: number, written: number) =>
+  db.prepare(
+    `INSERT INTO meta (key, value) VALUES ('${DISCARD_DAY_KEY}', json_object('day', ?1, 'read', ?2, 'written', ?3))
+     ON CONFLICT (key) DO UPDATE SET value = CASE WHEN json_extract(meta.value, '$.day') = ?1
+       THEN json_object('day', ?1, 'read', json_extract(meta.value, '$.read') + ?2, 'written', json_extract(meta.value, '$.written') + ?3)
+       ELSE excluded.value END`,
+  ).bind(day, read, written);
+
 /**
  * POST /api/import/runs/:id/discard (the owner's web session; Plan 8 Task 12, P8-R97): the open run
  * thrown away before close, for good. The first call marks the run 'discarding' (its keys revoked,
  * the start kept in `closed_at`, the stamp every page of the run is queued under). Each call then
  * deletes up to DISCARD_BATCH of the run's pages (rows first) through the trash purge's own
  * statements (`purgeStatements`, as "Kalıcı olarak sil": tombstones in `purged_rows`, files, threads,
- * links, history; the Workspace DO drops the deleted rows from other rows' relations) and drains their
- * rooms and file chunks with the subrequests left; once no page is left, the rest of the queue.
- * When both are empty, one batch deletes the run's import items and file records, moves the change-log
- * epoch and the rooms epoch and marks the run 'discarded': it never reopens, a new run may start (the
- * Notion objects are new to it). Resumable: the owner's next call continues; Settings calls until
- * `done`. Answers `{ done, pages_left, rooms_left }` (`run` when done). 409 import_closed for a closed
- * or closing run, import_discarded for a discarded one.
+ * links, history; the Workspace DO drops the deleted rows from other rows' relations) with their
+ * import items and file records, and drains their rooms and file chunks with the subrequests left;
+ * once no page is left, the rest of the queue. When both are empty, one batch deletes what is left of
+ * the run's items, moves the change-log epoch and the rooms epoch and marks the run 'discarded': it
+ * never reopens, a new run may start (the Notion objects are new to it). Resumable: the owner's next
+ * call continues; Settings calls until `done` or `paused`. Each call adds the D1 rows it read and
+ * wrote to the day's tally (`meta.discard_day`); past DISCARD_DAY_WRITES or DISCARD_DAY_READS a call
+ * deletes nothing and answers `paused` with `resume_at` (00:00 UTC, P8-R105). Answers
+ * `{ done, pages_left, rooms_left, rooms_more, deleted, drained }` (`run` when done). 409
+ * import_closed for a closed or closing run, import_discarded for a discarded one.
  */
 importRoutes.post('/runs/:id/discard', async (c) => {
   const me = await requireOwnerSession(c);
@@ -249,10 +279,20 @@ importRoutes.post('/runs/:id/discard', async (c) => {
   const id = runId(c);
   const db = c.env.DB;
   const now = Date.now();
+  const day = utcDay(now);
+  let read = 0;
+  let written = 0;
+  const count = (results: D1Result[]) => {
+    for (const r of results) {
+      read += r.meta.rows_read ?? 0;
+      written += r.meta.rows_written ?? 0;
+    }
+    return results;
+  };
   const owner = `EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`;
   const going = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state IN ('open', 'discarding')) AND ${owner}`;
   const size = Math.min(DISCARD_BATCH, Number(c.env.IMPORT_DISCARD_BATCH) || DISCARD_BATCH);
-  const [, marked, runRes, rowsRes, othersRes] = await db.batch([
+  const [, marked, runRes, rowsRes, othersRes, tallyRes] = count(await db.batch([
     db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${going}`).bind(id, me.id, now),
     db.prepare(
       `UPDATE import_runs SET state = 'discarding', closed_at = CASE WHEN state = 'discarding' THEN closed_at ELSE ?3 END
@@ -262,15 +302,23 @@ importRoutes.post('/runs/:id/discard', async (c) => {
     // Rows first: a database goes after its rows, so their relation cleanup still finds it.
     db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind = 'row' LIMIT ?2`).bind(id, size),
     db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind <> 'row' LIMIT ?2`).bind(id, size),
-  ]);
+    db.prepare(`SELECT value FROM meta WHERE key = '${DISCARD_DAY_KEY}'`),
+  ]));
   if (!marked?.meta.changes) await refuseRun(db, id);
   const stamp = (runRes?.results[0] as { closed_at: number }).closed_at;
+  const stored = (tallyRes?.results[0] as { value: string } | undefined)?.value;
+  const tally = stored ? (JSON.parse(stored) as DayTally) : null;
+  const cap = {
+    written: Number(c.env.IMPORT_DISCARD_DAY_WRITES) || DISCARD_DAY_WRITES,
+    read: Number(c.env.IMPORT_DISCARD_DAY_READS) || DISCARD_DAY_READS,
+  };
+  const spent = tally?.day === day && (tally.written >= cap.written || tally.read >= cap.read);
   const rowIds = ((rowsRes?.results ?? []) as { id: string }[]).map((r) => r.id);
-  const ids = rowIds.length > 0 ? rowIds : ((othersRes?.results ?? []) as { id: string }[]).map((r) => r.id);
+  const ids = spent ? [] : rowIds.length > 0 ? rowIds : ((othersRes?.results ?? []) as { id: string }[]).map((r) => r.id);
   const budget = CRON_SUBREQUESTS - DISCARD_CALLS.always - (ids.length > 0 ? DISCARD_CALLS.purging : 0) - DISCARD_CALLS.after;
   if (ids.length > 0) {
     const set = `SELECT p.id AS id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2`;
-    const results = await db.batch([
+    const results = count(await db.batch([
       // Tombstones, as "Kalıcı olarak sil" writes them (a database version restore never re-creates these
       // rows), only for rows whose database stays: the run's own databases go too, and their tombstones
       // would be written now and deleted with them (~12k rows written over a 6,000-row run).
@@ -280,7 +328,14 @@ importRoutes.post('/runs/:id/discard', async (c) => {
            AND NOT EXISTS (SELECT 1 FROM pages dp WHERE dp.id = p.parent_id AND dp.import_run = ?2)`,
       ).bind(JSON.stringify(ids), id, stamp),
       ...purgeStatements(db, set, [JSON.stringify(ids), id], stamp),
-    ]);
+      // The pages' import items and file records go with them (spread over the calls, P8-R105: in the
+      // last batch they were ~18,000 writes at once); the run's databases' items stay for `forget`.
+      db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(JSON.stringify(ids)),
+      db.prepare(
+        `DELETE FROM import_items WHERE run_id = ?2 AND kind NOT IN ('database', 'data_source') AND target_id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_items.target_id)`,
+      ).bind(JSON.stringify(ids), id),
+    ]));
     const rows = (results[1]?.results ?? []) as PurgedRow[];
     if (rows.length) {
       try {
@@ -291,19 +346,31 @@ importRoutes.post('/runs/:id/discard', async (c) => {
     }
   }
   let drained = 0;
-  try {
-    // With `reset`: a room still in memory ends itself, so a re-import of the same id starts afresh.
-    drained = await drainRoomPurges(c.env, now, budget, stamp, { reset: true });
-  } catch (e) {
-    console.error('DISCARD_DRAIN_FAILED', e);
+  if (!spent) {
+    try {
+      // With `reset`: a room still in memory ends itself, so a re-import of the same id starts afresh.
+      drained = await drainRoomPurges(c.env, now, budget, stamp, { reset: true, tally: count });
+    } catch (e) {
+      console.error('DISCARD_DRAIN_FAILED', e);
+    }
   }
   // The rooms left are counted up to DISCARD_ROOMS_COUNTED (a full count read the whole queue on every
   // call: ~450k rows over a 6,000-page discard); `deleted` and `drained` say whether the call moved on.
+  // The call's rows go to the day's tally in the same batch.
   const [pagesLeft, roomsLeft] = await db.batch([
     db.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1').bind(id),
-    db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM room_purge_queue WHERE queued_at = ?1 LIMIT ${DISCARD_ROOMS_COUNTED})`).bind(stamp),
+    db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM room_purge_queue WHERE queued_at = ?1 LIMIT ${DISCARD_ROOMS_COUNTED + 1})`).bind(stamp),
+    tallyStatement(db, day, read, written),
   ]);
-  const left = { pages_left: (pagesLeft?.results[0] as { n: number }).n, rooms_left: (roomsLeft?.results[0] as { n: number }).n, deleted: ids.length, drained };
+  const rooms = (roomsLeft?.results[0] as { n: number }).n;
+  const left = {
+    pages_left: (pagesLeft?.results[0] as { n: number }).n,
+    rooms_left: Math.min(rooms, DISCARD_ROOMS_COUNTED),
+    rooms_more: rooms > DISCARD_ROOMS_COUNTED,
+    deleted: ids.length,
+    drained,
+  };
+  if (spent) return c.json({ done: false, paused: true, resume_at: nextUtcMidnight(now), ...left });
   if (left.pages_left > 0 || left.rooms_left > 0) return c.json({ done: false, ...left });
   const discarding = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'discarding')`;
   // The Workspace DO forgets the run's databases (deleted now), so nothing stale is served or reused.

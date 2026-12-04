@@ -12,7 +12,7 @@ import { runDir } from '../src/run-dir';
 import type { SecretService } from '../src/secrets';
 import { FAKE_IMPORT_KEY, FAKE_ORIGIN, fakeErnation, type FakeErnationOptions } from './fake-ernation';
 import { FAKE_TOKEN, fakeNotion, type FakeNotion } from './fake-notion';
-import { id, IDS, inventory, text, workspace, type FakeWorkspace } from './fixtures/workspace';
+import { id, IDS, inventory, RELATED, text, workspace, type FakeWorkspace } from './fixtures/workspace';
 
 // Plan 8 Task 12: preflight finds every refusal before any load (F3, F4(a), F11, F14, F20, F21, F27,
 // F30, F33, F46, F47, F52). Notion is the in-memory fake (read-only, as the real client), ErNation the
@@ -123,7 +123,7 @@ describe('preflight', () => {
     const r = await run({ notion });
     expect(r.checks.filter((c) => !c.ok)).toEqual([]);
     expect(r.ok).toBe(true);
-    expect(r.checks.map((c) => c.name)).toEqual(['secrets', 'notion', 'inventory', 'owners', 'people', 'schemas', 'values', 'views', 'files', 'ernation', 'estimate']);
+    expect(r.checks.map((c) => c.name)).toEqual(['secrets', 'notion', 'inventory', 'owners', 'people', 'schemas', 'values', 'shares', 'views', 'files', 'ernation', 'estimate']);
     // The people check asks ErNation without writing anything (dry_run), and the owner of every root is named.
     expect(r.ernation.dryRuns.length).toBeGreaterThan(0);
     expect(r.ernation.people.size).toBe(0);
@@ -352,6 +352,36 @@ describe('preflight', () => {
     expect(c.detail).not.toContain('önek iki kez');
     expect(c.detail.split('\n').filter((l) => l.includes('formula:unsupported'))).toEqual([`${db} fx formula:unsupported regex_unsupported`]);
     expect(c.detail).not.toContain(copy);
+  });
+
+  it('the pages to share: relation values, page mentions and page links whose target the extract did not read are listed by id (Task 11c carry, P8-R106)', async () => {
+    const notion = await extracted();
+    const outsideRow = '0b5e0000-0000-4000-8000-00000000aa01';
+    const outsidePage = '0b5e0000-0000-4000-8000-00000000aa02';
+    const outsideLink = '0b5e0000-0000-4000-8000-00000000aa03';
+    const path = join(dir, 'extract', 'pages', `${IDS.row1}.json`);
+    const row = JSON.parse(readFileSync(path, 'utf8')) as NotionPage;
+    row.properties.Dış = { id: 'dx', type: 'relation', relation: [{ id: outsideRow }, { id: IDS.row1 }], has_more: false } as never;
+    writeFileSync(path, JSON.stringify(row));
+    const blocksPath = join(dir, 'extract', 'blocks', `${IDS.child}.json`);
+    const blocks = JSON.parse(readFileSync(blocksPath, 'utf8')) as object[];
+    blocks.push(
+      { object: 'block', id: '0b5e0000-0000-4000-8000-00000000bb01', type: 'paragraph', has_children: false, paragraph: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: outsidePage.replaceAll('-', '') } }, plain_text: 'Gizli', href: null, annotations: {} }] }, children: [] },
+      { object: 'block', id: '0b5e0000-0000-4000-8000-00000000bb02', type: 'link_to_page', has_children: false, link_to_page: { type: 'page_id', page_id: outsideLink }, children: [] },
+    );
+    writeFileSync(blocksPath, JSON.stringify(blocks));
+    const r = await run({ notion });
+    const c = check(r, 'shares');
+    // A warning, not a failure: the owner shares them with the connection, or accepts the lost links.
+    expect(c.ok).toBe(true);
+    // The fixture's rows already name 30 rows of a data source it does not read (RELATED).
+    expect(c.detail).toContain(`${RELATED.length + 3} sayfa`);
+    expect(c.detail).toContain('report/preflight-share.json');
+    const listed = JSON.parse(readFileSync(join(dir, 'report', 'preflight-share.json'), 'utf8')) as { share: { id: string; via: string[] }[] };
+    expect(listed.share.map((x) => x.id).sort()).toEqual([...RELATED, outsideRow, outsidePage, outsideLink].sort());
+    expect(listed.share.find((x) => x.id === outsidePage)!.via).toEqual(['mention']);
+    // Ids only: no title or text of a page it names.
+    expect(JSON.stringify(listed)).not.toContain('Gizli');
   });
 
   it('a 25,000-character text value is counted', async () => {

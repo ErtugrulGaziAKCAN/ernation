@@ -21,6 +21,7 @@ import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOp
 import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
+import { MAINTENANCE_ABORT_SQL } from '../maintenance';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
@@ -1083,7 +1084,8 @@ export class PageRoom extends YServer {
       } else {
         try {
           // A page purged meanwhile gets no orphan history row.
-          await db.batch([db.prepare(
+          // Refused while the owner's maintenance is on (P8-R105): a post-bookmark body never lands as a version.
+          await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), db.prepare(
             `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
              SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
           ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
@@ -1533,7 +1535,8 @@ export class PageRoom extends YServer {
       try {
         const idx = blockIndexStatements(db, this.name, next, null);
         // Within the day's index budget (P7-R98 F7); past it, a later read or copy tries again.
-        const out = indexOutcome(await db.batch(idx.statements), idx, 0);
+        // Refused while the owner's maintenance is on (P8-R105): the room's document may be post-bookmark.
+        const out = indexOutcome(await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), ...idx.statements]), idx, 1);
         owned = out.owned;
         if (out.held) this.saveIndex(next.filter((id) => !owned.includes(id)));
       } catch (e) {
@@ -1560,7 +1563,8 @@ export class PageRoom extends YServer {
     const remap = (table: string) =>
       db.prepare(`UPDATE ${table} SET block_id = (SELECT j.value FROM json_each(?2) j WHERE j.key = ${table}.block_id) WHERE page_id = ?1 AND block_id IN (SELECT key FROM json_each(?2))`).bind(this.name, JSON.stringify(map));
     try {
-      await db.batch([remap('comment_threads'), remap('comments')]);
+      // Refused while the owner's maintenance is on (P8-R105).
+      await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), remap('comment_threads'), remap('comments')]);
     } catch (e) {
       this.warnOnce('ROOM_RENAME_FAILED', errorKind(e));
       return false;

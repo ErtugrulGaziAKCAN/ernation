@@ -3,6 +3,7 @@ import { Copy } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type ImportKey, type ImportStatus } from '../api';
 import { holdStaleReloads } from '../editor/room-epoch';
+import { runUntilDone } from './owner-loop';
 import { ConfirmDialog } from '../database/ConfirmDialog';
 import { errorText, formatDate, useT } from '../i18n';
 import { toast } from '../ui/toast';
@@ -60,30 +61,20 @@ export function ImportPanel() {
 
   // The items the run brought (what a discard deletes for good).
   const items = status ? status.counts.pages + status.counts.databases + status.counts.rows : 0;
-  /**
-   * Calls `step` until it says done, showing its progress. Three calls in a row that move nothing
-   * (`moved`) stop it with a clear error (P8-R101): a stuck room or file shard would otherwise spend
-   * the day's requests in minutes. The server keeps its place, so pressing again resumes.
-   */
-  const loop = async <T extends { done: boolean }>(step: () => Promise<T>, label: (r: T) => string, moved: (r: T) => boolean): Promise<T> => {
-    let still = 0;
-    for (;;) {
-      const r = await step();
-      setProgress(label(r));
-      if (r.done) return r;
-      still = moved(r) ? 0 : still + 1;
-      if (still >= 3) throw new Error(t.noProgress);
-    }
-  };
+  /** Calls `step` until done or paused, showing its progress; stuck calls stop it (owner-loop.ts). */
+  const loop = <T extends { done: boolean; paused?: boolean }>(step: () => Promise<T>, label: (r: T) => string, moved: (r: T) => boolean): Promise<T> =>
+    runUntilDone({ step, progress: (r) => setProgress(label(r)), moved, stuck: t.noProgress });
   // This tab's own open rooms close with 4410 too when the owner resets the rooms, and that close can
   // arrive after the reset's last answer: from the confirm until this panel closes, a stale page here
   // reopens in place instead of reloading the tab (which would end the loop and lose its result).
   const staleHold = useRef<(() => void) | null>(null);
   useEffect(() => () => staleHold.current?.(), []);
   const [maintenance, setMaintenanceOn] = useState<boolean | null>(null);
+  // Read whenever the panel opens (a D1 restore clears the flag, so it is never assumed).
+  const loaded = status !== null;
   useEffect(() => {
-    if (status?.run) void api.maintenance().then((r) => setMaintenanceOn(r.on), () => setMaintenanceOn(null));
-  }, [status?.run]);
+    if (loaded) void api.maintenance().then((r) => setMaintenanceOn(r.on), () => setMaintenanceOn(null));
+  }, [loaded]);
 
   // The close answer as close-report reads it (`relations_dropped`); a close that dropped nothing kept no report.
   const answer =
@@ -207,7 +198,8 @@ export function ImportPanel() {
           )}
         </div>
       )}
-      {status && run !== null && (
+      {/* Shown with no run too: a restore to a bookmark before the load day leaves none (TASIMA §7.2). */}
+      {status && (
         <div className="settings-import-answer" data-testid="import-maintenance">
           <SettingsHeading>{t.maintenance}</SettingsHeading>
           <p className="settings-row-hint">{t.maintenanceHint}</p>
@@ -229,7 +221,7 @@ export function ImportPanel() {
             >
               {maintenance ? t.maintenanceEnd : t.maintenanceStart}
             </button>
-            <button type="button" className="secondary-button small" disabled={busy} onClick={() => setConfirm('reset')}>
+            <button type="button" className="secondary-button small" disabled={busy || !maintenance} onClick={() => setConfirm('reset')}>
               {t.resetRooms}
             </button>
             <button
@@ -258,6 +250,12 @@ export function ImportPanel() {
               {t.reconcile}
             </button>
           </div>
+          {/* The reset and the reconcile run only under maintenance (P8-R105): the buttons say why they wait. */}
+          {maintenance === false && (
+            <p className="settings-row-hint" data-testid="maintenance-needed">
+              {t.maintenanceNeeded}
+            </p>
+          )}
           <p className="settings-row-hint">{t.resetRoomsHint}</p>
         </div>
       )}
@@ -271,15 +269,17 @@ export function ImportPanel() {
           onConfirm={async () => {
             setBusy(true);
             try {
-              await loop(
+              const r = await loop(
                 () => api.discardImport(run.id),
-                (r) => fillParams(t.discardProgress, { pages: r.pages_left.toLocaleString(), rooms: r.rooms_left.toLocaleString() }),
+                (r) => fillParams(t.discardProgress, { pages: r.pages_left.toLocaleString(), rooms: `${r.rooms_left.toLocaleString()}${r.rooms_more ? '+' : ''}` }),
                 (r) => r.deleted + r.drained > 0,
               );
               setFresh(null);
               setConfirm(null);
               setProgress(null);
-              toast(t.discardDone);
+              // The day's D1 budget for it is spent (P8-R105): it goes on where it stopped tomorrow.
+              if (r.paused) toast(fillParams(t.discardPaused, { time: formatDate(r.resume_at ?? Date.now(), { dateStyle: 'medium', timeStyle: 'short' }) }));
+              else toast(t.discardDone);
             } finally {
               setBusy(false);
               await load();

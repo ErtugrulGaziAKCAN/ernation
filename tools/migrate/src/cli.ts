@@ -12,6 +12,7 @@ import { deltaSince, extract, extractExitCode } from './extract/walk';
 import { INVENTORY_FILE, readInventory } from './inventory';
 import { Ledger } from './ledger';
 import { delta } from './load/delta';
+import { loadWaiting } from './load/wait';
 import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
 import { CHECK_LABELS, preflight } from './preflight';
@@ -44,16 +45,18 @@ Komutlar:
 
 Seçenekler:
   --settle-now      load, delta: hesaplamayı gece penceresini (00:00–07:00 TSİ) beklemeden çalıştırır
+  --no-wait         load: günlük D1 bütçesi dolunca 00:00 UTC'yi (03:00 TSİ) beklemeden çıkar (kod 75)
   --comments-sweep  delta: her sayfanın yorumlarını yeniden okur (geçiş günü)
 
 Çalıştırma klasörü: ${defaultBase()}/<ad> (yalnız sizin okuyabileceğiniz klasörler).
 Notion anahtarı anahtar zincirinden okunur; komut satırına yazılmaz.`;
 
-export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; answer?: string; state?: string };
+export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; noWait?: true; answer?: string; state?: string };
 
 /** Switches without a value, and the commands that take them. */
-const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep'; commands: readonly Command[] }> = {
+const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep' | 'noWait'; commands: readonly Command[] }> = {
   '--settle-now': { key: 'settleNow', commands: ['load', 'delta'] },
+  '--no-wait': { key: 'noWait', commands: ['load'] },
   '--comments-sweep': { key: 'commentsSweep', commands: ['delta'] },
 };
 
@@ -110,6 +113,8 @@ export type Io = {
   notionFetch?: typeof fetch;
   fetchFile?: typeof fetch;
   now?: () => number;
+  /** The wait for the UTC rollover (tests). */
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export async function main(argv: readonly string[], io: Io): Promise<number> {
@@ -243,7 +248,13 @@ async function runLoad(args: Args, dir: string, config: MigrateConfig, io: Io): 
     if (d.unreached.length) io.out(`Notion'da değişen ama köklerin dışında kalan ${d.unreached.length} sayfa (envantere eklenmeli): report/delta-unreached.json`);
     r = d;
   } else {
-    r = await load(base);
+    // At the day's budget the load waits for 00:00 UTC and goes on (P8-R106); --no-wait exits 75.
+    r = await loadWaiting(() => load(base), {
+      wait: !args.noWait,
+      now: io.now ?? Date.now,
+      sleep: io.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+      log: io.out,
+    });
   }
   io.out(`Gönderildi: ${r.sent}, uygulandı: ${r.applied}, aynı: ${r.unchanged}, ertelendi: ${r.deferred}, atlanan favori: ${r.skipped}, yazılan satır: ${r.rowsWritten}.`);
   if (r.failures.length) io.out(`Reddedilen ya da yerleşemeyen ${r.failures.length} kayıt (report/load-failures.json); aynı komut yeniden dener.`);
