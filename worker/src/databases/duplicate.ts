@@ -1,5 +1,5 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, type PropertyDef, type Schema } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, pageRankInSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { room } from '../rooms/page-room';
@@ -23,10 +23,11 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Scope } from './cache';
 import { ok, refuse, type DbResult } from './result';
+import { grantRefusal, newGrantPairs, ROW_ACCESS_MAX_GRANTS, tooManyGrants, type GrantBudget } from './row-access';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
-import { guardWritable } from '../import/lock';
+import { guardWritable, importCapSql } from '../import/lock';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -75,7 +76,8 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
+/** `seen`: whether the caller sees the row at all (`rankOnPageSql` > 0), where `r` is a narrower rank (restoreRow: rowRightSql's). */
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; seen?: number; template?: number; import_run: string | null };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
@@ -92,7 +94,7 @@ export async function duplicateRow(
   env: Env,
   by: Caller,
   rowId: string,
-  opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats },
+  opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats; budget?: GrantBudget },
 ): Promise<DbResult<{ page: string; db: string; incomplete: boolean; databases: string[] }>> {
   const { d1, store } = ctx;
   if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
@@ -128,14 +130,17 @@ export async function duplicateRow(
     }
   }
   acls.delete(db.page.acl_id);
-  const ranks = acls.size ? ranksOf(acls, (await d1.batch([aclRanksStatement(d1, by, [...acls])]))[0]) : new Map<string, number>();
-  ranks.set(db.page.acl_id, dbAccess.r);
-  const sees = (acl: string) => (ranks.get(acl) ?? 0) > 0;
+  // A row is seen through its ACL or the caller's grant on it; rows under the database's own ACL
+  // (the caller's rank on it is `dbAccess.r`) need no lookup, so a database without other ACLs asks nothing.
+  const asked: Scope = { acls: [...acls], dbs: [db.id] };
+  const ranks = acls.size ? ranksOf(asked, (await d1.batch([aclRanksStatement(d1, by, asked.acls, asked.dbs)]))[0]) : ranksOf({ acls: [], dbs: [] }, undefined);
+  ranks.acls.set(db.page.acl_id, dbAccess.r);
+  const sees = (row: { id: string; acl_id: string }) => Math.max(ranks.acls.get(row.acl_id) ?? 0, ranks.grants.get(row.id) ?? 0) > 0;
   const visibleRow = (id: string) => {
     const f = store.findRow(id);
-    return f !== null && sees(f.row.acl_id);
+    return f !== null && sees(f.row);
   };
-  const subtree = db.schema.sub_items ? subItems(db, rowId, (r) => sees(r.acl_id)) : [];
+  const subtree = db.schema.sub_items ? subItems(db, rowId, (r) => sees(r)) : [];
   const rows = [rowId, ...subtree];
   const limits = opts.limits;
   if (rows.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -167,6 +172,9 @@ export async function duplicateRow(
       ? await planSubtreeCopy(d1, by, pages, map, files, rows, !!db.page.under_template)
       : NO_SUBTREE;
   if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
+  // Inline databases among the sub-pages that grant row access: their grants count against the person's hour (Plan 5b Task 5).
+  const grantLimited = grantRefusal(opts.budget, below.pairs);
+  if (grantLimited) return grantLimited;
   const rewrite = [
     ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
@@ -189,6 +197,7 @@ export async function duplicateRow(
   let nextNum = db.next_unique_id;
   const sub = db.schema.sub_items;
   const txn: Txn = { by, now, guard: '', subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), pages: [map.get(rowId)!] };
+  let rowPairs = 0;
   const relations: { id: string; changes: { prop: PropertyDef; before: string[]; after: string[] }[] }[] = [];
   for (const id of rows) {
     const src = db.rows.get(id)!;
@@ -209,7 +218,10 @@ export async function duplicateRow(
       .map((p) => ({ prop: p as PropertyDef, before: [] as string[], after: strings(values[p.id]) }))
       .filter((c) => c.after.length > 0);
     relations.push({ id: to, changes });
+    rowPairs += newGrantPairs(db.schema, values);
   }
+  // One duplicate, one cap: the copied rows' people and the inline databases' pairs are summed (P5b-R39).
+  if (rowPairs + below.pairs > ROW_ACCESS_MAX_GRANTS) return tooManyGrants(rowPairs + below.pairs);
   if (uidProp) txn.uid.set(dbId, nextNum);
   // Partners not cached (in the trash, purged since) are read once for all (P4-R73 I1).
   const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.changes.flatMap((c) => c.after)));
@@ -302,13 +314,19 @@ function rowValues(
 
 // --- sub-item trash and restore ----------------------------------------------------------------------
 
+/**
+ * The rank that may trash or restore row `r`: ACL-only under the import cap. A row grant never
+ * trashes or restores a row (R10/F5, D10), and bulk trash and restore never probe `row_access` (R14/F9).
+ */
+const rowRightRankSql = (r: string) => importCapSql(r, aclRankSql(r, '?2'));
+
 /** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6), a template edit (Plan 6 Task 8). */
 const rowRightSql = (r: string) =>
-  `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
+  `(${rowRightRankSql(r)} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rowRightRankSql(r)} >= ${FULL}) AND (${r}.template = 0 OR ${rowRightRankSql(r)} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
 function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore): DbResult<never> | null {
-  if (!access || access.r <= 0) return refuse(404, 'page_not_found');
+  if (!access || (access.seen ?? access.r) <= 0) return refuse(404, 'page_not_found');
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
   const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
@@ -320,9 +338,12 @@ function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore
   return null;
 }
 
-/** The access row of `rowId` (the caller's rank on it). */
+/**
+ * The access row of `rowId` for a restore: `r` is the rank rowRightSql goes by (ACL-only, capped: a
+ * row grant never restores), `seen` whether the caller sees the row at all (a grant counts there).
+ */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rowRightRankSql('p')} AS r, ${rankOnPageSql('p', '?2')} > 0 AS seen FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {
@@ -345,7 +366,8 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
       aclRanksStatement(d1, by, acls),
       d1.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' AND locked = 1 AND trashed_at IS NULL`).bind(dbId),
     ]);
-    const ranks = ranksOf(acls, rankRes);
+    // ACL-only, no grants asked (`dbs` empty): a row grant never trashes (R10/F5).
+    const ranks = ranksOf({ acls, dbs: [] }, rankRes).acls;
     const locked = new Set(((lockedRes?.results ?? []) as { id: string }[]).map((r) => r.id));
     // One the caller may not trash (below edit_content, or locked below full) stays, and so does
     // everything under it in the tree (P4-R73 M3: its own restore could not reach them otherwise).
@@ -395,7 +417,9 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
   const [accessRes, withRes, dbRes] = await d1.batch([
     accessStatement(d1, by, rowId),
     d1.prepare(
-      `SELECT p.id, p.props, p.locked, COALESCE(v.r, 0) AS r FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id
+      // ACL-only ('none'): a row grant never restores a row (Task 2), so the rank of a sub-item is its ACL's.
+      `WITH v AS MATERIALIZED (${myAclsSql('?2', 'none')})
+       SELECT p.id, p.props, p.locked, ${pageRankInSql('p', 'v')} AS r FROM pages p
        WHERE p.parent_id = (SELECT parent_id FROM pages WHERE id = ?1) AND p.kind = 'row' AND p.id <> ?1
          AND p.trashed_at = (SELECT trashed_at FROM pages WHERE id = ?1)`,
     ).bind(rowId, by.id),

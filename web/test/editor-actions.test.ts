@@ -89,7 +89,8 @@ describe('child pages', () => {
     expect(api.createPage).toHaveBeenCalledWith({ kind: 'page', id: 'parent' }, { title: '', subpage_block: false });
     expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'subpage', 'paragraph', 'paragraph']);
     expect(blocks[0]).toEqual(para('a', 'Notlar ', [para('c', 'Alt')]));
-    expect(blocks[1]!.props).toEqual({ pageId: 'child', label: 'Başlık' });
+    // By id only (P5b-R45): the editor draws the child's title from the tree.
+    expect(blocks[1]!.props).toEqual({ pageId: 'child' });
   });
 
   it('"/Sayfa" on an empty line puts the subpage in its place', async () => {

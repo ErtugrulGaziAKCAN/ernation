@@ -31,7 +31,7 @@ const SCHEMA: Schema = {
       },
     },
     { id: 'sayi', name: 'Sayı', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } },
-    { id: 'sorumlu', name: 'Sorumlu', type: 'people', config: { limit: null } },
+    { id: 'sorumlu', name: 'Sorumlu', type: 'people', config: { limit: null, row_access: null } },
     { id: 'metin', name: 'Metin', type: 'rich_text', config: {} },
     { id: 'iki', name: 'İki kat', type: 'formula', config: { expression: 'prop("Sayı") * 2' } },
     { id: 'proje', name: 'Proje', type: 'relation', config: { target: 'f0000000-0000-4000-8000-000000000001', partner: null, limit: null } },

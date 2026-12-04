@@ -7,7 +7,7 @@ import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser, type AuthUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
-import { room, type RestoreRefusal } from '../rooms/page-room';
+import { room, roomStub, type RestoreRefusal } from '../rooms/page-room';
 
 // Version history of a page (spec §4, parity §2.17), mounted at /api/pages. The page room writes
 // the versions (gzip Yjs snapshots in D1 `history`); here they are listed, read and restored, all
@@ -16,8 +16,10 @@ import { room, type RestoreRefusal } from '../rooms/page-room';
 // schema is what a restore changes, P4-R16); its version reads and restores go to the DO:
 // - GET /:id/history?before=<ms>&limit=<1..50>: newest first, with the editors' names; one D1 batch
 //   (`pageAccess` plus the rows). `next` is the `before` of the next page, null at the beginning.
-// - GET /:id/history/:vid: that version's Yjs update: the stored gzip bytes as they are, with
-//   `Content-Encoding: gzip` (the browser inflates them; the Worker does not). A database's:
+// - GET /:id/history/:vid: that version's Yjs update as its reader may see it (PageRoom.versionSnapshot,
+//   P5b-R45): page references by id only, a page the reader cannot see as a placeholder with no id.
+//   One naming no page and holding no title goes out as the stored gzip bytes, with
+//   `Content-Encoding: gzip` (the browser inflates them); a masked one as plain bytes. A database's:
 //   `{ schema, views, rows: [{ id, title }], row_count }` (JSON, Workspace.versionPreview).
 // - POST /:id/history/:vid/restore: through the room (PageRoom.restore), on a live, unlocked
 //   page, at most RESTORES_PER_HOUR a person and page; a database's through Workspace.restore
@@ -40,13 +42,6 @@ const HOUR_MS = 3_600_000;
  */
 export const HEX_CHUNK_BYTES = 900_000;
 export const SNAPSHOT_CHUNKS = Math.ceil(MAX_CONTENT_JSON_BYTES / HEX_CHUNK_BYTES);
-
-function snapshotChunks(db: D1Database, vid: string, pageId: string): D1PreparedStatement[] {
-  // Only a page's (Yjs) version: a database's is read by the Workspace DO, never twice.
-  return Array.from({ length: SNAPSHOT_CHUNKS }, (_, i) =>
-    db.prepare(`SELECT hex(substr(snapshot, ?3, ?4)) AS hex FROM history WHERE id = ?1 AND page_id = ?2 AND format = 'yjs'`)
-      .bind(vid, pageId, i * HEX_CHUNK_BYTES + 1, HEX_CHUNK_BYTES));
-}
 
 /** The chunks' bytes joined, or null when the version does not exist (no row). */
 export function joinHexChunks(results: (D1Result | undefined)[]): Uint8Array | null {
@@ -143,21 +138,22 @@ history.get('/:id/history/:vid', async (c) => {
   const pageId = c.req.param('id');
   const vid = c.req.param('vid');
   const db = c.env.DB;
-  const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? snapshotChunks(db, vid, pageId) : []);
+  const { access } = await pageAccess(db, me, pageId);
   const { page } = checkReadLevel(access, levelFor(access));
+  if (!UUID.test(vid)) fail(404, 'version_not_found');
   if (page.kind === 'database') {
-    if (!UUID.test(vid)) fail(404, 'version_not_found');
     return c.body(unwrap(await workspace(c.env).versionPreview(callerOf(me), page.id, vid)), 200, {
       'content-type': 'application/json; charset=UTF-8', 'cache-control': 'private, no-store',
     });
   }
-  // The gzip bytes go out unchanged (`manual`: the runtime neither compresses nor inflates them);
-  // the browser's fetch inflates them, so the Worker spends no CPU on it.
-  const bytes = joinHexChunks(extra);
-  if (bytes === null) fail(404, 'version_not_found');
-  return new Response(bytes, {
+  // The room reads the version and masks it for this reader (the Yjs decode would not fit the Worker's 10 ms).
+  const r = await roomStub(c.env, page.id).versionSnapshot(page.id, vid, me.id, new URL(c.req.url).origin);
+  if (!r.ok) fail(404, 'version_not_found');
+  // Stored gzip bytes go out unchanged (`manual`: the runtime neither compresses nor inflates them);
+  // the browser's fetch inflates them.
+  return new Response(r.bytes, {
     encodeBody: 'manual',
-    headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip', 'cache-control': 'private, no-store' },
+    headers: { 'content-type': 'application/octet-stream', ...(r.gzip ? { 'content-encoding': 'gzip' } : {}), 'cache-control': 'private, no-store' },
   });
 });
 

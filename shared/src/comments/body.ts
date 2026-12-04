@@ -1,4 +1,5 @@
 // Comment bodies: untrusted BlockNote JSON from the REST API, checked before the room stores it.
+import { stripRefTitles } from '../blocks/ref-titles';
 import { parseBlocks } from '../blocks/validate';
 import { blocksToSearchText } from '../blocks/text';
 import type { Block, InlineContent } from '../blocks/types';
@@ -47,8 +48,10 @@ export function validateCommentBody(input: unknown, opts: { allowEmpty: boolean 
   }
   if (json === undefined) return INVALID;
   if (new TextEncoder().encode(json).byteLength > MAX_COMMENT_BODY_BYTES) return TOO_LARGE;
-  const blocks = parseBlocks(input);
-  if (blocks === null) return INVALID;
+  const parsed = parseBlocks(input);
+  if (parsed === null) return INVALID;
+  // A page mention keeps its page's id only (P5b-R45): comment bodies sit in the page's shared Yjs document.
+  const blocks = stripRefTitles(parsed);
   // What is stored: parsing adds ids, default props and children, so bare blocks grow several-fold.
   if (new TextEncoder().encode(JSON.stringify(blocks)).byteLength > MAX_COMMENT_BODY_BYTES) return TOO_LARGE;
   const mentions = new Set<string>();

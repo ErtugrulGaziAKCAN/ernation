@@ -2,6 +2,7 @@
 // dropped, missing ones get their defaults, and the limits and naming rules of spec §4 hold.
 import type { ErrorCode, ErrorParams } from '../errors';
 import { cleanLabel, stripInvisible } from '../labels';
+import { isGrantLevel, type GrantLevel } from '../permissions';
 import { ROLLUP_FUNCTIONS_BY_TYPE } from './result-types';
 import {
   DATE_FORMATS,
@@ -233,8 +234,13 @@ function config(type: PropertyType, raw: unknown, targets: ReadonlyMap<string, S
     case 'last_edited_time':
       return dateConfig(c);
     case 'people':
-      // A missing `notify` is 'all' (F44): written out, so every validated schema names it.
-      return { limit: pick(c.limit, null, (v) => v === null || v === 1), notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)) };
+      // A missing `notify` is 'all' (F44) and a missing `row_access` null (Plan 5b): written out, so
+      // every validated schema names them.
+      return {
+        limit: pick(c.limit, null, (v) => v === null || v === 1),
+        notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)),
+        row_access: pick<GrantLevel | null>(c.row_access, null, (v) => v === null || isGrantLevel(v)),
+      };
     case 'relation':
       return relationConfig(c, targets);
     case 'formula':
@@ -313,4 +319,31 @@ export function validateSchema(input: unknown, targets: ReadonlyMap<string, Sche
     if (e instanceof Refusal) return e.params ? { ok: false, code: e.code, params: e.params } : { ok: false, code: e.code };
     throw e;
   }
+}
+
+/**
+ * The people properties of `schema` that grant row access (Plan 5b), in schema order, as
+ * `[propertyId, level]`; null when none does. The TypeScript twin of migration 0036's
+ * `databases.row_access_spec` expression (a test pins that they agree).
+ */
+export function rowAccessSpec(schema: Schema): [string, GrantLevel][] | null {
+  const out: [string, GrantLevel][] = [];
+  for (const p of schema.properties) if (p.type === 'people' && p.config.row_access != null && isGrantLevel(p.config.row_access)) out.push([p.id, p.config.row_access]);
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * Whether `after` sets or changes a people property's `row_access` against `before` (setting it
+ * needs `full`, P5b-R3). True for a surviving people property whose level differs, or a granting
+ * people property that is new in `after` (added, or retyped to people). A property deleted or
+ * retyped away from people is ignored: that only removes access, and `edit` may do it.
+ */
+export function rowAccessChanged(before: Schema, after: Schema): boolean {
+  const was = new Map<string, GrantLevel | null>();
+  for (const p of before.properties) was.set(p.id, p.type === 'people' ? p.config.row_access ?? null : null);
+  for (const p of after.properties) {
+    if (p.type !== 'people') continue;
+    if ((p.config.row_access ?? null) !== (was.get(p.id) ?? null)) return true;
+  }
+  return false;
 }

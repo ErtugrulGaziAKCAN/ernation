@@ -8,6 +8,7 @@ import { PREVIEW_BLOCKS, PREVIEW_BYTES } from '../src/pages/previews';
 /** The rows read pinned for 50 previews (measured, spec §12). */
 const PREVIEWS_50_ROWS = 370;
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import { dbHelpers, ops, pid, rows } from './db-helpers';
 
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids ≤ 50 } answers the first ~2 KB
 // of each body the caller may read, cut at a block boundary, in one D1 call after the session
@@ -193,6 +194,23 @@ describe('POST /api/pages/previews', () => {
     expect(await seen(can)).toEqual([onlyCan!]);
   });
 
+  it('previews show a granted row only (Plan 5b)', async () => {
+    const guest = await newUser(owner, 'misafir@onizleme.test', 'guest');
+    const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+    const { id: db, schema } = await newDb(owner, 'Görevler', [{ name: 'Sorumlu', type: 'people' }]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    await ops(owner, db, [{ op: 'update', id: sorumlu, config: { row_access: 'view' } }]);
+    const [a, b] = await rows(owner, db, [{ title: 'A' }, { title: 'B' }]);
+    for (const id of [a.id, b.id]) await withBody(id, [para(`gövde ${id}`)]);
+    // The guest is listed on A only (written straight into D1: the triggers derive the grant).
+    await e.DB.prepare(`UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$."' || ?2 || '"', json(?3)) WHERE id = ?1`).bind(a.id, sorumlu, JSON.stringify([guest.id])).run();
+    const res = await previews(guest, [a.id, b.id, db]);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Answer;
+    expect(body.previews.map((p) => p.id)).toEqual([a.id]);
+    expect(textOf(body.previews[0]!.blocks[0]!)).toBe(`gövde ${a.id}`);
+  });
+
   it('50 rows of a teamspace database with 12-block bodies: one D1 call, the rank read once per ACL (review M1)', async () => {
     const dbRes = await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Önizleme panosu' });
     const db = ((await dbRes.json()) as { page: { id: string } }).page.id;
@@ -239,7 +257,7 @@ describe('POST /api/pages/previews masks hidden references', () => {
   /** The answer without block ids, which differ between two pages. */
   const shape = (a: Answer) => JSON.stringify(a.previews.map((p) => p.blocks)).replaceAll(/"id":"[0-9a-f-]{36}",?/g, '');
 
-  it('a web session and a token read a hidden page mention as a missing one; a visible one stays', async () => {
+  it('a web session and a token read a hidden page mention as a missing one; a visible one stays, by id only (P5b-R45)', async () => {
     const secret = await pageFor([], 'Gizli plan');
     const open = await pageFor([[bea, 'view']], 'Açık plan');
     const named = await pageFor([[bea, 'view']], 'Gizliye bakan');
@@ -265,7 +283,8 @@ describe('POST /api/pages/previews masks hidden references', () => {
       expect(shape(a), who).toBe(shape(b));
       const c = JSON.stringify(await (await read([seen])).json());
       expect(c, who).toContain(open);
-      expect(c, who).toContain('Gizli plan'); // a visible page's mention keeps its stored label
+      // A visible page's reference stays, by its id only: a title stored before P5b-R45 is not served (the card draws the reader's).
+      expect(c, who).not.toContain('Gizli plan');
     }
   });
 

@@ -64,6 +64,8 @@ export type SyncDeps = {
    * epoch) or after an own write (`refresh`): the Inbox reads its count again.
    */
   onMasking?(): void;
+  /** A changes answer listed changes (silent kinds too: a row's rename is one): titles outside the tree are asked again (P5b-R46). */
+  onChanges?(): void;
   /** The desktop shell: a hidden window polls every BLURRED_MS instead of not at all (P6-R3). */
   desktop?: boolean;
   random?: () => number;
@@ -140,6 +142,7 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
         for (let page = 1; ; page++) {
           const r = await deps.fetchChanges(cursor.seq);
           if (typeof r.inbox === 'number') deps.onInbox?.(r.inbox);
+          if (r.changes.length > 0) deps.onChanges?.();
           if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) {
             const masking = r.epoch !== cursor.epoch || r.changes.some((ch) => MASKING_KINDS.has(ch.kind));
             await loadTree();

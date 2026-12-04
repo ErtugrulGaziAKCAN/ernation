@@ -1,6 +1,6 @@
-import { maskBlocks, refIdsOf, type Block } from '@ernation/shared';
+import { maskBlocks, placeholdersWithoutIds, refIdsOf, stripRefTitles, type Block } from '@ernation/shared';
 import { Hono } from 'hono';
-import { aclRankSql, hidesTemplates, rankOnPageSql, templateFreeSql } from '../acl/acl';
+import { aclRankSql, hidesTemplates, rowGrantRankSql, templateFreeSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { langOf, visibleIds } from '../content/content';
@@ -9,7 +9,7 @@ import type { AppEnv } from '../env';
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids } → { previews: [{ id, blocks }] }.
 // A board or gallery asks once per window of visible cards for the start of each card's body, not
 // one GET /api/pages/:id/content (up to 1.8 MB) per card. One D1 statement after the session
-// check: the caller's rank on each page in SQL (`rankOnPageSql`, as every read), so a page they
+// check: the caller's rank on each page in SQL (`rankOnPageSql`'s rule, as every read), so a page they
 // cannot see, a trashed one or an unknown id is simply absent (never an error, never its title).
 // D1 builds the answer: each body's first top-level blocks (at most PREVIEW_BLOCKS of them, read
 // by index) while their JSON stays within PREVIEW_BYTES; a first block alone above that is kept up
@@ -44,9 +44,10 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
 
 /**
  * The pages asked for (`?1`, a JSON id list): their access columns and body time only, read once
- * (`AS MATERIALIZED`); the caller's (`?2`) rank once per distinct (ACL, space) of them, since a rank
- * depends only on those columns (`rankOnPageSql`) and a database's rows nearly always share one
- * (review M1, as moves.ts does). A trashed page is ranked like any other and left out after, so it
+ * (`AS MATERIALIZED`); the caller's (`?2`) ACL rank once per distinct (ACL, space) of them, since an
+ * ACL rank depends only on those columns (`aclRankSql`) and a database's rows nearly always share one
+ * (review M1, as moves.ts does), and each row's own grant (Plan 5b, `rowGrantRankSql`: a row with
+ * none costs its primary-key probe, a page none). A trashed page is ranked like any other and left out after, so it
  * costs what a page the caller cannot see costs. Only then, for each visible page, its body is read
  * (by id) and its first blocks taken by index, kept while their running JSON size stays within
  * PREVIEW_BYTES (plain expressions: a window or `json_each` would read a temporary row per block,
@@ -56,7 +57,7 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
  */
 const previewsSql = (noTemplates: boolean) => `
 WITH pg AS MATERIALIZED (
-  SELECT p.id, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
+  SELECT p.id, p.kind, p.parent_id, p.template, p.under_template, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
   FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}
 ),
 acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
@@ -66,7 +67,7 @@ FROM (
     (SELECT ${JOINED} FROM (SELECT *, ${SIZES} FROM (SELECT ${BLOCKS} FROM (SELECT COALESCE(b.content_json, '[]') AS body FROM pages b WHERE b.id = pg.id)))) AS blocks
   FROM pg JOIN acc ON acc.acl_id = pg.acl_id AND acc.space_kind = pg.space_kind AND acc.space_id IS pg.space_id
   -- One term, so the planner never checks the trash before the rank: a trashed page costs a hidden one's reads.
-  WHERE (acc.r > 0) + (pg.trashed_at IS NULL) = 2
+  WHERE (MAX(acc.r, ${rowGrantRankSql('pg', '?2')}) > 0) + (pg.trashed_at IS NULL) = 2
 ) x`;
 
 export const previews = new Hono<AppEnv>();
@@ -79,23 +80,31 @@ previews.post('/', async (c) => {
   const unique = [...new Set(ids as string[])];
   if (unique.length === 0) return c.json({ previews: [] });
   const row = await c.env.DB.prepare(previewsSql(hidesTemplates(me))).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
-  const answer = await masked(c.env.DB, me, row?.answer ?? '{"previews":[]}', new URL(c.req.url).origin, langOf(c.req.header('accept-language')));
-  return c.body(answer, 200, { 'content-type': 'application/json; charset=UTF-8' });
+  const answer = row?.answer ?? '{"previews":[]}';
+  const out = REFERS.test(answer) ? await masked(c.env.DB, me, answer, new URL(c.req.url).origin, langOf(c.req.header('accept-language'))) : answer;
+  return c.body(out, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
+
+/** Text a preview holds only when one of its blocks may name a page: a page reference, a page mention, an address of this workspace. */
+const REFERS = /"pageId"|"databaseId"|"kind":"page"|\/p\/|\/api\/files\//;
 
 type Preview = { id: string; edited_at: number; blocks: Block[] };
 
 /**
- * The answer as `me` may see it: unchanged (and not parsed again by the caller) when no preview
- * names a page, or names only pages they see; else each hidden reference a placeholder (`maskBlocks`).
+ * The answer as `me` may see it (P5b-R43, P5b-R45: hidden == missing): a title a body stored before
+ * P5b-R45 is dropped (the card draws titles from the reader's tree or the titles route), and a
+ * reference to a page they cannot see (or, for a token, template content) is a placeholder with no
+ * id (`maskBlocks`; the card draws "Erişilemeyen sayfa"). One D1 read more, only when a preview
+ * names a page.
  */
 async function masked(db: D1Database, me: { id: string; via?: string }, answer: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
   const { previews: list } = JSON.parse(answer) as { previews: Preview[] };
+  const own = list.map((p) => ({ ...p, blocks: stripRefTitles(p.blocks) }));
   const refs = new Set<string>();
-  for (const p of list) for (const id of refIdsOf(p.blocks, origin)) refs.add(id);
-  if (refs.size === 0) return answer;
-  const seen = await visibleIds(db, [...refs], me);
-  if ([...refs].every((id) => seen.has(id))) return answer;
+  for (const p of own) for (const id of refIdsOf(p.blocks, origin)) refs.add(id);
+  const seen = refs.size ? await visibleIds(db, [...refs], me) : new Map<string, string>();
   const view = { visible: (id: string) => seen.has(id), origin, lang };
-  return JSON.stringify({ previews: list.map((p) => ({ ...p, blocks: maskBlocks(p.blocks, view) })) });
+  return JSON.stringify({
+    previews: own.map((p) => (refIdsOf(p.blocks, origin).every((id) => seen.has(id)) ? p : { ...p, blocks: placeholdersWithoutIds(maskBlocks(p.blocks, view)) })),
+  });
 }

@@ -7,12 +7,13 @@
 // `unchanged` and writes nothing. Databases load in two phases (F3): a `database` record carries
 // its schema without relation and rollup properties (it validates alone, here), and one `schemas`
 // record per connected component carries the full schemas, which the DO validates together.
+import { stripRefTitles } from '../blocks/ref-titles';
 import { MAX_CONTENT_JSON_BYTES } from '../blocks/spec';
 import type { Block, InlineContent } from '../blocks/types';
 import { parseBlocks, structureProblem } from '../blocks/validate';
 import { validateCommentBody } from '../comments/body';
 import { MAX_COMMENTS_PER_THREAD } from '../comments/types';
-import { UNIQUE_ID_PREFIX, validateSchema } from '../database/schema';
+import { rowAccessSpec, UNIQUE_ID_PREFIX, validateSchema } from '../database/schema';
 import { databaseDescription } from '../database/values';
 import type { Schema } from '../database/types';
 import { cleanLabel, MAX_TITLE } from '../labels';
@@ -256,10 +257,13 @@ function acl(v: unknown): ImportAcl {
   return { grants: grants(v.grants) };
 }
 
-/** A body: BlockNote blocks that pass `parseBlocks` and `structureProblem`, at most MAX_CONTENT_JSON_BYTES of JSON. */
+/**
+ * A body: BlockNote blocks that pass `parseBlocks` and `structureProblem`, at most MAX_CONTENT_JSON_BYTES
+ * of JSON. Its page references keep only their ids (P5b-R45): a title the record carries is dropped.
+ */
 function content(v: unknown): Block[] | null {
   if (v === null || v === undefined) return null;
-  const blocks = parseBlocks(v) ?? no('content');
+  const blocks = stripRefTitles(parseBlocks(v) ?? no('content'));
   if (structureProblem(blocks) !== null) no('content');
   const json = JSON.stringify(blocks);
   if (json.length > MAX_CONTENT_JSON_BYTES || (json.length * 3 > MAX_CONTENT_JSON_BYTES && utf8.encode(json).byteLength > MAX_CONTENT_JSON_BYTES)) no('content_too_large');
@@ -275,7 +279,10 @@ function phaseASchema(v: unknown): Schema {
   if (!isObj(v) || !Array.isArray(v.properties)) return no('schema');
   if (v.properties.some((p) => isObj(p) && (p.type === 'relation' || p.type === 'rollup'))) no('schema:phase_a_relation');
   const checked = validateSchema(v, new Map());
-  return checked.ok ? checked.schema : no(`schema:${checked.code}`);
+  if (!checked.ok) return no(`schema:${checked.code}`);
+  // An import never grants row access (Plan 5b Task 5): its rows would make grants no cap counts.
+  if (rowAccessSpec(checked.schema)) no('schema:row_access');
+  return checked.schema;
 }
 
 function teamspace(r: Record<string, unknown>): ImportTeamspace {

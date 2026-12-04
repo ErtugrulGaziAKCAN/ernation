@@ -347,4 +347,22 @@ describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () =
     expect(masked).toBe(2);
     h.sync.stop();
   });
+
+  it('onChanges fires for every poll that lists changes, silent kinds too (a row rename), and never for an empty poll (P5b-R46)', async () => {
+    const answers: Changes[] = [];
+    const fetchChanges = vi.fn(async (since: number) => answers.shift() ?? noChanges(since));
+    let changed = 0;
+    const h = harness({ fetchChanges, onChanges: () => changed++ });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(changed).toBe(0);
+    answers.push({ epoch: 'e1', seq: 11, more: false, changes: [{ seq: 11, page_id: 'r', kind: 'row' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(changed).toBe(1);
+    answers.push({ epoch: 'e1', seq: 12, more: false, changes: [{ seq: 12, page_id: 'p', kind: 'update' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(changed).toBe(2);
+    h.sync.stop();
+  });
 });

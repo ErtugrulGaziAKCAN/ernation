@@ -1,8 +1,8 @@
 import {
-  blocksToMarkdown, cursorJson, fromRichText, INACCESSIBLE_PAGE, isObj, markdownToBlocks, mergeHiddenRefs, refsOfHref, toRichText,
+  blocksToMarkdown, cursorJson, fillRefTitles, fromRichText, INACCESSIBLE_PAGE, isObj, markdownToBlocks, mergeHiddenRefs, refsOfHref, toRichText,
   type Block, type InlineContent, type Level, type NotionRichText, type ThreadData,
 } from '@ernation/shared';
-import { myAclsSql, pageAccess, type PageAccess } from '../acl/acl';
+import { myAclsSql, pageAccess, pageSeenSql, type PageAccess } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import type { Env } from '../env';
@@ -71,7 +71,7 @@ export function decodeCommentCursor(raw: string | undefined): Key | null {
 
 /** The page row aliased `p` may show its comments to the reader (`my_acl` in scope): theirs, not template content, not a database. */
 const COMMENTS_VISIBLE = (p: string) =>
-  `${p}.acl_id IN (SELECT acl_id FROM my_acl) AND ${p}.template = 0 AND ${p}.under_template = 0 AND ${p}.kind <> 'database'`;
+  `${pageSeenSql(p, 'my_acl')} AND ${p}.template = 0 AND ${p}.under_template = 0 AND ${p}.kind <> 'database'`;
 
 /**
  * The comments of `target` the reader ?1 can see: a page's threads (?2 a page id) or a block's
@@ -157,20 +157,29 @@ function refsOf(blocks: Block[], origin: string, out: Set<string>): void {
 export function visiblePagesStmt(db: D1Database, me: AuthUser, ids: readonly string[]): D1PreparedStatement {
   return db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
-     SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2)) AND +p.trashed_at IS NULL
-       AND p.acl_id IN (SELECT acl_id FROM my_acl) AND p.template = 0 AND p.under_template = 0`,
+     SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2)) AND +p.trashed_at IS NULL
+       AND ${pageSeenSql('p', 'my_acl')} AND p.template = 0 AND p.under_template = 0`,
   ).bind(me.id, JSON.stringify(ids));
 }
-const idsOf = (res: D1Result | undefined) => new Set(((res?.results ?? []) as { id: string }[]).map((r) => r.id));
 
-/** Whether `me` sees every page the bodies of `rows` name: a predicate, read with at most one D1 call. */
-export async function visibilityOf(db: D1Database, me: AuthUser, bodies: Block[][], origin: string): Promise<(id: string) => boolean> {
+/**
+ * Which pages a reader sees, as a predicate; `titleOf` gives each one's title (a body names pages by
+ * id only, P5b-R45, and a read shows the titles of the pages its reader sees).
+ */
+export type Visibility = ((id: string) => boolean) & { titleOf?: (id: string) => string | undefined };
+
+/** Whether `me` sees every page the bodies of `rows` name, with their titles: read with at most one D1 call. */
+export async function visibilityOf(db: D1Database, me: AuthUser, bodies: Block[][], origin: string): Promise<Visibility> {
   const refs = new Set<string>();
   for (const b of bodies) refsOf(b, origin, refs);
   if (refs.size === 0) return () => true;
-  const ok = idsOf(await visiblePagesStmt(db, me, [...refs]).all());
-  return (id) => ok.has(id);
+  const rows = ((await visiblePagesStmt(db, me, [...refs]).all()).results ?? []) as { id: string; title: string | null }[];
+  const ok = new Map(rows.map((r) => [r.id, r.title ?? '']));
+  return Object.assign((id: string) => ok.has(id), { titleOf: (id: string) => ok.get(id) });
 }
+
+/** `blocks` with the titles of the pages `visible` knows (P5b-R45). */
+const titled = (blocks: Block[], visible: Visibility): Block[] => (visible.titleOf ? fillRefTitles(blocks, visible.titleOf) : blocks);
 
 type LinkItem = Extract<InlineContent, { type: 'link' }>;
 
@@ -198,7 +207,7 @@ function linkText(i: LinkItem, origin: string, lang: 'tr' | 'en'): InlineContent
 }
 
 /** `blocks` as a reader who sees only `visible` pages may read them (see the header). */
-export function maskBody(blocks: Block[], visible: (id: string) => boolean, origin: string, lang: 'tr' | 'en'): Block[] {
+export function maskBody(blocks: Block[], visible: Visibility, origin: string, lang: 'tr' | 'en'): Block[] {
   const hidden = (href: string) => refsOfHref(href, origin).some((id) => !visible(id));
   const mask = (list: Block[]): Block[] =>
     list.flatMap((b): Block[] => {
@@ -212,14 +221,14 @@ export function maskBody(blocks: Block[], visible: (id: string) => boolean, orig
         : b.content;
       return [{ ...b, ...(content !== undefined ? { content } : {}), children: mask(b.children ?? []) }];
     });
-  return mask(blocks);
+  return titled(mask(blocks), visible);
 }
 
 /** A comment body as Notion rich text: each block's text in document order, a newline between blocks; attachments as links. */
-export function bodyRichText(blocks: Block[], ctx: { origin: string; lang: 'tr' | 'en'; visible: (id: string) => boolean }): NotionRichText[] {
+export function bodyRichText(blocks: Block[], ctx: { origin: string; lang: 'tr' | 'en'; visible: Visibility }): NotionRichText[] {
   const nctx = { origin: ctx.origin, now: Date.now(), tz: 'UTC', lang: ctx.lang, dataSourceOf: (id: string) => id, visible: ctx.visible };
   const inline: InlineContent[] = [];
-  const all = walk(blocks);
+  const all = walk(titled(blocks, ctx.visible));
   all.forEach((b, n) => {
     if (n > 0) inline.push({ type: 'text', text: '\n', styles: {} });
     if ((b.type === 'image' || b.type === 'file') && typeof b.props.url === 'string') {
@@ -362,8 +371,9 @@ export async function commentPlace(db: D1Database, comment: string): Promise<Com
 export async function writeAccess(db: D1Database, me: AuthUser, pageId: string, refs: string[], missing: 'page_not_found' | 'thread_not_found' | 'comment_not_found') {
   const { access, extra } = await pageAccess(db, me, pageId, refs.length ? [visiblePagesStmt(db, me, refs)] : []);
   const a = writable(access, missing);
-  const seen = idsOf(extra[0]);
-  return { level: a.level, visible: (id: string) => seen.has(id) };
+  const seen = new Map(((extra[0]?.results ?? []) as { id: string; title: string | null }[]).map((r) => [r.id, r.title ?? '']));
+  const visible: Visibility = Object.assign((id: string) => seen.has(id), { titleOf: (id: string) => seen.get(id) });
+  return { level: a.level, visible };
 }
 
 /** Runs `op` in the page's room for `me` at `level` (the room's refusals are the answer's). */

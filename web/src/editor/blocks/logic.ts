@@ -83,14 +83,24 @@ export type PageRefPage = { id: string; title: string; icon: string | null };
 export type PageRefView = { kind: 'page'; page: PageRefPage } | { kind: 'missing' } | { kind: 'loading'; label: string };
 
 /**
- * How a reference to a page is drawn: the page's own icon and title from the tree; "page not
- * available" when the tree (which holds every page this person can see, trash left out) does
- * not have it; the stored label while the tree is still loading.
+ * How a reference to a page is drawn: the page's own icon and title from the tree (the pages this
+ * person can see, trash and database rows left out); else, with `resolved` (the titles the route
+ * answered for ids the tree lacks, P5b-R46), that answer: the page, "page not available" for an id the
+ * route omitted, loading (drawn "…") until it answers; without `resolved`, "page not available".
+ * While the tree itself loads: the stored label (loading).
  */
-export function pageRef(pages: ReadonlyMap<string, PageRefPage> | null, pageId: string, label: string): PageRefView {
+export function pageRef(
+  pages: ReadonlyMap<string, PageRefPage> | null,
+  pageId: string,
+  label: string,
+  resolved?: ReadonlyMap<string, PageRefPage | null>,
+): PageRefView {
   if (!pages) return { kind: 'loading', label };
   const page = pageId ? pages.get(pageId) : undefined;
-  return page ? { kind: 'page', page } : { kind: 'missing' };
+  if (page) return { kind: 'page', page };
+  if (!pageId || !resolved) return { kind: 'missing' };
+  const answer = resolved.get(pageId);
+  return answer ? { kind: 'page', page: answer } : answer === null ? { kind: 'missing' } : { kind: 'loading', label: '' };
 }
 
 export type TableWidths = { columnWidths: (number | null | undefined)[] };

@@ -96,7 +96,7 @@ describe('cell display', () => {
   });
 
   it('a person the reader may not list (a placeholder of the Notion import) is named from the answer, in cells only (Plan 8 Task 2 review 2)', () => {
-    const people: PropertyDef = { id: 'p', name: 'Kişi', type: 'people', config: { limit: null } };
+    const people: PropertyDef = { id: 'p', name: 'Kişi', type: 'people', config: { limit: null, row_access: null } };
     const names = { ph1: 'Ayrılan Kişi' };
     expect(cellView(people, row({ p: ['u1', 'ph1', 'u9'] }), ctx({ names }))).toEqual({
       kind: 'people', people: [{ id: 'u1', name: 'Ayşe Yılmaz' }, { id: 'ph1', name: 'Ayrılan Kişi' }, { id: 'u9', name: '' }],
@@ -106,7 +106,7 @@ describe('cell display', () => {
   });
 
   it('people, authors, times, links and checkboxes', () => {
-    const people: PropertyDef = { id: 'p', name: 'Kişi', type: 'people', config: { limit: null } };
+    const people: PropertyDef = { id: 'p', name: 'Kişi', type: 'people', config: { limit: null, row_access: null } };
     expect(cellView(people, row({ p: ['u1', 'u9'] }), ctx())).toEqual({ kind: 'people', people: [{ id: 'u1', name: 'Ayşe Yılmaz' }, { id: 'u9', name: '' }] });
     expect(cellView({ id: 'cb', name: 'Oluşturan', type: 'created_by', config: {} }, row({}), ctx())).toEqual({ kind: 'people', people: [{ id: 'u1', name: 'Ayşe Yılmaz' }] });
     expect(cellView({ id: 'ct', name: 'Oluşturulma', type: 'created_time', config: { date_format: 'full', time_format: '24' } }, row({}), ctx())).toEqual({

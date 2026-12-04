@@ -15,6 +15,7 @@ describe('apiCapability: one case per row of the table', () => {
     ['POST', `/api/databases/${page}/query`, ['read_content']],
     ['POST', `/api/databases/${page}/rows/read`, ['read_content']],
     ['POST', '/api/pages/previews', ['read_content']],
+    ['POST', '/api/pages/titles', ['read_content']],
     ['GET', '/api/users', ['read_content', 'read_user_info']],
     ['HEAD', '/api/users/manage', ['read_content', 'read_user_info']],
     ['GET', `/api/pages/${page}/threads`, ['read_content', 'read_comments']],

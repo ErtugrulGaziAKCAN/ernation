@@ -582,6 +582,8 @@ export const tr = {
     inheritedTeamspace: (name: string) => `${name} teamspace'inden devralınıyor`,
     inheritedPrivate: 'Özel sayfa: yalnız siz erişebilirsiniz.',
     custom: 'Bu sayfanın kendi izinleri var.',
+    /** A row page's share line: the people in a granting property get this level (Plan 5b Task 8). */
+    rowAccessFrom: (property: string) => `“${property}” alanındaki kişiler`,
     reset: 'Devralmaya dön',
     inviteLink: 'Davet bağlantısı',
     inviteLinkNote: 'Bu bağlantıyı davet ettiğiniz kişiye gönderin. 7 gün geçerli, tek kullanımlık.',
@@ -1104,6 +1106,9 @@ export const tr = {
       /** A people property's notification setting (Plan 6 Task 6, F44). */
       notify: 'Bildirim',
       notifyChoices: { all: 'Kullanıcılar ve gruplar', users: 'Yalnız kullanıcılar', none: 'Yok' },
+      rowAccess: 'Satır erişimi',
+      rowAccessHint: 'Bu alandaki kişilere satır sayfasında erişim ver',
+      rowAccessNone: 'Yok',
     },
     options: {
       title: 'Seçenekler',

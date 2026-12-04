@@ -25,6 +25,7 @@ import {
   searchPropsText,
   validateImportRecord,
   validateSchema,
+  rowAccessSpec,
   viewsBytes,
   type Block,
   type ErrorCode,
@@ -1307,6 +1308,8 @@ class Batch {
     for (const s of r.schemas) {
       const checked = safeValidate(s.schema, raw);
       if (!checked.ok) return refused(refuse(400, 'invalid_schema', { database: s.db, reason: checked.code, ...culprit(s.schema, raw) }));
+      // An import never grants row access (Plan 5b Task 5): its rows would make grants no cap counts.
+      if (rowAccessSpec(checked.schema)) return refused(refuse(400, 'invalid_schema', { database: s.db, reason: 'row_access' }));
       const stored = this.dbs.get(s.db)!;
       const uid = checked.schema.properties.find((p) => p.type === 'unique_id');
       if ((uid?.type === 'unique_id' ? uid.config.prefix : null) !== stored.prefix) return refused(refuse(400, 'invalid_schema', { database: s.db, reason: 'uid_prefix' }));

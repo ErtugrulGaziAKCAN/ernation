@@ -212,12 +212,13 @@ export function DatabaseView({
       id: db,
       title,
       schema,
+      level: info?.level ?? 'none',
       latest: () => schemaEdit.newest()?.schema ?? schema,
       apply: schemaEdit.apply,
       enqueue: schemaEdit.enqueue,
       countRows: (filter) => api.queryDatabase(db, { filter, page_size: 1, properties: [] }).then((q) => q.total),
     };
-  }, [canEditSchema, schema, db, title, schemaEdit]);
+  }, [canEditSchema, schema, db, title, schemaEdit, info?.level]);
 
   /** "Tarih alanı ekle" (a calendar with no date property, Task 13): a date property through the schema writer (F17), then the view shows by it. */
   const addDateProperty = edit

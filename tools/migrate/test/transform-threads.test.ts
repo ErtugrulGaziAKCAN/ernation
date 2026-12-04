@@ -197,6 +197,9 @@ describe('transformThreads', () => {
     ]);
     const checked = validateCommentBody(t!.comments[0]!.body, { allowEmpty: false });
     expect(checked.ok && checked.mentions).toEqual([ERN_BORA]);
+    // The page mention is written by id only (P5b-R45): Notion's text of it is not kept; a person keeps their name.
+    const labels = content.filter((i) => i.type === 'mention').map((i) => (i.props as { label?: string }).label);
+    expect(labels).toEqual(['Bora Kaya', '']);
   });
 
   it('a comment with nothing the room would take is dropped and reported; its thread goes when it was the only one', () => {

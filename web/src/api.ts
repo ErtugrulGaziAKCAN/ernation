@@ -138,6 +138,12 @@ export type ShareState = {
   /** `u:<id>` of a private page's owner (always full; their row is read-only), null on teamspace pages. */
   owner?: string | null;
   pending?: { id: string; email: string; level: Level }[];
+  /**
+   * A row page whose database has people properties that grant row access, in schema order: the
+   * property names and levels, never the people in them. A reader who sees the row only through a
+   * grant gets `inherited_from: null` and no `grants` of the database.
+   */
+  row_access?: { property: string; level: Level }[];
 };
 export type Person = { id: string; name: string; email: string; role: Role; avatar?: string | null };
 /**
@@ -673,6 +679,8 @@ export const api = {
     read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
     archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
   },
+  /** The title and icon of each page this session may see, rows and pages under rows included (≤ 50 ids; a page out of reach, in the trash or unknown is absent): references the tree lacks (P5b-R46). */
+  pageTitles: (ids: string[]) => request<{ pages: { id: string; title: string; icon: string | null }[] }>('POST', '/api/pages/titles', { ids }).then((r) => r.pages),
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
   setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),
@@ -703,8 +711,9 @@ export const api = {
      */
     pages: (ids: string[], root: string, signal?: AbortSignal) =>
       request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids, root }, signal),
-    /** Which of ≤ 1,000 ids the caller may export (as `pages`). */
-    visible: (ids: string[], root: string, signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids, root }, signal).then((r) => r.visible),
+    /** Which of ≤ 1,000 ids the caller may export (as `pages`), with their titles (a body names pages by id only, P5b-R45). */
+    visible: (ids: string[], root: string, signal?: AbortSignal) =>
+      request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', { ids, root }, signal),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
     csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),

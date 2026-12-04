@@ -10,6 +10,8 @@ import {
   ROLLUP_FUNCTIONS_BY_TYPE,
   hiddenPageIds,
   maskHiddenIds,
+  rowAccessChanged,
+  rowAccessSpec,
   normalizeLayout,
   pruneViews,
   validateSchema,
@@ -39,6 +41,7 @@ import { formulaCycles } from './compute';
 import { hiddenViewIdsSql, idsOf, unseenStatement } from './views';
 import { hideTargets } from './schema-mask';
 import { mirror, type RowLookup } from './relations';
+import { grantRefusal, GRANT_ROWS_PER_PAIR, pairsOf, ROW_ACCESS_MAX_GRANTS, rowAccessPairsStatement, type GrantBudget } from './row-access';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
 
@@ -65,6 +68,9 @@ export const MAX_SCHEMA_OPS = 20;
 /** The JSON of one bulk row statement (a D1 value holds at most 2 MB); schema ops and row writes share it. */
 export const CHUNK_JSON = 1_500_000;
 const EDIT = rankOf('edit');
+const FULL = rankOf('full');
+/** Plan 5b Task 5: the grant cap and the pair count (databases/row-access.ts), here where the plan names them. */
+export { ROW_ACCESS_MAX_GRANTS, rowAccessPairsStatement };
 const DEFAULT_PARENT_NAME = 'Üst öğe';
 const DEFAULT_CHILDREN_NAME = 'Alt öğeler';
 const UNTITLED = 'Adsız';
@@ -240,6 +246,11 @@ export async function updateSchema(
   ifVersion?: number,
   /** The workspace's zone (WORKSPACE_TZ): instants a conversion makes carry it (P5-R75). */
   tz = 'UTC',
+  /**
+   * The person's hour budget of rows written by copies (P5b-R42): grants the ops make are asked
+   * about first, at GRANT_ROWS_PER_PAIR rows a pair, and `rows` is set to what to log once written.
+   */
+  grant?: { budget: GrantBudget; rows?: number },
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -344,7 +355,8 @@ export async function updateSchema(
   if (intoOptions) {
     at.ranks = extra.length;
     extra.push(
-      d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
+      // The `r:` entries (the caller's row grants in this database) ride along for the DO (Task 4).
+      d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1', { databases: 'json_array(?2)' })}) WHERE substr(acl_id, 1, 2) = 'r:' OR acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
     );
     if (by.role === 'guest') {
       at.everyone = extra.length;
@@ -476,6 +488,31 @@ export async function updateSchema(
   const prefix = uid?.type === 'unique_id' ? uid.config.prefix : null;
   if (prefix !== null && prefix !== (self.uid_prefix ?? null) && takenPrefixes.has(prefix)) return refuse(409, 'unique_id_prefix_taken');
 
+  // Setting or changing a people property's `row_access` hands out access (P5b-R3): `full` on the
+  // database, in the write's guard too. Deleting a property or retyping it away from people only
+  // removes access, so `edit` may. The grants it makes are counted first (P5b-R15/F10): the pairs
+  // the new spec lists over the stored rows, and, for a text property turned into people, the people
+  // its conversion put in the rows. Above ROW_ACCESS_MAX_GRANTS nothing is written, nor past the
+  // person's hour budget of copy rows (P5b-R42, 429 duplicate_limited).
+  const granting = rowAccessChanged(parse<Schema>(A.before.schema, { properties: [], sub_items: null }), A.schema);
+  if (granting) {
+    if (rankOf(access.level) < FULL) return refuse(403, 'forbidden');
+    const spec = rowAccessSpec(A.schema);
+    if (spec) {
+      const [counted] = await d1.batch([rowAccessPairsStatement(d1, dbId, JSON.stringify(spec))]);
+      let steps = pairsOf(counted);
+      const converted = new Set(list.flatMap((o) => (o.op === 'change_type' && o.type === 'people' ? [o.id] : [])));
+      for (const [prop] of spec) {
+        if (!converted.has(prop)) continue;
+        for (const r of rows.values()) if (!r.template && Array.isArray(r.props[prop])) steps += r.props[prop].length;
+      }
+      // The cap (P5b-R15/F10), then the same hour budget as copies (P5b-R42): a level change rewrites every pair.
+      const refused = grantRefusal(grant?.budget, steps);
+      if (refused) return refused;
+      if (grant) grant.rows = GRANT_ROWS_PER_PAIR * steps;
+    }
+  }
+
   // A formula or rollup the ops wrote must not reach itself through what it reads, as in Notion
   // (P4-R60 M8). The schemas are the batch's own over the ones the DO holds (a cycle through a
   // database neither has read is caught when it is computed, as a `cycle` value).
@@ -538,7 +575,7 @@ export async function updateSchema(
   // One batch. Every statement carries the guard over ?1 (the database), ?2 (the caller) and ?3
   // ({t: the targets that get a two-way partner, live; o: the other databases written}): a grant
   // revoked or a lock set since the read stops all of it.
-  const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})
+  const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${granting ? FULL : EDIT})
     AND NOT EXISTS (SELECT 1 FROM json_each(?3, '$.t') t WHERE NOT EXISTS (
       SELECT 1 FROM pages h WHERE h.id = t.value AND h.kind = 'database' AND h.trashed_at IS NULL AND h.locked = 0 AND ${rankOnPageSql('h', '?2')} >= ${EDIT}))
     AND NOT EXISTS (SELECT 1 FROM json_each(?3, '$.o') o WHERE NOT EXISTS (

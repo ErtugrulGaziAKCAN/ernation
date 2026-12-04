@@ -293,6 +293,24 @@ describe('row moves', () => {
     expect(await stored(db)).toEqual(hidden);
   });
 
+  it('row moves use the row grant (Plan 5b): each moved row is ranked with its own grant', async () => {
+    // bea has view on the database; Sorumlu grants edit to the people listed on a row.
+    const { id: db, schema } = await newDb(ali, 'Satır izni', [{ name: 'Sorumlu', type: 'people' }, { name: 'Durum', type: 'status' }], [[bea, 'view']]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    const durum = pid(schema, 'Durum');
+    await ops(ali, db, [{ op: 'update', id: sorumlu, config: { row_access: 'edit' } }]);
+    const [basla, , bitti] = optionsOf(schema, 'Durum').map((o) => o.id) as [string, string, string];
+    const [a, b] = await rows<Row>(ali, db, [{ title: 'A', values: { [sorumlu]: [bea.id] } }, { title: 'B' }]);
+    // A lists bea: she moves it to another Durum group.
+    const [out] = await moved(bea, db, [{ id: a!.id, group: { property: durum, from: basla, to: bitti } }]);
+    expect(out!.values[durum]).toBe(bitti);
+    // B does not: view only (403), and nothing is written, alone or together with A.
+    const before = await stored(db);
+    expect(await refusal(await move(bea, db, [{ id: b!.id, group: { property: durum, from: basla, to: bitti } }]))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await move(bea, db, [{ id: a!.id, after: null }, { id: b!.id, after: a!.id }]))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await stored(db)).toEqual(before);
+  });
+
   it('a locked row → 409 page_locked', async () => {
     const { id: db } = await newDb(ali, 'Kilitli', [], [[bea, 'edit_content']]);
     const [a, b] = await rows<Row>(ali, db, [{ title: 'A' }, { title: 'B' }]);

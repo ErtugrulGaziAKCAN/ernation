@@ -3,6 +3,7 @@ import {
   buttonTemplate,
   exportBlocks,
   fileRefs,
+  fillRefTitles,
   isOwnFileUrl,
   refIds,
   safeFileName,
@@ -33,7 +34,8 @@ export type ExportDeps = {
   planRows(rows: string[], signal?: AbortSignal): Promise<ExportPlanPage[]>;
   /** `root`: the export's root (a page or a database): template content comes only when it is one (P6-R78). */
   pages(ids: string[], root: string, signal?: AbortSignal): Promise<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>;
-  visible(ids: string[], root: string, signal?: AbortSignal): Promise<string[]>;
+  /** The ids the reader may export, with their titles (a body names pages by id only, P5b-R45; a bare list: no titles). */
+  visible(ids: string[], root: string, signal?: AbortSignal): Promise<string[] | { visible: string[]; titles?: Record<string, string> }>;
   csv(db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal): Promise<ExportCsvAnswer>;
   file(url: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** The workspace's address, for pages and files the export does not hold. */
@@ -235,11 +237,17 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
 
     // --- which referenced pages the reader can see (F1): what the export holds, and what the server says ---
     const seen = new Set<string>(byId.keys());
+    // Their titles (P5b-R45: a body keeps only ids): the exported pages' own, the others' as the server reads them.
+    const titles = new Map<string, string>([...byId.values()].map((n) => [n.id, n.title]));
     const ask = [...new Set([...bodies.values()].flatMap((b) => refIds(b)))].filter((id) => !seen.has(id));
     for (let i = 0; i < ask.length; i += VISIBLE_IDS) {
       aborted(signal);
       total++;
-      for (const id of await deps.visible(ask.slice(i, i + VISIBLE_IDS), root, signal)) seen.add(id);
+      const answer = await deps.visible(ask.slice(i, i + VISIBLE_IDS), root, signal);
+      const visible = new Set(Array.isArray(answer) ? answer : answer.visible);
+      for (const id of visible) seen.add(id);
+      // A title only for an id the server lists as visible: hidden == missing.
+      if (!Array.isArray(answer)) for (const [id, title] of Object.entries(answer.titles ?? {})) if (visible.has(id)) titles.set(id, title);
       yield step();
     }
 
@@ -295,7 +303,7 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
         texts.push({ path: pathOf(n), data: enc.encode(csvFiles.get(n.id) ?? ''), mtime: new Date() });
       } else {
         const files = filePaths.get(n.id);
-        const blocks = exportBlocks(bodies.get(n.id) ?? [], {
+        const blocks = exportBlocks(fillRefTitles(bodies.get(n.id) ?? [], (id) => (seen.has(id) ? titles.get(id) : undefined)), {
           origin: deps.origin,
           visible: (id) => seen.has(id),
           pagePath: (id) => {

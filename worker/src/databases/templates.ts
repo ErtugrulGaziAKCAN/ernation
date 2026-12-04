@@ -39,6 +39,7 @@ import { room, roomStub } from '../rooms/page-room';
 import { isRow, type CachedRow, type DbCache } from './cache';
 import { isZone } from './compute';
 import { ok, refuse, type DbResult } from './result';
+import { GRANT_ROWS_PER_PAIR, ROW_ACCESS_MAX_GRANTS, tooManyGrants } from './row-access';
 import {
   applyValues,
   catching,
@@ -49,6 +50,7 @@ import {
   knownRanks,
   present,
   prefetchMirrors,
+  ranksOf,
   read,
   reconcileSets,
   refStatements,
@@ -62,6 +64,7 @@ import {
   type Refs,
   type RowsCtx,
   type Txn,
+  type Vouch,
 } from './rows';
 import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
@@ -164,7 +167,7 @@ type CopyOpts = {
   limits: DuplicateLimits;
   stats?: DuplicateStats;
   /** The duplicate budget's refusal for the person (asked only when the copy counts). */
-  budget(): DbResult<never> | null;
+  budget(extraRows?: number): DbResult<never> | null;
   /** The template's own body is rewritten into `to` after the write (a new page); false when the caller writes it (an applied template). */
   rewriteRoot: boolean;
   /** `to` is a template or under one: the copied sub-pages are template content (P6-R68 `under_template`). */
@@ -237,7 +240,9 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
 
   // A use that copies sub-pages or files counts as a duplicate (F12): refused past the person's budget.
   if (counted) {
-    const limited = opts.budget();
+    // An inline database among the sub-pages that grants row access adds its grants to the hour (Plan 5b Task 5).
+    if (below && below.pairs > ROW_ACCESS_MAX_GRANTS) return stop(tooManyGrants(below.pairs) as ReturnType<typeof refuse>);
+    const limited = opts.budget(below ? GRANT_ROWS_PER_PAIR * below.pairs : 0);
     if (limited) return stop(limited as ReturnType<typeof refuse>);
   }
   if (flags.body_bytes + pages.reduce((n, p) => n + p.body_bytes, 0) + (below?.linkBytes ?? 0) > limits.bodyBytes) return stop(refuse(413, 'duplicate_too_large', { max: limits.maxPages }));
@@ -433,7 +438,8 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
     const row = db?.rows.get(tplId);
     if (!db || !row || isRow(row)) return refuse(404, 'page_not_found');
     const refs = refsOf(res);
-    const vouched = { acl: row.acl_id, rank: access.r };
+    // A template row carries no grant (R22/F17): its rank is the ACL's, vouched by page so one form serves every row subject.
+    const vouched: Vouch = { kind: 'page', id: row.id, acl: row.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
     const people = { asked: refIds, listable: refs.users };
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
@@ -654,7 +660,7 @@ export function applyTemplate(
       }
     }
     const after = ctx.store.get(dbId)?.rows.get(rowId) ?? staged;
-    const [shown] = await present(ctx, by, ctx.store.get(dbId) ?? db, [after], { acl: row.acl_id, rank: access.r }, knownRanks(new Map(), refs), { asked: refIds, listable: refs.users });
+    const [shown] = await present(ctx, by, ctx.store.get(dbId) ?? db, [after], { kind: 'page', id: row.id, acl: row.acl_id, rank: access.r }, knownRanks(ranksOf({ acls: [], dbs: [] }, undefined), refs), { asked: refIds, listable: refs.users });
     return ok({ text: JSON.stringify({ row: shown }), counted: plan.counted, databases: plan.databases });
   });
 }

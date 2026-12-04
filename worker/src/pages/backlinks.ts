@@ -1,4 +1,4 @@
-import { checkLevel, myAclsSql, pageAccess, rankOnPageSql } from '../acl/acl';
+import { checkLevel, myAclsSql, pageAccess, pageSeenProbeSql, rankOnPageSql } from '../acl/acl';
 import type { AuthUser } from '../auth/session';
 import { pageDetailJson } from './tree';
 
@@ -22,17 +22,25 @@ export const BACKLINKS_FIRST = 20;
 export const BACKLINKS_COUNT_CAP = 100;
 export const BACKLINKS_SCAN = 500;
 
-/** A linking page of ?1 the reader (`my_acl`) can see, live, no template content. */
-const SEEN = `f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND f.acl_id IN (SELECT acl_id FROM my_acl)`;
+/**
+ * A linking page of ?1 the reader (?2, `my_acl` built with `myAclsSql(?2, 'none')`) can see, live, no
+ * template content: its ACL is in `my_acl`, or (a row) the reader's grant on it applies (one
+ * primary-key probe per linking row, never every grant they hold: final review I1).
+ */
+const SEEN = `f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND ${pageSeenProbeSql('f', 'my_acl', '?2')}`;
 
-/** The reader's ACLs (?2) and the visible linking pages of ?1, as the CTEs `my_acl` and `bl` (both materialized only when read). */
-const VISIBLE_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2')}),
+/**
+ * The reader's ACLs (?2) and the visible linking pages of ?1, as the CTEs `my_acl` and `bl` (both
+ * materialized only when read). A linking row the ACLs do not show is seen through the reader's
+ * grant on it (one primary-key probe), not through every grant they hold (final review I1).
+ */
+const VISIBLE_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2', 'none')}),
   bl AS MATERIALIZED (
     SELECT f.id, f.title, f.icon, f.kind, f.edited_at FROM page_links l JOIN pages f ON f.id = l.from_id
     WHERE l.to_id = ?1 AND ${SEEN})`;
 
 /** As VISIBLE_LINKS, capped (P6-R78): `bl` holds at most BACKLINKS_COUNT_CAP visible pages, of the first BACKLINKS_SCAN links. */
-const CAPPED_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2')}),
+const CAPPED_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2', 'none')}),
   bl AS MATERIALIZED (
     SELECT f.id, f.title, f.icon, f.kind, f.edited_at FROM (SELECT from_id FROM page_links WHERE to_id = ?1 LIMIT ${BACKLINKS_SCAN}) l
     JOIN pages f ON f.id = l.from_id WHERE ${SEEN} LIMIT ${BACKLINKS_COUNT_CAP})`;

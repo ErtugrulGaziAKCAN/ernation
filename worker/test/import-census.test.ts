@@ -144,6 +144,7 @@ const NOT_CONTENT: Record<string, string> = {
   'PUT /api/favorites/:pageId': 'a person’s own sidebar, allowed on imported pages (P8-R2)',
   'DELETE /api/favorites/:pageId': 'a person’s own sidebar',
   'POST /api/pages/previews': 'a read sent as POST',
+  'POST /api/pages/titles': 'a read sent as POST',
   'POST /api/search': 'a read sent as POST',
   'POST /api/databases/:id/query': 'a read sent as POST',
   'POST /api/databases/:id/rows/read': 'a read sent as POST',
@@ -403,6 +404,8 @@ describe('the route census', () => {
       blockRead: 'a read (GET /v1/blocks/:id)', blockFiles: 'a read (signed file urls)', blockOpsNow: 'inside blockOps', blockOpsPlanned: 'inside blockOps',
       // Plan 7 Task 9c: where the body's databases sit (databases.parent_block), written with the D1 copy of what was accepted.
       placementState: 'its own stored placement state', savePlacements: 'its own stored placement state',
+      // P5b-R45: a version as the history preview reads it (masked for its reader).
+      versionSnapshot: 'a read (GET /api/pages/:id/history/:vid)',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);

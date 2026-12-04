@@ -66,7 +66,7 @@ export const P = {
     },
   },
   date: { id: 'tarih001', name: 'Tarih', type: 'date', config: DATE_CFG },
-  people: { id: 'kisi0001', name: 'Kişiler', type: 'people', config: { limit: null } },
+  people: { id: 'kisi0001', name: 'Kişiler', type: 'people', config: { limit: null, row_access: null } },
   files: { id: 'dosya001', name: 'Dosyalar', type: 'files', config: {} },
   checkbox: { id: 'bitti001', name: 'Bitti', type: 'checkbox', config: {} },
   url: { id: 'adres001', name: 'Adres', type: 'url', config: {} },

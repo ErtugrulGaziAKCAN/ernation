@@ -4,6 +4,7 @@ import { buildModel, type Model } from './tree-model';
 import { createTreeSync, type TreeSync } from './tree-sync';
 import { inbox } from '../inbox/inbox-store';
 import { startDesktopNotifications } from '../inbox/desktop-notify';
+import { refTitles } from '../editor/blocks/ref-titles-store';
 
 // The page tree of the sidebar for components: the latest GET /api/tree as a
 // model, kept fresh by tree-sync (change-log polling: 10 s focused, 60 s
@@ -61,6 +62,7 @@ export function startTreeSync(): () => void {
     desktop,
     onInbox: (n) => inbox.onInboxSeq(n),
     onMasking: () => inbox.onMasking(),
+    onChanges: () => void refTitles.refresh(),
     fetchTree: async () => {
       try {
         return await api.tree();
@@ -96,6 +98,7 @@ export function startTreeSync(): () => void {
 }
 
 export function resetTree() {
+  refTitles.reset();
   set({ status: 'loading', tree: null, model: null, error: null });
 }
 

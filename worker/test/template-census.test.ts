@@ -334,6 +334,7 @@ const API_OUTSIDE: Record<string, 'session' | string> = {
   'POST /api/export/plan': 'session',
   'POST /api/export/pages': 'session',
   'POST /api/export/visible': 'session',
+  'POST /api/pages/titles': 'session',
   'GET /api/inbox/count': 'session',
   'POST /api/inbox/read': 'session',
   'POST /api/inbox/archive': 'session',

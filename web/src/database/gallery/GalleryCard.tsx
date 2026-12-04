@@ -6,7 +6,7 @@ import { mediaSrc } from '../../editor/media-url';
 import { currentPlatform } from '../../editor/shortcuts';
 import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
-import { useTree } from '../../shell/tree-store';
+import { usePageRef } from '../../editor/blocks/page-ref';
 import { cellView, type CellCtx } from '../cells';
 import { CellContent } from '../cells/ReadOnlyCell';
 import { RowMoreButton } from '../RowActions';
@@ -212,12 +212,11 @@ function Mention({ props }: { props: Record<string, unknown> }) {
   return <span>@{String(props.label ?? '')}</span>;
 }
 
-/** A page's title from the tree (every page this person can see); "Erişilemeyen sayfa" when it is not there. */
+/** A page's title from the tree, or from the titles route for a row; "Erişilemeyen sayfa" when the route omitted it. */
 function PageName({ id }: { id: string }) {
   const m = useT();
-  const { model } = useTree();
-  if (!model) return null;
-  const page = id ? model.byId.get(id) : undefined;
-  if (!page) return <span className="gallery-content-missing">{m.editor.pageUnavailable}</span>;
-  return <span>{page.title || m.untitled}</span>;
+  const ref = usePageRef(id, '');
+  if (ref.kind === 'loading') return <span>…</span>;
+  if (ref.kind === 'missing') return <span className="gallery-content-missing">{m.editor.pageUnavailable}</span>;
+  return <span>{ref.page.title || m.untitled}</span>;
 }

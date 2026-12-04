@@ -1,8 +1,9 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
-import { IMPORT_MAX_STATEMENTS } from '@ernation/shared';
+import { FRAGMENT, IMPORT_MAX_STATEMENTS } from '@ernation/shared';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { Workspace } from '../src/databases/workspace-do';
+import type { PageRoom } from '../src/rooms/page-room';
 import type { Env } from '../src/env';
 import { json, query } from './db-helpers';
 import { bootstrapOwner, createTeamspace, mintToken, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
@@ -285,6 +286,16 @@ describe('two-phase databases (F3)', () => {
     expect((await schemaOf(b)).properties.map((p: any) => p.id)).toEqual(['title', 'sayi']);
   });
 
+  it('a schemas record that grants row access is refused: an import never grants (Plan 5b Task 5)', async () => {
+    const [a] = [uuid()];
+    const phaseA = await batch([dbRec(a, { kind: 'teamspace', id: TS }, 'Erişimli', [{ id: 'kisi', type: 'people', name: 'Kişi' }], { position: 'b30' })]);
+    expect(phaseA.applied).toBe(1);
+    const grant = { kind: 'schemas', id: `schemas:${a}`, hash: h(), schemas: [{ db: a, schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'kisi', type: 'people', name: 'Kişi', config: { row_access: 'edit' } }] }, views: [table()] }] };
+    const out = await batch([grant]);
+    expect(out.results[0]).toMatchObject({ status: 'refused', code: 'invalid_schema', params: { database: a, reason: 'row_access' } });
+    expect(await e.DB.prepare('SELECT row_access_spec AS s FROM databases WHERE page_id = ?').bind(a).first('s')).toBeNull();
+  });
+
   it('an imported board grouped by status keeps its manual group order and hidden groups for a member, and a status filter matches', async () => {
     const res = await send('GET', `/api/databases/${GOREVLER}`, bora);
     expect(res.status, await res.clone().text()).toBe(200);
@@ -499,6 +510,30 @@ describe('share deltas, favorites and bodies', () => {
     expect(JSON.parse(row!.content_json)[0].content[0].text).toBe(text);
     expect(row!.content_text.length).toBeGreaterThanOrEqual(text.trim().length);
     expect(row!.search_body.length).toBe(100_000);
+  });
+
+  it('a body is stored with its page references by id only, new or changed (P5b-R45)', async () => {
+    const [page, child, other] = [uuid(), uuid(), uuid()];
+    const TITLE = 'Notion başlığı';
+    const refs = (n: string) => [
+      { id: uuid(), type: 'subpage', props: { pageId: child, label: `${TITLE} ${n}` }, children: [] },
+      { id: uuid(), type: 'pageLink', props: { pageId: other, label: `${TITLE} ${n}` }, children: [] },
+      { id: uuid(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Bak ', styles: {} }, { type: 'mention', props: { kind: 'page', id: other, date: '', label: `${TITLE} ${n}` } }], children: [] },
+    ];
+    const rec = pageRec(page, { kind: 'teamspace', id: TS }, { title: 'Başvurulu', content: refs('1') });
+    expect(statusOf(await batch([rec, pageRec(child, { kind: 'page', id: page }), pageRec(other, { kind: 'teamspace', id: TS })]), page)?.status).toBe('applied');
+    const stored = async () => {
+      const row = (await pageRow(page))!;
+      return `${row.content_json}\n${row.content_md}\n${row.content_text}`;
+    };
+    expect(await stored()).not.toContain(TITLE);
+    expect(await stored()).toContain(child);
+    // A changed body goes through the page's room: by id only there too, in the room's document as in D1.
+    expect(statusOf(await batch([{ ...rec, content: refs('2'), hash: h() }]), page)?.status).toBe('applied');
+    expect(await stored()).not.toContain(TITLE);
+    const doc = await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(page)), (inst: PageRoom) => JSON.stringify(inst.document.getXmlFragment(FRAGMENT).toJSON()));
+    expect(doc).not.toContain(TITLE);
+    expect(doc).toContain(other);
   });
 });
 

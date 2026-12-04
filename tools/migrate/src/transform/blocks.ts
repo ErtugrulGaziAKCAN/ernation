@@ -365,12 +365,13 @@ class Walk {
         return this.bookmark(b, id, str(p.url));
       case 'child_page':
         // The page's own blocks are its own body (Task 7 walks it); a copy links to it instead of owning it.
-        return [mk(inCopy ? 'pageLink' : 'subpage', id, { pageId: b.id.toLowerCase(), label: str(p.title) })];
+        // By id only (P5b-R45): ErNation draws each reader's title.
+        return [mk(inCopy ? 'pageLink' : 'subpage', id, { pageId: b.id.toLowerCase(), label: '' })];
       case 'child_database': {
         const db = b.id.toLowerCase();
-        if (inCopy) return [mk('pageLink', id, { pageId: db, label: str(p.title) })];
+        if (inCopy) return [mk('pageLink', id, { pageId: db, label: '' })];
         if (this.ctx.inlineDatabases.has(db)) return [mk('database', id, { databaseId: db, linkId: '' })];
-        return [mk('subpage', id, { pageId: db, label: str(p.title) })];
+        return [mk('subpage', id, { pageId: db, label: '' })];
       }
       case 'link_to_page':
         return this.pageLink(b, id, ids, inCopy);

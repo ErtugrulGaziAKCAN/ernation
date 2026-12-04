@@ -118,6 +118,39 @@ describe('who may delete for good', () => {
   });
 });
 
+describe('row grants (Plan 5b): a grant never trashes, restores or purges', () => {
+  it('a full grant never purges', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Görev üstü');
+    const made = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: parent }, title: 'Görevler', properties: [{ name: 'Sorumlu', type: 'people' }] });
+    expect(made.status).toBe(201);
+    const created = (await made.json()) as { page: { id: string }; database: { schema: Schema } };
+    const dbId = created.page.id;
+    const sorumlu = created.database.schema.properties.find((p) => p.name === 'Sorumlu')!.id;
+    expect((await send('PATCH', `/api/databases/${dbId}/schema`, owner, { ops: [{ op: 'update', id: sorumlu, config: { row_access: 'full' } }] })).status).toBe(200);
+    const listed = (await (await send('POST', `/api/databases/${dbId}/rows`, owner, { rows: [{ title: 'A' }] })).json()) as { rows: { id: string }[] };
+    const a = listed.rows[0]!.id;
+    // The guest is listed on A (written straight into D1: the triggers derive the grant): full on A, nothing else.
+    await e.DB.prepare(`UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$."' || ?2 || '"', json(?3)) WHERE id = ?1`).bind(a, sorumlu, JSON.stringify([guest.id])).run();
+    const page = async () => e.DB.prepare('SELECT id, trashed_at, props FROM pages WHERE id = ?').bind(a).first();
+    const answer = async (res: Response) => [res.status, ((await res.json()) as { code: string }).code];
+    const get = await send('GET', `/api/pages/${a}`, guest);
+    expect([get.status, ((await get.json()) as { page: { level: string } }).page.level]).toEqual([200, 'full']);
+
+    // Live: the guest can neither trash nor purge it.
+    const live = await page();
+    expect(await answer(await send('DELETE', `/api/pages/${a}`, guest))).toEqual([403, 'forbidden']);
+    expect(await answer(await purge(guest, a))).toEqual([404, 'page_not_found']);
+    expect(await page()).toEqual(live);
+    // In the trash: neither restore nor purge.
+    await trash(owner, a);
+    const trashed = await page();
+    expect(await answer(await send('POST', `/api/pages/${a}/restore`, guest, {}))).toEqual([403, 'forbidden']);
+    expect(await answer(await purge(guest, a))).toEqual([404, 'page_not_found']);
+    expect(await page()).toEqual(trashed);
+    expect(await trashIds(guest)).not.toContain(a);
+  });
+});
+
 describe('what goes', () => {
   it('the owner deletes a private page for good: its subtree, a database with its rows, files and shard bytes, history, favorites, rooms, search rows, grants', async () => {
     // A private page with its own permissions (shared with the member), a child, a database under
