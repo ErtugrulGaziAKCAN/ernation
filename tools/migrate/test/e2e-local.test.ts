@@ -78,8 +78,8 @@ describe.skipIf(!ENABLED)('end-to-end against a local Worker', () => {
     base = await mkdtemp(join(RUNS, 'e2e-'));
     dir = runDir('yerel', base);
     const ws = workspace();
-    // The relation targets outside the roots are in Notion's trash (a 404 would be a difference: P8-R99).
-    ws.outsideTrashed = new Set([IDS.otherDataSource, ...RELATED]);
+    // The relation targets and the orphan synced original outside the roots are in Notion's trash (a 404 would be a difference: P8-R99).
+    ws.outsideTrashed = new Set([IDS.otherDataSource, IDS.orphanOriginal, ...RELATED]);
     fake = fakeNotion(ws);
     const inv = inventory();
     writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(inv));
