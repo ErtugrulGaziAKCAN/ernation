@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import {
   applyBlockEdits, applyEditOps, blocksToMarkdown, editRefIds, FRAGMENT, hasPlaceholder, HIDDEN_REF, maskedMarkdown, markdownToBlocks, planMarkdownEdit, planReplace, readBlocks, refIdsOf,
-  writeBlocks, type Block, type BlockEditOp, type InlineContent, type RefView,
+  stripRefTitles, writeBlocks, type Block, type BlockEditOp, type InlineContent, type RefView,
 } from '../src/blocks';
 import { commentMarkKey, COMMENT_MARK_ATTRS } from '../src/comments';
 
@@ -267,7 +267,7 @@ describe('applyBlockEdits on the Yjs document', () => {
     const d = new Y.Doc();
     writeBlocks(d, blocks, 'replace');
     applyBlockEdits(d, ops, { uid: 'test' });
-    expect(readBlocks(d)).toEqual(applyEditOps(blocks, ops));
+    expect(readBlocks(d)).toEqual(stripRefTitles(applyEditOps(blocks, ops)));
     return d;
   }
 

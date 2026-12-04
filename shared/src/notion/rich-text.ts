@@ -78,6 +78,8 @@ export type NotionCtx = {
    * it has none for is given as its plain address.
    */
   signedFile?(path: string): { url: string; expiry_time: string } | undefined;
+  /** A visible page's title (P5b-R45: a body's page mention keeps only the page's id). */
+  titleOf?(id: string): string | undefined;
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };
@@ -174,7 +176,7 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
         const { kind, id, date, label } = i.props;
         if (kind === 'page') {
           if (!ctx.visible(id)) out.push(...textObjects(INACCESSIBLE_PAGE[ctx.lang], PLAIN, null, hidden++));
-          else out.push({ type: 'mention', mention: { type: 'page', page: { id } }, annotations: PLAIN, plain_text: label, href: `${origin}/p/${id}` });
+          else out.push({ type: 'mention', mention: { type: 'page', page: { id } }, annotations: PLAIN, plain_text: ctx.titleOf?.(id) ?? label, href: `${origin}/p/${id}` });
         } else if (kind === 'user') {
           out.push({ type: 'mention', mention: { type: 'user', user: { object: 'user', id } }, annotations: PLAIN, plain_text: `@${label}`, href: null });
         } else if (dateKind(date)) {
