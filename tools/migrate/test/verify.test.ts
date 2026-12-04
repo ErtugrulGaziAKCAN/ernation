@@ -457,6 +457,11 @@ describe('accepted.json', () => {
     expect(verdict(result([{ ...drive, detail: 'ai_block' }]), acc).exitCode).toBe(3);
   });
 
+  // P8-R108: a Drive placeholder is mapped: neither a difference nor something to accept.
+  it('a mapped drive placeholder needs no acceptance', () => {
+    expect(verdict({ ...result([]), mapped: [{ ...item('block:drive'), kind: 'mapped', detail: 'drive' }] }, { accepted: [] }).exitCode).toBe(0);
+  });
+
   it('an accepted.json entry naming a dropped or mapped key is refused', () => {
     for (const what of ['relation:target_missing', 'formula:reads_dropped', 'option:id_mapped', 'no:such_key']) {
       writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what, objects: [IDS.root], by: 'sahip', at: '2026-12-04' }] }));

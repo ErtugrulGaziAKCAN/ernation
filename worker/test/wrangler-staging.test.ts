@@ -79,9 +79,8 @@ describe('wrangler env.staging (F38)', () => {
     expect(sql.env.staging.durable_objects.bindings).toEqual(sql.durable_objects.bindings);
   });
 
-  it('the placeholders are named for Task 13 until the owner approves the resources', () => {
+  it('the staging ids are real ids, never production\'s', () => {
     const ids = [main.env.staging.d1_databases[0].database_id, main.env.staging.kv_namespaces?.[0]?.id].filter(Boolean);
-    // Either still the placeholders, or real ids (Task 13): never production's.
-    for (const id of ids) expect(id === 'TASK13_STAGING_D1_ID' || id === 'TASK13_STAGING_KV_ID' || /^[0-9a-f-]{32,36}$/.test(id)).toBe(true);
+    for (const id of ids) expect(/^[0-9a-f-]{32,36}$/.test(id)).toBe(true);
   });
 });

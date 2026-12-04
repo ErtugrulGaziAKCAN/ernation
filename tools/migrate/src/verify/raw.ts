@@ -159,6 +159,8 @@ function lastSegment(url: string): string {
 
 const WEB = (u: string) => /^https?:\/\//i.test(u.trim()) && safeHref(u.trim());
 /** R8: the line the import writes for a block it cannot hold. */
+/** P8-R108: the label before a Google Drive placeholder, written here on its own (this reader never imports the transform). */
+const DRIVE_PLACEHOLDER = "Google Drive bağlantısı — Notion'dan taşınamadı, buraya ekleyin";
 const warning = (type: string, extra = '') => `Notion'daki «${type}» bloğu taşınamadı.${extra}`;
 const RICH_BLOCKS = new Set(['paragraph', 'heading_1', 'heading_2', 'heading_3', 'heading_4', 'bulleted_list_item', 'numbered_list_item', 'to_do', 'toggle', 'quote', 'callout', 'code']);
 const MEDIA = new Set(['image', 'video', 'audio', 'file', 'pdf']);
@@ -259,6 +261,11 @@ export function rawBodyText(tree: unknown, refs: RawRefs, overrides: Overrides =
         // R8: a button names its label; anything else its type (an unsupported block its block_type).
         const inner = b.type === 'unsupported' ? str(p.block_type) : '';
         const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+        if (type === 'drive') {
+          line(DRIVE_PLACEHOLDER);
+          walk(kids);
+          continue;
+        }
         const label = b.type === 'button' ? plainOf(p.rich_text) || str(p.name) || str(p.label) : '';
         line(warning(type, label ? ` Düğmenin adı: «${label}».` : ''));
         walk(kids);
@@ -703,6 +710,12 @@ export function rawStructure(tree: unknown, sc: StructureCtx): string[] {
           }
           const inner = b.type === 'unsupported' ? str(p.block_type) : '';
           const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+          if (type === 'drive') {
+            out.push(sig(depth, 'paragraph', plainRun(DRIVE_PLACEHOLDER)));
+            out.push(sig(depth, 'bookmark', ''));
+            walk(kids, depth);
+            continue;
+          }
           const label = b.type === 'button' ? plainOf(p.rich_text) || str(p.name) || str(p.label) : '';
           out.push(sig(depth, 'callout', plainRun(warning(type, label ? ` Düğmenin adı: «${label}».` : ''))));
           walk(kids, depth + 1);
