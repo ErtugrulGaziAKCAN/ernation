@@ -322,9 +322,10 @@ function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type:
       existing={{ id: prop.id, partner }}
       schema={db.schema}
       onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })}
-      onTwoWay={async (on) => {
-        // Task 9b: on makes the other side (named by the server) and fills it; off deletes it.
-        await db.enqueue(() => db.apply([{ op: 'update', id: prop.id, two_way: on }]));
+      onTwoWay={async (on, partnerName) => {
+        // Task 9b: on makes the other side (named by the server, or for a self relation as typed:
+        // a second property, P7-R92 F7) and fills it; off deletes it.
+        await db.enqueue(() => db.apply([{ op: 'update', id: prop.id, two_way: on, ...(partnerName ? { partner_name: partnerName } : {}) }]));
       }}
       onRenamePartner={async (name, version) => {
         // The other side lives in the related database: renamed there (`edit` on it), built on the

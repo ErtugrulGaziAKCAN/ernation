@@ -17,7 +17,7 @@ let db = '';
 
 const text = (t: string) => ({ type: 'text', text: t, styles: {} });
 const stored = async () => (await apiIn<{ database: { description: unknown } }>(owner, 'GET', `/api/databases/${db}`)).database.description;
-const described = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/pages/${db}` && r.ok());
+const described = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/description` && r.ok());
 
 async function openDb(page: Page) {
   await page.goto(`/p/${db}`);
@@ -92,7 +92,7 @@ test('a member who views the database reads it, cannot edit it, and a page they 
   await apiIn(owner, 'PUT', `/api/pages/${db}/share`, { principal: `u:${memberId}`, level: 'view' });
   const ownerId = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
   const secret = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'private', id: ownerId }, title: 'Sahibin gizli notu' })).page.id;
-  await apiIn(owner, 'PATCH', `/api/pages/${db}`, {
+  await apiIn(owner, 'PATCH', `/api/databases/${db}/description`, {
     description: [text('Kurallar: '), { type: 'mention', props: { kind: 'page', id: secret, label: 'Sahibin gizli notu' } }],
   });
 
@@ -106,4 +106,46 @@ test('a member who views the database reads it, cannot edit it, and a page they 
   await expect(member.getByRole('button', { name: 'Açıklamayı düzenle' })).toHaveCount(0);
   await expect(member.getByTestId('db-description-add')).toHaveCount(0);
   await memberCtx.close();
+});
+
+test('an edit keeps the mention it does not touch, a second tab sees it live, and the mention opens its page (F4, F6, F8)', async () => {
+  const ownerId = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
+  const rules = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'private', id: ownerId }, title: 'Kurallar' })).page.id;
+  await apiIn(owner, 'PATCH', `/api/databases/${db}/description`, {
+    description: [text('Bkz. '), { type: 'mention', props: { kind: 'page', id: rules, label: 'Kurallar' } }, { type: 'text', text: ' önemli', styles: { bold: true } }],
+  });
+  const second = await ctx.newPage();
+  watch(second, 'owner');
+  await openDb(second);
+  await openDb(owner);
+  await expect(owner.getByTestId('db-description-mention')).toHaveText('Kurallar');
+  await owner.getByRole('button', { name: 'Açıklamayı düzenle' }).click();
+  const field = owner.getByRole('textbox', { name: 'Açıklama' });
+  await expect(field).toHaveValue('Bkz. Kurallar önemli');
+  await field.fill('Bakınız: Kurallar önemli');
+  const saved = described(owner);
+  await field.press('Enter');
+  await saved;
+  expect(await stored()).toEqual([
+    text('Bakınız: '),
+    { type: 'mention', props: { kind: 'page', id: rules, date: '', label: 'Kurallar' } },
+    { type: 'text', text: ' önemli', styles: { bold: true } },
+  ]);
+  // The other tab shows it without a reload (the schema notice).
+  await expect(second.getByTestId('db-description')).toContainText('Bakınız:', { timeout: 10_000 });
+  await second.close();
+  // The mention opens its page.
+  await owner.getByTestId('db-description-mention').click();
+  await expect(owner).toHaveURL(new RegExp(`/p/${rules}`));
+});
+
+test('an inline database shows its description under its title (F8)', async () => {
+  const ownerId = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
+  const host = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'private', id: ownerId }, title: 'Satır içi ev' })).page.id;
+  const inline = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'page', id: host }, title: 'Satır içi', inline: true, properties: [], description: [text('İçerideki açıklama')],
+  })).page.id;
+  await owner.goto(`/p/${host}`);
+  const view = owner.locator(`[data-testid="database-view"][data-database="${inline}"]`);
+  await expect(view.getByTestId('db-description')).toHaveText('İçerideki açıklama', { timeout: 15_000 });
 });

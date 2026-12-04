@@ -319,8 +319,18 @@ export function DatabaseView({
     <DraftContext.Provider value={store.beginDraft}>
       <div ref={viewRoot} className={`db-view${embedded ? ' db-embedded' : ''}`} data-testid="database-view" data-database={embedded ? db : undefined}>
         {embedded && <EmbedHead db={db} title={title} viewName={link && state.view ? viewLabel(m, state.view) : null} />}
-        {/* Its description under the title (P7-R78), on the database's own page: `edit`, unlocked and live edits it. */}
-        {!embedded && <DatabaseDescription db={db} value={info.description} canEdit={canEditSchema} />}
+        {/* Its description under the title (P7-R78): on the database's own page, and under an inline
+            database's title when it has one (P7-R92 F8); `edit`, unlocked and live edits it. */}
+        {(!embedded || !link) && (
+          <DatabaseDescription
+            db={db}
+            value={info.description}
+            canEdit={canEditSchema}
+            schemaVersion={info.schema_version}
+            offerAdd={!embedded}
+            onStale={() => void store.refresh({ schema: true })}
+          />
+        )}
         <Toolbar
           store={store}
           state={state}

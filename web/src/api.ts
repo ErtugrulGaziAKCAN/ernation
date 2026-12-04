@@ -545,6 +545,17 @@ export const api = {
    * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
    * schema_conflict with `current_schema` and `schema_version` in the error body (P4-R81, P4-R82).
    */
+  /**
+   * A database's description (PATCH /api/databases/:id/description, P7-R78/R92): rich text whose
+   * id-less page mentions are the placeholders GET gave; `ifSchemaVersion` the version this tab read
+   * (a newer one → 409 schema_conflict). Answers the description as the caller reads it now.
+   */
+  describeDatabase: (id: string, description: InlineContent[] | null, ifSchemaVersion?: number) =>
+    request<{ description: InlineContent[] | null; schema_version: number }>(
+      'PATCH',
+      `/api/databases/${id}/description`,
+      ifSchemaVersion === undefined ? { description } : { description, if_schema_version: ifSchemaVersion },
+    ),
   patchSchema: (id: string, ops: unknown[], ifVersion?: number) =>
     request<{ schema: Schema; views: DbView[]; version: number; schema_version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
   /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */

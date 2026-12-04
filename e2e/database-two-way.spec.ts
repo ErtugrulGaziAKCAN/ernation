@@ -194,3 +194,22 @@ test('a self relation with a named other side makes a two-sided pair (P7-R78): 0
   await expect(cell(m001!, deps.id)).not.toContainText('·');
   await expect(cell(m027!, waiting.id)).not.toContainText('·');
 });
+
+test('an existing one-way self relation switched on with a name makes the pair, and its menu names the other side (F7)', async () => {
+  const db2 = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Ekranlar', properties: [] })).page.id;
+  await apiIn(owner, 'PATCH', `/api/databases/${db2}/schema`, { ops: [{ op: 'add', property: { name: 'Alt Ekranlar', type: 'relation', config: { target: db2 } } }] });
+  await apiIn(owner, 'POST', `/api/databases/${db2}/rows`, { rows: [{ title: 'Transfer Merkezi' }] });
+  await openDb(db2);
+  await header('Alt Ekranlar').click();
+  await menu().getByRole('textbox', { name: 'Karşı alanın adı' }).fill('Üst Ekran');
+  const saved = schemaSaved(db2);
+  await menu().getByRole('switch', { name: showOn('Ekranlar') }).check();
+  await saved;
+  const props = await schemaOf(db2);
+  const alt = props.find((p) => p.name === 'Alt Ekranlar')!;
+  const ust = props.find((p) => p.name === 'Üst Ekran')!;
+  expect(alt.config).toMatchObject({ partner: ust.id });
+  expect(ust.config).toMatchObject({ partner: alt.id });
+  await expect(menu().getByTestId('relation-partner')).toHaveText('Üst Ekran');
+  await owner.keyboard.press('Escape');
+});

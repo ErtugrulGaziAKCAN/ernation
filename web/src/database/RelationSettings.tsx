@@ -93,8 +93,11 @@ export function RelationSettings(props: {
   /** This database's schema: names an existing relation's other side when it is here too (sub-items). */
   schema?: Schema;
   onChange(next: RelationDraft): void;
-  /** Switches an existing relation two-way or one-way; throws the server's refusal. */
-  onTwoWay?(on: boolean): Promise<void>;
+  /**
+   * Switches an existing relation two-way or one-way; throws the server's refusal. `partnerName`:
+   * for a self relation switched on, the other side's name (a second property, P7-R92 F7).
+   */
+  onTwoWay?(on: boolean, partnerName?: string): Promise<void>;
   /** Renames an existing relation's other side (in the related database); throws the server's refusal. */
   onRenamePartner?(name: string, version: number): Promise<void>;
 }) {
@@ -136,11 +139,14 @@ export function RelationSettings(props: {
   const offSide = hasOtherSide ? (self ? props.schema?.properties.find((p) => p.id === existing!.partner) : partnerProp) : undefined;
   // Disabled while the other side is unknown (never switched off without the confirm naming it).
   const canSwitch = !!existing && !!props.onTwoWay && (self || canRename) && (!hasOtherSide || !!offSide);
+  // Switching an existing self relation on may name its other side (empty: the relation itself).
+  const [selfPartner, setSelfPartner] = useState('');
   const switchTwoWay = async (on: boolean) => {
     setSwitching(on);
     setSwitchError(null);
     try {
-      await props.onTwoWay!(on);
+      const name = on && self ? selfPartner.trim() : '';
+      await props.onTwoWay!(on, name || undefined);
     } catch (e) {
       setSwitchError(errorText(e));
     } finally {
@@ -209,6 +215,27 @@ export function RelationSettings(props: {
             }}
           />
         </label>
+      )}
+      {existing && self && !value.two_way && canSwitch && (
+        <label className="db-setting" htmlFor={`${id}-self-partner`}>
+          <span className="field-label">{r.partnerSelf}</span>
+          <input
+            id={`${id}-self-partner`}
+            className="text-input"
+            data-testid="relation-partner-name"
+            value={selfPartner}
+            placeholder={r.partnerSelfHint}
+            onChange={(e) => setSelfPartner(e.currentTarget.value)}
+          />
+        </label>
+      )}
+      {existing && self && value.two_way && hasOtherSide && offSide && (
+        <div className="db-setting">
+          <span className="field-label">{r.partnerSelf}</span>
+          <output className="db-setting-value" data-testid="relation-partner">
+            {offSide.name}
+          </output>
+        </div>
       )}
       {!existing && value.two_way && (
         <label className="db-setting" htmlFor={`${id}-partner`}>
