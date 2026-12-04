@@ -131,6 +131,12 @@ function connectionUid(connection: Connection): string | null {
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
+/** Whether the connection's editor knows the room's schema (P6-R77): its kept identity carries a version at least EDITOR_SCHEMA_VERSION. */
+function current(connection: Connection): boolean {
+  const schema = (connection.state as { schema?: unknown } | null)?.schema;
+  return typeof schema === 'number' && schema >= EDITOR_SCHEMA_VERSION;
+}
+
 /** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
   const e = encoding.createEncoder();
@@ -549,10 +555,11 @@ export class PageRoom extends YServer {
    */
   getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
     const all = super.getConnections<TState>(tag);
-    if (this.held.size === 0) return all;
     const held = this.held;
+    // A connection kept from before the version rule (P6-R77) never gets content or presence: an old
+    // editor that learned a new node or mark would delete it, in its tab and in its device copy (P6-R79 A).
     return (function* () {
-      for (const c of all) if (!held.has(c.id)) yield c;
+      for (const c of all) if (!held.has(c.id) && current(c)) yield c;
     })();
   }
 

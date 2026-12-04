@@ -1,3 +1,4 @@
+import { EDITOR_SCHEMA_VERSION } from '@ernation/shared';
 import { useSyncExternalStore } from 'react';
 
 // Pages with edits the room does not hold yet (F2), for the shell. live-rooms.ts sets them:
@@ -17,8 +18,18 @@ let owner: string | null = null;
 let version = 0;
 
 const markerKey = (uid: string) => `ern.unsynced.${uid}`;
-/** The IndexedDB database of a page's local copy (live-rooms.ts), per account. */
-export const localCopyName = (uid: string, pageId: string) => `ern-page-${uid}-${pageId}`;
+/**
+ * The IndexedDB database of a page's local copy (live-rooms.ts), per account and per editor schema
+ * version (P6-R79 A): an older editor deletes the nodes and marks it does not know from any copy it
+ * opens, so a newer one never shares a copy with it. The name never starts with `ern-page-`, which
+ * Plan 5's bundle cleans up as its own at start.
+ */
+export const localCopyName = (uid: string, pageId: string) => `ern-v${EDITOR_SCHEMA_VERSION}-page-${uid}-${pageId}`;
+/** The names older editors gave the same copy: main's unversioned one (version 1), then `ern-v<N>-page-…` below the current version. */
+export const legacyCopyNames = (uid: string, pageId: string): string[] => [
+  `ern-page-${uid}-${pageId}`,
+  ...Array.from({ length: Math.max(EDITOR_SCHEMA_VERSION - 2, 0) }, (_, i) => `ern-v${i + 2}-page-${uid}-${pageId}`),
+];
 
 function readMarker(uid: string): Set<string> {
   try {
@@ -151,19 +162,21 @@ export function deleteCopy(name: string): Promise<void> {
  * At start, for account `uid`: local copies no tab uses and not in its marker are deleted (a
  * window closed while everything was synced leaves one); the marked ones no tab has open are
  * opened in the background (live-rooms.ts, the editor chunk) until the room holds their edits.
- * Another tab's open copy is never touched.
+ * Another tab's open copy is never touched. Copies an older editor named (`legacyCopyNames`) count
+ * too: a marked one opens its page's room, which merges it (live-rooms.ts, P6-R79 A).
  */
 export async function startUnsyncedFlush(uid: string, open = () => import('../editor/live-rooms')): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   const pending = readMarker(uid);
-  const prefix = localCopyName(uid, '');
+  const prefixes = [localCopyName(uid, ''), ...legacyCopyNames(uid, '')];
   const flush: string[] = [];
   try {
     const dbs = (await indexedDB.databases?.()) ?? [];
     for (const d of dbs) {
-      const id = d.name?.startsWith(prefix) ? d.name.slice(prefix.length) : null;
+      const prefix = prefixes.find((p) => d.name?.startsWith(p));
+      const id = prefix ? d.name!.slice(prefix.length) : null;
       if (!id || marked.has(id)) continue;
-      if (pending.has(id)) await whileUnused(d.name!, () => void flush.push(id));
+      if (pending.has(id)) await whileUnused(d.name!, () => void (flush.includes(id) || flush.push(id)));
       else await whileUnused(d.name!, () => deleteCopy(d.name!));
     }
   } catch {

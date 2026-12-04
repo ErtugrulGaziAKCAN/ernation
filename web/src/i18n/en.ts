@@ -833,6 +833,7 @@ export const en: Messages = {
     deleted: 'This page was deleted for good.',
     update: 'ErNation was updated. Reloading for the new version.',
     reload: 'Reload',
+    legacyDropped: 'Some offline edits made before the update were not applied to this page. Please review it.',
     locked: 'This page is locked.',
     unlockForMe: 'Unlock for me',
     unlockForEveryone: 'Unlock for everyone',

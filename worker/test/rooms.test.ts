@@ -297,6 +297,27 @@ describe('the editor schema version (P6-R77)', () => {
     expect(await roomText(page)).not.toContain('Konuşlandırmadan önce açık');
   });
 
+  it('a kept connection without a version gets nothing the room broadcasts (P6-R79 A: an old tab never learns new nodes or marks)', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const old = await connectRoom(page, { cookie: ali.cookie });
+    await old.synced;
+    const b = await open(page, bea);
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      for (const conn of inst.getConnections()) {
+        if ((conn.state as { uid?: string } | null)?.uid === ali.id) conn.setState((prev: unknown) => ({ ...(prev as object), schema: undefined }));
+      }
+    });
+    type(b, 'Yeni sekmeden yorumlu metin');
+    b.sendAwareness({ user: { name: 'Bea' } });
+    await until(async () => (await roomText(page)).includes('Yeni sekmeden yorumlu metin'), 3000, 'the current edit');
+    await b.roundTrip();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(docText(old.doc)).not.toContain('Yeni sekmeden yorumlu metin');
+    expect([...old.awareness.getStates().values()].some((st) => JSON.stringify(st).includes('Bea'))).toBe(false);
+    b.close();
+    old.close();
+  });
+
   it('the current version connects and writes', async () => {
     const page = await pageFor([[ali, 'edit']]);
     const c = await connectRoom(page, { cookie: ali.cookie, schema: EDITOR_SCHEMA_VERSION });

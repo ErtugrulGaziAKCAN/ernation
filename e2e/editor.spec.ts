@@ -3,7 +3,7 @@ import { expect, test, type BrowserContext, type Locator, type Page } from '@pla
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as Y from 'yjs';
-import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, rawSocket, signInViaUi } from './helpers';
 
 // Plan 3 Task 5: the live page editor. The owner and the member, each in their own browser,
 // edit one teamspace page together through its room (/api/rooms/:id): live text, cursor
@@ -94,31 +94,6 @@ test('text typed by one person appears for the other within 2 s and survives a r
     .poll(async () => (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content, { timeout: 10_000 })
     .toContain('Sahipten merhaba ve üyeden selam');
 });
-
-type RawSocket = { opened: boolean; code: number; reason: string; frames: number[][] };
-
-/** A raw WebSocket to page `id`'s room from `page` (its session cookie), with `query`; sends `send` on open and closes after `ms`. */
-function rawSocket(page: Page, id: string, query: string, send: number[][], ms: number): Promise<RawSocket> {
-  return page.evaluate(
-    ({ url, send, ms }) =>
-      new Promise<RawSocket>((resolve) => {
-        const ws = new WebSocket(url);
-        ws.binaryType = 'arraybuffer';
-        let opened = false;
-        const frames: number[][] = [];
-        ws.onopen = () => {
-          opened = true;
-          for (const m of send) ws.send(new Uint8Array(m));
-        };
-        ws.onmessage = (e) => {
-          if (typeof e.data !== 'string') frames.push([...new Uint8Array(e.data as ArrayBuffer)]);
-        };
-        ws.onclose = (e) => resolve({ opened, code: e.code, reason: e.reason, frames });
-        setTimeout(() => ws.close(), ms);
-      }),
-    { url: `${new URL(page.url()).origin.replace(/^http/, 'ws')}/api/rooms/${id}${query}`, send, ms },
-  );
-}
 
 test('a tab without the current editor schema version can never write to a room (P6-R77)', async () => {
   const id = await newPage('Eski sekme');
