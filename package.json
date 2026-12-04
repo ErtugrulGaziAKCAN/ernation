@@ -12,8 +12,9 @@
   "scripts": {
     "test": "npm test --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "dev": "wrangler dev --config worker/wrangler.jsonc",
-    "deploy": "wrangler deploy --config worker/wrangler.jsonc",
+    "dev": "wrangler dev --config worker/wrangler.jsonc --config worker/wrangler.sql.jsonc",
+    "deploy": "wrangler deploy --config worker/wrangler.sql.jsonc && wrangler deploy --config worker/wrangler.jsonc",
+    "deploy:sql": "wrangler deploy --config worker/wrangler.sql.jsonc",
     "build": "npm run build -w web",
     "e2e": "playwright test",
     "sweep": "playwright test -c playwright.sweep.config.ts",

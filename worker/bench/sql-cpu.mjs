@@ -25,12 +25,14 @@ const RUNS = Number(process.argv[process.argv.indexOf('--runs') + 1]) || 10;
 
 // --- bundle the Worker for Node --------------------------------------------
 const out = mkdtempSync(join(tmpdir(), 'ernation-db-cpu-'));
+// The main Worker and, since review round 3 (P7-R110), the separate `ernation-sql` Worker (src/sql/index.ts).
 await build({
-  entryPoints: [join(worker, 'src/index.ts')],
+  entryPoints: { worker: join(worker, 'src/index.ts'), sql: join(worker, 'src/sql/index.ts') },
   bundle: true,
   platform: 'node',
   format: 'esm',
-  outfile: join(out, 'worker.mjs'),
+  outdir: out,
+  outExtension: { '.js': '.mjs' },
   loader: { '.md': 'text' },
   logLevel: 'error',
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
@@ -49,7 +51,8 @@ if (!crypto.subtle.timingSafeEqual) {
   const { timingSafeEqual } = await import('node:crypto');
   crypto.subtle.timingSafeEqual = (a, b) => timingSafeEqual(new Uint8Array(a.buffer ?? a, a.byteOffset ?? 0, a.byteLength), new Uint8Array(b.buffer ?? b, b.byteOffset ?? 0, b.byteLength));
 }
-const { default: app, Workspace, SqlRunner } = await import(pathToFileURL(join(out, 'worker.mjs')).href);
+const { default: app, Workspace } = await import(pathToFileURL(join(out, 'worker.mjs')).href);
+const { SqlRunner } = await import(pathToFileURL(join(out, 'sql.mjs')).href);
 rmSync(out, { recursive: true, force: true });
 
 // --- D1 on node:sqlite -------------------------------------------------------
@@ -156,7 +159,7 @@ env.SQL_RUNNER = {
 };
 
 // sql.js's first load: compile the wasm, start sql.js, check the layout and the guard.
-const wasmBytes = readFileSync(join(worker, 'src/databases/sql-metered.wasm'));
+const wasmBytes = readFileSync(join(worker, 'src/sql/metered.wasm'));
 let t = cpu();
 new WebAssembly.Module(wasmBytes);
 const compileMs = (cpu() - t) / 1000;
@@ -258,6 +261,8 @@ const queries = {
   'join by relation URL': (t) => [`SELECT p."Ad", count(*), sum(g."Puan") FROM "collection://${t}" g, json_each(g."Proje") j JOIN "collection://${projeler}" p ON p.url = j.value GROUP BY 1 ORDER BY 3 DESC LIMIT 10`, []],
   'LIKE search, 100 rows back': (t) => [`SELECT url, "Ad", "Durum", "Konular" FROM "collection://${t}" WHERE "Not" LIKE ? ORDER BY "Puan" DESC`, ['%not 1%']],
 };
+/** V8 heap a first call (tables built) allocates in the main isolate (snapshot, build, the answer; the runner's share included here). */
+const builtHeap = {};
 for (const n of [1000, 3000]) {
   const db = await tasks(n);
   const sources = (q) => (q.includes(projeler) ? [db, projeler] : [db]);
@@ -268,7 +273,11 @@ for (const n of [1000, 3000]) {
     // First call: the tables are built and sent; then the runner holds them (keys only).
     inst.sqlSent.forget([...SqlRunner.cachedKeys()]);
     SqlRunner.clearTables();
+    // The main isolate's share (review round 3, R6): V8 heap the Workspace's call allocates, nothing collected (node --expose-gc).
+    globalThis.gc?.();
+    const heap0 = process.memoryUsage().heapUsed;
     const check = await measure(run);
+    if (globalThis.gc) builtHeap[`${n.toLocaleString('en')} rows: ${name}`] = `${((process.memoryUsage().heapUsed - heap0) / 1048576).toFixed(1)} MB`;
     const out = JSON.parse(check.r.value);
     if (!out.columns || out.rows.length === 0) throw new Error(`${name}: ${check.r.value.slice(0, 200)}`);
     report(`${n.toLocaleString('en')} rows: ${name} (tables built)`, [check], `${out.rows.length} rows answered`);
@@ -296,7 +305,9 @@ for (const [name, q] of Object.entries({
   'json_patch of 40,000 keys': "WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n) SELECT length(json_patch(j, j)) FROM o",
   // Review round 2 (N1, N2): the re-review's override cases, once per row.
   "replace(990 KB, 'a', '') per row": perRow("replace(j, 'a', '')"),
-  'trim of malformed 5-byte characters, set of lengths 5…200, per row': "WITH s(v) AS MATERIALIZED (SELECT (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)), o(j) AS MATERIALIZED (SELECT replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text))), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(trim(j, v)) FROM o, s, p",
+  'the re-review\'s trim set (lengths 5…200; R1: refused, > 1 KB)': "SELECT length(trim(replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text)), (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)))",
+  'trim with a 1 KB set of malformed 5-byte characters, per row (R1)': "WITH s(v) AS MATERIALIZED (SELECT substr(replace(printf('%.*c', 204, 'x'), 'x', cast(X'F880808080' AS text)), 1, 1020)), o(j) AS MATERIALIZED (SELECT replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text))), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(trim(j, v)) FROM o, s, p",
+  'trim with a 1 KB set of 256 4-byte characters, per row (R1)': "WITH s(v) AS MATERIALIZED (SELECT (WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 255) SELECT group_concat(char(0x10000 + i * 7), '') FROM n)), o(j) AS MATERIALIZED (SELECT printf('%.*c', 249000, char(0x10000))), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(trim(j, v)) FROM o, s, p",
   'row of twelve 990 KB blobs (N3)': `WITH t(b) AS MATERIALIZED (SELECT randomblob(990000)) SELECT ${Array.from({ length: 12 }, () => 'b').join(', ')} FROM t`,
 })) {
   const xs = [];
@@ -312,11 +323,11 @@ for (const [name, q] of Object.entries({
 // trim, instr and replace at the 1 MB cap answer (linear JS).
 const linear = {};
 for (const [name, q] of Object.entries({
-  "trim(1 MB, 1 MB set)": `SELECT length(trim(${big(999999, 'a')}, ${big(999990, 'b')} || 'a'))`,
+  "trim(1 MB, 1 KB set)": `SELECT length(trim(${big(999999, 'a')}, ${big(1023, 'b')} || 'a'))`,
   'instr(1 MB, 500 KB)': `SELECT instr(${big(999999, 'a')}, ${big(500000, 'a')} || 'b')`,
   'replace(1 MB, 500 KB)': `SELECT length(replace(${big(999999, 'a')}, ${big(500000, 'a')} || 'b', 'c'))`,
   "replace(990 KB, 'a', '') (N2)": `SELECT length(replace(${big(990000, 'a')}, 'a', ''))`,
-  'trim of malformed characters, lengths 5…200 (N1)': "SELECT length(trim(replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text)), (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)))",
+  'trim of 199,999 malformed characters, a 1 KB set (N1, R1)': "SELECT length(trim(replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text)), replace(printf('%.*c', 204, 'x'), 'x', cast(X'C080808080' AS text))))",
 })) {
   const xs = [];
   for (let i = 0; i < 5; i++) {
@@ -332,3 +343,4 @@ console.log(`sql.js first load in an isolate: ${loadMs.toFixed(1)} ms CPU (compi
 console.table(rows);
 console.log('SqlRunner CPU of statements stopped by a budget (median of 5):', worst);
 console.log('SqlRunner CPU of the linear overrides at the 1 MB cap (median of 5):', linear);
+if (globalThis.gc) console.log('V8 heap a first call allocates (Workspace and runner, nothing collected):', builtHeap);

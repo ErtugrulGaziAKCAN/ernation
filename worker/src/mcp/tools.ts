@@ -41,7 +41,7 @@ import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../da
 import { callerOf, workspace } from '../databases/stub';
 import { levelOf } from '../databases/rows';
 import { SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from '../databases/sql';
-import { SQL_MAX_PARAMS } from '../databases/sql-runner';
+import { SQL_MAX_PARAMS } from '../sql/shared';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';

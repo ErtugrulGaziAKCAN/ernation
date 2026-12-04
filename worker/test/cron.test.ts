@@ -241,5 +241,5 @@ it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D
 
 it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
   const mod = await import('../src/index');
-  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'SqlRunner', 'Workspace', 'default']);
+  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'Workspace', 'default']);
 });

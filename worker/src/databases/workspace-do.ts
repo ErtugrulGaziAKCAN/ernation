@@ -13,7 +13,7 @@ import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
 import { runSql, SentKeys, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
-import { SQL_MAX_PARAMS } from './sql-runner';
+import { SQL_MAX_PARAMS } from '../sql/shared';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';

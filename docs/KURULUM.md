@@ -69,8 +69,11 @@ npx wrangler secret put FILE_URL_SECRET --config worker/wrangler.jsonc    # en a
 ## 4. İlk dağıtım ve çalışma alanı sahibi
 
 ```sh
-npx wrangler deploy --config worker/wrangler.jsonc
+npx wrangler deploy --config worker/wrangler.sql.jsonc   # önce: ernation-sql (MCP SQL kipinin SqlRunner'ı)
+npx wrangler deploy --config worker/wrangler.jsonc       # sonra: ernation
 ```
+
+**Sıra önemlidir:** MCP `query` kipinin `sql`'i ayrı bir Worker'da, `ernation-sql`'de çalışır (`worker/wrangler.sql.jsonc`, `worker/src/sql/`; P7-R110: sql.js'in belleği ve işlemcisi `Workspace` DO'suyla aynı yalıtıma hiç düşmez). Ana Worker onu `SQL_RUNNER` adıyla `script_name: "ernation-sql"` üzerinden bağlar; var olmayan bir betiğin sınıfına bağlama reddedileceği için önce `ernation-sql`, sonra `ernation` dağıtılır (`npm run deploy` ikisini bu sırayla yapar). `ernation-sql`'in genel adresi yoktur (`workers_dev` ve önizlemeler kapalı); kendi Durable Object göçü vardır (`worker/wrangler.sql.jsonc` › `migrations`, etiket `v1`: `SqlRunner`, SQLite tabanlı, depoya hiç yazmaz) ve sırrı yoktur. Yerelde ikisi birlikte: `npm run dev` (`wrangler dev -c worker/wrangler.jsonc -c worker/wrangler.sql.jsonc`). SQL kipinin dosyaları (`worker/src/sql/metered.wasm`, `glue.js`, `progress.wasm`, `function.wasm`) sabitlenmiş sql.js'ten `node worker/scripts/sql-meter.mjs` ile üretilir ve depoya işlenir; derleme adımı gerekmez.
 
 Dağıtım Durable Object göçlerini (`worker/wrangler.jsonc` › `migrations`; etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu; etiket `v2`: `Workspace` veritabanı nesnesi; hepsi SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. **Geri alma:** bir DO göç etiketi uygulandıktan sonra o etiketten önceki bir Worker sürümüne dönülemez (Cloudflare izin vermez). Sorunlu bir dağıtımı düzeltmenin yolu, `v2` girdisini koruyan düzeltilmiş bir sürümü yeniden dağıtmaktır. D1 verisi için son çare D1 Time Travel'dır (`npx wrangler d1 time-travel restore ernation --timestamp …`); o andan sonraki bütün yazmalar kaybolur, bu yüzden yalnız veri bozulmasında kullanılır. D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
 
@@ -98,12 +101,12 @@ Cloudflare › Workers & Pages › **ernation** › Settings › **Build**:
 | Production branch | `main` |
 | Root directory | `/` |
 | Build command | boş (wrangler'ın `build.command`'ı `web/`'i derler) |
-| Deploy command | `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc` |
+| Deploy command | `npx wrangler deploy --config worker/wrangler.sql.jsonc && npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc` |
 | Non-production branch builds | kapalı |
 
 Bağlantı kuruldu: `ernation` Worker'ı GitHub deposuna bağlı; `main`'e her push yukarıdaki dağıtım komutuyla yayınlanır, elle dağıtım gerekmez.
 
-Dağıtım komutu önce yeni göçleri canlı D1'e uygular, sonra Worker'ı yayınlar; göç başarısız olursa yeni kod yayınlanmaz.
+Dağıtım komutu önce `ernation-sql` Worker'ını (MCP SQL kipi, §4) yayınlar, sonra yeni göçleri canlı D1'e uygular, en son `ernation`'ı yayınlar; bir adım başarısız olursa sonrakiler çalışmaz, yani ana Worker hiçbir zaman olmayan bir `ernation-sql`'e bağlanmaz. Tek Builds projesi (`ernation`) iki betiği de dağıtır; `ernation-sql` için ayrı bir Builds bağlantısı gerekmez (Builds'in anahtarındaki Workers Scripts yetkisi hesabın bütün betiklerini kapsar). Plan 7'nin ilk canlıya çıkışında (Task 12) bu satır Builds ayarına elle yazılır ve ilk dağıtımın ardından `npx wrangler deployments list --config worker/wrangler.sql.jsonc` ile `ernation-sql`'in dağıtıldığı denetlenir. CI (`.github/workflows/ci.yml`) iki betiği de `wrangler deploy --dry-run` ile derler; Cloudflare'e bir şey göndermez.
 
 **API anahtarı:** Builds'in kullandığı anahtarda Workers Scripts yetkisinin yanında **Account › D1 › Edit** de olmalı. Cloudflare › My Profile › API Tokens'ta Builds için oluşturulan anahtarı düzenleyip bu yetkiyi ekleyin (ya da bu yetkilerle yeni bir anahtar oluşturup Build ayarlarında onu seçin). Yetki yoksa göç adımı hata verir ve dağıtım olmaz.
 

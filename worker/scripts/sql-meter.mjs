@@ -9,16 +9,17 @@
 // SqlRunner sets the fuel before each statement and treats the trap as `sql_timeout` (and drops
 // the instance: a trap may stop SQLite halfway).
 //
-// It also writes the files SqlRunner loads with it, all generated from the pinned sql.js:
-// - sql-glue.js: sql.js's browser glue wrapped in a factory. sql.js caches its one instance in a
+// It writes the files SqlRunner (src/sql/runner.ts, the `ernation-sql` Worker) loads, all into
+// worker/src/sql and generated from the pinned sql.js: metered.wasm (the metered module) and
+// - glue.js: sql.js's browser glue wrapped in a factory. sql.js caches its one instance in a
 //   module variable; after a fuel trap the runner needs a fresh instance, so each factory call
 //   evaluates the glue anew.
-// - sql-progress.wasm, sql-function.wasm: 32- and 33-byte modules that import a JS function
+// - progress.wasm, function.wasm: 32- and 33-byte modules that import a JS function
 //   (`e.f`: `(i32) -> i32`, SQLite's progress callback; `(i32, i32, i32) -> void`, an SQL function's
 //   xFunc) and export it, so the JS function can go into the wasm table (Workers compile no
 //   WebAssembly at run time; sql.js's addFunction would).
 //
-// Usage: node worker/scripts/sql-meter.mjs            writes the four files into worker/src/databases
+// Usage: node worker/scripts/sql-meter.mjs            writes the four files into worker/src/sql
 //        node worker/scripts/sql-meter.mjs --check    exits 1 when a committed file differs
 // The input is node_modules/sql.js/dist/sql-wasm-browser.{wasm,js} (sql.js pinned in worker/package.json).
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -27,7 +28,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const DIR = join(here, '../src/databases');
+const DIR = join(here, '../src/sql');
 
 /** One fuel unit per loop iteration; a bulk copy or fill spends (bytes >> BULK_SHIFT) more. */
 export const BULK_SHIFT = 6;
@@ -232,10 +233,10 @@ export function outputs(read) {
   const metered = meter(wasm);
   return {
     files: {
-      'sql-metered.wasm': metered.bytes,
-      'sql-glue.js': glue(read('sql.js/dist/sql-wasm-browser.js').toString(), version),
-      'sql-progress.wasm': trampoline([0x7f], [0x7f]),
-      'sql-function.wasm': trampoline([0x7f, 0x7f, 0x7f], []),
+      'metered.wasm': metered.bytes,
+      'glue.js': glue(read('sql.js/dist/sql-wasm-browser.js').toString(), version),
+      'progress.wasm': trampoline([0x7f], [0x7f]),
+      'function.wasm': trampoline([0x7f, 0x7f, 0x7f], []),
     },
     stats: metered.stats,
     input: wasm.length,
@@ -263,5 +264,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     process.exit(stale.length ? 1 : 0);
   }
   for (const [f, bytes] of Object.entries(files)) writeFileSync(join(DIR, f), bytes);
-  console.log(`wrote ${Object.keys(files).join(', ')}: sql-metered.wasm ${files['sql-metered.wasm'].length} bytes (${input} in), ${stats.functions} functions, ${stats.loops} loops, ${stats.bulk} bulk ops metered`);
+  console.log(`wrote ${Object.keys(files).join(', ')} into src/sql: metered.wasm ${files['metered.wasm'].length} bytes (${input} in), ${stats.functions} functions, ${stats.loops} loops, ${stats.bulk} bulk ops metered`);
 }

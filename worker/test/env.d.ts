@@ -2,7 +2,7 @@ import type { D1Migration } from '@cloudflare/vitest-pool-workers';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Files } from '../src/files/files-do';
 import type { PageRoom } from '../src/rooms/page-room';
-import type { SqlRunner } from '../src/databases/sql-runner';
+import type { SqlRunner } from '../src/sql/runner';
 
 declare global {
   namespace Cloudflare {

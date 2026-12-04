@@ -1,5 +1,15 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Env } from '../env';
+import {
+  SQL_MAX_PARAMS,
+  SQL_MAX_RESULT_BYTES,
+  SQL_MAX_ROWS,
+  SQL_MAX_TABLE_BYTES,
+  SQL_TABLE_CACHE_BYTES,
+  utf8Bytes,
+  type SqlAnswer,
+  type SqlRefusal,
+  type SqlTable,
+} from './shared';
 
 /**
  * The SQL runner (Plan 7 Task 8, spec §3, P7-R32/F25; review rounds 1–2, P7-R95/R96/R106): MCP
@@ -46,10 +56,6 @@ import type { Env } from '../env';
  * the fuel counts, the overrides answer); if a check fails nothing runs (`sql_timeout`).
  * The platform's own limit (30 s of CPU, then the object is reset) stays behind all of this.
  */
-export const SQL_MAX_ROWS = 100;
-export const SQL_MAX_PARAMS = 100;
-/** UTF-8 bytes of one value and of the answer's JSON. */
-export const SQL_MAX_RESULT_BYTES = 1_000_000;
 /**
  * The sql.js heap (P7-R106): its WebAssembly memory starts at 6 MB and cannot grow past 16 MB
  * (`sql-meter.mjs` MEMORY_MIN / MEMORY_MAX: a growth past it fails, SQLite answers `out of memory`).
@@ -58,10 +64,6 @@ export const SQL_MAX_RESULT_BYTES = 1_000_000;
  */
 export const SQL_MEMORY_MAX_BYTES = 16 * 1024 * 1024;
 export const SQL_HEAP_BYTES = 8 * 1024 * 1024;
-/** UTF-8 bytes of all the tables of one call (review round 2, P7-R106). */
-export const SQL_MAX_TABLE_BYTES = 2_000_000;
-/** UTF-8 bytes of built tables kept per isolate, least recently used out first. */
-export const SQL_TABLE_CACHE_BYTES = 4_000_000;
 /** Virtual-machine opcodes one statement may run: ~0.45 s of CPU in Node's V8 for the cheapest opcodes. */
 export const SQL_VM_STEPS = 50_000_000;
 /** Fuel one statement may spend (loop iterations, bytes / 64 moved, bytes an override scans): ~0.2–0.3 s of CPU in Node's V8. */
@@ -90,40 +92,11 @@ const LIMIT_VDBE_OP = 5;
 const LIMIT_ATTACHED = 7;
 const LIMIT_LIKE_PATTERN = 8;
 
-export type SqlAnswer = { columns: string[]; rows: unknown[][]; has_more: boolean };
-export type SqlRefusal = { error: { code: 'sql_invalid' | 'sql_read_only' | 'sql_timeout' | 'sql_too_large'; message?: string; max?: number } };
-/**
- * One table as the Workspace DO builds it and the runner keeps it by key: JSON lines, the header
- * `{ name, create, columns }` and then one JSON array per row (`tableText`). The runner reads the
- * rows one line at a time, so a call never holds every row as JS objects (N5).
- */
-export type SqlTable = { name: string; create: string; columns: number; text: string; body: number };
-
-/** A table's text: its header line, then one line per row (JSON never holds a raw newline). */
-export function tableText(header: { name: string; create: string; columns: number }, rows: unknown[][]): string {
-  return [JSON.stringify(header), ...rows.map((r) => JSON.stringify(r))].join('\n');
-}
-
 /** A table's header from its text; the rows stay text. */
 function tableOf(text: string): SqlTable {
   const nl = text.indexOf('\n');
   const header = JSON.parse(nl < 0 ? text : text.slice(0, nl)) as { name: string; create: string; columns: number };
   return { ...header, text, body: nl < 0 ? text.length : nl + 1 };
-}
-
-/** UTF-8 bytes of a string (caps count bytes, F8 / N5). */
-export function utf8Bytes(s: string): number {
-  let n = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 0x80) n += 1;
-    else if (c < 0x800) n += 2;
-    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) {
-      n += 4;
-      i++;
-    } else n += 3;
-  }
-  return n;
 }
 
 
@@ -250,7 +223,7 @@ type Engine = {
   fuel: WebAssembly.Global;
   guard: { calls: number; limit: number; fn: number };
   functions: { name: number; arity: number; fn: number }[];
-  errors: { interrupted: number; tooBig: number };
+  errors: { interrupted: number; tooBig: number; trimSet: number };
   /** JS calls of the overrides (the load check sees them answer). */
   overrideCalls: number;
   /** A trap, a JS exception through SQLite or a big memory: never used again (N4). */
@@ -259,8 +232,14 @@ type Engine = {
 let engine: Promise<Engine> | null = null;
 /** Instances loaded in this isolate (tests: a trap or a big memory loads a fresh one). */
 let loads = 0;
-/** CPU-free time the last statement took in the runner (Date.now; tests). */
-let lastRunMs = 0;
+/**
+ * What the last statement did, for the tests (P7-R110 R2): its time in the runner (Date.now, which
+ * moves while code runs only locally), the text and blob values read into JS, and the JS buffers the
+ * overrides made (objects, bytes).
+ */
+const stats = { lastRunMs: 0, columnReads: 0, overrideObjects: 0, overrideBytes: 0 };
+/** Test hooks (`SqlRunner.configure`, only with SQL_TEST_HOOKS): the next instantiation fails. */
+const hooks = { failNextInstantiate: false };
 
 /** Drops the current instance: the next call loads a fresh one (after a fuel trap, a big memory, a failed check). */
 function dropEngine(): void {
@@ -301,6 +280,23 @@ const SQLITE_TRANSIENT = -1;
 /** SQLITE_UTF8 | SQLITE_DETERMINISTIC. */
 const FUNCTION_FLAGS = 0x1 | 0x800;
 
+/** A buffer an override made, counted for the tests (R2: one replace holds a handful, never one per match). */
+function counted<T extends { byteLength: number }>(b: T): T {
+  stats.overrideObjects++;
+  stats.overrideBytes += b.byteLength;
+  return b;
+}
+
+/** sql.js's malloc answered 0 (R5): the statement is `sql_too_large`; the instance stays whole. */
+class WasmMemoryFull extends Error {}
+
+/** A C string in the WebAssembly heap (`stringToNewUTF8`), or WasmMemoryFull. */
+function cString(sql: SqlJs, s: string): number {
+  const p = sql.stringToNewUTF8(s);
+  if (p === 0) throw new WasmMemoryFull('sql: the WebAssembly heap is full');
+  return p;
+}
+
 /** Spends `units` of the statement's fuel (one per byte an override scans or writes); false once it is gone. */
 function spend(e: Engine, units: number): boolean {
   const left = (e.fuel.value as number) - Math.ceil(units);
@@ -313,13 +309,15 @@ function bytesOf(e: Engine, v: number, blob = false): Uint8Array | null {
   const p = blob ? e.sql._sqlite3_value_blob(v) : e.sql._sqlite3_value_text(v);
   const n = e.sql._sqlite3_value_bytes(v);
   if (p === 0) return n === 0 && blob ? new Uint8Array(0) : null;
-  return new Uint8Array(e.mem.buffer, p, n).slice();
+  return counted(new Uint8Array(e.mem.buffer, p, n).slice());
 }
 
 /** The text result `out`, or `string or blob too big` past the cap (`sql_too_large`). */
 function resultText(e: Engine, ctx: number, out: Uint8Array): void {
   if (out.length > SQL_MAX_RESULT_BYTES) return e.sql._sqlite3_result_error(ctx, e.errors.tooBig, -1);
   const p = e.sql._malloc(Math.max(1, out.length));
+  // No room in the WebAssembly heap (R5): `sql_too_large`, never a write at address 0.
+  if (p === 0) return e.sql._sqlite3_result_error(ctx, e.errors.tooBig, -1);
   new Uint8Array(e.mem.buffer, p, out.length).set(out);
   e.sql._sqlite3_result_text(ctx, p, out.length, SQLITE_TRANSIENT);
   e.sql._free(p);
@@ -329,7 +327,7 @@ const interrupted = (e: Engine, ctx: number) => e.sql._sqlite3_result_error(ctx,
 
 /** KMP's failure table of `needle`. */
 function failures(needle: Uint8Array): Int32Array {
-  const f = new Int32Array(needle.length);
+  const f = counted(new Int32Array(needle.length));
   for (let i = 1, k = 0; i < needle.length; i++) {
     while (k > 0 && needle[i] !== needle[k]) k = f[k - 1]!;
     if (needle[i] === needle[k]) k++;
@@ -410,7 +408,7 @@ function replace(e: Engine, ctx: number, argv: number[]): void {
   });
   if (tooBig) return e.sql._sqlite3_result_error(ctx, e.errors.tooBig, -1);
   if (!spend(e, matches + size)) return interrupted(e, ctx);
-  const out = new Uint8Array(size);
+  const out = counted(new Uint8Array(size));
   let o = 0;
   let from = 0;
   scan(str, pattern, f, (at) => {
@@ -432,64 +430,139 @@ function charEnd(b: Uint8Array, i: number): number {
   return j;
 }
 
-/** A character's key: up to 4 bytes packed with its length, longer ones as a 64-bit hash with the length (checked byte by byte on a hit). */
-function charKey(b: Uint8Array, s: number, end: number): number | string {
-  const n = end - s;
-  if (n <= 4) {
-    let k = 0;
-    for (let i = s; i < end; i++) k = k * 256 + b[i]!;
-    return k * 8 + n;
-  }
+/** Bytes of a trim character set (review round 3, P7-R110 R1): a bigger set is `sql_too_large`. */
+export const SQL_MAX_TRIM_SET = 1024;
+
+/** A 52-bit hash of `b[s, end)` (a long character's key; a hit is checked byte by byte). */
+function hash52(b: Uint8Array, s: number, end: number): number {
   let h1 = 0x811c9dc5;
   let h2 = 0x9e3779b9;
   for (let i = s; i < end; i++) {
     h1 = Math.imul(h1 ^ b[i]!, 0x01000193);
     h2 = Math.imul(h2 ^ b[i]!, 0x5bd1e995) ^ (h2 >>> 13);
   }
-  return `${n}:${h1 >>> 0}:${h2 >>> 0}`;
+  return (h1 >>> 0) * 0x100000 + (h2 & 0xfffff);
+}
+
+/** A character of up to 6 bytes as a number: its bytes and its length (no two characters share one). */
+function shortKey(b: Uint8Array, s: number, end: number): number {
+  let k = 0;
+  for (let i = s; i < end; i++) k = k * 256 + b[i]!;
+  return k * 8 + (end - s);
+}
+
+/** Whether sorted `keys` holds `k` (binary search; `steps` counts the comparisons for the fuel). */
+function holds(keys: Float64Array, k: number, steps: { n: number }): number {
+  let lo = 0;
+  let hi = keys.length - 1;
+  while (lo <= hi) {
+    steps.n++;
+    const mid = (lo + hi) >> 1;
+    const v = keys[mid]!;
+    if (v === k) return mid;
+    if (v < k) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
 }
 
 /**
- * trim / ltrim / rtrim (X[, Y]): Y as a set of characters (SQLite's split), each character of X
- * looked up once, so a long or malformed character costs its bytes and no more (N1). For valid
- * UTF-8 this is SQLite's answer; NULL in → NULL.
+ * trim / ltrim / rtrim (X[, Y]): Y, at most SQL_MAX_TRIM_SET bytes (else `sql_too_large`), as a set
+ * of characters (SQLite's split), built once per call into two sorted Float64Arrays: characters of
+ * up to 6 bytes by their bytes, longer ones by a 52-bit hash (checked byte by byte on a hit; only
+ * looked up when Y has a long character of that length). Each character of X is looked up once,
+ * from each end, by binary search; the right side walks back over continuation bytes once. Fuel:
+ * the bytes copied and scanned, and one unit per comparison of the sort and the searches (R1).
+ * For valid UTF-8 this is SQLite's answer; NULL in → NULL.
  */
 function trim(e: Engine, ctx: number, argv: number[], sides: 1 | 2 | 3): void {
   if (e.sql._sqlite3_value_type(argv[0]!) === SQLITE_NULL) return;
-  const input = bytesOf(e, argv[0]!);
-  if (!input) return;
   let set: Uint8Array;
   if (argv.length === 1) set = Uint8Array.of(0x20);
   else {
     if (e.sql._sqlite3_value_type(argv[1]!) === SQLITE_NULL) return;
-    const s = bytesOf(e, argv[1]!);
-    if (!s) return;
-    set = s;
+    if (e.sql._sqlite3_value_bytes(argv[1]!) > SQL_MAX_TRIM_SET) return e.sql._sqlite3_result_error(ctx, e.errors.trimSet, -1);
+    const y = bytesOf(e, argv[1]!);
+    if (!y) return;
+    set = y;
   }
-  if (!spend(e, 3 * input.length + 2 * set.length)) return interrupted(e, ctx);
-  const chars = new Map<number | string, number>();
+  const input = bytesOf(e, argv[0]!);
+  if (!input) return;
+  // The set: short characters' keys, long characters' hashes (with their places in Y) and lengths.
+  const shorts: number[] = [];
+  const longs: { h: number; at: number; n: number }[] = [];
+  const longLengths = new Set<number>();
   for (let i = 0; i < set.length; ) {
     const end = charEnd(set, i);
-    chars.set(charKey(set, i, end), i);
+    if (end - i <= 6) shorts.push(shortKey(set, i, end));
+    else {
+      longs.push({ h: hash52(set, i, end), at: i, n: end - i });
+      longLengths.add(end - i);
+    }
     i = end;
   }
+  const shortKeys = counted(Float64Array.from(shorts).sort());
+  longs.sort((x, y) => x.h - y.h);
+  const longKeys = counted(Float64Array.from(longs, (l) => l.h));
+  const steps = { n: 0 };
+  const log = (n: number) => Math.ceil(Math.log2(n + 1)) + 1;
+  // Copying X and Y, splitting Y and sorting: charged before the scan.
+  if (!spend(e, input.length + 2 * set.length + shorts.length * log(shorts.length) + longs.length * log(longs.length))) return interrupted(e, ctx);
   const member = (s: number, end: number): boolean => {
-    const at = chars.get(charKey(input, s, end));
-    if (at === undefined) return false;
-    if (end - s <= 4) return true;
-    for (let i = 0; i < end - s; i++) if (set[at + i] !== input[s + i]) return false;
-    return true;
+    const n = end - s;
+    steps.n += n;
+    if (n <= 6) return holds(shortKeys, shortKey(input, s, end), steps) >= 0;
+    if (!longLengths.has(n)) return false;
+    const h = hash52(input, s, end);
+    let i = holds(longKeys, h, steps);
+    if (i < 0) return false;
+    // Equal hashes sit side by side: any of them with these bytes.
+    while (i > 0 && longKeys[i - 1] === h) i--;
+    for (; i < longs.length && longKeys[i] === h; i++) {
+      const l = longs[i]!;
+      if (l.n !== n) continue;
+      steps.n += n;
+      let same = true;
+      for (let k = 0; k < n && same; k++) same = set[l.at + k] === input[s + k];
+      if (same) return true;
+    }
+    return false;
   };
-  // Every character's start (the right side walks them back).
-  const starts = new Int32Array(input.length + 1);
-  let count = 0;
-  for (let i = 0; i < input.length; i = charEnd(input, i)) starts[count++] = i;
-  starts[count] = input.length;
   let first = 0;
-  let last = count;
-  if (sides & 1) while (first < last && member(starts[first]!, starts[first + 1]!)) first++;
-  if (sides & 2) while (last > first && member(starts[last - 1]!, starts[last]!)) last--;
-  resultText(e, ctx, input.subarray(starts[first]!, starts[last]!));
+  let last = input.length;
+  if (sides & 1) {
+    for (;;) {
+      if (first >= last) break;
+      const end = Math.min(charEnd(input, first), last);
+      steps.n += end - first;
+      if (!member(first, end)) break;
+      first = end;
+    }
+  }
+  if (sides & 2) {
+    // Bytes from `singles` to `last` are stray continuation bytes: one-byte characters.
+    let singles = -1;
+    for (;;) {
+      if (last <= first) break;
+      let start: number;
+      if (singles >= 0 && last - 1 >= singles) start = last - 1;
+      else {
+        let k = last - 1;
+        while (k > first && (input[k]! & 0xc0) === 0x80) k--;
+        steps.n += last - k;
+        if (input[k]! >= 0xc0) start = k;
+        else if (k === last - 1) start = k;
+        else {
+          singles = (input[k]! & 0xc0) === 0x80 ? k : k + 1;
+          start = last - 1;
+        }
+      }
+      if (!member(start, last)) break;
+      last = start;
+    }
+  }
+  if (!spend(e, steps.n)) return interrupted(e, ctx);
+  resultText(e, ctx, input.subarray(first, last));
 }
 
 /** The connection's replacements: name, arity, implementation. */
@@ -514,7 +587,7 @@ function override(e: Engine, db: Database): void {
 const PROBE = 'WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 20000) SELECT count(*) FROM c';
 
 async function load(): Promise<Engine> {
-  const [glue, wasm, progress, fn] = await Promise.all([import('./sql-glue.js'), import('./sql-metered.wasm'), import('./sql-progress.wasm'), import('./sql-function.wasm')]);
+  const [glue, wasm, progress, fn] = await Promise.all([import('./glue.js'), import('./metered.wasm'), import('./progress.wasm'), import('./function.wasm')]);
   // A fresh evaluation of the glue: sql.js keeps one instance per evaluation.
   const init = glue.default() as (config: unknown) => Promise<SqlJs>;
   let instance: WebAssembly.Instance | null = null;
@@ -525,20 +598,30 @@ async function load(): Promise<Engine> {
   const shim = g.location === undefined;
   if (shim) g.location = { href: 'https://sql.invalid/' };
   let started: Promise<SqlJs>;
+  // sql.js waits for `done` forever: a rejected instantiation must fail the load itself (R4), so
+  // `sqlEngine` clears it, the turn ends and the next call loads again.
+  let failed!: (err: unknown) => void;
+  const failure = new Promise<never>((_, reject) => (failed = reject));
   try {
     started = init({
       instantiateWasm(imports: WebAssembly.Imports, done: (i: WebAssembly.Instance) => void) {
-        void WebAssembly.instantiate(wasm.default, imports).then((i) => {
-          instance = i;
-          done(i);
-        });
+        const fail = hooks.failNextInstantiate;
+        hooks.failNextInstantiate = false;
+        const instantiating = fail ? Promise.reject(new Error('test: instantiation refused')) : WebAssembly.instantiate(wasm.default, imports);
+        instantiating.then(
+          (i) => {
+            instance = i;
+            done(i);
+          },
+          (err: unknown) => failed(new Error(`sql.js: WebAssembly.instantiate failed: ${String((err as Error)?.message ?? err)}`)),
+        );
         return {};
       },
     });
   } finally {
     if (shim) delete g.location;
   }
-  const sql = await started;
+  const sql = await Promise.race([started, failure]);
   const exports = (instance as WebAssembly.Instance | null)?.exports ?? {};
   const values = Object.values(exports);
   const mem = values.find((x): x is WebAssembly.Memory => x instanceof WebAssembly.Memory);
@@ -547,7 +630,7 @@ async function load(): Promise<Engine> {
   if (!mem || !table || !(fuel instanceof WebAssembly.Global)) throw new Error('sql.js: no memory, table or fuel export');
   const e: Engine = {
     sql, mem, fuel, guard: { calls: 0, limit: 0, fn: 0 }, functions: [],
-    errors: { interrupted: sql.stringToNewUTF8('interrupted'), tooBig: sql.stringToNewUTF8('string or blob too big') }, overrideCalls: 0, broken: false,
+    errors: { interrupted: cString(sql, 'interrupted'), tooBig: cString(sql, 'string or blob too big'), trimSet: cString(sql, 'trim character set too big') }, overrideCalls: 0, broken: false,
   };
   // JS functions into the wasm table through the generated trampolines (no run-time compilation).
   const slot = async (module: WebAssembly.Module, f: (...a: number[]) => number | void): Promise<number> => {
@@ -563,7 +646,7 @@ async function load(): Promise<Engine> {
       const heap = new Int32Array(e.mem.buffer);
       impl(e, ctx, Array.from({ length: argc }, (_, i) => heap[(argv >> 2) + i]!));
     });
-    e.functions.push({ name: sql.stringToNewUTF8(name), arity, fn: fnIndex });
+    e.functions.push({ name: cString(sql, name), arity, fn: fnIndex });
   }
   const db = new sql.Database();
   try {
@@ -684,6 +767,7 @@ const refusal = (code: SqlRefusal['error']['code'], message?: string, max?: numb
 /** An SQLite error as the caller's refusal: budgets are `sql_timeout`, sizes `sql_too_large`, writes `sql_read_only`, the rest SQLite's message. */
 function refusalOf(message: string, tables: SqlTable[]): SqlRefusal {
   if (/interrupted|out of memory/i.test(message)) return refusal('sql_timeout');
+  if (/trim character set too big/.test(message)) return refusal('sql_too_large', 'a trim character set is larger than the limit', SQL_MAX_TRIM_SET);
   if (/too big/i.test(message)) return refusal('sql_too_large', 'a string or blob is larger than the limit', SQL_MAX_RESULT_BYTES);
   if (/readonly database|read-only/i.test(message)) return refusal('sql_read_only');
   // The table names this call has (a data source's table is named by its data source id, F6).
@@ -721,8 +805,12 @@ function hexOf(b: Uint8Array): string {
 /** Prepares `sql` on `db` through SQLite's API: the statement (0 for none) and SQLite's code. */
 function prepare(e: Engine, db: Database, sql: string): { stmt: number; rc: number } {
   const s = e.sql;
-  const text = s.stringToNewUTF8(sql);
+  const text = cString(s, sql);
   const out = s._malloc(4);
+  if (out === 0) {
+    s._free(text);
+    throw new WasmMemoryFull('sql: the WebAssembly heap is full');
+  }
   try {
     const rc = s._sqlite3_prepare_v2(db.db, text, -1, out, 0);
     return { stmt: new Int32Array(e.mem.buffer)[out >> 2]!, rc };
@@ -736,7 +824,7 @@ function prepare(e: Engine, db: Database, sql: string): { stmt: number; rc: numb
 function bindValue(e: Engine, stmt: number, i: number, v: SqlValue): number {
   const s = e.sql;
   if (typeof v === 'string') {
-    const p = s.stringToNewUTF8(v);
+    const p = cString(s, v);
     const rc = s._sqlite3_bind_text(stmt, i, p, -1, SQLITE_TRANSIENT);
     s._free(p);
     return rc;
@@ -782,7 +870,9 @@ function runStatement(e: Engine, db: Database, sql: string, bound: SqlValue[], t
   const n = s._sqlite3_column_count(stmt);
   const columns = Array.from({ length: n }, (_, i) => s.UTF8ToString(s._sqlite3_column_name(stmt, i)));
   const rows: unknown[][] = [];
-  let bytes = 2;
+  // The column names count toward the answer's bytes (R3).
+  let bytes = 2 + utf8Bytes(JSON.stringify(columns));
+  if (bytes > SQL_MAX_RESULT_BYTES) return refusal('sql_too_large', 'the column names are larger than the limit', SQL_MAX_RESULT_BYTES);
   for (;;) {
     const rc = s._sqlite3_step(stmt);
     if (rc === SQLITE_DONE) return { columns, rows, has_more: false };
@@ -806,9 +896,11 @@ function runStatement(e: Engine, db: Database, sql: string, bound: SqlValue[], t
         const v = s._sqlite3_column_double(stmt, i);
         row[i] = Number.isFinite(v) ? v : null;
       } else if (t === SQLITE_TEXT) {
+        stats.columnReads++;
         const p = s._sqlite3_column_text(stmt, i);
         row[i] = utf8.decode(new Uint8Array(e.mem.buffer, p, s._sqlite3_column_bytes(stmt, i)));
       } else if (t === SQLITE_BLOB) {
+        stats.columnReads++;
         const len = s._sqlite3_column_bytes(stmt, i);
         const p = s._sqlite3_column_blob(stmt, i);
         row[i] = hexOf(new Uint8Array(e.mem.buffer, p, len));
@@ -856,12 +948,16 @@ function execute(e: Engine, tables: SqlTable[], query: string, params: unknown[]
     arm(e, db, SQL_VM_STEPS);
     e.fuel.value = SQL_FUEL;
     const t0 = Date.now();
+    stats.columnReads = 0;
+    stats.overrideObjects = 0;
+    stats.overrideBytes = 0;
     try {
       return runStatement(e, db, split.first, bound, tables, (s) => (stmt = s));
     } finally {
-      lastRunMs = Date.now() - t0;
+      stats.lastRunMs = Date.now() - t0;
     }
   } catch (err) {
+    if (err instanceof WasmMemoryFull) return refusal('sql_too_large', 'the SQL memory is full; narrow the query', SQL_MEMORY_MAX_BYTES);
     if (broken(err)) {
       e.broken = true;
       dropEngine();
@@ -886,22 +982,40 @@ function execute(e: Engine, tables: SqlTable[], query: string, params: unknown[]
   }
 }
 
-export class SqlRunner extends DurableObject<Env> {
-  /** The layout, limits and engine hooks of the tests (review rounds 1–2: F5, N7). */
+/** The `ernation-sql` Worker's bindings (worker/wrangler.sql.jsonc): `SQL_TEST_HOOKS` is set only by the tests' Miniflare. */
+export type SqlEnv = { SQL_TEST_HOOKS?: string };
+
+/** Whether the tests' hooks (`diagnostics`, `configure`) answer: only with SQL_TEST_HOOKS = '1' (never in wrangler.sql.jsonc). */
+export const testHooksOn = (env: SqlEnv | undefined): boolean => env?.SQL_TEST_HOOKS === '1';
+
+/** What the tests read of the isolate (`SqlRunner.diagnostics`). */
+export type SqlDiagnostics = {
+  loads: number;
+  lastRunMs: number;
+  columnReads: number;
+  overrideObjects: number;
+  overrideBytes: number;
+  cachedKeys: string[];
+  memoryBytes: number;
+  databaseSize: number;
+  storedTables: string[];
+};
+
+/** What the tests may change (`SqlRunner.configure`). */
+export type SqlTestConfig = { progress?: number; version?: string; recycleBytes?: number; dropEngine?: boolean; clearTables?: boolean; failNextInstantiate?: boolean };
+
+export class SqlRunner extends DurableObject<SqlEnv> {
+  /** The layout, limits and engine hooks of the Node benches (the tests use `configure`). */
   static readonly layout = sqlLayout;
   static readonly limits = sqlLimits;
   static dropEngine(): void {
     dropEngine();
   }
-  /** Keys of the tables the isolate holds, the instances it loaded, the last statement's time (tests). */
   static cachedKeys(): string[] {
     return [...tableCache.keys()];
   }
   static loads(): number {
     return loads;
-  }
-  static lastRunMs(): number {
-    return lastRunMs;
   }
   static clearTables(): void {
     tableCache.clear();
@@ -910,6 +1024,35 @@ export class SqlRunner extends DurableObject<Env> {
   /** The current instance's WebAssembly memory in bytes (0 when none is loaded; benches). */
   static async memoryBytes(): Promise<number> {
     return engine ? (await engine).mem.buffer.byteLength : 0;
+  }
+
+  /** The tests' hooks answer only where SQL_TEST_HOOKS is set (the tests' Miniflare); nothing else can reach them. */
+  private testHooks(): void {
+    if (!testHooksOn(this.env)) throw new Error('sql: test hooks are off');
+  }
+
+  /** The isolate as the tests see it (P7-R110: the runner is another Worker, out of runInDurableObject's reach). */
+  async diagnostics(): Promise<SqlDiagnostics> {
+    this.testHooks();
+    const stored = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name NOT LIKE '\\_%' ESCAPE '\\'").toArray();
+    return {
+      loads, lastRunMs: stats.lastRunMs, columnReads: stats.columnReads, overrideObjects: stats.overrideObjects, overrideBytes: stats.overrideBytes,
+      cachedKeys: [...tableCache.keys()], memoryBytes: await SqlRunner.memoryBytes(), databaseSize: this.ctx.storage.sql.databaseSize,
+      storedTables: stored.map((r) => r.name),
+    };
+  }
+
+  /** Changes the layout, the recycle size or the engine for a test, between statements. */
+  async configure(c: SqlTestConfig): Promise<void> {
+    this.testHooks();
+    await exclusive(async () => {
+      if (c.progress !== undefined) sqlLayout.progress = c.progress;
+      if (c.version !== undefined) sqlLayout.version = c.version;
+      if (c.recycleBytes !== undefined) sqlLimits.recycleBytes = c.recycleBytes;
+      if (c.failNextInstantiate) hooks.failNextInstantiate = true;
+      if (c.clearTables) SqlRunner.clearTables();
+      if (c.dropEngine) dropEngine();
+    });
   }
 
   /**

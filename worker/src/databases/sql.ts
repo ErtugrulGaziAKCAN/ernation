@@ -2,7 +2,7 @@ import { sqlRows, sqlTable } from '@ernation/shared';
 import type { Env } from '../env';
 import type { SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
-import { SQL_MAX_TABLE_BYTES, tableText, utf8Bytes, type SqlRefusal } from './sql-runner';
+import { SQL_MAX_TABLE_BYTES, tableText, utf8Bytes, type SqlRefusal } from '../sql/shared';
 import type { Caller } from './stub';
 
 /**

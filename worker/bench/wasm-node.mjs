@@ -1,5 +1,5 @@
 // esbuild plugin for the Node benches: a `.wasm` import (wrangler's CompiledWasm rule; sql.js and
-// the progress trampoline of SQL mode, src/databases/sql-runner.ts) becomes a module whose default
+// the progress and function trampolines of SQL mode, src/sql/runner.ts) becomes a module whose default
 // export is the compiled WebAssembly.Module, as workerd hands it to the Worker.
 import { dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';

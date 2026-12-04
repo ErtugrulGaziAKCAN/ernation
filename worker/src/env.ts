@@ -3,7 +3,7 @@ import type { AuthUser } from './auth/session';
 import type { Workspace } from './databases/workspace-do';
 import type { Files } from './files/files-do';
 import type { PageRoom } from './rooms/page-room';
-import type { SqlRunner } from './databases/sql-runner';
+import type { SqlRunner } from './sql/runner';
 
 export interface Env {
   DB: D1Database;
@@ -29,8 +29,10 @@ export interface Env {
   /** The one object that owns every database write (databases/workspace-do.ts): `workspace(env)`. */
   WORKSPACE: DurableObjectNamespace<Workspace>;
   /**
-   * MCP `query` mode `sql` (databases/sql-runner.ts): an in-memory SQLite per call, one object per
-   * caller (`idFromName('sql:' + caller id)`), called only by the Workspace DO. Stores nothing.
+   * MCP `query` mode `sql`: the SqlRunner class of the separate Worker `ernation-sql` (src/sql/runner.ts,
+   * worker/wrangler.sql.jsonc; `script_name` binding, review round 3 P7-R110: SQL runs in its own
+   * isolate, never next to the Workspace DO). An in-memory SQLite per call, one object per caller
+   * (`idFromName('sql:' + caller id)`), called only by the Workspace DO. Stores nothing.
    */
   SQL_RUNNER: DurableObjectNamespace<SqlRunner>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
