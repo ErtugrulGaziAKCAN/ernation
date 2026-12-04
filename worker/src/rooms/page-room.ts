@@ -1,7 +1,7 @@
 import {
   applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, containerIds, copyFragment, editRefIds, findBlock, FRAGMENT, THREADS_MAP, hasPlaceholder,
   hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS,
-  parseBlocks, readBlocks, structureProblem, swapRefBlocks, toNotionBlock, writeBlocks,
+  parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -15,7 +15,7 @@ import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
 import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
-import { blockIndexStatements, indexStateChanged, type IndexState } from './block-index';
+import { baselineHeld, blockIndexStatements, indexStateChanged, type IndexState } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
@@ -38,6 +38,9 @@ export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
 export const ROOM_AGENT_BUDGET_MS = 2_000;
 /** …in this window; past it they get 429 `room_busy` with Retry-After. People's edits are never counted or refused. */
 export const ROOM_AGENT_WINDOW_MS = 10_000;
+
+/** How long a /v1/blocks children cursor keeps the position it was issued at (P7-R94). */
+const CURSOR_MS = 3_600_000;
 
 /** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
 const SEED = 'seed';
@@ -304,6 +307,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
     // The container ids the last landed D1 copy indexed (block-index.ts); none: unknown (a baseline is due).
     sql.exec('CREATE TABLE IF NOT EXISTS containers (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    // The children cursors /v1/blocks issued (P7-R94): where each started, for a cursor whose block went.
+    sql.exec('CREATE TABLE IF NOT EXISTS cursors (cursor TEXT NOT NULL, parent TEXT NOT NULL, pos INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (cursor, parent))');
     // What the last landed D1 copy held of the body's references (rooms/refs.ts); none: unknown (a baseline).
     sql.exec('CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
@@ -931,9 +936,10 @@ export class PageRoom extends YServer {
         copy = 'refused';
       } else {
         try {
-          await db.batch(out.statements);
+          const results = await db.batch(out.statements);
           if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
-          if (indexStateChanged(prevIndex, out.index)) this.saveIndex(out.index);
+          // A baseline past the day's index budget (P7-R98 F7) landed no row: the room stays unindexed.
+          if (baselineHeld(results, out.indexChecked) && indexStateChanged(prevIndex, out.index)) this.saveIndex(out.index);
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -1030,7 +1036,7 @@ export class PageRoom extends YServer {
    * difference of the page's container ids (block-index.ts, against `prevIndex`, Plan 7 Task 5);
    * `index` is what to store then.
    */
-  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState): { statements: D1PreparedStatement[]; refs: RefState; index: string[] } | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; indexChecked: boolean } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
     try {
@@ -1046,7 +1052,9 @@ export class PageRoom extends YServer {
     }
     const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
     const index = containerIds(blocks);
-    return { statements: [...statements, ...refs.statements, ...blockIndexStatements(db, this.name, index, prevIndex)], refs: refs.next, index };
+    const idx = blockIndexStatements(db, this.name, index, prevIndex);
+    // The index's statements come last: a baseline's budget check is the batch's last result.
+    return { statements: [...statements, ...refs.statements, ...idx.statements], refs: refs.next, index, indexChecked: idx.checked };
   }
 
   /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
@@ -1408,8 +1416,9 @@ export class PageRoom extends YServer {
       }
       const db = this.roomEnv.DB;
       try {
-        await db.batch(blockIndexStatements(db, this.name, next, null));
-        this.saveIndex(next);
+        const idx = blockIndexStatements(db, this.name, next, null);
+        // Within the day's index budget (P7-R98 F7); past it, a later read or copy tries again.
+        if (baselineHeld(await db.batch(idx.statements), idx.checked)) this.saveIndex(next);
       } catch (e) {
         this.warnOnce('ROOM_INDEX_FAILED', errorKind(e));
       }
@@ -1424,10 +1433,10 @@ export class PageRoom extends YServer {
    */
   private async blockContext(blocks: Block[], view: BlockView, parentId: string | null): Promise<BlockCtx> {
     const ids = refIdsOf(blocks.map((b) => ({ ...b, children: [] })), view.origin).filter((id) => id !== view.pageId);
-    const refs = new Map<string, { title: string; kind: string }>();
+    const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     if (ids.length > 0) {
-      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string }>();
-      for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind });
+      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+      for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
     }
     const c = this.clock;
     // The room's own edit is newer than D1's page row while people type.
@@ -1441,11 +1450,17 @@ export class PageRoom extends YServer {
 
   /**
    * GET /v1/blocks/:id/children (Plan 7 Task 5): the children of the page (`parentId` null) or of one
-   * of its blocks, from `cursor` (a position) on, at most `size`, as Notion's list (JSON text); built
-   * from the room's document, not D1's copy. 404 `block_not_found` for a block the page does not hold
-   * or that shows no children of its own.
+   * of its blocks, from `cursor` on, at most `size`, as Notion's list (JSON text); built from the
+   * room's document, not D1's copy. 404 `block_not_found` for a block the page does not hold or that
+   * shows no children of its own.
+   *
+   * The cursor is a block id (P7-R94): `next_cursor` names the first block of the next page (a
+   * table's row id for its rows), and each call finds it among the children again, so blocks added
+   * or removed before it between two calls neither come back nor get skipped. When that block is
+   * gone, the call starts at the position the cursor was issued at (the room keeps what it issued for
+   * an hour, `cursors`). A cursor this room never issued is 400 `invalid_request`.
    */
-  async blockChildren(parentId: string | null, cursor: number, size: number, view: BlockView): Promise<BlockResult> {
+  async blockChildren(parentId: string | null, cursor: string | null, size: number, view: BlockView): Promise<BlockResult> {
     const gone = await this.blockRoom(view);
     if (gone) return gone;
     await this.ensureIndexed();
@@ -1456,29 +1471,48 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return { ok: false, status: 409, code: 'page_content_frozen' };
     }
-    const from = Math.max(0, Math.floor(cursor));
+    let parent: Block | null = null;
+    let grand: string | null = null;
+    if (parentId !== null) {
+      const place = findBlock(blocks, parentId);
+      if (!place) return { ok: false, status: 404, code: 'block_not_found' };
+      parent = place.block;
+      grand = place.parent?.id ?? null;
+    }
+    const ids = parent === null ? blocks.map((b) => b.id) : parent.type === 'table' ? Array.from({ length: notionChildCount(parent) }, (_, i) => tableRowId(parent!.id, i)) : parent.children.map((b) => b.id);
+    const key = parentId ?? '';
+    let from = 0;
+    if (cursor !== null) {
+      from = ids.indexOf(cursor);
+      if (from < 0) {
+        const issued = this.ctx.storage.sql.exec<{ pos: number }>('SELECT pos FROM cursors WHERE cursor = ? AND parent = ?', cursor, key).toArray()[0];
+        if (!issued) return { ok: false, status: 400, code: 'invalid_request' };
+        from = Math.min(issued.pos, ids.length);
+      }
+    }
     const n = Math.min(100, Math.max(1, Math.floor(size)));
     let results: NotionBlock[];
-    let total: number;
-    if (parentId === null) {
-      total = blocks.length;
+    if (parent === null) {
       const slice = blocks.slice(from, from + n);
       const ctx = await this.blockContext(slice, view, null);
       results = slice.map((b) => toNotionBlock(b, ctx));
     } else {
-      const place = findBlock(blocks, parentId);
-      if (!place) return { ok: false, status: 404, code: 'block_not_found' };
-      const parent = place.block;
-      total = notionChildCount(parent);
-      const slice = parent.type === 'table' ? [] : parent.children.slice(from, from + n);
-      const ctx = await this.blockContext(parent.type === 'table' ? [{ ...parent, children: [] }] : slice, view, place.parent?.id ?? null);
-      const shown = toNotionBlock(parent, ctx);
+      const p = parent;
+      const slice = p.type === 'table' ? [] : p.children.slice(from, from + n);
+      const ctx = await this.blockContext(p.type === 'table' ? [{ ...p, children: [] }] : slice, view, grand);
+      const shown = toNotionBlock(p, ctx);
       // A block that shows no children of its own (a sub-page or database block is its page).
-      if (!shown.has_children || shown.id !== parent.id) return { ok: false, status: 404, code: 'block_not_found' };
-      results = parent.type === 'table' ? notionChildren(parent, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: parent.id }));
+      if (!shown.has_children || shown.id !== p.id) return { ok: false, status: 404, code: 'block_not_found' };
+      results = p.type === 'table' ? notionChildren(p, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: p.id }));
     }
-    const more = from + n < total;
-    return { ok: true, text: JSON.stringify({ object: 'list', results, next_cursor: more ? String(from + n) : null, has_more: more, type: 'block', block: {} }) };
+    const next = from + n < ids.length ? ids[from + n]! : null;
+    if (next !== null) {
+      const now = Date.now();
+      const sql = this.ctx.storage.sql;
+      sql.exec('DELETE FROM cursors WHERE at < ?', now - CURSOR_MS);
+      sql.exec('INSERT INTO cursors (cursor, parent, pos, at) VALUES (?, ?, ?, ?) ON CONFLICT (cursor, parent) DO UPDATE SET pos = excluded.pos, at = excluded.at', next, key, from + n, now);
+    }
+    return { ok: true, text: JSON.stringify({ object: 'list', results, next_cursor: next, has_more: next !== null, type: 'block', block: {} }) };
   }
 
   /** GET /v1/blocks/:id of a block with children (Plan 7 Task 5): that block as Notion's block object; 404 `block_not_found` otherwise. */
@@ -1556,13 +1590,13 @@ export class PageRoom extends YServer {
       }
     }
     const ids = refIdsOf(named, view.origin).filter((id) => id !== view.pageId);
-    const refs = new Map<string, { title: string; kind: string }>();
+    const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     lap();
     if (ids.length > 0) {
       try {
         // An agent sees no template content (P7-R68): it is a missing page.
-        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string }>();
-        for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind });
+        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+        for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
         return { ok: false, status: 503, code: 'content_save_retry' };

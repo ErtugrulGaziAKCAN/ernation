@@ -21,7 +21,7 @@
 // A media block from an upload names it as `file_upload:<id>`, an address Task 7 resolves before
 // any write (P7-R39/F32).
 import { BLOCK_COLORS, BLOCK_SPECS } from '../blocks/spec';
-import type { Block, BlockType, InlineContent, TableCell, TableContent } from '../blocks';
+import type { Block, BlockType, InlineContent, StyledText, TableCell, TableContent } from '../blocks';
 import { refIdsOf } from '../blocks/markdown-edit';
 import { isObj } from '../database/schema';
 import { isScriptUrl } from '../database/values';
@@ -59,13 +59,14 @@ export type BlockTimes = { created_at: number; edited_at: number; created_by: st
  * What a block read knows: the reader's Notion context, the page, the block holding these blocks
  * (`parentId`; null or absent: the page itself), the page's times, and `ref(id)`: the title and kind
  * of a page or database the reader can see (sub-page, page link and inline database blocks show
- * the current title; without it, the block's own label).
+ * the current title, and a sub-page shows children when its page has a body, `has_body`, as GET
+ * /v1/blocks/<page id> says; without it, the block's own label and children shown).
  */
 export type BlockCtx = NotionCtx & {
   pageId: string;
   parentId?: string | null;
   times: BlockTimes;
-  ref?(id: string): { title: string; kind: string } | null | undefined;
+  ref?(id: string): { title: string; kind: string; has_body?: boolean } | null | undefined;
 };
 
 export type FromNotionBlocksResult =
@@ -73,7 +74,7 @@ export type FromNotionBlocksResult =
   | { ok: false; code: 'invalid_block' | 'too_many_blocks' | 'text_too_long'; params?: { max: number } };
 
 export type BlockUpdateResult =
-  | { ok: true; props: Block['props']; content?: InlineContent[]; table?: { headerRows: number; headerCols: number } }
+  | { ok: true; props: Block['props']; content?: InlineContent[]; color?: string; table?: { headerRows: number; headerCols: number } }
   | { ok: false; code: 'invalid_block' | 'text_too_long'; params?: { max: number } };
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -105,6 +106,40 @@ function colorOf(props: Block['props']): NotionColor {
   if (isBlockColor(props.textColor)) return props.textColor;
   if (isBlockColor(props.backgroundColor)) return `${props.backgroundColor}_background`;
   return 'default';
+}
+
+/**
+ * A table's cells at their real columns (P7-R98 F4): Notion has no merged cells, so a cell spanning
+ * columns or rows sits at its first position and every position it covers is empty (null), as
+ * BlockNote places them (util/table.ts's occupancy grid). `width` is the grid's.
+ */
+function tableGrid(tc: TableContent | undefined): { width: number; rows: (TableCell | null)[][] } {
+  const rows = tc && !Array.isArray(tc) ? tc.rows : [];
+  const span = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) && v >= 1 ? Math.min(v, 1000) : 1);
+  const taken: boolean[][] = rows.map(() => []);
+  const out: (TableCell | null)[][] = rows.map(() => []);
+  let width = 0;
+  rows.forEach((r, ri) => {
+    let col = 0;
+    for (const c of r.cells) {
+      while (taken[ri]![col]) col++;
+      const cs = span(c.props?.colspan);
+      const rs = Math.min(span(c.props?.rowspan), rows.length - ri);
+      for (let a = ri; a < ri + rs; a++) for (let e = col; e < col + cs; e++) taken[a]![e] = true;
+      out[ri]![col] = c;
+      col += cs;
+      width = Math.max(width, col);
+    }
+  });
+  for (const r of taken) width = Math.max(width, r.length);
+  return { width, rows: out.map((r) => Array.from({ length: width }, (_, i) => r[i] ?? null)) };
+}
+
+/** Whether a table has a cell spanning more than one column or row (a write to it is refused: P7-R98 F4). */
+export function tableHasMergedCells(b: Block): boolean {
+  const tc = b.content as TableContent | undefined;
+  if (!tc || Array.isArray(tc)) return false;
+  return tc.rows.some((r) => r.cells.some((c) => (c.props?.colspan ?? 1) > 1 || (c.props?.rowspan ?? 1) > 1));
 }
 
 /** The Notion type a block reads as when every page it names is visible (an update must name it). */
@@ -180,9 +215,8 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
       return own('equation', { expression: str(b.props.latex) });
     case 'table': {
       const tc = b.content as TableContent | undefined;
-      const rows = tc && !Array.isArray(tc) ? tc.rows : [];
-      const width = rows.reduce((m, r) => Math.max(m, r.cells.length), 0);
-      return own('table', { table_width: width, has_column_header: (tc?.headerRows ?? 0) > 0, has_row_header: (tc?.headerCols ?? 0) > 0 }, rows.length > 0);
+      const grid = tableGrid(tc);
+      return own('table', { table_width: grid.width, has_column_header: (tc?.headerRows ?? 0) > 0, has_row_header: (tc?.headerCols ?? 0) > 0 }, grid.rows.length > 0);
     }
     case 'columnList':
       return own('column_list', {});
@@ -192,7 +226,8 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
       const page = str(b.props.pageId);
       if (blockHidden(b, ctx)) return own('child_page', { title: label(ctx) }, false);
       // The page itself: its id, its current title, its body as children.
-      return { id: page, type: 'child_page', value: { title: ctx.ref?.(page)?.title ?? str(b.props.label) }, children: true };
+      const ref = ctx.ref?.(page);
+      return { id: page, type: 'child_page', value: { title: ref?.title ?? str(b.props.label) }, children: ref?.has_body ?? true };
     }
     case 'database': {
       // A linked view: no Notion shape for it is known (parity note, spec §8).
@@ -255,14 +290,8 @@ export function notionChildren(b: Block, ctx: BlockCtx): NotionBlock[] {
   if (!own.children || own.id !== b.id) return [];
   const inner = { ...ctx, parentId: b.id };
   if (b.type === 'table') {
-    const tc = b.content as TableContent | undefined;
-    const rows = tc && !Array.isArray(tc) ? tc.rows : [];
-    const width = rows.reduce((m, r) => Math.max(m, r.cells.length), 0);
-    return rows.map((r, i) => {
-      const cells = r.cells.map((c) => rich(c.content, ctx));
-      while (cells.length < width) cells.push([]);
-      return envelope(tableRowId(b.id, i), b.id, inner, false, 'table_row', { cells });
-    });
+    const grid = tableGrid(b.content as TableContent | undefined);
+    return grid.rows.map((cells, i) => envelope(tableRowId(b.id, i), b.id, inner, false, 'table_row', { cells: cells.map((c) => (c ? rich(c.content, ctx) : [])) }));
   }
   return b.children.map((c) => toNotionBlock(c, inner));
 }
@@ -284,13 +313,15 @@ export function notionChildCount(b: Block): number {
  */
 export function containerIds(blocks: Block[]): string[] {
   const out: string[] = [];
-  const stack = [...blocks];
+  const stack = blocks.filter((b) => b && typeof b === 'object');
   while (stack.length > 0) {
     const b = stack.pop()!;
     // A sub-page block, or an inline database's, is its page (its id is the page's).
     const isPage = b.type === 'subpage' || (b.type === 'database' && !b.props.linkId);
-    if (!isPage && (b.children.length > 0 || b.type === 'table' || b.type === 'columnList' || b.type === 'column')) out.push(b.id);
-    for (const c of b.children) stack.push(c);
+    // A body written by another reader may lack `children` (parseBlocks reads that as none).
+    const kids = Array.isArray(b.children) ? b.children : [];
+    if (!isPage && (kids.length > 0 || b.type === 'table' || b.type === 'columnList' || b.type === 'column')) out.push(b.id);
+    for (const c of kids) if (c && typeof c === 'object') stack.push(c);
   }
   return out.sort();
 }
@@ -346,9 +377,40 @@ function richIn(v: unknown): InlineContent[] {
   if (!r.ok) throw r.code === 'text_too_long' ? new Refused('text_too_long', r.params) : new Refused('invalid_block');
   return r.inline as InlineContent[];
 }
-const plainIn = (v: unknown): string => richIn(v).map((i) => (i.type === 'text' ? i.text : i.type === 'link' ? i.content.map((c) => c.text).join('') : '')).join('');
+/** A code block's text: plain (BlockNote's code holds no styles, mentions or links): their text, styles dropped. */
+function plainRich(v: unknown): InlineContent[] {
+  const text = plainIn(v);
+  return text === '' ? [] : [{ type: 'text', text, styles: {} }];
+}
+const plainIn = (v: unknown): string =>
+  richIn(v).map((i) => (i.type === 'text' ? i.text : i.type === 'link' ? i.content.map((c) => c.text).join('') : i.type === 'mention' ? i.props.label : i.type === 'inlineEquation' ? i.props.latex : '')).join('');
 
-/** A Notion colour → the block's text and background colours (a callout has only a background). */
+/**
+ * A colour update over a block's stored colours (P7-R98 F5): `<c>` sets the text colour only and
+ * `<c>_background` the background only, so a write of the colour a block reads keeps the kind it
+ * does not show; `default` clears the one it shows (its text colour, else its background). A callout
+ * has only a background.
+ */
+export function colorUpdate(props: Block['props'], color: string, type: BlockType): Block['props'] {
+  if (type === 'callout') {
+    if (color === 'default') return { ...props, backgroundColor: 'default' };
+    const c = color.endsWith('_background') ? color.slice(0, -11) : color;
+    return { ...props, backgroundColor: c };
+  }
+  if (color === 'default') return isBlockColor(props.textColor) ? { ...props, textColor: 'default' } : { ...props, backgroundColor: 'default' };
+  if (color.endsWith('_background')) return { ...props, backgroundColor: color.slice(0, -11) };
+  return { ...props, textColor: color };
+}
+
+/** A Notion colour a request names, checked (`default`, a colour, or `<colour>_background`). */
+function colorName(v: unknown): string {
+  if (v === 'default') return v;
+  if (typeof v !== 'string') return invalid();
+  const c = v.endsWith('_background') ? v.slice(0, -11) : v;
+  return isBlockColor(c) ? v : invalid();
+}
+
+/** A Notion colour → the block's text and background colours (a callout has only a background): a new block's. */
 function colorIn(v: unknown, type: BlockType): Block['props'] {
   if (v === undefined || v === null || v === 'default') return type === 'callout' ? {} : { textColor: 'default', backgroundColor: 'default' };
   if (typeof v !== 'string') return invalid();
@@ -453,7 +515,7 @@ function blockIn(raw: unknown, level: number, w: Walk, inColumns: boolean): Bloc
         if (type === 'file' && typeof v.name === 'string') props.name = v.name.slice(0, 255);
         break;
       }
-      content = richIn(v.rich_text);
+      content = type === 'code' ? plainRich(v.rich_text) : richIn(v.rich_text);
       if (type === 'code') {
         props.language = languageIn(v.language);
         props.caption = plainIn(v.caption);
@@ -524,7 +586,8 @@ const UPDATABLE: Record<string, readonly string[]> = {
 
 /**
  * PATCH /v1/blocks/:id's `{ [type]: { … } }` → the props and content to change (only those given;
- * rich text with its placeholders, for the room to merge). `children` is not an update (Notion
+ * rich text with its placeholders, for the room to merge; the colour as named, applied over the
+ * stored colours with `colorUpdate`). `children` is not an update (Notion
  * appends through the children endpoint). A type ErNation cannot update this way, or a field it
  * does not take, is `invalid_block`.
  */
@@ -535,24 +598,27 @@ export function fromNotionBlockUpdate(type: string, fields: unknown): BlockUpdat
   try {
     const props: Block['props'] = {};
     let content: InlineContent[] | undefined;
+    let color: string | undefined;
     let table: { headerRows: number; headerCols: number } | undefined;
     for (const [k, v] of Object.entries(fields)) {
       if (!allowed.includes(k)) return invalid();
-      if (k === 'rich_text') content = richIn(v);
-      else if (k === 'color') Object.assign(props, colorIn(v, bn));
+      if (k === 'rich_text') content = type === 'code' ? plainRich(v) : richIn(v);
+      else if (k === 'color') color = colorName(v);
       else if (k === 'checked') props.checked = bool(v);
       else if (k === 'is_toggleable') props.isToggleable = bool(v);
       else if (k === 'language') props.language = languageIn(v);
       else if (k === 'caption') props.caption = plainIn(v);
       else if (k === 'icon') {
-        if (!isObj(v) || typeof v.emoji !== 'string' || !EMOJI.test(v.emoji)) return invalid();
-        props.icon = v.emoji;
+        // An emoji icon is written; any other icon Notion allows (null as read, external, file,
+        // an upload, a custom emoji) has no ErNation shape and keeps the stored one (P7-R98 F8).
+        if (v !== null && !isObj(v)) return invalid();
+        if (isObj(v) && typeof v.emoji === 'string' && EMOJI.test(v.emoji)) props.icon = v.emoji;
       }
     }
     if (type === 'table' && (fields.has_column_header !== undefined || fields.has_row_header !== undefined)) {
       table = { headerRows: bool(fields.has_column_header) ? 1 : 0, headerCols: bool(fields.has_row_header) ? 1 : 0 };
     }
-    return { ok: true, props, ...(content !== undefined ? { content } : {}), ...(table ? { table } : {}) };
+    return { ok: true, props, ...(content !== undefined ? { content } : {}), ...(color !== undefined ? { color } : {}), ...(table ? { table } : {}) };
   } catch (e) {
     if (e instanceof Refused) return { ok: false, code: e.code === 'text_too_long' ? 'text_too_long' : 'invalid_block', ...(e.params ? { params: e.params } : {}) };
     throw e;
@@ -575,4 +641,64 @@ export function findBlock(blocks: Block[], id: string): BlockPlace | null {
     }
   }
   return null;
+}
+
+// ---------- text updates in place (P7-R98 F3) ----------
+
+type Unit = { key: string; text?: string; styles?: StyledText['styles']; href?: string; node?: InlineContent };
+
+/** Inline content as positions (a character or an inline node each, as the block's Y.XmlText counts them), each with what makes it equal. */
+function unitsOf(items: readonly InlineContent[]): Unit[] {
+  const out: Unit[] = [];
+  const run = (st: StyledText, href?: string) => {
+    const key = `${JSON.stringify(st.styles ?? {})}|${href ?? ''}`;
+    // UTF-16 units, as the block's Y.XmlText counts positions.
+    for (let k = 0; k < st.text.length; k++) out.push({ key: `t${st.text[k]}${key}`, text: st.text[k]!, styles: st.styles ?? {}, ...(href !== undefined ? { href } : {}) });
+  };
+  for (const i of items) {
+    if (i.type === 'text') run(i);
+    else if (i.type === 'link') for (const c of i.content) run(c, i.href);
+    else out.push({ key: `n${JSON.stringify(i)}`, node: i });
+  }
+  return out;
+}
+
+/** Positions back to inline content: runs of one style (and link) joined. */
+function inlineOf(units: Unit[]): InlineContent[] {
+  const out: InlineContent[] = [];
+  for (const u of units) {
+    if (u.node) {
+      out.push(u.node);
+      continue;
+    }
+    const last = out.at(-1);
+    const same = (st: StyledText) => JSON.stringify(st.styles) === JSON.stringify(u.styles);
+    if (u.href !== undefined) {
+      const tail = last?.type === 'link' && last.href === u.href ? last.content.at(-1) : undefined;
+      if (last?.type === 'link' && last.href === u.href) {
+        if (tail && same(tail)) tail.text += u.text!;
+        else last.content.push({ type: 'text', text: u.text!, styles: u.styles! });
+      } else out.push({ type: 'link', href: u.href, content: [{ type: 'text', text: u.text!, styles: u.styles! }] });
+    } else if (last?.type === 'text' && same(last)) last.text += u.text!;
+    else out.push({ type: 'text', text: u.text!, styles: u.styles! });
+  }
+  return out;
+}
+
+/**
+ * The one range a text update replaces (P7-R98 F3): positions `from..to` of the stored inline
+ * content (a character or an inline node each) give way to `inline`, found from the longest common
+ * start and end (a style or link change counts as a change of those characters). Null when nothing
+ * changes. Spliced into the block's Y.XmlText, comment marks outside the range and other people's
+ * typing elsewhere in the block stay (Task 4's splice).
+ */
+export function inlineSplice(stored: readonly InlineContent[], next: readonly InlineContent[]): { from: number; to: number; inline: InlineContent[] } | null {
+  const a = unitsOf(stored);
+  const b = unitsOf(next);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start]!.key === b[start]!.key) start++;
+  let end = 0;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end]!.key === b[b.length - 1 - end]!.key) end++;
+  if (start === a.length && start === b.length) return null;
+  return { from: start, to: a.length - end, inline: inlineOf(b.slice(start, b.length - end)) };
 }

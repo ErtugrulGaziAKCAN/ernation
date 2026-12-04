@@ -140,7 +140,7 @@ export async function duplicateRow(
   const [subRes, flagsRes] = await d1.batch([subPagesStatement(d1, by, rows, limits.maxPages - rows.length), bodyFlagsStatement(d1, rows)]);
   const pages = (subRes?.results ?? []) as SubRow[];
   if (rows.length + pages.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
-  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; json_bytes: number; body_bytes: number }[]).map((f) => [f.id, f]));
+  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; refs: number; json_bytes: number; body_bytes: number }[]).map((f) => [f.id, f]));
   const bodyBytes = [...flags.values()].reduce((n, f) => n + f.body_bytes, 0) + pages.reduce((n, p) => n + p.body_bytes, 0);
   if (bodyBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const map = new Map<string, string>([...rows, ...pages.map((p) => p.id)].map((id) => [id, crypto.randomUUID()]));
@@ -158,7 +158,7 @@ export async function duplicateRow(
   // Sub-pages, inline databases with their rows and `databases` rows, the copied bodies' linked views (P6-R65 I5).
   // Read only when there are sub-pages or a body naming a page, a database or a file (review m1).
   const below =
-    pages.length > 0 || rows.some((id) => flags.get(id)?.rewrite)
+    pages.length > 0 || rows.some((id) => flags.get(id)?.refs)
       ? await planSubtreeCopy(d1, by, pages, map, files, rows, !!db.page.under_template)
       : NO_SUBTREE;
   if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -167,7 +167,11 @@ export async function duplicateRow(
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
   ];
   // Media blocks' files found in the DO from chunked body reads (P4-R75), then the rows the caller may read, in one call.
-  await scanMediaFiles(d1, rewrite, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
+  const named = [
+    ...rows.filter((id) => flags.get(id)?.refs).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
+    ...pages.filter((p) => p.refs).map((p) => ({ id: p.id, bytes: p.json_bytes })),
+  ];
+  await scanMediaFiles(d1, named, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
   if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<{ id: string; page_id: string; size: number; shard: number }>()).results);
 
   // The new rows, right after the original, in tree order.

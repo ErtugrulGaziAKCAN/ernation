@@ -79,7 +79,7 @@ async function duplicated(id: string, who: Who = ali, body: Record<string, unkno
 const pageRow = (id: string) => e.DB.prepare('SELECT * FROM pages WHERE id = ?').bind(id).first<any>();
 const children = async (id: string) =>
   (await e.DB.prepare('SELECT id, title, kind, perm_custom, acl_id FROM pages WHERE parent_id = ? AND trashed_at IS NULL ORDER BY position').bind(id).all<any>()).results;
-const blocksOf = async (id: string) => JSON.parse((await pageRow(id)).content_json ?? '[]') as { type: string; props: Record<string, any> }[];
+const blocksOf = async (id: string) => JSON.parse((await pageRow(id)).content_json ?? '[]') as { id: string; type: string; props: Record<string, any> }[];
 const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
 const pageCount = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n'))!;
 const fileCount = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM files').first<number>('n'))!;
@@ -158,7 +158,9 @@ describe('duplicating a page (P4-R7)', () => {
     const newLink = blocks[1]!.props.linkId as string;
     expect(newLink).not.toBe(made.id);
     const row = await e.DB.prepare('SELECT host_id, block_id, database_id, views FROM linked_views WHERE id = ?').bind(newLink).first<any>();
-    expect(row).toMatchObject({ host_id: copy.id, block_id: block, database_id: other });
+    // The copy's linked view block has a new id (P7-R93) and its link row names it.
+    expect(blocks[1]!.id).not.toBe(block);
+    expect(row).toMatchObject({ host_id: copy.id, block_id: blocks[1]!.id, database_id: other });
     expect(JSON.parse(row.views)[0].name).toBe('Benim görünümüm');
     // Not shared: changing the copy's set leaves the original's alone.
     const view = JSON.parse(row.views)[0].id as string;
@@ -285,7 +287,7 @@ describe('duplicating a page (P4-R7)', () => {
     await e.DB.prepare('UPDATE file_shards SET full_bytes = NULL').run();
   });
 
-  it('only bodies with a subpage block or a file URL are read into the DO; the others are copied D1-side (P4-R21)', async () => {
+  it('every body with a block is read into the DO and its blocks get new ids (P7-R93; was P4-R21: only bodies naming a page or file); an empty body is copied D1-side', async () => {
     const top = await pageFor([[ali, 'full']]);
     const root = await child(top, 'Okunan');
     const plain = await child(root, 'Düz');
@@ -294,11 +296,15 @@ describe('duplicating a page (P4-R7)', () => {
     await setBody(root, [para('düz kök')]);
     await setBody(plain, [para('düz metin')]);
     await setBody(linked, [sub(grand, 'Torun')]);
+    const empty = await child(root, 'Boş');
     const copy = await duplicated(root);
     const read = await runInDurableObject(ws(), (inst: Workspace) => inst.lastDuplicate?.bodiesRead ?? null);
-    expect(read).toEqual([linked]);
+    expect([...read!].sort()).toEqual([root, plain, linked].sort());
+    expect(read).not.toContain(empty);
     const kids = await children(copy.id);
-    expect(JSON.stringify(await blocksOf(kids[0]!.id))).toContain('düz metin');
+    const copied = await blocksOf(kids[0]!.id);
+    expect(JSON.stringify(copied)).toContain('düz metin');
+    expect(copied[0]!.id).not.toBe((await blocksOf(plain))[0]!.id);
   });
 
   it('more than 20 MB of bodies → duplicate_too_large; at most 16 MB of body text is held while rewriting (P4-R73 I3, I4)', async () => {

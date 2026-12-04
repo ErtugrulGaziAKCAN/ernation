@@ -270,6 +270,7 @@ export const en: Messages = {
     block_not_found: 'Block not found.',
     invalid_block: 'The block isn’t valid.',
     too_many_blocks: 'One request can send at most {max} blocks.',
+    table_has_merged_cells: 'A table with merged cells can’t be changed through the API.',
     rollup_of_rollup: 'A rollup can’t summarize another rollup.',
     unique_id_exists: 'This database already has an ID property.',
     invalid_unique_id_prefix: 'The prefix must start with a capital letter and have at most 10 letters and digits.',

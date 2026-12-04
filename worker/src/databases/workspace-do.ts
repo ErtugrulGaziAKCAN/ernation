@@ -25,7 +25,7 @@ import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
 import {
   BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS,
-  BLOCK_INDEX_DAY_KEY, blockIndexStep,
+  blockIndexStep,
 } from './backfill';
 import {
   dueAt,
@@ -109,7 +109,7 @@ export class Workspace extends DurableObject {
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
-  /** The block_index pass's daily container budget (tests set a small one). */
+  /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
   blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -617,7 +617,7 @@ export class Workspace extends DurableObject {
   /**
    * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
    * The search pass while it is not done, then the block_index pass (Plan 7 Task 5, its own
-   * watermark; at most BLOCK_INDEX_DAY_CONTAINERS rows a UTC day, then it waits for the next daily
+   * watermark; at most BLOCK_INDEX_DAY_CONTAINERS containers a UTC day, with the rooms' baselines; then it waits for the next daily
    * cron): a step is one pass's batch, both only in the step where the search pass ends. A failure
    * is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a row; the
    * next daily cron starts it again.
@@ -630,15 +630,10 @@ export class Workspace extends DurableObject {
       // within its daily budget of rows written; past it, the next daily cron resumes it.
       let paused = false;
       if (search.done) {
-        const today = new Date().toISOString().slice(0, 10);
-        const spent = await this.ctx.storage.get<{ day: string; containers: number }>(BLOCK_INDEX_DAY_KEY);
-        const used = spent?.day === today ? spent.containers : 0;
-        if (used >= this.blockIndexDayContainers) paused = true;
-        else {
-          const step = await blockIndexStep(this.d1, this.backfillBatchBytes);
-          done = step.done;
-          await this.ctx.storage.put(BLOCK_INDEX_DAY_KEY, { day: today, containers: used + (step.containers ?? 0) });
-        }
+        // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
+        const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+        done = step.done;
+        paused = step.paused === true;
       }
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       if (done || paused) await this.ctx.storage.delete(BACKFILL_AT_KEY);

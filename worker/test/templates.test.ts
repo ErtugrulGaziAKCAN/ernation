@@ -531,12 +531,12 @@ describe('budgets (F12)', () => {
       });
     const l = await measure(light);
     const h = await measure(heavy);
-    // Measured (spec §12): a body-only use is 4 D1 calls (the database's read, the template's flags,
-    // createRows' read and write), 57 rows read and 11 written (the row with its FTS and index
+    // Measured (spec §12): a body-only use is 6 D1 calls (the database's read, the template's flags,
+    // createRows' read and write, and since P7-R93 the body's read and its rewrite with new block ids), 57 rows read and 11 written (the row with its FTS and index
     // entries, the database's version, the change row); one sub-page adds two calls (its read, each
     // page's rank where the walk reaches it; the linked views and inline databases of what is
     // copied, P6-R65 I5), 91 read and 21 written (the sub-page and its change row).
-    expect([l.ok, l.calls, h.ok, h.calls]).toEqual([true, 4, true, 6]);
+    expect([l.ok, l.calls, h.ok, h.calls]).toEqual([true, 6, true, 6]);
     expect(l.read).toBeLessThanOrEqual(70);
     expect(l.written).toBeLessThanOrEqual(15);
     expect(h.read).toBeLessThanOrEqual(115);

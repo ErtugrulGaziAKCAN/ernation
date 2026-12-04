@@ -1,5 +1,6 @@
 import { blockRefs, blocksToSearchText, containerIds, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
 import { CHUNK_JSON, chunks } from './schema-ops';
+import { baselineHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheckStmt, budgetClaimStmt, budgetLeft, claimHeldSql, newClaim } from '../rooms/block-index';
 
 // The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
 // page written before migration 0022 to what the write paths now keep. Per page it rewrites
@@ -160,28 +161,41 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
 
 /** Pages one block_index step reads at most. */
 export const BLOCK_INDEX_PAGES = 200;
-/**
- * Container rows the block_index pass writes in one UTC day at most (~3 rows written each, the row
- * and its two indexes: ~30,000 of D1's 100,000 a day); past it the pass waits for the next daily
- * cron. Pages it has not reached meanwhile are indexed when their walk starts (the page room's
- * baseline) or their room copies.
- */
-export const BLOCK_INDEX_DAY_CONTAINERS = 10_000;
-/** DO storage: the UTC day and the containers the block_index pass wrote on it. */
-export const BLOCK_INDEX_DAY_KEY = 'block_index_day';
+// The day's budget of index rows is shared with the page rooms' baselines (P7-R98 F7): rooms/block-index.ts.
+export { BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY } from '../rooms/block-index';
 
 type IndexRead = { rid: number; id: string; json: string | null; ce: number | null };
 
+/** A page's container ids from its D1 body; null for a body that is not block JSON (P7-R98 F6: skipped, logged, the pass goes on). */
+function bodyContainers(p: IndexRead): string[] | null {
+  // Only bodies with blocks that hold others (most pages have none, rows rarely a body).
+  if (p.json === null || !/"children"\s*:\s*\[\s*\{|"tableContent"|"columnList"/.test(p.json)) return [];
+  try {
+    const blocks = JSON.parse(p.json) as unknown;
+    if (!Array.isArray(blocks)) throw new TypeError('not blocks');
+    return containerIds(blocks as Block[]);
+  } catch (e) {
+    console.warn(JSON.stringify({ event: 'BLOCK_INDEX_BODY_SKIPPED', page: p.id, reason: e instanceof Error ? e.name : typeof e }));
+    return null;
+  }
+}
+
 /**
- * One block_index step: one read batch (the watermark, the next pages' bodies, the highest rid) and
- * one write batch (their container rows and the watermark). A page's rows are written only while
- * its body is still the one read (`content_edited_at`): a room that copied a newer body meanwhile
- * wrote its own rows. A row already there is left alone (a room's copy is newer than this read).
+ * One block_index step: one read batch (the watermark, the day's budget, the next pages' bodies, the
+ * highest rid) and one write batch (their container rows and the watermark). Within the day's budget
+ * (`cap`, shared with the page rooms' baselines, P7-R98 F7): the step takes whole pages in rid order
+ * while their containers fit what is left, claims them (a guarded upsert) and writes their rows and
+ * the watermark only while its claim held; a step that stopped short or lost its claim answers
+ * `paused` (the next daily cron resumes it). A page's rows are written only while its body is still
+ * the one read (`content_edited_at`): a room that copied a newer body meanwhile wrote its own rows.
+ * A row already there is left alone (a room's copy is newer than this read). A body that is not
+ * block JSON is skipped and logged (BLOCK_INDEX_BODY_SKIPPED).
  */
-export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES): Promise<BackfillStep> {
+export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES, cap = BLOCK_INDEX_DAY_CONTAINERS): Promise<BackfillStep & { paused?: boolean }> {
   const after = `(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'block_index_backfill' AND value <> 'done')`;
-  const [progress, pages, top] = await d1.batch([
+  const [progress, budget, pages, top] = await d1.batch([
     d1.prepare(`SELECT value FROM meta WHERE key = 'block_index_backfill'`),
+    d1.prepare(`SELECT value FROM meta WHERE key = ?1`).bind(BLOCK_INDEX_DAY_KEY),
     d1.prepare(
       `WITH w AS (SELECT rid, SUM(len) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS run, row_number() OVER (ORDER BY rid) AS k
                   FROM (SELECT rid, COALESCE(length(CAST(content_json AS BLOB)), 0) AS len FROM pages WHERE rid > ${after} ORDER BY rid LIMIT ?2))
@@ -194,27 +208,40 @@ export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH
   if (state === undefined || state === 'done') return { done: true, pages: 0 };
   const read = (pages?.results ?? []) as IndexRead[];
   const highest = (top?.results[0] as { top: number | null } | undefined)?.top ?? 0;
+  const left = budgetLeft((budget?.results[0] as { value?: string } | undefined)?.value, cap);
+  const fresh = left === cap;
   const rows: { b: string; p: string; ce: number | null }[] = [];
+  let taken = 0;
+  let stopped = false;
   for (const p of read) {
-    // Only block bodies with blocks that hold others (most pages have none, rows rarely a body).
-    if (p.json === null || !/"children"\s*:\s*\[\s*\{|"tableContent"|"columnList"/.test(p.json)) continue;
-    const blocks = parse(p.json);
-    if (!Array.isArray(blocks)) continue;
-    for (const b of containerIds(blocks as Block[])) rows.push({ b, p: p.id, ce: p.ce });
+    const ids = bodyContainers(p) ?? [];
+    // Whole pages only; a page larger than a whole day's budget still goes in alone, on a fresh day.
+    if (rows.length + ids.length > left && !(fresh && rows.length === 0)) {
+      stopped = true;
+      break;
+    }
+    for (const b of ids) rows.push({ b, p: p.id, ce: p.ce });
+    taken++;
   }
-  const last = read.length ? read[read.length - 1]!.rid : null;
-  const done = last === null || last >= highest;
-  const stmts: D1PreparedStatement[] = [];
+  const last = taken ? read[taken - 1]!.rid : null;
+  if (stopped && last === null) return { done: false, pages: 0, containers: 0, paused: true };
+  const done = !stopped && (last === null || last >= highest);
+  const claim = rows.length ? newClaim(rows.length, cap) : null;
+  const held = claim ? ` AND ${claimHeldSql('?2')}` : '';
+  const stmts: D1PreparedStatement[] = claim ? [budgetClaimStmt(d1, claim)] : [];
   for (const chunk of chunks(rows.map((r) => [r.b, r] as [string, unknown]))) {
     stmts.push(
       d1.prepare(
         `INSERT INTO block_index (block_id, page_id) SELECT j.key, j.value ->> '$.p' FROM json_each(?1) j
-         WHERE (SELECT content_edited_at FROM pages WHERE id = j.value ->> '$.p') IS (j.value ->> '$.ce')
+         WHERE (SELECT content_edited_at FROM pages WHERE id = j.value ->> '$.p') IS (j.value ->> '$.ce')${held}
          ON CONFLICT (block_id) DO NOTHING`,
-      ).bind(chunk),
+      ).bind(chunk, ...(claim ? [claim.nonce] : [])),
     );
   }
-  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'block_index_backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
-  await d1.batch(stmts);
-  return { done, pages: read.length, containers: rows.length };
+  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'block_index_backfill' AND value <> 'done'${held}`).bind(done ? 'done' : String(last), ...(claim ? [claim.nonce] : [])));
+  if (claim) stmts.push(budgetCheckStmt(d1, claim));
+  const results = await d1.batch(stmts);
+  // Rooms spent the budget between the read and the write: nothing was written, the next cron goes on.
+  if (claim && !baselineHeld(results, true)) return { done: false, pages: 0, containers: 0, paused: true };
+  return { done, pages: taken, containers: rows.length, ...(stopped ? { paused: true } : {}) };
 }

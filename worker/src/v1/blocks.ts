@@ -134,10 +134,10 @@ v1Blocks.get('/:id', async (c) => {
   return answer(c, await roomStub(c.env, l.pageId).blockRead(idOf(c.req.param('id')), viewOf(c, me, l)));
 });
 
-/** A position cursor (`next_cursor` of the page before) and a page size (1–100, default 100). */
-function pagingOf(c: Context<AppEnv>): { cursor: number; size: number } {
+/** A cursor (`next_cursor` of the page before: a block id, dashed or not; P7-R94) and a page size (1–100, default 100). */
+function pagingOf(c: Context<AppEnv>): { cursor: string | null; size: number } {
   const raw = c.req.query('start_cursor');
-  const cursor = raw === undefined || raw === '' ? 0 : /^\d{1,9}$/.test(raw) ? Number(raw) : fail(400, 'invalid_request');
+  const cursor = raw === undefined || raw === '' ? null : uuidOf(raw) ?? fail(400, 'invalid_request');
   const s = c.req.query('page_size');
   const size = s === undefined || s === '' ? 100 : /^\d{1,3}$/.test(s) && Number(s) >= 1 && Number(s) <= 100 ? Number(s) : fail(400, 'invalid_request');
   return { cursor, size };
@@ -215,7 +215,7 @@ v1Blocks.patch('/:id', async (c) => {
     const type = keys[0] ?? fail(400, 'invalid_request');
     const r = fromNotionBlockUpdate(type, body[type]);
     if (!r.ok) fail(400, r.code, r.params ? { params: r.params } : undefined);
-    op = { op: 'update', id, type, block: { props: r.props, ...(r.content ? { content: r.content } : {}) }, ...(r.table ? { table: r.table } : {}) };
+    op = { op: 'update', id, type, block: { props: r.props, ...(r.content ? { content: r.content } : {}) }, ...(r.color !== undefined ? { color: r.color } : {}), ...(r.table ? { table: r.table } : {}) };
   }
   const l = await located(c, me, id, { write: true });
   notAPageWrite(l);

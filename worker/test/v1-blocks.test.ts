@@ -1,6 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
-import { blocksToText, readBlocks, type Block, type InlineContent, type Level } from '@ernation/shared';
+import { applyBlockOps, blocksToText, FRAGMENT, readBlocks, tableRowId, type Block, type InlineContent, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
 import type { Env } from '../src/env';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers } from './db-helpers';
@@ -357,5 +358,233 @@ describe('POST /v1/pages with children', () => {
     expect(await refused(await v1('POST', '/v1/pages', beaToken, { parent: { page_id: parent }, properties: {}, children: [{ type: 'nope' }] }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
     expect(await refused(await v1('POST', '/v1/pages', beaToken, { parent: { page_id: parent }, properties: {}, children: [], markdown: 'iki' }))).toMatchObject({ status: 400 });
     expect(await count()).toBe(before);
+  });
+});
+
+describe('review round 1: cursors are block ids (P7-R94)', () => {
+  const v1md = (page: string, body: unknown) => v1('PATCH', `/v1/pages/${page}/markdown`, aliToken, body);
+  const deleteInRoom = (page: string, id: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => applyBlockOps(inst.document, [{ op: 'delete', id }], { uid: ali.id }));
+
+  it('blocks inserted before the cursor between two calls are not read again; the cursor is the next block’s id', async () => {
+    const rows = Array.from({ length: 150 }, (_, i) => p(`Satır ${i}`));
+    const page = await bodyPage(rows);
+    const first = await ok(await v1('GET', `/v1/blocks/${page}/children`, beaToken));
+    expect(first.next_cursor).toBe(rows[100]!.id);
+    expect((await ok(await v1md(page, { type: 'insert_content', insert_content: { content: 'Yeni A\n\nYeni B\n\nYeni C', before: 'Satır 0' } }))).object).toBe('page_markdown');
+    const second = await ok(await v1('GET', `/v1/blocks/${page}/children?start_cursor=${first.next_cursor.replace(/-/g, '')}`, beaToken));
+    const seen = [...first.results, ...second.results].map((x: any) => plain(x.paragraph.rich_text));
+    expect(seen).toEqual(rows.map((_, i) => `Satır ${i}`));
+  });
+
+  it('a cursor whose block was deleted falls back to the position it was issued at: nothing skipped', async () => {
+    const rows = Array.from({ length: 150 }, (_, i) => p(`Satır ${i}`));
+    const page = await bodyPage(rows);
+    const first = await ok(await v1('GET', `/v1/blocks/${page}/children`, beaToken));
+    await deleteInRoom(page, rows[100]!.id);
+    const second = await ok(await v1('GET', `/v1/blocks/${page}/children?start_cursor=${first.next_cursor}`, beaToken));
+    expect(second.results.map((x: any) => plain(x.paragraph.rich_text))).toEqual(rows.slice(101).map((_, i) => `Satır ${i + 101}`));
+    // A cursor this room never issued (or not an id at all) is refused.
+    expect(await refused(await v1('GET', `/v1/blocks/${page}/children?start_cursor=${crypto.randomUUID()}`, beaToken))).toMatchObject({ status: 400, ernation_code: 'invalid_request' });
+    expect((await refused(await v1('GET', `/v1/blocks/${page}/children?start_cursor=100`, beaToken))).status).toBe(400);
+  });
+
+  it('a table’s rows page by row id', async () => {
+    const table = b('table', { type: 'tableContent', columnWidths: [null], rows: Array.from({ length: 150 }, (_, i) => ({ cells: [cell(`r${i}`)] })) } as never);
+    await bodyPage([table]);
+    const first = await ok(await v1('GET', `/v1/blocks/${table.id}/children`, beaToken));
+    expect(first.next_cursor).toBe(first.results.length === 100 ? tableRowId(table.id, 100) : null);
+    const second = await ok(await v1('GET', `/v1/blocks/${table.id}/children?start_cursor=${first.next_cursor}`, beaToken));
+    expect([...first.results, ...second.results].map((r: any) => plain(r.table_row.cells[0]))).toEqual(Array.from({ length: 150 }, (_, i) => `r${i}`));
+  });
+});
+
+describe('review round 1: block writes (P7-R98)', () => {
+  /** An inline comment by ali on characters from..to of the page's first text (Plan 6). */
+  async function commentOn(page: string, from: number, to: number): Promise<string> {
+    const client = await connectRoom(page, { cookie: ali.cookie });
+    await client.synced;
+    const texts: Y.XmlText[] = [];
+    const walk = (el: Y.XmlElement | Y.XmlFragment) => { for (const c of el.toArray()) { if (c instanceof Y.XmlText) texts.push(c); else if (c instanceof Y.XmlElement) walk(c); } };
+    walk(client.doc.getXmlFragment(FRAGMENT));
+    const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(texts[0]!, i)));
+    const made = await send('POST', `/api/pages/${page}/threads`, ali, { initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Yorum', styles: {} }] }] }, metadata: { anchor: 'text', quote: '' } });
+    expect(made.status, await made.clone().text()).toBe(200);
+    const thread = ((await made.json()) as { id: string }).id;
+    const placed = await send('POST', `/api/pages/${page}/threads/${thread}/addToDocument`, ali, { selection: { yjs: { anchor: rel(from), head: rel(to) } } });
+    expect(placed.status, await placed.clone().text()).toBe(200);
+    client.close();
+    return thread;
+  }
+  const firstDelta = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const texts: Y.XmlText[] = [];
+      const walk = (el: Y.XmlElement | Y.XmlFragment) => { for (const c of el.toArray()) { if (c instanceof Y.XmlText) texts.push(c); else if (c instanceof Y.XmlElement) walk(c); } };
+      walk(inst.document.getXmlFragment(FRAGMENT));
+      return texts[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[];
+    });
+
+  it('F3: a text update splices the change: a comment on the rest of the text and concurrent typing survive', async () => {
+    const para = p('hello world', [p('alt')]);
+    const page = await bodyPage([para]);
+    const thread = await commentOn(page, 0, 5);
+    // A client that types at the start, its update not yet applied when the agent writes.
+    const typed = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const client = new Y.Doc();
+      Y.applyUpdate(client, Y.encodeStateAsUpdate(inst.document));
+      const sv = Y.encodeStateVector(client);
+      const texts: Y.XmlText[] = [];
+      const walk = (el: Y.XmlElement | Y.XmlFragment) => { for (const c of el.toArray()) { if (c instanceof Y.XmlText) texts.push(c); else if (c instanceof Y.XmlElement) walk(c); } };
+      walk(client.getXmlFragment(FRAGMENT));
+      texts[0]!.insert(0, '>> ');
+      return Array.from(Y.encodeStateAsUpdate(client, sv));
+    });
+    await ok(await v1('PATCH', `/v1/blocks/${para.id}`, beaToken, { paragraph: { rich_text: [{ text: { content: 'hello world!' } }] } }));
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => Y.applyUpdate(inst.document, Uint8Array.from(typed)));
+    const delta = await firstDelta(page);
+    expect(delta.map((d) => d.insert).join('')).toBe('>> hello world!');
+    const marked = delta.find((d) => Object.keys(d.attributes ?? {}).some((k) => k.startsWith('comment--')));
+    expect(marked).toMatchObject({ insert: 'hello' });
+    expect(JSON.stringify(marked!.attributes)).toContain(thread);
+  });
+
+  it('F4: a merged table reads with real columns; a write to it is refused with 400 table_has_merged_cells', async () => {
+    const merged = { type: 'tableCell', props: { colspan: 2 }, content: [t('AB')] };
+    const table = b('table', { type: 'tableContent', columnWidths: [null, null, null], rows: [{ cells: [merged, cell('C')] }, { cells: [cell('1'), cell('2'), cell('3')] }] } as never);
+    const page = await bodyPage([table]);
+    const rows = await children(beaToken, table.id);
+    expect(rows.map((r) => r.table_row.cells.map(plain))).toEqual([['AB', '', 'C'], ['1', '2', '3']]);
+    const before = JSON.stringify(await d1Blocks(page));
+    expect(await refused(await v1('PATCH', `/v1/blocks/${table.id}`, beaToken, { table: { has_column_header: true } }))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'table_has_merged_cells' });
+    expect(JSON.stringify(await d1Blocks(page))).toBe(before);
+    // An unmerged table takes the header flag, its cells as they were.
+    const plainTable = b('table', { type: 'tableContent', columnWidths: [null, null], rows: [{ cells: [cell('a'), cell('b')] }, { cells: [cell('1'), cell('2')] }] } as never);
+    await bodyPage([plainTable]);
+    expect(await ok(await v1('PATCH', `/v1/blocks/${plainTable.id}`, beaToken, { table: { has_column_header: true } }))).toMatchObject({ table: { has_column_header: true, has_row_header: false } });
+    expect((await children(beaToken, plainTable.id)).map((r) => r.table_row.cells.map(plain))).toEqual([['a', 'b'], ['1', '2']]);
+  });
+
+  it('F5: writing back the colour a block read keeps the other colour kind', async () => {
+    const heading = b('heading', [t('Başlık')], [p('alt')], { level: 2, textColor: 'red', backgroundColor: 'yellow' });
+    const page = await bodyPage([heading]);
+    const read = await ok(await v1('GET', `/v1/blocks/${heading.id}`, beaToken));
+    expect(read.heading_2.color).toBe('red');
+    await ok(await v1('PATCH', `/v1/blocks/${heading.id}`, beaToken, { heading_2: { rich_text: [{ text: { content: 'Yeni' } }], color: read.heading_2.color } }));
+    expect((await d1Blocks(page))[0]!.props).toMatchObject({ textColor: 'red', backgroundColor: 'yellow' });
+  });
+
+  it('F8: a callout written back with the icon it read (null for a non-emoji) keeps its icon', async () => {
+    const callout = b('callout', [t('not')], [p('alt')], { icon: 'lucide:star', backgroundColor: 'blue' });
+    const page = await bodyPage([callout]);
+    const read = await ok(await v1('GET', `/v1/blocks/${callout.id}`, beaToken));
+    expect(read.callout.icon).toBeNull();
+    await ok(await v1('PATCH', `/v1/blocks/${callout.id}`, beaToken, { callout: { rich_text: read.callout.rich_text, icon: read.callout.icon, color: read.callout.color } }));
+    expect((await d1Blocks(page))[0]!.props).toMatchObject({ icon: 'lucide:star', backgroundColor: 'blue' });
+  });
+
+  it('F10: a child_page’s has_children is the page’s own; `after` takes the child_page id the list shows', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const empty = await insertPage({ title: 'Boş alt', createdBy: ali.id, parent });
+    const full = await insertPage({ title: 'Dolu alt', createdBy: ali.id, parent });
+    expect((await send('PUT', `/api/pages/${full}/content`, ali, { mode: 'replace', markdown: 'içerik' })).status).toBe(200);
+    const host = await insertPage({ title: 'Ev', createdBy: ali.id, parent });
+    const sub = (id: string) => b('subpage', undefined, [], { pageId: id, label: '' });
+    expect((await send('PUT', `/api/pages/${host}/content`, ali, { mode: 'replace', blocks: [sub(empty), sub(full), p('son')] })).status).toBe(200);
+    const list = await children(beaToken, host);
+    for (const x of list.slice(0, 2)) {
+      expect(x.has_children, x.child_page.title).toBe((await ok(await v1('GET', `/v1/blocks/${x.id}`, beaToken))).has_children);
+    }
+    expect(list.map((x) => x.has_children)).toEqual([false, true, false]);
+    await ok(await v1('PATCH', `/v1/blocks/${host}/children`, beaToken, { after: empty, children: [{ type: 'divider', divider: {} }] }));
+    expect((await children(beaToken, host)).map((x) => x.type)).toEqual(['child_page', 'divider', 'child_page', 'paragraph']);
+  });
+});
+
+describe('review round 1: copies get new block ids (P7-R93)', () => {
+  const containerOf = async (token: string, page: string) => (await children(token, page)).find((x) => x.has_children && x.type === 'toggle');
+
+  it('a duplicate’s blocks have new ids: both pages’ containers resolve to their own page, also after the copy is purged; threads stay on their page', async () => {
+    const toggle = b('toggleListItem', [t('Aç')], [p('kaynak içi')]);
+    const page = await bodyPage([toggle, p('son')]);
+    const thread = await send('POST', `/api/pages/${page}/threads`, ali, { initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Blok yorumu', styles: {} }] }] }, metadata: { anchor: 'block', block: toggle.id } });
+    expect(thread.status, await thread.clone().text()).toBe(200);
+    const dup = await send('POST', `/api/pages/${page}/duplicate`, ali, { subpage_block: false });
+    expect(dup.status, await dup.clone().text()).toBe(201);
+    const copy = ((await dup.json()) as { page: { id: string } }).page.id;
+    const copied = await containerOf(beaToken, copy);
+    expect(copied.id).not.toBe(toggle.id);
+    expect((await d1Blocks(copy)).flatMap((x) => [x.id, ...x.children.map((c) => c.id)])).not.toContain(toggle.children[0]!.id);
+    // Each container answers for its own page.
+    expect(await ok(await v1('GET', `/v1/blocks/${copied.id}`, beaToken))).toMatchObject({ parent: { type: 'page_id', page_id: copy } });
+    expect(await ok(await v1('GET', `/v1/blocks/${toggle.id}`, beaToken))).toMatchObject({ parent: { type: 'page_id', page_id: page } });
+    await ok(await v1('PATCH', `/v1/blocks/${copied.id}/children`, beaToken, { children: [{ type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'kopyaya' } }] } }] }));
+    expect((await children(beaToken, toggle.id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['kaynak içi']);
+    // The thread stays on the source's block; a thread on the copy's block names the copy's.
+    const threads = async (id: string) => (await e.DB.prepare('SELECT block_id FROM comment_threads WHERE page_id = ? AND anchor = ?').bind(id, 'block').all<{ block_id: string }>()).results.map((r) => r.block_id);
+    expect(await threads(page)).toEqual([toggle.id]);
+    const onCopy = await send('POST', `/api/pages/${copy}/threads`, ali, { initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Kopyada', styles: {} }] }] }, metadata: { anchor: 'block', block: copied.id } });
+    expect(onCopy.status, await onCopy.clone().text()).toBe(200);
+    expect(await threads(copy)).toEqual([copied.id]);
+    // The copy deleted for good: the source's container still resolves.
+    expect((await send('DELETE', `/api/pages/${copy}`, ali)).status).toBe(200);
+    expect((await send('DELETE', `/api/trash/${copy}`, ali)).status).toBe(200);
+    expect((await children(beaToken, toggle.id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['kaynak içi']);
+  });
+
+  it('one template applied to two rows: each row’s containers are its own', async () => {
+    const db = await newDb(ali, 'Şablonlu', [], [[bea, 'edit']]);
+    const made = await send('POST', `/api/databases/${db.id}/templates`, ali, { title: 'Şablon' });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const tpl = ((await made.json()) as { template: { id: string } }).template.id;
+    const inTemplate = b('toggleListItem', [t('Şablon aç')], [p('şablon içi')]);
+    expect((await send('PUT', `/api/pages/${tpl}/content`, ali, { mode: 'replace', blocks: [inTemplate] })).status).toBe(200);
+    const rowFrom = async () => {
+      const r = await send('POST', `/api/databases/${db.id}/rows/from-template`, ali, { template: tpl, tz: 'UTC' });
+      expect(r.status, await r.clone().text()).toBe(201);
+      return ((await r.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    };
+    const applied = async () => {
+      const r = await send('POST', `/api/databases/${db.id}/rows`, ali, { rows: [{ title: '' }] });
+      const row = ((await r.json()) as { rows: { id: string }[] }).rows[0]!.id;
+      const a = await send('POST', `/api/pages/${row}/apply-template`, ali, { template: tpl, tz: 'UTC' });
+      expect(a.status, await a.clone().text()).toBe(200);
+      return row;
+    };
+    const rows = [await rowFrom(), await rowFrom(), await applied(), await applied()];
+    const ids = new Set<string>();
+    for (const row of rows) {
+      const c = await containerOf(beaToken, row);
+      expect(c.id).not.toBe(inTemplate.id);
+      ids.add(c.id);
+      expect(await ok(await v1('GET', `/v1/blocks/${c.id}`, beaToken))).toMatchObject({ parent: { type: 'page_id', page_id: row } });
+    }
+    expect(ids.size).toBe(rows.length);
+  });
+});
+
+describe('review round 1: the index stays right (P7-R98 F11)', () => {
+  it('through a page’s trash and restore, a room reset and a version restore that brings a container back', async () => {
+    const toggle = b('toggleListItem', [t('Kalıcı')], [p('iç')]);
+    const page = await bodyPage([toggle, p('son')]);
+    const resolves = async () => (await v1('GET', `/v1/blocks/${toggle.id}/children`, aliToken)).status;
+    // A version holding the toggle.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const vid = await e.DB.prepare('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1').bind(page).first<string>('id');
+    expect(vid).not.toBeNull();
+    expect((await send('DELETE', `/api/pages/${page}`, ali)).status).toBe(200);
+    expect(await resolves()).toBe(200);
+    expect((await send('POST', `/api/pages/${page}/restore`, ali, {})).status).toBe(200);
+    expect(await resolves()).toBe(200);
+    // A reset room (a database restore re-creating its row) seeds again from D1 and indexes on its first read.
+    await roomOf(page).purge({ reset: true }).catch(() => undefined);
+    expect(await resolves()).toBe(200);
+    expect(await indexed(page)).toEqual([toggle.id]);
+    // The toggle deleted, then the version that had it restored.
+    await ok(await v1('DELETE', `/v1/blocks/${toggle.id}`, aliToken));
+    expect(await indexed(page)).toEqual([]);
+    expect(await resolves()).toBe(404);
+    expect((await send('POST', `/api/pages/${page}/history/${vid}/restore`, ali, {})).status).toBe(200);
+    expect(await indexed(page)).toEqual([toggle.id]);
+    expect(await resolves()).toBe(200);
   });
 });

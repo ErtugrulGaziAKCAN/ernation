@@ -1,5 +1,5 @@
 import {
-  BLOCK_SPECS, hasHiddenRefs, mergeHiddenRefs, notionBlockType, refIdsOf, structureProblem,
+  BLOCK_SPECS, colorUpdate, hasHiddenRefs, inlineSplice, mergeHiddenRefs, notionBlockType, refIdsOf, structureProblem, tableHasMergedCells,
   type Block, type InlineContent, type RefView, type RichInline, type TableContent, type YBlockOp,
 } from '@ernation/shared';
 import { freshIds } from './edit-plan';
@@ -16,12 +16,13 @@ import { copyFits } from './flush';
 /**
  * One block write. `append`: new blocks into the page (`parent` null) or a block, after its child
  * `after` (absent: at the end); `update`: block `id`, which must read as Notion type `type`, takes
- * the props and rich text given (its children stay), and for a table its header flags; `delete`:
+ * the props, colour (over the stored colours: colorUpdate) and rich text given (its children stay),
+ * and for a table without merged cells its header flags; `delete`:
  * block `id` and everything in it. Blocks and rich text may hold placeholders (`HiddenRef` items).
  */
 export type BlockOp =
   | { op: 'append'; parent: string | null; after?: string; blocks: Block[] }
-  | { op: 'update'; id: string; type: string; block: { props?: Block['props']; content?: InlineContent[] }; table?: { headerRows: number; headerCols: number } }
+  | { op: 'update'; id: string; type: string; block: { props?: Block['props']; content?: InlineContent[] }; color?: string; table?: { headerRows: number; headerCols: number } }
   | { op: 'delete'; id: string };
 
 export type BlockRefusal = { ok: false; status: number; code: string; params?: Record<string, string | number> };
@@ -31,8 +32,8 @@ export type BlockTouched = { op: 'append' | 'update' | 'delete'; parent: string 
 
 export type BlockPlan = { ok: true; ops: YBlockOp[]; result: Block[]; touched: BlockTouched[] } | BlockRefusal;
 
-const refused = (status: number, code: string, params?: Record<string, string | number>): BlockRefusal => ({ ok: false, status, code, ...(params ? { params } : {}) });
-const hiddenChanged = (b: Block): BlockRefusal => refused(409, 'hidden_reference_changed', { property: notionBlockType(b) });
+const refuse = (status: number, code: string, params?: Record<string, string | number>): BlockRefusal => ({ ok: false, status, code, ...(params ? { params } : {}) });
+const hiddenChanged = (b: Block): BlockRefusal => refuse(409, 'hidden_reference_changed', { property: notionBlockType(b) });
 
 /** Where block `id` is: the chain of lists and indexes from the top (never inside a button's template). */
 type Path = { lists: Block[][]; at: number[]; parents: (Block | null)[] };
@@ -100,14 +101,18 @@ function labelled(blocks: Block[], titleOf: (id: string) => string | undefined):
   }));
 }
 
+/** The id a children list shows for a block: a sub-page or inline database block is its page. */
+const listedId = (b: Block): string =>
+  b.type === 'subpage' ? String(b.props.pageId) : b.type === 'database' && !b.props.linkId ? String(b.props.databaseId) : b.id;
+
 const paragraph = (): Block => ({ id: crypto.randomUUID(), type: 'paragraph', props: { ...BLOCK_SPECS.paragraph.props }, content: [], children: [] });
 
 /**
  * The plan of `ops` over the room's `current` blocks, as `view` (the writer) may write them: the Yjs
  * ops, the body afterwards and what each op touched; or the refusal: 404 `block_not_found` (a block
  * the page does not hold), 400 `invalid_block` (a type that is not the block's, a parent that cannot
- * hold blocks, a layout BlockNote cannot hold), 400 `invalid_request` (`after` not a child of the
- * parent), 409 `hidden_reference_changed`, 413 `page_content_full` (the D1 copy would not fit).
+ * hold blocks, a layout BlockNote cannot hold), 400 `table_has_merged_cells`, 400 `invalid_request`
+ * (`after` not a child of the parent), 409 `hidden_reference_changed`, 413 `page_content_full` (the D1 copy would not fit).
  */
 export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, titleOf: (id: string) => string | undefined = () => undefined): BlockPlan {
   let blocks = current;
@@ -118,27 +123,29 @@ export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, ti
       let path: Path | null = null;
       if (op.parent !== null) {
         path = pathTo(blocks, op.parent);
-        if (!path) return refused(404, 'block_not_found');
+        if (!path) return refuse(404, 'block_not_found');
         const parent = blockAt(path);
         // A table's rows, a column list's columns and a page's own block hold no blocks one can append.
-        if (parent.type === 'table' || parent.type === 'columnList' || parent.type === 'subpage' || parent.type === 'database' || parent.type === 'button') return refused(400, 'invalid_block');
+        if (parent.type === 'table' || parent.type === 'columnList' || parent.type === 'subpage' || parent.type === 'database' || parent.type === 'button') return refuse(400, 'invalid_block');
       }
       const siblings = path ? blockAt(path).children : blocks;
-      if (op.after !== undefined && !siblings.some((b) => b.id === op.after)) return refused(400, 'invalid_request');
+      // `after` names a sibling as the list shows it: a sub-page or inline database block by its page's id (P7-R98 F10).
+      const afterBlock = op.after === undefined ? undefined : siblings.find((b) => b.id === op.after || listedId(b) === op.after);
+      if (op.after !== undefined && !afterBlock) return refuse(400, 'invalid_request');
       const bad = newBlocksRefused(op.blocks, view);
       if (bad) return hiddenChanged(bad);
       const added = labelled(freshIds(op.blocks, blocks), titleOf);
       const insert = (list: Block[]) => {
-        const at = op.after === undefined ? list.length : list.findIndex((b) => b.id === op.after) + 1;
+        const at = afterBlock === undefined ? list.length : list.findIndex((b) => b.id === afterBlock.id) + 1;
         return [...list.slice(0, at), ...added, ...list.slice(at)];
       };
       blocks = path ? rewriteChildren(blocks, path, insert) : insert(blocks);
-      out.push({ op: 'append', parent: op.parent, after: op.after ?? null, blocks: added });
+      out.push({ op: 'append', parent: op.parent, after: afterBlock?.id ?? null, blocks: added });
       touched.push({ op: 'append', parent: op.parent, blocks: added });
       continue;
     }
     const path = pathTo(blocks, op.id);
-    if (!path) return refused(404, 'block_not_found');
+    if (!path) return refuse(404, 'block_not_found');
     const target = blockAt(path);
     const parentId = path.parents.at(-1)?.id ?? null;
     if (op.op === 'delete') {
@@ -151,30 +158,36 @@ export function planBlockOps(current: Block[], ops: BlockOp[], view: RefView, ti
       continue;
     }
     // An update names the block's own type (Notion refuses another), and only a block that reads as itself.
-    if (notionBlockType(target) !== op.type || hasHiddenRefs([{ ...target, content: undefined, children: [] } as Block], view)) return refused(400, 'invalid_block');
+    if (notionBlockType(target) !== op.type || hasHiddenRefs([{ ...target, content: undefined, children: [] } as Block], view)) return refuse(400, 'invalid_block');
+    // A merged table has no Notion shape to write through (its cells read at their real columns): refused (P7-R98 F4).
+    if (target.type === 'table' && tableHasMergedCells(target)) return refuse(400, 'table_has_merged_cells');
     let content = target.content;
-    let changed = false;
+    let splice: { from: number; to: number; inline: InlineContent[] } | null = null;
     if (op.block.content !== undefined) {
       const merged = mergeHiddenRefs(target.content, op.block.content as RichInline[], view);
       if (!merged.ok) return hiddenChanged(target);
-      changed = JSON.stringify(merged.inline) !== JSON.stringify(target.content ?? []);
+      // Only the changed range goes into the block's text (P7-R98 F3).
+      splice = inlineSplice(Array.isArray(target.content) ? target.content : [], merged.inline);
       content = merged.inline;
     }
+    let headers: { headerRows: number; headerCols: number } | undefined;
     if (op.table && target.content && !Array.isArray(target.content)) {
       const tc: TableContent = { ...target.content };
       delete tc.headerRows;
       delete tc.headerCols;
       if (op.table.headerRows > 0) tc.headerRows = op.table.headerRows;
       if (op.table.headerCols > 0) tc.headerCols = op.table.headerCols;
-      changed ||= (tc.headerRows ?? 0) !== (target.content.headerRows ?? 0) || (tc.headerCols ?? 0) !== (target.content.headerCols ?? 0);
+      if ((tc.headerRows ?? 0) !== (target.content.headerRows ?? 0) || (tc.headerCols ?? 0) !== (target.content.headerCols ?? 0)) headers = op.table;
       content = tc;
     }
-    const updated: Block = { ...target, props: { ...target.props, ...(op.block.props ?? {}) }, ...(content !== undefined ? { content } : {}) };
+    // A colour names one kind (text or background); the other stays as stored (P7-R98 F5).
+    const props = op.color === undefined ? { ...target.props, ...(op.block.props ?? {}) } : colorUpdate({ ...target.props, ...(op.block.props ?? {}) }, op.color, target.type);
+    const updated: Block = { ...target, props, ...(content !== undefined ? { content } : {}) };
     blocks = rewrite(blocks, path, 0, (list) => list.map((b, i) => (i === path.at.at(-1) ? updated : b)));
-    out.push({ op: 'update', id: op.id, block: updated, content: changed });
+    out.push({ op: 'update', id: op.id, block: updated, splice, ...(headers ? { headers } : {}) });
     touched.push({ op: 'update', parent: parentId, blocks: [updated] });
   }
-  if (structureProblem(blocks) !== null) return refused(400, 'invalid_block');
-  if (!copyFits(blocks)) return refused(413, 'page_content_full');
+  if (structureProblem(blocks) !== null) return refuse(400, 'invalid_block');
+  if (!copyFits(blocks)) return refuse(413, 'page_content_full');
   return { ok: true, ops: out, result: blocks, touched };
 }

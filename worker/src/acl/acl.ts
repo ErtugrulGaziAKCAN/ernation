@@ -375,12 +375,16 @@ export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTem
 }
 
 /**
- * `visibleIdsStmt` with each visible page's title and kind (Plan 7 Task 5: a sub-page, page link or
- * inline database block shows its target's current title, and a link names a page or a database).
+ * `visibleIdsStmt` with each visible page's title, kind and whether it has a body (Plan 7 Task 5: a
+ * sub-page, page link or inline database block shows its target's current title, a link names a page
+ * or a database, and a sub-page shows children when its page has a body).
  */
 export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
   return db
-    .prepare(`SELECT p.id, p.title, p.kind FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .prepare(
+      `SELECT p.id, p.title, p.kind, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
+       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
+    )
     .bind(JSON.stringify(ids), uid);
 }
 

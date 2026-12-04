@@ -196,6 +196,7 @@ export const ERRORS = {
   block_not_found: 'Blok bulunamadı.',
   invalid_block: 'Blok geçersiz.',
   too_many_blocks: 'Bir istekte en çok {max} blok gönderilebilir.',
+  table_has_merged_cells: 'Birleştirilmiş hücreleri olan bir tablo API ile değiştirilemez.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',

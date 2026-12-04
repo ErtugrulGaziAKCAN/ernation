@@ -1,8 +1,8 @@
 import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
-import { beforeAll, describe, expect, it } from 'vitest';
-import { BACKFILL_AT_KEY, BACKFILL_KICK, BACKFILL_KICK_KEY, BLOCK_INDEX_DAY_KEY, BLOCK_INDEX_PAGES } from '../src/databases/backfill';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { BACKFILL_AT_KEY, BACKFILL_KICK, BACKFILL_KICK_KEY, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, BLOCK_INDEX_PAGES } from '../src/databases/backfill';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
@@ -386,8 +386,8 @@ describe('the block_index pass (Plan 7 Task 5, P7-R25/F18)', () => {
     const key = (r: { block_id: string }) => r.block_id;
     expect(rows.sort((a, b) => key(a).localeCompare(key(b)))).toEqual(expected.sort((a, b) => key(a).localeCompare(key(b))));
     console.log(`BLOCK_INDEX_BACKFILL 1000 pages, ${expected.length} containers: ${counting.written} rows written, ${counting.read} read, ${steps.length} steps`);
-    // Spec §12: ~3 rows written a container (the row and its two indexes) plus the progress row a step.
-    expect(counting.written).toBeLessThanOrEqual(expected.length * 3 + steps.length);
+    // Spec §12: ~3 rows written a container (the row and its two indexes) plus, a step, the progress row and the day's budget row (P7-R98 F7).
+    expect(counting.written).toBeLessThanOrEqual(expected.length * 3 + 2 * steps.length);
     // Done stays done; the cron starts nothing more.
     expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: false });
   });
@@ -408,21 +408,62 @@ describe('the block_index pass (Plan 7 Task 5, P7-R25/F18)', () => {
     }
     await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(ids[0]!.id)) - 1)).run();
     await setProgress('done');
-    // Nothing spent today yet (the DO's storage outlives a test).
-    await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.delete(BLOCK_INDEX_DAY_KEY));
+    // Nothing spent today yet.
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
     const step = () => runInDurableObject(ws(), async (inst: Workspace, state: DurableObjectState) => {
       inst.backfillStepMs = 3_600_000;
       inst.blockIndexDayContainers = 150;
       const r = await inst.backfill();
       return { ...r, at: await state.storage.get<number>(BACKFILL_AT_KEY), progress: await blockProgress() };
     });
-    // 200 pages (200 containers) in the first step: the day's 150 are spent, so the second step waits.
-    expect(await step()).toMatchObject({ done: false, progress: String(await ridOf(ids[199]!.id)) });
-    expect(await step()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[199]!.id)) });
-    // The next day (the cron starts it again), the rest.
-    await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.put(BLOCK_INDEX_DAY_KEY, { day: '2000-01-01', containers: 10_000 }));
-    expect(await step()).toMatchObject({ done: true, progress: 'done' });
-    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE block_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(ids.map((x) => x.toggle))).first('n')).toBe(300);
+    const count = async () => Number(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE block_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(ids.map((x) => x.toggle))).first('n'));
+    // A hard cap (P7-R98 F7): the step stops after the last whole page that fits the day's 150, the
+    // watermark there; the next step waits for the next daily cron.
+    expect(await step()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[149]!.id)) });
+    expect(await count()).toBe(150);
+    expect(await step()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[149]!.id)) });
+    // A page room's baseline counts against the same cap: past it, a walk's first read writes nothing.
+    const fresh = await insertPage({ title: 'Taze', createdBy: owner.id, teamspace: genel });
+    const tg = toggle('Taze aç', [para(t('iç'))]);
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify([tg]), fresh).run();
+    const room = e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(fresh));
+    const view = { pageId: fresh, uid: owner.id, agent: false, origin: 'https://ernation.test', lang: 'tr' as const, tz: 'UTC', times: { created_at: 1, edited_at: 1, created_by: owner.id, edited_by: owner.id } };
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = ?`).bind(`${new Date().toISOString().slice(0, 10)} ${BLOCK_INDEX_DAY_CONTAINERS} x`, BLOCK_INDEX_DAY_KEY).run();
+    expect((await room.blockChildren(null, null, 100, view)).ok).toBe(true);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(fresh).first('n')).toBe(0);
+    // The next day (the cron starts it again): the rest, and the room's next read indexes its page.
+    await e.DB.prepare(`UPDATE meta SET value = '2000-01-01 0 x' WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    expect(await step()).toMatchObject({ done: false, progress: String(await ridOf(ids[299]!.id)) });
+    expect(await count()).toBe(300);
+    expect((await room.blockChildren(null, null, 100, view)).ok).toBe(true);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(fresh).first('n')).toBe(1);
+  });
+
+  it('an unreadable body is skipped, logged, and the pass goes on to the end (P7-R98 F6)', async () => {
+    const good = [toggle('bir', [para(t('a'))]), toggle('iki', [para(t('b'))])];
+    const ids = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+    // The middle page: a block without children (the room's reader takes it, containerIds did not), and one that is not JSON.
+    const bodies = [JSON.stringify([good[0]]), JSON.stringify([{ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [] }, { id: 'x', type: 'paragraph', children: null }]), JSON.stringify([good[1]])];
+    for (const [i, id] of ids.entries()) await insertPage({ title: `Okunmaz ${i}`, createdBy: owner.id, teamspace: genel }).then((pid) => e.DB.prepare('UPDATE pages SET id = ?2, content_json = ?3 WHERE id = ?1').bind(pid, id, bodies[i]).run());
+    const broken = await insertPage({ title: 'Bozuk', createdBy: owner.id, teamspace: genel });
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind('{"children":[{', broken).run();
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(ids[0]!)) - 1)).run();
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    await setProgress('done');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const r = await runInDurableObject(ws(), (inst: Workspace) => {
+        inst.backfillStepMs = 3_600_000;
+        return inst.backfill();
+      });
+      expect(r).toEqual({ done: true });
+      expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('BLOCK_INDEX_BODY_SKIPPED'))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await blockProgress()).toBe('done');
+    const rows = (await e.DB.prepare('SELECT block_id, page_id FROM block_index WHERE page_id IN (SELECT value FROM json_each(?)) ORDER BY block_id').bind(JSON.stringify(ids)).all()).results;
+    expect(rows).toEqual([{ block_id: good[0]!.id, page_id: ids[0] }, { block_id: good[1]!.id, page_id: ids[2] }].sort((a, b) => a.block_id.localeCompare(b.block_id)));
   });
 
   it('a body written meanwhile is not indexed from the old read; a page without a body costs nothing', async () => {

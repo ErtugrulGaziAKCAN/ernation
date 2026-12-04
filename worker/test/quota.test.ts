@@ -437,6 +437,34 @@ describe('D1 rows of /v1 blocks (Plan 7 Task 5, spec §12)', () => {
       expect(n.rooms).toBe(1);
     }
   });
+  it('the first walk of a page no room copied since deploy writes its container rows once: 3 a container and the day counter (P7-R98 F11)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas soğuk', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Soğuk', createdBy: owner.id, teamspace: genel });
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    await env.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify(Array.from({ length: 12 }, toggle)), page).run();
+    // The room's own D1 (its seed, its visibility read, its baseline) is counted here, not the Worker's.
+    const written = await runInDurableObject(env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page)), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const c = countingDb(real.DB);
+      holder.env = { ...real, DB: c.db };
+      try {
+        await inst.onLoad();
+        const r = await inst.blockChildren(null, null, 100, { pageId: page, uid: member.id, agent: true, origin: ORIGIN, lang: 'tr', tz: 'UTC', times: { created_at: 1, edited_at: 1, created_by: owner.id, edited_by: owner.id } });
+        expect(r.ok).toBe(true);
+        return { written: c.rowsWritten(), read: c.rowsRead() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    console.log(`first walk of a 12-container page: ${written.written} rows written, ${written.read} read`);
+    expect(written.written).toBe(12 * 3 + 1);
+    // A second read writes nothing.
+    const again = await worker.fetch(new Request(`${ORIGIN}/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), { ...env } as never, createExecutionContext());
+    expect(again.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(page).first('n')).toBe(12);
+  });
 });
 
 describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {

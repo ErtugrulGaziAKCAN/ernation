@@ -136,3 +136,21 @@ for (let i = 0; i < Math.min(RUNS, 15); i++) {
   appendSamples.push((cpu() - t0) / 1000);
 }
 console.table([{ case: 'room: append 100 blocks, the room\'s work only (cached blocks in, D1 copy statements out)', 'median (ms)': median(appendSamples).toFixed(2), 'p90 (ms)': p90(appendSamples).toFixed(2) }]);
+
+// A text update of a container mid-page (P7-R98 F3): the plan's one-range splice and the D1 copy's statements.
+const updateSamples = [];
+for (let i = 0; i < Math.min(RUNS, 15); i++) {
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, Y.encodeStateAsUpdate(room));
+  const current = readBlocks(doc);
+  const target = current.find((b) => b.children.length > 0 && b.id !== current[0].id);
+  const t0 = cpu();
+  const plan = planBlockOps(current, [{ op: 'update', id: target.id, type: 'toggle', block: { props: {}, content: [{ type: 'text', text: `${target.content[0].text} düzeltildi`, styles: {} }] } }], view);
+  if (!plan.ok) throw new Error(`update refused: ${plan.code}`);
+  applyBlockOps(doc, plan.ops, { uid: 'u' });
+  const after = readBlocks(doc);
+  flushStatements(fakeDb, PAGE, after, { lastEditAt: 1, lastEditBy: 'u' });
+  blockIndexStatements(fakeDb, PAGE, containerIds(after), containerIds(current));
+  updateSamples.push((cpu() - t0) / 1000);
+}
+console.table([{ case: 'room: update a toggle\'s text mid-page (splice + D1 copy statements)', 'median (ms)': median(updateSamples).toFixed(2), 'p90 (ms)': p90(updateSamples).toFixed(2) }]);

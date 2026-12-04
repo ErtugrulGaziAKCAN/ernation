@@ -6,7 +6,7 @@ import type { BlockEditOp } from './markdown-edit';
 import { blocksToPmDoc, inlineToNodes, pmDocToBlocks } from './pm';
 import { BLOCK_SPECS, FRAGMENT, PLAIN_TEXT_BLOCKS } from './spec';
 import { structureProblem } from './validate';
-import type { Block, PmNode } from './types';
+import type { Block, InlineContent, PmNode } from './types';
 
 type Mark = NonNullable<PmNode['marks']>[number];
 
@@ -394,12 +394,15 @@ export function applyBlockEdits(doc: Y.Doc, ops: BlockEditOp[], origin?: unknown
 /**
  * One block write (the page room's `blockOps`, already checked): `append` puts new blocks into the
  * page (`parent` null) or a block (a block's child group, opened when it has none, or a column), after
- * child `after` (null: at the end); `update` gives block `id` the props of `block`, and when `content`
- * its content too (the block keeps its id and children); `delete` removes block `id` and its children.
+ * child `after` (null: at the end); `update` gives block `id` the props of `block` as attributes of
+ * its content node, splices `splice` into its text (positions `from..to` replaced by `inline`, as
+ * `applyBlockEdits` does: comment marks outside the range and other people's typing stay), and with
+ * `headers` makes a table's cells header cells or not, their content cloned with its marks; the block
+ * keeps its id, node and children (P7-R98 F3); `delete` removes block `id` and its children.
  */
 export type YBlockOp =
   | { op: 'append'; parent: string | null; after: string | null; blocks: Block[] }
-  | { op: 'update'; id: string; block: Block; content: boolean }
+  | { op: 'update'; id: string; block: Block; splice?: { from: number; to: number; inline: InlineContent[] } | null; headers?: { headerRows: number; headerCols: number } }
   | { op: 'delete'; id: string };
 
 const isGroup = (c: unknown): c is Y.XmlElement => c instanceof Y.XmlElement && c.nodeName === 'blockGroup';
@@ -448,9 +451,11 @@ export function applyBlockOps(doc: Y.Doc, ops: YBlockOp[], origin?: unknown): vo
     }
     const el = known(op.id);
     if (op.op === 'delete') return { op, el };
-    if (el.nodeName !== 'blockContainer') return { op, el, attrs: {} as Record<string, unknown>, swap: null };
-    const swap = op.content ? contentElement(op.block) : null;
-    return { op, el, attrs: swap ? {} : contentAttrs(op.block), swap };
+    if (el.nodeName !== 'blockContainer') return { op, el, attrs: {} as Record<string, unknown>, nodes: null };
+    const content = el.get(0);
+    if (op.splice && !(content instanceof Y.XmlElement && BLOCK_SPECS[content.nodeName as keyof typeof BLOCK_SPECS]?.content === 'inline')) throw new Error('applyBlockOps: no inline block');
+    const nodes = op.splice ? inlineToNodes(op.splice.inline, PLAIN_TEXT_BLOCKS.has((content as Y.XmlElement).nodeName as never)) : null;
+    return { op, el, attrs: contentAttrs(op.block), nodes };
   });
   const filler = () => pmToY(blocksToPmDoc([emptyParagraph()]).content![0]!.content![0]!);
   doc.transact(() => {
@@ -484,15 +489,49 @@ export function applyBlockOps(doc: Y.Doc, ops: YBlockOp[], origin?: unknown): vo
         if (top && top.length === 0) top.insert(0, [filler()]);
         continue;
       }
-      const { attrs, swap } = w as { attrs: Record<string, unknown>; swap: Y.XmlElement | null };
-      if (swap) {
-        el.delete(0, 1);
-        el.insert(0, [swap]);
-        continue;
-      }
+      const { attrs, nodes } = w as { attrs: Record<string, unknown>; nodes: PmNode[] | null };
       const content = el.get(0);
       if (!(content instanceof Y.XmlElement)) continue;
       for (const [k, v] of Object.entries(attrs)) if (content.getAttribute(k) !== v) content.setAttribute(k, v as never);
+      const op = w.op as Extract<YBlockOp, { op: 'update' }>;
+      if (op.splice && nodes) {
+        deleteRange(content, op.splice.from, op.splice.to);
+        let pos = op.splice.from;
+        for (const n of nodes) {
+          if (n.type === 'text') {
+            const text = n.text ?? '';
+            if (text === '') continue;
+            insertText(content, pos, text, marksToAttributes(n.marks));
+            pos += text.length;
+          } else {
+            insertNode(content, pos, pmToY(n));
+            pos += 1;
+          }
+        }
+        tidyTexts(content);
+      }
+      if (op.headers && content.nodeName === 'table') retypeCells(content, op.headers);
     }
   }, origin);
+}
+
+/**
+ * A table's cells made header cells (`tableHeader`) or plain ones (`tableCell`) for `headers` rows
+ * and columns, as tableToNodes builds them; a cell that changes kind is rebuilt with the same
+ * attributes and a clone of its content (its text and marks, comments included).
+ */
+function retypeCells(table: Y.XmlElement, headers: { headerRows: number; headerCols: number }): void {
+  table.toArray().forEach((row, ri) => {
+    if (!(row instanceof Y.XmlElement)) return;
+    row.toArray().forEach((cell, ci) => {
+      if (!(cell instanceof Y.XmlElement)) return;
+      const want = ri < headers.headerRows || ci < headers.headerCols ? 'tableHeader' : 'tableCell';
+      if (cell.nodeName === want) return;
+      const next = new Y.XmlElement(want);
+      for (const [k, v] of Object.entries(cell.getAttributes())) next.setAttribute(k, v as never);
+      next.insert(0, cell.toArray().map((c) => c.clone()) as (Y.XmlElement | Y.XmlText)[]);
+      row.delete(ci, 1);
+      row.insert(ci, [next]);
+    });
+  });
 }

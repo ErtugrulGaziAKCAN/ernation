@@ -3,7 +3,8 @@ import * as Y from 'yjs';
 import { applyBlockOps, readBlocks, writeBlocks } from '../src/blocks/yjs';
 import type { Block, InlineContent } from '../src/blocks/types';
 import {
-  containerIds, fromNotionBlocks, fromNotionBlockUpdate, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableRowId, toNotionBlock, type BlockCtx,
+  colorUpdate, containerIds, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
+  tableRowId, toNotionBlock, type BlockCtx,
 } from '../src/notion';
 
 // Plan 7 Task 5: blocks in Notion's shape (Notion-Version 2025-09-03) and Notion's block inputs back
@@ -274,7 +275,8 @@ describe('the container index and block updates', () => {
 
   it('fromNotionBlockUpdate: the fields of the type, nothing else; notionBlockType tells whether it matches', () => {
     expect(fromNotionBlockUpdate('to_do', { rich_text: [{ text: { content: 'yeni' } }], checked: true, color: 'blue' })).toEqual({
-      ok: true, props: { checked: true, textColor: 'blue', backgroundColor: 'default' }, content: [{ type: 'text', text: 'yeni', styles: {} }],
+      // The colour as named: the room applies it over the stored colours (colorUpdate, P7-R98 F5).
+      ok: true, props: { checked: true }, content: [{ type: 'text', text: 'yeni', styles: {} }], color: 'blue',
     });
     expect(fromNotionBlockUpdate('heading_2', { is_toggleable: false })).toEqual({ ok: true, props: { isToggleable: false } });
     expect(fromNotionBlockUpdate('code', { language: 'plain text' })).toEqual({ ok: true, props: { language: 'text' } });
@@ -295,7 +297,7 @@ describe('the container index and block updates', () => {
     const x = blk('paragraph', {}, [t('x')]);
     applyBlockOps(doc, [
       { op: 'append', parent: toggle.id, after: a.id, blocks: [x] },
-      { op: 'update', id: toggle.id, block: { ...toggle, props: { ...toggle.props, textColor: 'red' }, content: [t('T')] }, content: true },
+      { op: 'update', id: toggle.id, block: { ...toggle, props: { ...toggle.props, textColor: 'red' }, content: [t('T')] }, splice: inlineSplice([t('t')], [t('T')]) },
       { op: 'delete', id: last.children[0]!.id },
     ]);
     const got = readBlocks(doc);
@@ -312,5 +314,118 @@ describe('the container index and block updates', () => {
     const before = JSON.stringify(readBlocks(doc));
     expect(() => applyBlockOps(doc, [{ op: 'delete', id: a.id }, { op: 'delete', id: 'yok' }])).toThrow();
     expect(JSON.stringify(readBlocks(doc))).toBe(before);
+  });
+});
+
+describe('review round 1 (P7-R98)', () => {
+  const cellOf = (text: string, props: Record<string, number> = {}) => ({ type: 'tableCell', props: { colspan: 1, rowspan: 1, ...props }, content: text ? [t(text)] : [] });
+
+  it('F4: a merged table reads with every cell at its real column; tableHasMergedCells tells a write', () => {
+    // 3 columns: "A" spans two columns, then "C"; "x" spans two rows in the first column.
+    const table = blk('table', {}, {
+      type: 'tableContent', columnWidths: [null, null, null],
+      rows: [
+        { cells: [cellOf('A', { colspan: 2 }), cellOf('C')] },
+        { cells: [cellOf('x', { rowspan: 2 }), cellOf('2'), cellOf('3')] },
+        { cells: [cellOf('5'), cellOf('6')] },
+      ],
+    } as never);
+    expect(toNotionBlock(table, CTX)).toMatchObject({ table: { table_width: 3 } });
+    const rows = (notionChildren(table, CTX) as Record<string, any>[]).map((r) => r.table_row.cells.map((c: { plain_text: string }[]) => c.map((x) => x.plain_text).join('')));
+    // Notion has no merged cells: a covered position is empty, every cell sits under its own column.
+    expect(rows).toEqual([['A', '', 'C'], ['x', '2', '3'], ['', '5', '6']]);
+    expect(tableHasMergedCells(table)).toBe(true);
+    expect(tableHasMergedCells(blk('table', {}, { type: 'tableContent', columnWidths: [null], rows: [{ cells: [cellOf('a')] }] } as never))).toBe(false);
+  });
+
+  it('F5: a colour write changes only the kind it names; default clears the one the block shows', () => {
+    const both = { textColor: 'red', backgroundColor: 'yellow' };
+    expect(colorUpdate(both, 'red', 'heading')).toEqual(both);
+    expect(colorUpdate(both, 'blue', 'heading')).toEqual({ textColor: 'blue', backgroundColor: 'yellow' });
+    expect(colorUpdate(both, 'green_background', 'heading')).toEqual({ textColor: 'red', backgroundColor: 'green' });
+    // The block reads as its text colour: `default` clears that, and it then reads as its background.
+    expect(colorUpdate(both, 'default', 'heading')).toEqual({ textColor: 'default', backgroundColor: 'yellow' });
+    expect(colorUpdate({ textColor: 'default', backgroundColor: 'yellow' }, 'default', 'paragraph')).toEqual({ textColor: 'default', backgroundColor: 'default' });
+    // A callout has only a background.
+    expect(colorUpdate({ backgroundColor: 'gray' }, 'red', 'callout')).toEqual({ backgroundColor: 'red' });
+    expect(fromNotionBlockUpdate('heading_2', { color: 'red' })).toEqual({ ok: true, props: {}, color: 'red' });
+    expect(fromNotionBlockUpdate('heading_2', { color: 'mor' })).toEqual({ ok: false, code: 'invalid_block' });
+  });
+
+  it('F8: a callout takes every icon Notion allows: on update anything but an emoji keeps the stored icon; on append it is the default', () => {
+    for (const icon of [null, { type: 'external', external: { url: 'https://x.test/i.png' } }, { type: 'file', file: { url: 'https://x.test/f.png' } }, { type: 'custom_emoji', custom_emoji: { id: 'x' } }, { type: 'file_upload', file_upload: { id: crypto.randomUUID() } }]) {
+      expect(fromNotionBlockUpdate('callout', { icon }), JSON.stringify(icon)).toEqual({ ok: true, props: {} });
+      const r = fromNotionBlocks([{ type: 'callout', callout: { rich_text: [], icon } }], id);
+      expect(r.ok && r.blocks[0]!.props.icon, JSON.stringify(icon)).toBe('💡');
+    }
+    expect(fromNotionBlockUpdate('callout', { icon: { type: 'emoji', emoji: '🔥' } })).toEqual({ ok: true, props: { icon: '🔥' } });
+  });
+
+  it('F10: a child_page has children when its page has a body (the page read says the same)', () => {
+    const ctx = { ...CTX, ref: (rid: string) => (rid === SEEN ? { title: 'Görünen sayfa', kind: 'page', has_body: false } : null) };
+    expect(toNotionBlock(blk('subpage', { pageId: SEEN }), ctx)).toMatchObject({ id: SEEN, has_children: false });
+    expect(toNotionBlock(blk('subpage', { pageId: SEEN }), { ...ctx, ref: () => ({ title: 'x', kind: 'page', has_body: true }) })).toMatchObject({ has_children: true });
+  });
+
+  it('F3: inlineSplice is the one range a text update replaces; applyBlockOps keeps comment marks outside it and concurrent typing', () => {
+    const before = [t('hello world')];
+    expect(inlineSplice(before, [t('hello world!')])).toEqual({ from: 11, to: 11, inline: [t('!')] });
+    expect(inlineSplice(before, [t('hello there world')])).toEqual({ from: 6, to: 6, inline: [t('there ')] });
+    expect(inlineSplice(before, [t('hello world')])).toBeNull();
+    // A style change is a change of those characters.
+    expect(inlineSplice(before, [t('hello '), t('world', { bold: true })])).toEqual({ from: 6, to: 11, inline: [t('world', { bold: true })] });
+
+    const doc = new Y.Doc();
+    const para = blk('paragraph', {}, [t('hello world')], [blk('paragraph', {}, [t('iç')])]);
+    writeBlocks(doc, [para], 'replace');
+    const text = () => {
+      const out: Y.XmlText[] = [];
+      const walk = (el: Y.XmlElement | Y.XmlFragment) => { for (const c of el.toArray()) { if (c instanceof Y.XmlText) out.push(c); else if (c instanceof Y.XmlElement) walk(c); } };
+      walk(doc.getXmlFragment('blocknote'));
+      return out[0]!;
+    };
+    // A comment mark on "hello" (Plan 6), and a client that types at the start meanwhile.
+    doc.transact(() => text().format(0, 5, { 'comment--abc': { threadId: 'T1', orphan: false } }));
+    const client = new Y.Doc();
+    Y.applyUpdate(client, Y.encodeStateAsUpdate(doc));
+    const sv = Y.encodeStateVector(client);
+    let ct: Y.XmlText | null = null;
+    const find = (el: Y.XmlElement | Y.XmlFragment) => { for (const c of el.toArray()) { if (ct) return; if (c instanceof Y.XmlText) ct = c; else if (c instanceof Y.XmlElement) find(c); } };
+    find(client.getXmlFragment('blocknote'));
+    ct!.insert(0, '>> ');
+    const typed = Y.encodeStateAsUpdate(client, sv);
+    const updated = { ...para, content: [t('hello world!')] };
+    applyBlockOps(doc, [{ op: 'update', id: para.id, block: updated, splice: inlineSplice([t('hello world')], [t('hello world!')]) }]);
+    Y.applyUpdate(doc, typed);
+    expect(text().toDelta()).toEqual([{ insert: '>> ' }, { insert: 'hello', attributes: { 'comment--abc': { threadId: 'T1', orphan: false } } }, { insert: ' world!' }]);
+    expect(readBlocks(doc)[0]!.children).toHaveLength(1);
+  });
+
+  it('F9: what a block keeps through a Notion read and append, and what it loses (documented in spec §8)', () => {
+    const lossy: Block[] = [
+      blk('numberedListItem', { start: 5 }, [t('beş')]),
+      blk('codeBlock', { language: 'js', wrap: true }, [t('x', { bold: true })]),
+      blk('image', { url: 'https://ornek.test/r.png', previewWidth: 320, alt: 'alt', link: 'https://ornek.test' }),
+      blk('bookmark', { url: 'https://ornek.test/m', title: 'Başlık', description: 'Açıklama' }),
+      blk('paragraph', { textAlignment: 'center', textColor: 'red', backgroundColor: 'yellow' }, [t('ortada')]),
+    ];
+    const r = fromNotionBlocks(lossy.map((b) => asInput(toNotionBlock(b, CTX) as Record<string, unknown>)), id, { origin: ORIGIN });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    const [num, code, image, bookmark, para] = r.blocks;
+    // Kept: the type, the text, the language, the address, the text colour.
+    expect(num!.type).toBe('numberedListItem');
+    expect(code!.props.language).toBe('js');
+    expect(image!.props.url).toBe('https://ornek.test/r.png');
+    expect(bookmark!.props.url).toBe('https://ornek.test/m');
+    expect(para!.props.textColor).toBe('red');
+    // Lost (Notion has no field for them): a list's start, code wrapping and styles, an image's
+    // size, alt text and link, a bookmark's preview, alignment, and the colour kind not shown.
+    expect(num!.props.start).toBeUndefined();
+    expect(code!.props.wrap).toBe(false);
+    expect(code!.content).toEqual([t('x')]);
+    expect([image!.props.previewWidth, image!.props.alt, image!.props.link]).toEqual([0, '', '']);
+    expect([bookmark!.props.title, bookmark!.props.description]).toEqual(['', '']);
+    expect([para!.props.textAlignment, para!.props.backgroundColor]).toEqual(['left', 'default']);
   });
 });
