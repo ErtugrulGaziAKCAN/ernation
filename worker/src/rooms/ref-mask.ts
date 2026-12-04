@@ -4,11 +4,12 @@ import * as Y from 'yjs';
 // What the page room keeps from a reader who cannot see a page the body names (P5b-R43, final
 // review H1): hidden == missing, as export, MCP fetch, /v1 and the version preview mask. The room
 // holds one Yjs document for every reader, so a reader's copy is the room's with the hidden parts
-// left out under the same ids and lengths (as a comment-blind token never gets the `threads` map,
-// P7-R51): a sub-page, page link or inline database block (its whole `blockContainer`: the block,
-// its id, title and nested blocks) and a page mention (the inline element with its id and label).
-// The reference arrives as a deleted item and what is inside it as GC structs: the client's clocks
-// stay gap-free, its neighbours integrate, and it never learns the id or the title. Links in text (an address in a `link` mark) are not masked here: they hold no title.
+// sent as deleted items of the same ids and lengths (as a comment-blind token never gets the
+// `threads` map, P7-R51): the page id and title of a sub-page, page link or inline database block
+// and of a page mention. The block or mention stays in its place and the editor draws it as a page
+// it cannot open, as the REST read's placeholder; the client's clocks stay gap-free and it never
+// learns the id or the title. Links in text (an address in a `link` mark) are not masked here:
+// they hold no title.
 
 /** The attribute naming the page of a reference element, by node name (a mention only for kind `page`). */
 const REF_ATTR: Readonly<Record<string, string>> = { subpage: 'pageId', pageLink: 'pageId', database: 'databaseId', mention: 'id' };
@@ -60,38 +61,36 @@ export function newRefIds(doc: Y.Doc, tr: Y.Transaction): Set<string> {
   return out;
 }
 
-/** How `hiddenRefItem` places an item: 0 visible; 1 the reference itself (its block's container, or the mention); 2 inside one. */
-export type HiddenPlace = 0 | 1 | 2;
+/** The attributes of a reference element a reader who cannot see its page never gets: its page id and title (a linked view's link too). */
+const SECRET: Readonly<Record<string, readonly string[]>> = {
+  subpage: ['pageId', 'label'],
+  pageLink: ['pageId', 'label'],
+  database: ['databaseId', 'linkId'],
+  mention: ['id', 'label'],
+};
+
+/** True when `el` is a reference to a page of `hidden`. */
+const refersTo = (el: Y.XmlElement, hidden: ReadonlySet<string>): boolean => {
+  const id = refOfElement(el);
+  return id !== null && hidden.has(id);
+};
 
 /**
- * The predicate `withoutItems` and the write guard use for a reader who cannot see the pages of
- * `hidden`: where an item sits against the references to them (a reference block's
- * `blockContainer` with everything in it, or a page mention with its attributes). The reference
- * itself is sent as a deleted item (it keeps its place in its list, so the reader's next neighbours
- * integrate), everything inside it as GC structs (Yjs drops nothing a reader's view needs).
+ * For a reader who cannot see the pages of `hidden`: true for an item that is a secret attribute
+ * (`SECRET`: the page id, the title) of a reference element naming one of them. The room sends it
+ * as a deleted map entry: the reader's block stays where it is, with no id and no title, and the
+ * editor draws it as it draws a page it cannot open ("Erişilemeyen sayfa", a database block's "no
+ * access" note). The entry keeps its place, so a later value of the same attribute integrates.
  */
-export function hiddenRefItem(hidden: ReadonlySet<string>): (item: Y.Item) => HiddenPlace {
-  const hides = (t: Y.XmlElement): boolean => {
-    if (t.nodeName === 'blockContainer') {
-      const first = t.length > 0 ? t.get(0) : null;
-      if (!(first instanceof Y.XmlElement)) return false;
-      const id = refOfElement(first);
-      return id !== null && hidden.has(id);
-    }
-    const id = refOfElement(t);
-    return id !== null && hidden.has(id);
-  };
-  const under = (start: unknown): boolean => {
-    let t = start;
-    while (t instanceof Y.AbstractType) {
-      if (t instanceof Y.XmlElement && hides(t)) return true;
-      if (t._item === null) return false;
-      t = t._item.parent;
-    }
-    return false;
-  };
-  return (item: Y.Item): HiddenPlace => {
-    if (under(item.parent)) return 2;
-    return item.content instanceof Y.ContentType && item.content.type instanceof Y.XmlElement && hides(item.content.type) ? 1 : 0;
+export function hiddenRefItem(hidden: ReadonlySet<string>): (item: Y.Item) => boolean {
+  return (item: Y.Item): boolean =>
+    item.parentSub !== null && item.parent instanceof Y.XmlElement && (SECRET[item.parent.nodeName]?.includes(item.parentSub) ?? false) && refersTo(item.parent, hidden);
+}
+
+/** For the write guard: true when a new value of attribute `key` on the element of `held` (its item) would set a secret attribute of a hidden reference. */
+export function hiddenRefSlot(hidden: ReadonlySet<string>): (held: Y.Item, key: string) => boolean {
+  return (held: Y.Item, key: string): boolean => {
+    const el = held.content instanceof Y.ContentType ? held.content.type : null;
+    return el instanceof Y.XmlElement && (SECRET[el.nodeName]?.includes(key) ?? false) && refersTo(el, hidden);
   };
 }

@@ -25,7 +25,7 @@ import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutItems } from './threads-guard';
-import { docRefIds, hiddenRefItem, newRefIds } from './ref-mask';
+import { docRefIds, hiddenRefItem, hiddenRefSlot, newRefIds } from './ref-mask';
 import { roomTiming, type RoomTiming } from './timing';
 import { VISIBLE_SQL } from '../export/export';
 
@@ -645,7 +645,7 @@ export class PageRoom extends YServer {
     return commentBlind(c) || this.hiddenFor(c).size > 0;
   }
 
-  /** `update` (items the room holds) as connection `c` may receive it: its hidden parts as GC structs. */
+  /** `update` (items the room holds) as connection `c` may receive it: threads as GC structs (comment-blind), hidden references' ids and titles as deleted entries. */
   private maskFor(c: Connection, update: Uint8Array): Uint8Array {
     const hidden = this.hiddenFor(c);
     return withoutItems(this.document, update, { threads: commentBlind(c), ...(hidden.size > 0 ? { hide: hiddenRefItem(hidden) } : {}) });
@@ -896,9 +896,9 @@ export class PageRoom extends YServer {
         }
         if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
           const hidden = this.hiddenFor(connection);
-          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d), hidden.size > 0 ? hiddenRefItem(hidden) : undefined);
+          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d), hidden.size > 0 ? { item: hiddenRefItem(hidden), slot: hiddenRefSlot(hidden) } : undefined);
           if (verdict === 'hidden') {
-            // It builds on or deletes a reference its client never got (P5b-R43): only a forged update does.
+            // It changes the id or title of a reference its client never got (P5b-R43): only a forged update does.
             console.warn('ROOM_HIDDEN_WRITE_REFUSED', this.name);
             closeQuietly(connection, 4400, 'hidden_write_refused');
             return;

@@ -77,6 +77,20 @@ const contentOf = async (who: Who, page: string, format: 'markdown' | 'json') =>
 /** Every byte the client's document holds, as text: titles and ids show in it when the room sent them. */
 const docText = (c: RoomClient) => new TextDecoder().decode(Y.encodeStateAsUpdate(c.doc));
 
+/** The reference elements (`subpage`, `pageLink`, `mention`) of a client's body, with the attributes it holds. */
+function refsIn(c: RoomClient): { node: string; attrs: Record<string, unknown> }[] {
+  const out: { node: string; attrs: Record<string, unknown> }[] = [];
+  const walk = (t: Y.XmlElement | Y.XmlFragment) => {
+    for (const x of t.toArray()) {
+      if (!(x instanceof Y.XmlElement)) continue;
+      if (['subpage', 'pageLink', 'mention', 'database'].includes(x.nodeName)) out.push({ node: x.nodeName, attrs: x.getAttributes() as Record<string, unknown> });
+      walk(x);
+    }
+  };
+  walk(c.doc.getXmlFragment(FRAGMENT));
+  return out;
+}
+
 describe('GET /api/pages/:id/content masks references the session reader cannot see (P5b-R43)', () => {
   it('a grant-only guest reads row A without its sub-page, the mentioned page or the page link', async () => {
     expect(await send('GET', `/api/pages/${fx.sub}`, g).then((r) => r.status)).toBe(404);
@@ -101,7 +115,7 @@ describe('GET /api/pages/:id/content masks references the session reader cannot 
 });
 
 describe('the page room sends a reader no reference they cannot see (P5b-R43)', () => {
-  it('the grant-only guest syncs row A without the hidden blocks; the owner gets them', async () => {
+  it('the grant-only guest syncs row A with the hidden references as placeholders (no id, no title); the owner gets them', async () => {
     const guest = await connectRoom(fx.a, { cookie: g.cookie });
     const own = await connectRoom(fx.a, { cookie: owner.cookie });
     try {
@@ -110,6 +124,9 @@ describe('the page room sends a reader no reference they cannot see (P5b-R43)', 
       const seen = docText(guest);
       expect(seen).toContain('Görünür satır metni');
       for (const secret of [SECRET_A, SECRET_MENTION, fx.sub, fx.hiddenPage]) expect(seen, secret).not.toContain(secret);
+      // The blocks and the mention keep their places, without their page id and title: the editor draws "Erişilemeyen sayfa".
+      expect(refsIn(guest).map((r) => r.node).sort()).toEqual(['mention', 'pageLink', 'subpage']);
+      for (const r of refsIn(guest)) for (const k of ['pageId', 'id', 'label']) expect(r.attrs[k], `${r.node}.${k}`).toBeUndefined();
       const all = docText(own);
       for (const secret of [SECRET_A, SECRET_MENTION, fx.sub, fx.hiddenPage]) expect(all, secret).toContain(secret);
       expect(guest.closed).toBeNull();
@@ -169,8 +186,9 @@ describe('the page room sends a reader no reference they cannot see (P5b-R43)', 
       await writer.synced;
       await own.synced;
       expect(docText(writer)).not.toContain(s);
-      // Honest edits: a paragraph before everything the writer sees (its right neighbour is the hidden
-      // block, which the writer holds as a deleted item) and one at the end reach the owner.
+      // The hidden block is there for the writer, with no page id.
+      expect(refsIn(writer)).toEqual([{ node: 'subpage', attrs: {} }]);
+      // Honest edits: a paragraph before everything (its right neighbour is the hidden block) and one at the end reach the owner.
       const group = writer.doc.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
       const block = (text: string) => {
         const container = new Y.XmlElement('blockContainer');
@@ -185,20 +203,34 @@ describe('the page room sends a reader no reference they cannot see (P5b-R43)', 
       await until(() => docText(own).includes('Yazarın eki') && docText(own).includes('Yazarın başı'), 5000, "the writer's edits in the owner's document");
       expect(docText(writer)).toContain('Baş');
       expect(writer.closed).toBeNull();
-      // A forged deletion of the hidden block's container (its id from the room's own state) is refused.
-      const ownGroup = own.doc.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
-      const hidden = ownGroup.toArray().find((c) => c instanceof Y.XmlElement && (c.toArray()[0] as Y.XmlElement | undefined)?.getAttribute('pageId') === s) as Y.XmlElement;
-      expect(hidden).toBeTruthy();
+      // A forged rewrite of the hidden block's page id (built on the room's own state) is refused: it would change a reference the writer never saw.
       const forged = new Y.Doc();
       Y.applyUpdate(forged, Y.encodeStateAsUpdate(own.doc));
       const before = Y.encodeStateVector(forged);
-      const target = (forged.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).toArray().findIndex((c) => c instanceof Y.XmlElement && (c.toArray()[0] as Y.XmlElement | undefined)?.getAttribute('pageId') === s);
-      (forged.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).delete(target, 1);
+      const findRef = (doc: Y.Doc) => {
+        const group = doc.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
+        return group.toArray().map((c) => (c as Y.XmlElement).toArray()[0]).find((x) => x instanceof Y.XmlElement && x.getAttribute('pageId') === s) as Y.XmlElement;
+      };
+      findRef(forged).setAttribute('pageId', '');
       writer.sendRaw(updateMessage(Y.encodeStateAsUpdate(forged, before)));
       await until(() => writer.closed !== null, 5000, 'the refusal');
       expect(writer.closed?.code).toBe(4400);
       await own.roundTrip();
-      expect(docText(own)).toContain(s);
+      expect(findRef(own.doc)).toBeTruthy();
+
+      // Deleting the block it sees (as the editor's delete key does) stays allowed.
+      const again = await connectRoom(p, { cookie: m.cookie });
+      try {
+        await again.synced;
+        const g2 = again.doc.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement;
+        const at = g2.toArray().findIndex((c) => ((c as Y.XmlElement).toArray()[0] as Y.XmlElement | undefined)?.nodeName === 'subpage');
+        expect(at).toBeGreaterThanOrEqual(0);
+        again.doc.transact(() => g2.delete(at, 1));
+        await until(() => findRef(own.doc) === undefined, 5000, 'the deletion in the owner\'s document');
+        expect(again.closed).toBeNull();
+      } finally {
+        again.close();
+      }
     } finally {
       writer.close();
       own.close();
