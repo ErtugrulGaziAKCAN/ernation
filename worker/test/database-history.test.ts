@@ -312,7 +312,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     const [d] = await rows(db, [{ title: 'D sonradan' }]);
     const res = await restore(db, v!.id);
     expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-    expect(await json(res)).toEqual({ restored: 2, trashed: 1, recreated: 1, skipped: 0 });
+    expect(await json(res)).toEqual({ restored: 2, trashed: 1, recreated: 1, skipped: 0, left: 0 });
     const got = await json(await send('GET', `/api/databases/${db}`, ali));
     expect(got.database.schema.properties.map((p: { id: string }) => p.id)).toContain(not);
     expect(await stored(a!.id)).toMatchObject({ title: 'A', trashed_at: null, props: { [adet]: 1, [not]: text('a notu') } });
@@ -400,7 +400,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     const [v] = await versions(db);
     await purge(made.map((r) => r.id));
     const res = await restore(db, v!.id);
-    expect(await json(res)).toEqual({ restored: 0, trashed: 0, recreated: 20, skipped: 2 });
+    expect(await json(res)).toEqual({ restored: 0, trashed: 0, recreated: 20, skipped: 2, left: 0 });
     const back = await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(db).first<number>('n');
     expect(back).toBe(20);
   });
@@ -609,7 +609,7 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
       e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full'), (?1, ?3, 'view')`).bind(`c:${b!.id}`, `u:${ali.id}`, `u:${can.id}`),
     ]);
     const res = await restore(db, v!.id, can);
-    expect(await json(res)).toEqual({ restored: 1, trashed: 0, recreated: 0, skipped: 1 });
+    expect(await json(res)).toEqual({ restored: 1, trashed: 0, recreated: 0, skipped: 1, left: 0 });
     expect((await stored(a!.id))!.props[adet]).toBe(1);
     expect((await stored(b!.id))!.props[adet]).toBe(2);
   });

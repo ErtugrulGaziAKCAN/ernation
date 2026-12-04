@@ -1,8 +1,9 @@
 import {
   atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, markdownToBlocks, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
-  type ContentEdit, type ErrorCode, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
+  type ContentEdit, type ErrorCode, type ErrorParams, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { checkLevel, hidesTemplates, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import type { AuthUser } from '../auth/session';
@@ -20,6 +21,7 @@ import { copyFits } from '../rooms/flush';
 import { sendPageMeta } from '../rooms/page-room';
 import { resolveDatabase } from './databases';
 import { v1Json, v1User } from './door';
+import { notionErrorResponse } from './errors';
 
 // /v1/pages (Plan 7 Task 4, spec §8): Notion's page object (shared/src/notion toNotionPage) over
 // the functions /api and MCP use: page writes (pages/write.ts), row values (the Workspace DO's
@@ -348,8 +350,9 @@ async function checkNewBody(db: D1Database, me: AuthUser, markdown: string, orig
 // --- changing a page ----------------------------------------------------------------------------------
 
 /**
- * PATCH /v1/pages/:id (`update_content`) `{ properties?, icon?, cover?, is_locked?, in_trash? |
- * archived?, properties_if_unchanged_since? }`: a trashed page comes back first and goes to the
+ * PATCH /v1/pages/:id (`update_content`) `{ parent?, properties?, icon?, cover?, is_locked?, in_trash? |
+ * archived?, properties_if_unchanged_since? }`: a `parent` moves the page first, as POST
+ * /v1/pages/:id/move (into a database: its row; Task 4b), and comes without properties or trash; a trashed page comes back first and goes to the
  * trash last; unlocking comes before the other writes and locking after them. A row's properties
  * (its title included) are one `writeValues` call, checked against `properties_if_unchanged_since`
  * (409 `page_conflict`, P4-R23); a page's title, icon, cover and lock one `patchPage` call.
@@ -368,6 +371,11 @@ v1Pages.patch('/:id', async (c) => {
   if (body.in_trash !== undefined && body.archived !== undefined && body.in_trash !== body.archived) fail(400, 'invalid_request');
   const trash = (body.in_trash ?? body.archived) as boolean | undefined;
   if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_request');
+  // A new parent (Notion's move, Task 4b) is the first write; properties then go by where the page
+  // lands (P7-R91). A trashed page does not move, and a properties clock has no row to hold against
+  // before the move: neither comes with a parent.
+  if (body.parent !== undefined && (trash !== undefined || since !== undefined)) fail(400, 'invalid_request');
+  const target = body.parent === undefined ? undefined : await moveTargetOf(c, me, body.parent);
   const fields: Record<string, unknown> = {};
   const iconIn = body.icon === undefined ? undefined : imageIn(body.icon, true, 'invalid_icon', origin);
   const coverIn = body.cover === undefined ? undefined : imageIn(body.cover, false, 'invalid_cover', origin);
@@ -379,8 +387,19 @@ v1Pages.patch('/:id', async (c) => {
   const { m, access } = await readAccess(db, me, id);
   const level = access.level;
   const isRow = m.kind === 'row';
+  // Where the properties go: the target database's new row (its schema, nothing stored yet), a page
+  // (its title only), or, without a move or into its own database, where the page is now.
+  const landsIn = target === undefined || (isRow && m.parent_id === target.id) ? null : target;
   let rowWrite: { title?: string; titleId?: string; values: Record<string, unknown> } | null = null;
-  if (Object.keys(properties).length > 0) {
+  if (Object.keys(properties).length > 0 && landsIn) {
+    if (landsIn.schema) {
+      rowWrite = await valuesIn(db, me, landsIn.schema, properties, {}, origin);
+      if (rowWrite.title !== undefined) pageTitle(rowWrite.title);
+    } else {
+      const title = plainTitle(properties);
+      if (title !== undefined) fields.title = pageTitle(title);
+    }
+  } else if (Object.keys(properties).length > 0) {
     if (isRow) {
       const read = await readRow(c.env, me, id);
       rowWrite = await valuesIn(db, me, read.database.schema, properties, read.row.values, origin);
@@ -408,12 +427,13 @@ v1Pages.patch('/:id', async (c) => {
 
   const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
   const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
-  if (restoring) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
-  const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
+  if (target !== undefined) await movePage(db, me, id, { parent: { kind: 'page', id: target.id } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)), { env: c.env });
   // Staged uploads (Task 7) attach to the page just before the write that names them; an attach
   // whose write does not land is undone (the upload is staged again).
   const undos: (() => Promise<void>)[] = [];
   try {
+    if (restoring) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
+    const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
     for (const key of ['icon', 'cover'] as const) {
       const upload = uploads[key];
       if (upload === undefined) continue;
@@ -433,33 +453,75 @@ v1Pages.patch('/:id', async (c) => {
       unwrap(await workspace(c.env).writeValues(callerOf(me), id, files.values, { ...(since !== undefined ? { ifUnchangedSince: since } : {}), notion: { origin } }));
       undos.length = 0;
     }
+    if (body.is_locked === true) await patch({ locked: true });
+    if (trashing) await trashPage(db, me, id, c.env);
   } catch (e) {
     await undoAll(undos);
-    throw e;
+    // After a move every knowable refusal was checked already (P7-R64); what is left (a write that
+    // raced, the DO's own value checks, an upload refused) leaves the move standing: undoing it would
+    // be a second move that can fail too and, out of a database, cannot bring the values back. The
+    // error says the page moved (`ernation_partial`), so the client reads it again (P7-R91).
+    if (target === undefined || !(e instanceof HTTPException)) throw e;
+    return partialMove(e, id);
   }
-  if (body.is_locked === true) await patch({ locked: true });
-  if (trashing) await trashPage(db, me, id, c.env);
   return readPage(c, me, id);
 });
 
+/** A refusal after a PATCH's move (P7-R91): Notion's error object, plus `ernation_partial: { moved: true, page_id }`. */
+async function partialMove(e: HTTPException, id: string): Promise<Response> {
+  const res = e.getResponse();
+  let body: { code?: unknown; params?: unknown } = {};
+  try {
+    body = (await res.json()) as typeof body;
+  } catch {
+    // not one of ours
+  }
+  const code = typeof body.code === 'string' ? body.code : 'unexpected';
+  const params = body.params && typeof body.params === 'object' ? (body.params as ErrorParams) : undefined;
+  return notionErrorResponse(res.status, code, params, {}, { ernation_partial: { moved: true, page_id: id } });
+}
+
+/**
+ * The page a Notion `parent` names as a move's target: `page_id` a page (or a database), `data_source_id`
+ * or `database_id` a database (Task 3's resolver) whose row the page becomes (Task 4b), with that
+ * database's schema (the values a PATCH writes after the move are checked against it, P7-R91). A
+ * hidden or missing target answers 404 before its schema is read. ErNation keeps every page in a
+ * teamspace or a private section, so a workspace parent is refused (400 `workspace_parent`).
+ */
+async function moveTargetOf(c: Context<AppEnv>, me: AuthUser, raw: unknown): Promise<{ id: string; schema: Schema | null }> {
+  const parent = isObj(raw) ? raw : fail(400, 'invalid_parent');
+  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
+  const ref = parent.page_id ?? parent.data_source_id ?? parent.database_id;
+  if (ref === undefined) fail(400, 'invalid_parent');
+  const db = c.env.DB;
+  const schemaStmt = (id: string) => db.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(id);
+  const schemaOf = (r: D1Result | undefined) => {
+    const text = (r?.results[0] as { schema: string } | undefined)?.schema;
+    return text ? (JSON.parse(text) as Schema) : null;
+  };
+  if (parent.page_id === undefined) {
+    const { id, extra } = await resolveDatabase(c, me, typeof ref === 'string' ? ref : '', (dbId) => [schemaStmt(dbId)]);
+    return { id, schema: schemaOf(extra[0]) };
+  }
+  const id = uuidOf(ref) ?? fail(404, 'page_not_found');
+  const { access, extra } = await pageAccess(db, me, id, [schemaStmt(id)]);
+  const target = checkLevel(access, 'view');
+  if (target.page.trashed_at !== null) fail(404, 'page_not_found');
+  return { id, schema: target.page.kind === 'database' ? schemaOf(extra[0]) : null };
+}
+
 /**
  * POST /v1/pages/:id/move (`update_content`) `{ parent: { page_id } | { data_source_id } |
- * { database_id } | { type: 'workspace' } }`: under another page through `movePage` (its subpage
- * block moves along, F7). ErNation keeps every page in a teamspace or a private section, so a
- * workspace parent is refused (400 `workspace_parent`: the app or MCP move-pages move to a
- * teamspace); a database parent follows movePage's rule (rows do not move and pages do not become rows yet).
+ * { database_id } | { type: 'workspace' } }` through `movePage` (its subpage block moves along,
+ * F7): under a page; under a database the page becomes its row, and a row moved under a page
+ * becomes a page (Task 4b, as Notion).
  */
 v1Pages.post('/:id/move', async (c) => {
   const me = v1User(c, 'update_content');
   const id = idOf(c.req.param('id'));
   const body = await bodyOf(c);
-  const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
-  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
-  const raw = parent.page_id ?? parent.data_source_id ?? parent.database_id;
-  if (raw === undefined) fail(400, 'invalid_parent');
-  // A data source id names its database (Task 3's resolver); movePage then gives its rule for a database parent.
-  const target = parent.page_id === undefined ? (await resolveDatabase(c, me, typeof raw === 'string' ? raw : '')).id : uuidOf(raw) ?? fail(404, 'page_not_found');
-  await movePage(c.env.DB, me, id, { parent: { kind: 'page', id: target } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)));
+  const target = await moveTargetOf(c, me, body.parent);
+  await movePage(c.env.DB, me, id, { parent: { kind: 'page', id: target.id } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)), { env: c.env });
   return readPage(c, me, id);
 });
 

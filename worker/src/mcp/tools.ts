@@ -1245,18 +1245,18 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
   },
 };
 
-const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof PARENT; after: typeof AFTER }>> = {
+const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof ROW_PARENT; after: typeof AFTER }>> = {
   name: 'move-pages',
   capability: 'update_content',
   title: 'Move pages',
   description:
-    'Move up to 3 pages (with everything under them) to a teamspace, your private section or under another page, in the order given. Needs full access on each page and edit on the target; a page never goes under its own child. Moving into your private section removes other people’s access to it: ask first. / Türkçe: En çok 3 sayfayı alt sayfalarıyla taşır; özel bölüme taşımak başkalarının erişimini kaldırır.',
+    'Move up to 3 pages (with everything under them) to a teamspace, your private section, under another page or into a database, in the order given. Into a database a page becomes its row (its title kept, other properties empty or at their defaults; a database goes under a new row named after it); a row moved anywhere else becomes a page and loses its property values (relations naming it are removed). Needs full access on each page and edit on the target (and on a row’s own database); a page never goes under its own child; templates stay in their database. Moving into your private section removes other people’s access to it: ask first. / Türkçe: En çok 3 sayfayı alt sayfalarıyla taşır; veritabanına taşınan sayfa satır olur, dışarı taşınan satır sayfa olur ve alan değerlerini kaybeder; özel bölüme taşımak başkalarının erişimini kaldırır.',
   inputSchema: z.object({
     ids: z.array(PAGE_ID).min(1).max(MAX_MOVE).describe('Pages to move, in order. / Taşınacak sayfalar.'),
-    parent: PARENT,
+    parent: ROW_PARENT,
     after: AFTER,
   }),
-  annotations: { readOnlyHint: false, destructiveHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true },
   async run(ctx, { ids: ids_, parent, after }) {
     // Every row address of the call in one D1 call: 3 moves are 8 round trips with one (MAX_MOVE).
     const ids = await resolveIds(ctx, [...ids_, parent.type === 'teamspace' ? undefined : parent.id, after]);
@@ -1267,7 +1267,10 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
       const id = ids(raw);
       try {
         const { page } = JSON.parse(
-          await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id))),
+          await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id)), {
+            env: ctx.env,
+            ...(parent.type === 'database' || parent.type === 'page' ? { expect: parent.type } : {}),
+          }),
         ) as { page: PageJson };
         moved.push(pageOut(ctx.origin, page));
         prev = id;
