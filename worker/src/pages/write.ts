@@ -3,7 +3,7 @@ import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
 import {
-  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
+  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, templateFreeSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
@@ -1004,7 +1004,8 @@ function favoriteSlotStmt(db: D1Database, uid: string, pageId: string, after: Af
 export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, body: Record<string, unknown>) {
   if (!UUID.test(pageId)) fail(404, 'page_not_found');
   const after = parseAfter(body.after);
-  const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0)`;
+  // A token finds no template content (P7-R68, final review F2): as a missing page, and nothing written.
+  const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0${isAgent(me) ? ` AND ${templateFreeSql('p')}` : ''})`;
   const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
   const [vis, slot] = await db.batch([
     db.prepare(`SELECT ${visible} AS ok, ${isFavorite} AS fav`).bind(me.id, pageId),
@@ -1031,10 +1032,12 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
 /** DELETE /api/favorites/:pageId: removing a favorite that is not there changes nothing. One D1 call. */
 export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: string) {
   if (!UUID.test(pageId)) return { ok: true };
+  // A token's favorite of template content does not exist for it (P7-R68, final review F2): left as it is.
+  const free = isAgent(me) ? ` AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = ?2 AND NOT ${templateFreeSql('t')})` : '';
   await db.batch([
     changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
-      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
-    db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)${free}`, [me.id, pageId]),
+    db.prepare(`DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2${free}`).bind(me.id, pageId),
     bumpSeq(db),
   ]);
   return { ok: true };
@@ -1209,7 +1212,10 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   if (!UUID.test(id)) fail(404, 'page_not_found');
   const now = Date.now();
   const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
-  const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}`);
+  // A token finds no template content (P7-R68): the statements below run in the access check's own
+  // batch, so their SQL refuses a template root itself (final review F2: a token's 404 had purged it).
+  const tokenRule = isAgent(me) ? ` AND ${templateFreeSql('r')}` : '';
+  const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}${tokenRule}`);
   const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
   const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)

@@ -1332,7 +1332,7 @@ export class PageRoom extends YServer {
     if (ids.length > 0) {
       try {
         // An agent (a token or AI connection) sees no template content (P7-R68): it is a missing page.
-        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string }>()).results.map((r) => r.id));
+        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, { templates: by.agent !== true }).all<{ id: string }>()).results.map((r) => r.id));
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
         return editRefused(503, 'content_save_retry');
@@ -1506,7 +1506,7 @@ export class PageRoom extends YServer {
     const ids = refIdsOf(blocks.map((b) => ({ ...b, children: [] })), view.origin).filter((id) => id !== view.pageId);
     const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     if (ids.length > 0) {
-      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, { templates: !view.agent }).all<{ id: string; title: string; kind: string; has_body: number }>();
       for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
     }
     const c = this.clock;
@@ -1676,7 +1676,7 @@ export class PageRoom extends YServer {
     if (ids.length > 0) {
       try {
         // An agent sees no template content (P7-R68): it is a missing page.
-        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, { templates: !view.agent }).all<{ id: string; title: string; kind: string; has_body: number }>();
         for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));

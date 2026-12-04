@@ -4,7 +4,7 @@ import {
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { checkLevel, hidesTemplates, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
+import { checkLevel, pageAccess, rankOnPageSql, templatesFor, visibleIdsStmt, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 import {
@@ -99,7 +99,7 @@ async function readRow(env: Env, me: AuthUser, id: string): Promise<RowRead> {
 /** What the caller sees of the pages `ids` name (one D1 call, none when no id); template content reads as missing for a token (P7-R68). */
 async function viewOf(db: D1Database, me: AuthUser, ids: string[]): Promise<{ seen: Set<string> }> {
   if (ids.length === 0) return { seen: new Set() };
-  const vis = await visibleIdsStmt(db, ids, me.id, hidesTemplates(me)).all<{ id: string }>();
+  const vis = await visibleIdsStmt(db, ids, me.id, templatesFor(me)).all<{ id: string }>();
   return { seen: new Set(vis.results.map((r) => r.id)) };
 }
 

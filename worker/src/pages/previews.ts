@@ -1,6 +1,6 @@
 import { maskBlocks, refIdsOf, type Block } from '@ernation/shared';
 import { Hono } from 'hono';
-import { rankOnPageSql } from '../acl/acl';
+import { hidesTemplates, rankOnPageSql, templateFreeSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { langOf, visibleIds } from '../content/content';
@@ -51,12 +51,13 @@ const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' 
  * (by id) and its first blocks taken by index, kept while their running JSON size stays within
  * PREVIEW_BYTES (plain expressions: a window or `json_each` would read a temporary row per block,
  * review M1/M12): a page out of reach never has its body read or copied (re-review N1). With the
- * body's own edit time (review M2).
+ * body's own edit time (review M2). A token asks no template content (`noTemplates`, P7-R68): left out
+ * as a missing page (final review F2).
  */
-const PREVIEWS_SQL = `
+const previewsSql = (noTemplates: boolean) => `
 WITH pg AS MATERIALIZED (
   SELECT p.id, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
-  FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))
+  FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}
 ),
 acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
 SELECT json_object('previews', COALESCE(json_group_array(json_object('id', x.id, 'edited_at', x.edited_at, 'blocks', json(x.blocks))), json('[]'))) AS answer
@@ -77,7 +78,7 @@ previews.post('/', async (c) => {
   if (!Array.isArray(ids) || ids.length > MAX_PREVIEW_IDS || ids.some((id) => typeof id !== 'string' || !UUID.test(id))) fail(400, 'invalid_request');
   const unique = [...new Set(ids as string[])];
   if (unique.length === 0) return c.json({ previews: [] });
-  const row = await c.env.DB.prepare(PREVIEWS_SQL).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
+  const row = await c.env.DB.prepare(previewsSql(hidesTemplates(me))).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
   const answer = await masked(c.env.DB, me, row?.answer ?? '{"previews":[]}', new URL(c.req.url).origin, langOf(c.req.header('accept-language')));
   return c.body(answer, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });

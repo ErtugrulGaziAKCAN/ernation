@@ -34,12 +34,12 @@ export function addressesStmt(db: D1Database, addresses: string[], userId: strin
   });
   return db.prepare(
     `SELECT * FROM (
-       SELECT x.a, p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?2')} AS r
+       SELECT x.a, p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?2')} AS r, (p.template OR p.under_template) AS tpl
        FROM (SELECT value ->> '$[0]' AS a, value ->> '$[1]' AS prefix, value ->> '$[2]' AS n FROM json_each(?1)) x
        CROSS JOIN databases d CROSS JOIN pages p
        WHERE d.uid_prefix = x.prefix AND p.parent_id = d.page_id AND p.unique_num = x.n AND p.kind = 'row'
        UNION ALL
-       SELECT s.value AS a, p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?2')} AS r
+       SELECT s.value AS a, p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?2')} AS r, (p.template OR p.under_template) AS tpl
        FROM json_each(?3) s CROSS JOIN databases d CROSS JOIN pages p
        WHERE d.data_source_id = s.value AND p.id = d.page_id AND p.kind = 'database')
      WHERE r > 0`,
@@ -53,4 +53,5 @@ export function addressesStmt(db: D1Database, addresses: string[], userId: strin
  */
 export const dataSourceStmt = (db: D1Database, id: string, userId: string): D1PreparedStatement => addressesStmt(db, [], userId, [id]);
 
-export type AddressRow = { a: string; id: string; parent_id: string; kind: string; trashed_at: number | null; acl_id: string; r: number };
+/** `tpl`: template content (P6-R68), which a token caller never finds (P7-R68). */
+export type AddressRow = { a: string; id: string; parent_id: string; kind: string; trashed_at: number | null; acl_id: string; r: number; tpl: number };
