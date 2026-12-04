@@ -191,10 +191,7 @@ test('the permanent-delete dialog says backups keep the page for up to 6 months'
 });
 
 test("the Import tab's Bakım help points to Settings › Yedekler", async () => {
-  // Plan 8 Task 12's "Bakım › Odaları D1'den yeniden yükle" (data-testid import-maintenance) is not on
-  // this branch yet (p9-task3 is cut from plan-09-backup, Plan 8 Tasks 11–12 excluded). Its help text
-  // takes `settings.importer.backupsHint` when Task 12 merges; this test runs from then on.
-  test.fixme(true, 'Plan 8 Task 12 (the Bakım section) has not merged into this branch');
+  // Plan 8 Task 12's Bakım section (data-testid import-maintenance) shows `settings.importer.backupsHint`.
   await settingsRow(owner).click();
   await settings(owner).getByRole('tab', { name: "Notion'dan taşıma" }).click();
   await expect(settings(owner).getByTestId('import-maintenance')).toContainText('Yedekten geri dönüş için: Ayarlar › Yedekler.');

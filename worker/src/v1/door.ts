@@ -3,7 +3,7 @@ import type { Context, MiddlewareHandler } from 'hono';
 import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
 import { bearerToken, OAUTH_BEARER, requireCapability, tokenLookup, type AuthUser } from '../auth/session';
-import { maintenanceApplies } from '../maintenance';
+import { maintenanceApplies, restoreModeOn } from '../maintenance';
 import type { AppEnv } from '../env';
 import { apiCapabilityRow } from './api-capability';
 import { NOTION_VERSION, V1_HEADERS } from './errors';
@@ -45,7 +45,7 @@ export const v1Door: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (!user || !user.connection) fail(401, 'session_required');
   if (user.status === 'pending') fail(403, 'account_pending');
   // The owner's maintenance (P8-R101): /v1 writes wait, reads go on.
-  if (write && maintenance) fail(503, 'maintenance');
+  if (write && (maintenance || restoreModeOn(c.env))) fail(503, 'maintenance');
   if (c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true; // the rate limit may trust this token now
   c.set('user', user);
   c.set('lang', (c.req.header('accept-language') ?? '').trim().toLowerCase().startsWith('en') ? 'en' : 'tr');

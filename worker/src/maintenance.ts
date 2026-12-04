@@ -49,6 +49,17 @@ export function maintenanceApplies(method: string, path: string): boolean {
   return caps.length === 0 || caps.some((c) => !READ_CAPABILITIES.has(c));
 }
 
+/**
+ * `RESTORE_MODE` (a Worker secret, Plan 9 Task 6) set to `on`: the workspace being restored is read-only to
+ * everyone but the backup key, as under the owner's flag, and the restore routes exist (backup/restore.ts).
+ */
+export const restoreModeOn = (env: { RESTORE_MODE?: string }): boolean => env.RESTORE_MODE === 'on';
+
+/** Whether writes wait: the owner's flag or a restore in progress (one D1 read; none when RESTORE_MODE is on). */
+export async function isMaintenance(env: { DB: D1Database; RESTORE_MODE?: string }): Promise<boolean> {
+  return restoreModeOn(env) || (await maintenanceOn(env.DB));
+}
+
 /** One D1 read of the flag (MCP write tools, the routes that read nothing else first). */
 export async function maintenanceOn(db: D1Database): Promise<boolean> {
   return maintenanceIn(await db.prepare(MAINTENANCE_SQL).all());

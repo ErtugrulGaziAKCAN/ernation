@@ -35,7 +35,9 @@ export type LaggingRoom = { page_id: string; since: number; reason: 'too_large' 
  */
 export type BackupReport =
   | { kind: 'nightly'; ok: true; started_at: number; finished_at: number; manifest: string; bytes: number; files: number }
-  | { kind: 'nightly'; ok: false; started_at: number; finished_at: number; code: string };
+  | { kind: 'nightly'; ok: false; started_at: number; finished_at: number; code: string }
+  /** A restore drill's result (`restore`, `check`, Plan 9 Task 6). */
+  | { kind: 'drill'; ok: boolean; started_at: number; finished_at: number; manifest?: string; code?: string };
 
 /** A report code: Task 3 takes `[a-z_]{1,40}` only. */
 export const REPORT_CODE = /^[a-z_]{1,40}$/;
@@ -124,6 +126,69 @@ export class Target {
   async roomState(pageId: string): Promise<Buffer | null> {
     const res = await this.#send(`/rooms/${encodeURIComponent(pageId)}/state`, {}, true);
     return res ? Buffer.from(await res.arrayBuffer()) : null;
+  }
+
+  // Restore (Plan 9 Task 6): the door's `/restore/*` routes, which exist only while RESTORE_MODE is on, and
+  // the live-workspace helpers a restore and a heal share.
+
+  /**
+   * `POST /restore/open`: the target's migrations; resumes an open restore of the same night (another night's
+   * manifest id is refused, 409 `restore_manifest_mismatch`). `closed`: the close batch already ran.
+   */
+  restoreOpen(manifest: string): Promise<{ schema_version: string; migrations: string[]; closed: boolean }> {
+    return this.#json('/restore/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ manifest }) });
+  }
+
+  /** `POST /restore/rows/:table`: one body (a JSON array of rows, ≤ RESTORE_BODY_BYTES). */
+  restoreRows(table: string, body: string): Promise<{ inserted: number; rows_written: number }> {
+    return this.#json(`/restore/rows/${encodeURIComponent(table)}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+  }
+
+  /** `POST /restore/cell/...`: one hex piece of a big cell, from `offset` source bytes; `last` joins them. */
+  async restoreCell(table: string, column: string, key: Cursor, offset: number, hex: string, last: boolean): Promise<void> {
+    const path = `/restore/cell/${encodeURIComponent(table)}/${encodeURIComponent(column)}?key=${encodeURIComponent(JSON.stringify(key))}&offset=${offset}${last ? '&last=1' : ''}`;
+    await (await this.#send(path, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: hex }))!.body?.cancel();
+  }
+
+  /** `PUT /restore/files/:id`: a file's bytes into the shard its row names; false when its bytes are already there (409 `file_exists`). */
+  async putFile(id: string, page: string, size: number, bytes: Uint8Array): Promise<boolean> {
+    try {
+      await (await this.#send(`/restore/files/${encodeURIComponent(id)}?page=${encodeURIComponent(page)}&size=${size}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: bytes }))!.body?.cancel();
+      return true;
+    } catch (e) {
+      if (e instanceof TargetError && e.code === 'file_exists') return false;
+      throw e;
+    }
+  }
+
+  /** `PUT /restore/rooms/:id/state`: a room's whole state into an empty room. */
+  async putRoomState(pageId: string, bytes: Uint8Array): Promise<void> {
+    await (await this.#send(`/restore/rooms/${encodeURIComponent(pageId)}/state?size=${bytes.byteLength}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: bytes }))!.body?.cancel();
+  }
+
+  /** `GET /restore/fts`. */
+  restoreFts(): Promise<{ pages: number; indexed: number; integrity: 'ok' | 'failed' }> {
+    return this.#json('/restore/fts');
+  }
+
+  /** `POST /restore/close`. */
+  restoreClose(resetRooms: boolean): Promise<{ fts: 'ok' | 'failed' }> {
+    return this.#json('/restore/close', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reset_rooms: resetRooms }) });
+  }
+
+  /** `POST /rooms/reset`: one step of the room reset; `cursor` undefined is the first call. */
+  resetRooms(cursor?: string): Promise<{ done: boolean; cursor: string | null; reset: number }> {
+    return this.#json('/rooms/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cursor === undefined ? {} : { cursor }) });
+  }
+
+  /** `POST /files/missing`: of `ids`, those with a row of size > 0 and no chunks. */
+  async filesMissing(ids: string[]): Promise<string[]> {
+    return (await this.#json<{ missing: string[] }>('/files/missing', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ids) })).missing;
+  }
+
+  /** `GET /files/orphans`: one slice of file ids that have chunks and no row. */
+  filesOrphans(after?: [number, string]): Promise<{ ids: string[]; next: [number, string] | null }> {
+    return this.#json(`/files/orphans${after === undefined ? '' : `?after=${encodeURIComponent(JSON.stringify(after))}`}`);
   }
 
   async report(report: BackupReport): Promise<void> {

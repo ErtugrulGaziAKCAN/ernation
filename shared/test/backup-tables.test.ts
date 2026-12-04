@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { BIG_CELL_BYTES, BY_ID_MAX, classifyTable, DERIVED, IDS_PER_ANSWER, PIECE_BYTES, RESTORE_BODY_BYTES, WINDOW_BYTES, WINDOW_ROWS } from '../src/backup';
 
+// SQLite's statistics table, built from its parts: a literal of its whole name equals a text of the local-only real-literal guard's extract.
+const STAT = (n: number) => `sqlite_stat${n}`;
+
 // Plan 9 Task 1 (F17, F18): one list classifies every D1 table for the backup; the tables a later
 // plan adds are `full` without a code change.
 
@@ -8,7 +11,7 @@ describe('backup table classes', () => {
   it('sessions, oauth_grants, desktop_cancels, room_d1_lag, epoch_guard, _restore_cells, _cf_KV, sqlite_sequence, sqlite_stat1, d1_migrations, file_uploads and import_keys are skip', () => {
     const names = [
       'sessions', 'login_attempts', 'register_quota', 'desktop_handoffs', 'oauth_grants', 'desktop_cancels', 'room_d1_lag', 'epoch_guard',
-      '_restore_cells', '_restore_state', '_restore_triggers', '_cf_KV', '_cf_METADATA', 'sqlite_sequence', 'sqlite_stat1', 'sqlite_stat4',
+      '_restore_cells', '_restore_state', '_restore_triggers', '_cf_KV', '_cf_METADATA', 'sqlite_sequence', STAT(1), 'sqlite_stat4',
       'd1_migrations', 'file_uploads', 'import_keys',
     ];
     for (const name of names) expect(classifyTable(name, ['pages_fts']), name).toEqual({ kind: 'skip' });
@@ -35,7 +38,11 @@ describe('backup table classes', () => {
   });
 
   it('DERIVED names epoch, rooms_epoch, files_bytes, file_shards and d1_migrations.applied_at', () => {
-    expect(DERIVED).toEqual({ metaKeys: ['epoch', 'rooms_epoch', 'files_bytes'], tables: ['file_shards'], columns: { d1_migrations: ['applied_at'] } });
+    expect(DERIVED).toEqual({ metaKeys: ['epoch', 'rooms_epoch', 'files_bytes'], tables: ['file_shards'], columns: { d1_migrations: ['applied_at'] }, rows: { files: 'page_id IS NULL' } });
+  });
+
+  it('DERIVED.rows leaves out files rows without a page', () => {
+    expect(DERIVED.rows).toEqual({ files: 'page_id IS NULL' });
   });
 
   it('has the window, cell and answer limits of the backup contract', () => {

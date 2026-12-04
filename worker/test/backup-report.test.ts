@@ -374,7 +374,7 @@ describe('GET /api/backup/status', () => {
   it("status answers the owner's session without a backup key; a backup key alone → 401; a membership_admin → 403 forbidden; an agent token → 403 workspace_session_required", async () => {
     const empty = await send('GET', '/api/backup/status', owner);
     expect(empty.status).toBe(200);
-    expect(await empty.json()).toEqual({ configured: false, last_ok: null, last_failure: null, last_drill: null, time_travel_days: 7 });
+    expect(await empty.json()).toEqual({ configured: false, last_ok: null, last_failure: null, last_drill: null, time_travel_days: 7, restoring: false });
 
     const now = Date.now();
     await run('nightly', 1, now - 3 * DAY, { manifest: 'gece-2026-12-01', bytes: 10, files: 1 });
@@ -392,6 +392,7 @@ describe('GET /api/backup/status', () => {
       last_failure: { at: now - 2 * DAY, code: 'store_upload_failed' },
       last_drill: { at: now - 10 * DAY, ok: false },
       time_travel_days: 7,
+      restoring: false,
     });
     // The second owner too, through their own session; the backup key is not needed and not enough.
     expect((await send('GET', '/api/backup/status', owner2)).status).toBe(200);

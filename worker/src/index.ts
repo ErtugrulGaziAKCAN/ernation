@@ -14,7 +14,7 @@ import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
 import { purgePendingSignups } from './users/signups';
 import { purgeExpiredUploads } from './v1/file-uploads';
-import { maintenanceOn } from './maintenance';
+import { isMaintenance } from './maintenance';
 import { purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
@@ -102,7 +102,7 @@ export default {
     const now = controller.scheduledTime;
     // The owner's maintenance (P8-R105): during a rollback every job here writes (purges, recounts, the
     // relation cleanup from the Workspace DO's stale cache, the backfill), so none runs; tomorrow's does.
-    if (await maintenanceOn(env.DB)) {
+    if (await isMaintenance(env)) {
       console.log(JSON.stringify({ event: 'CRON_SKIPPED_MAINTENANCE' }));
       return;
     }

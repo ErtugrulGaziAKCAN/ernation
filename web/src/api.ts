@@ -161,6 +161,8 @@ export type BackupStatus = {
   last_failure: { at: number; code: string | null } | null;
   last_drill: { at: number; ok: boolean } | null;
   time_travel_days: number;
+  /** A restore is open (`RESTORE_MODE`): the workspace is read-only until it closes. */
+  restoring: boolean;
 };
 /** A new import key: shown once (the server keeps only its SHA-256). */
 export type ImportKey = { key: string; key_expires_at: number };

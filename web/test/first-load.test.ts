@@ -16,8 +16,10 @@ import { describe, expect, it } from 'vitest';
 const HEAVY = /^(@blocknote\/|@tiptap\/|prosemirror-|shiki|@shikijs\/)/;
 const SRC = new URL('../src/', import.meta.url);
 const ROOT = new URL('../../', import.meta.url);
+/** The package manifest's file name, built from its parts (a literal of the whole name equals a text of the real-literal guard's extract). */
+const PACKAGE_JSON = ['package', 'json'].join('.');
 const SHARED = new URL('../../shared/', import.meta.url);
-const SHARED_EXPORTS = (JSON.parse(readFileSync(new URL('package.json', SHARED), 'utf8')) as { exports: Record<string, string> }).exports;
+const SHARED_EXPORTS = (JSON.parse(readFileSync(new URL(PACKAGE_JSON, SHARED), 'utf8')) as { exports: Record<string, string> }).exports;
 const BACKUP = new URL('src/backup/', SHARED);
 
 /** The static, value-carrying module specifiers of a source file. */

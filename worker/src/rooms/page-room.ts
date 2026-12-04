@@ -22,7 +22,7 @@ import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOp
 import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
-import { MAINTENANCE_ABORT_SQL } from '../maintenance';
+import { MAINTENANCE_ABORT_SQL, restoreModeOn } from '../maintenance';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type LagReason, type RoomClock } from './schedule';
@@ -432,6 +432,10 @@ export class PageRoom extends YServer {
    * hello yet) sends no guard. test/room-batch-guard.test.ts keeps a raw `.batch(` out of this folder.
    */
   private async roomBatch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    // A restore in progress (RESTORE_MODE, Plan 9 Task 6): a room that survived into the new D1 keeps its copy
+    // waiting (the batch fails like any D1 failure and the alarm retries) until the restore is closed and the
+    // rooms are reset; its post-backup content must never land in the half-restored database.
+    if (restoreModeOn(this.roomEnv)) throw new Error('restore_mode');
     const db = this.roomEnv.DB;
     const epoch = this.clock.roomsEpoch;
     if (epoch === null) return db.batch(statements);
@@ -621,7 +625,7 @@ export class PageRoom extends YServer {
       // The epoch and the owner's maintenance flag (P8-R101) in one read.
       const rows = (await this.roomEnv.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('rooms_epoch', 'maintenance')`).all<{ key: string; value: string }>()).results;
       roomsEpoch = rows.find((r) => r.key === 'rooms_epoch')?.value ?? '0';
-      maintenance = rows.some((r) => r.key === 'maintenance' && r.value === '1');
+      maintenance = restoreModeOn(this.roomEnv) || rows.some((r) => r.key === 'maintenance' && r.value === '1');
     } catch (e) {
       // Without the epoch a device copy could not be judged: the client reconnects and asks again.
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
@@ -790,6 +794,7 @@ export class PageRoom extends YServer {
     let maintenance = false;
     try {
       ({ results, maintenance } = await checkRoomAccessAndMaintenance(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)));
+      maintenance ||= restoreModeOn(this.roomEnv);
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
     }

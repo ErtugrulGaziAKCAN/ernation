@@ -15,3 +15,6 @@ desktop/dist/
 desktop/node_modules/
 tools/migrate/.runs/
 tools/backup/.tmp/
+e2e/.state-backup-src/
+e2e/.state-backup-dst/
+worker/.wrangler-restore-*.jsonc

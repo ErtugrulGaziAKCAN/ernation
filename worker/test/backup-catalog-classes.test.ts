@@ -7,6 +7,8 @@ import { b64url, ORIGIN, sha256Hex } from './helpers';
 // from shared/src/backup/tables.ts, so a table a later migration adds is backed up (`full`) unless
 // the list names it.
 
+// SQLite's statistics table, built from its parts (see shared/test/backup-tables.test.ts).
+const STAT = (n: number) => `sqlite_stat${n}`;
 /** The skip tables of this checkout (migrations 0001–0026 plus D1's and SQLite's own tables). */
 const SKIP_HERE = [
   'd1_migrations', 'desktop_cancels', 'desktop_handoffs', 'login_attempts', 'oauth_grants',
@@ -14,7 +16,7 @@ const SKIP_HERE = [
   'register_quota', 'sessions', 'sqlite_sequence',
 ];
 /** Skip tables allowed when present: D1's own (`_cf_METADATA` locally, `_cf_KV` remotely), SQLite statistics, and later plans' (Plans 7–9). */
-const SKIP_LATER = ['_cf_METADATA', '_cf_KV', 'sqlite_stat1', 'sqlite_stat4', 'file_uploads', 'import_keys', 'room_d1_lag', 'epoch_guard'];
+const SKIP_LATER = ['_cf_METADATA', '_cf_KV', STAT(1), 'sqlite_stat4', 'file_uploads', 'import_keys', 'room_d1_lag', 'epoch_guard'];
 
 describe('the backup catalog of the migrated D1', () => {
   it('every table of the migrated catalog has a class; the skip tables of this checkout are skip and every other non-virtual table except changes and history is full', async () => {

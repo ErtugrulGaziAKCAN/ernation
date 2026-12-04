@@ -1,4 +1,4 @@
-import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn } from '../maintenance';
+import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn, restoreModeOn } from '../maintenance';
 import type { Context } from 'hono';
 import { bytesEqual, fromHex, sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
@@ -65,7 +65,7 @@ export async function requireImportKey(c: Context<AppEnv>): Promise<ImportCaller
   ]);
   const row = found?.results[0] as { key_hash: string; run_id: string; owner: string } | undefined;
   if (!row || !bytesEqual(fromHex(row.key_hash), fromHex(hash))) fail(401, 'import_key_invalid');
-  if (write && maintenanceIn(flag)) fail(503, 'maintenance');
+  if (write && (maintenanceIn(flag) || restoreModeOn(c.env))) fail(503, 'maintenance');
   return { runId: row.run_id, ownerId: row.owner };
 }
 

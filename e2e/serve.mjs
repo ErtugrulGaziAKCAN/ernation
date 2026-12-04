@@ -25,6 +25,9 @@ const inRepo = (p) => (isAbsolute(p) ? p : join(root, p));
  * E2E_PORT: its port (default 8799); E2E_OUTPUT: where a program's run writes the Worker's log
  * (`worker.log`; the script inherits the terminal instead). Options override the variables.
  * `wait`: resolve only once /api/health answers (a program; Playwright waits by itself).
+ * `vars`: more Worker variables (`--var NAME:value`), e.g. the backup tool's RESTORE_MODE and BACKUP_KEY_SHA256.
+ * `migrate`: an async function that applies the schema instead of the default (every migration of
+ * worker/migrations): `({ persist, config, root })`, run with the state folder and the Worker not yet started.
  */
 export async function startLocalWorker(o = {}) {
   const port = String(o.port ?? process.env.E2E_PORT ?? '8799');
@@ -51,16 +54,21 @@ export async function startLocalWorker(o = {}) {
     stdio = ['ignore', log, log];
   }
 
-  const migrate = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist, '--config', config], {
-    cwd: root,
-    stdio,
-    env: { ...process.env, CI: '1' },
-  });
-  if (migrate.status !== 0) throw new Error(`wrangler d1 migrations apply ended with ${migrate.status}`);
+  if (typeof o.migrate === 'function') {
+    await o.migrate({ persist, config, root });
+  } else {
+    const migrate = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist, '--config', config], {
+      cwd: root,
+      stdio,
+      env: { ...process.env, CI: '1' },
+    });
+    if (migrate.status !== 0) throw new Error(`wrangler d1 migrations apply ended with ${migrate.status}`);
+  }
+  const extraVars = Object.entries(o.vars ?? {}).flatMap(([name, value]) => ['--var', `${name}:${value}`]);
 
   const dev = spawn(
     wrangler,
-    ['dev', '--config', config, '--config', sqlConfig, '--port', port, '--persist-to', persist, '--env-file', vars, '--show-interactive-dev-session=false'],
+    ['dev', '--config', config, '--config', sqlConfig, '--port', port, '--persist-to', persist, '--env-file', vars, ...extraVars, '--show-interactive-dev-session=false'],
     { cwd: root, stdio, env: { ...process.env, CI: '1' } },
   );
   const exited = new Promise((resolve) => dev.once('exit', (code, signal) => resolve({ code, signal })));

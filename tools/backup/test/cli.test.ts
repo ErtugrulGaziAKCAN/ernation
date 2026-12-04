@@ -105,4 +105,23 @@ describe('stale runs', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('rewind-sql prints the one wrangler command and nothing else, and needs no settings', async () => {
+    const { code, out } = await runCli(['rewind-sql'], {});
+    expect(code).toBe(0);
+    expect(out.trim().split('\n')).toHaveLength(1);
+    expect(out).toMatch(/^npx wrangler d1 execute ernation --remote --command "UPDATE meta SET value = CASE key WHEN 'epoch'/);
+    const staging = await runCli(['rewind-sql', '--env', 'staging'], {});
+    expect(staging.out).toContain('--remote --env staging --command');
+    expect((await runCli(['rewind-sql', '--env', 'prod'], {})).code).toBe(1);
+  });
+
+  it('restore, check and heal name the missing setting before reading anything', async () => {
+    const base = ['--store', 'dir:/nonexistent/store', '--manifest', 'gece-2026-12-04'];
+    for (const command of ['restore', 'check', 'heal']) {
+      const noTarget = await runCli([command, ...base], {});
+      expect(noTarget.code).toBe(1);
+      expect(noTarget.out).toContain(': --target\n');
+    }
+  });
 });

@@ -1,7 +1,7 @@
 import { ALL_CAPABILITIES, isCapability, type Capability } from '@ernation/shared';
 import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
-import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn } from '../maintenance';
+import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn, restoreModeOn } from '../maintenance';
 import type { AppEnv } from '../env';
 import { apiCapability } from '../v1/api-capability';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
@@ -233,7 +233,7 @@ export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boo
     user = s?.user ? { ...s.user, via: 'session', capabilities: ALL_CAPABILITIES } : null;
   }
   if (!user) fail(401, 'session_required');
-  if (write && maintenance) fail(503, 'maintenance');
+  if (write && (maintenance || restoreModeOn(c.env))) fail(503, 'maintenance');
   if (user.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
   // The rate limit may now count this credential as one that authenticates (rate-limit.ts).
   if (user.via === 'token' && user.status === 'active' && c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true;
