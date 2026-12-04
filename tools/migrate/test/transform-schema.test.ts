@@ -182,6 +182,41 @@ describe('why a property goes (review minors 1, 4, 9)', () => {
     ]);
   });
 
+  // Task 11b (rehearsal): Notion writes a rollup's relation and target ids decoded (`{;}w`) while
+  // the properties themselves carry the URL-encoded id (`%7B%3B%7Dw`).
+  it('a rollup naming its relation and target in the other URL encoding is kept, with the properties\' own ids', () => {
+    const src = ds(DS, DB, {
+      Kaynak: { id: '%7B%3B%7Dw', name: 'Kaynak', type: 'relation', relation: { data_source_id: DS, type: 'single_property', single_property: {} } },
+      Onay: { id: 'B%5Et', name: 'Onay', type: 'checkbox', checkbox: {} },
+      Adet: { id: 'r1', name: 'Adet', type: 'rollup', rollup: { relation_property_id: '{;}w', rollup_property_id: 'title', function: 'count' } },
+      Onaylı: { id: 'r2', name: 'Onaylı', type: 'rollup', rollup: { relation_property_id: '{;}w', rollup_property_id: 'B^t', function: 'checked' } },
+      Fark: { id: 'f1', name: 'Fark', type: 'formula', formula: { expression: 'abs(prop("Onaylı") * 2 - prop("Adet"))' } },
+    });
+    const ctx = ctxFor([src]);
+    const { full } = transformSchema(src, ctx);
+    expect(prop(full, 'r1')!.config).toEqual({ relation: '%7B%3B%7Dw', target: 'title', function: 'count' });
+    expect(prop(full, 'r2')!.config).toEqual({ relation: '%7B%3B%7Dw', target: 'B%5Et', function: 'checked' });
+    expect(items(ctx, 'relation:target_missing')).toEqual([]);
+    expect(checkFormula((prop(full, 'f1')!.config as { expression: string }).expression, full, { db: DB, schemas: new Map([[DB, full]]) })).toEqual({ ok: true });
+  });
+
+  it('a formula in plain prop("…") form reading a property that goes is kept without its expression and reported for that reason', () => {
+    const src = ds(DS, DB, {
+      Onay: { id: 'b1', name: 'Onay', type: 'button', button: {} },
+      Puan: { id: 'p1', name: 'Puan', type: 'number', number: { format: 'number' } },
+      Kaç: { id: 'f1', name: 'Kaç', type: 'formula', formula: { expression: 'prop("Puan") + [1].map(current.prop("Onay")).length() + prop("Onay").length()' } },
+      İyi: { id: 'f2', name: 'İyi', type: 'formula', formula: { expression: 'prop("Puan") * 2' } },
+    });
+    const ctx = ctxFor([src]);
+    const { full } = transformSchema(src, ctx);
+    expect(prop(full, 'f1')!.config).toEqual({ expression: '' });
+    expect(prop(full, 'f2')!.config).toEqual({ expression: 'prop("Puan") * 2' });
+    expect(ctx.report.items().filter((i) => i.what === 'property:button')).toEqual([
+      { kind: 'unsupported', object: DB, what: 'property:button', detail: 'b1' },
+      { kind: 'unsupported', object: DB, what: 'property:button', detail: 'f1:b1' },
+    ]);
+  });
+
   it('a property type ErNation does not know is skipped and reported property:unknown', () => {
     const src = ds(DS, DB, { Yeni: { id: 'n1', name: 'Yeni', type: 'hologram', hologram: {} } });
     const ctx = ctxFor([src]);
@@ -260,6 +295,28 @@ describe('rewriteFormula', () => {
 
   it('an unknown pair → ok false with the pair', () => {
     expect(rewriteFormula(`{{notion:block_property:zz:${DS_TASKS}:x}} + {{notion:block_property:AbCdEf:${ZERO}:x}}`, resolve)).toEqual({ ok: false, unknown: [{ dataSourceId: DS_TASKS, propId: 'zz' }] });
+  });
+
+  // Task 11b (rehearsal): the API gives formulas as `prop("<Notion name>")`, not as tokens. A name
+  // ErNation cleans (invisible characters, outer spaces) is rewritten to the cleaned name, in the
+  // formula's own row and through `current` alike; other text stays as typed.
+  it('a plain prop("…") name that cleaning changes is rewritten to the cleaned name', () => {
+    expect(rewriteFormula('prop("Puan\u200b ") + prop("Ad").length() + [1].map(current.prop(" Toplam")).length()', resolve)).toEqual({
+      ok: true,
+      text: 'prop("Puan") + prop("Ad").length() + [1].map(current.prop("Toplam")).length()',
+    });
+    expect(rewriteFormula('"prop(\" x\")" + prop( "x" )', resolve)).toEqual({ ok: true, text: '"prop(\" x\")" + prop( "x" )' });
+  });
+
+  it('a formula in plain prop("…") form whose property name is cleaned passes the strict check', () => {
+    const src = ds('e7000000-0000-4000-8000-000000000007', 'd7000000-0000-4000-8000-000000000007', {
+      Puan: { id: 'p1', name: ' Puan\u200b', type: 'number', number: { format: 'number' } },
+      Çift: { id: 'f1', name: 'Çift', type: 'formula', formula: { expression: 'prop(" Puan\u200b") * 2' } },
+    });
+    const ctx = ctxFor([src]);
+    const { full } = transformSchema(src, ctx);
+    expect(prop(full, 'f1')!.config).toEqual({ expression: 'prop("Puan") * 2' });
+    expect(checkFormula('prop("Puan") * 2', full)).toEqual({ ok: true });
   });
 
   it('text outside tokens is copied unchanged', () => {

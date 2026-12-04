@@ -19,7 +19,7 @@ import { buildRecords, type LoadRecord } from '../load/plan';
 import { CLOSE_RELATIONS_FILE, ErnationClient } from '../load/send';
 import type { NotionClient } from '../notion/client';
 import { REPORT_KEYS, ReportSink, kindFor, type ReportClass, type ReportItem, type ReportKey } from '../report-keys';
-import { OWN_DATA_SOURCE, formulaTokens } from '../transform/formula';
+import { OWN_DATA_SOURCE, formulaTokens, propertyNames } from '../transform/formula';
 import { ernationComputed, ernationValue, notionComputed, notionValue, sameCanon, type Canon, type NormalizeCtx } from './normalize';
 
 export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time';
@@ -370,10 +370,23 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     if (!list || list.length === 0 || !list.every((x) => typeof x === 'string' && /^[pu]:/.test(x))) return null;
     return (list as string[]).map((x) => (x.startsWith('p:') ? (titleOf.get(x.slice(2)) ?? '') : (notionName.get(notionOf.get(x.slice(2)) ?? '') ?? ''))).sort();
   };
+  /**
+   * Notion's text for a page or person list: the names joined by `,` (people) or by a space (pages,
+   * as the rehearsal's API answers showed). Joined by a space, the names are found longest first
+   * and what is left must be the separators alone.
+   */
   const sameAsText = (n: Canon, e: Canon): boolean => {
     if (typeof n !== 'string') return false;
     const names = asNames(e);
-    return names !== null && JSON.stringify(n.split(',').map((x) => x.trim()).sort()) === JSON.stringify(names.map((x) => x.trim()));
+    if (names === null) return false;
+    if (JSON.stringify(n.split(',').map((x) => x.trim()).sort()) === JSON.stringify(names.map((x) => x.trim()))) return true;
+    let rest = n;
+    for (const name of [...names].sort((a, b) => b.length - a.length)) {
+      const at = rest.indexOf(name);
+      if (name === '' || at < 0) return false;
+      rest = `${rest.slice(0, at)}\u0000${rest.slice(at + name.length)}`;
+    }
+    return rest === Array(names.length).fill('\u0000').join(' ');
   };
   const dsProp = (ds: string, prop: string): DsProp | undefined => Object.values(dataSources.get(ds)?.properties ?? {}).find((p) => sameId(p.id, prop));
   /** Data source of an ErNation database id. */
@@ -392,7 +405,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     if (p?.type === 'formula') {
       const expr = String((p.formula as { expression?: unknown } | undefined)?.expression ?? '');
       out = { volatile: /\bnow\s*\(\s*\)/.test(bare(expr)), rule: parityRule(expr) };
-      for (const t of formulaTokens(expr, ds)) {
+      for (const t of formulaTokens(expr, ds, propertyNames(dataSources.get(ds)?.properties ?? {}))) {
         const sub = traits(t.dataSourceId === OWN_DATA_SOURCE ? ds : t.dataSourceId, t.propId, seen);
         out = { volatile: out.volatile || sub.volatile, rule: out.rule ?? sub.rule };
       }
@@ -417,7 +430,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     }
     if (p?.type === 'formula') {
       const expr = String((p.formula as { expression?: unknown } | undefined)?.expression ?? '');
-      return formulaTokens(expr, ds)
+      return formulaTokens(expr, ds, propertyNames(dataSources.get(ds)?.properties ?? {}))
         .filter((t) => t.dataSourceId === ds && ['relation', 'rollup'].includes(dsProp(ds, t.propId)?.type ?? ''))
         .flatMap((t) => (dsProp(ds, t.propId)?.type === 'relation' ? [t.propId] : relationsRead(ds, t.propId)));
     }

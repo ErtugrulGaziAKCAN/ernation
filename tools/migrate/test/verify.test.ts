@@ -248,6 +248,56 @@ describe('verify', () => {
     expect(r.timeDependent).toMatchObject([{ row: IDS.row1, property: PROPS.now, kind: 'computed' }]);
   });
 
+  // Task 11b: the API gives formulas as plain `prop("<name>")` text; what they read is found by name.
+  it('a plain-name formula reading a now() formula is time-dependent, and one reading a relation is cut with it', async () => {
+    const { ws } = extended();
+    const ds = ws.dataSources.get(IDS.dataSource)!;
+    Object.assign(ds.properties, {
+      Yarın: { id: 'Yr', name: 'Yarın', type: 'formula', formula: { expression: 'dateAdd(prop("Şimdi"), 1, "days")' } },
+      Kaç: { id: 'Kc', name: 'Kaç', type: 'formula', formula: { expression: 'prop("Bağlı").length()' } },
+    });
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3, IDS.trashedRow]) {
+      Object.assign(ws.pages.get(rid)!.properties, {
+        Yarın: { id: 'Yr', type: 'formula', formula: { type: 'date', date: AT_READ } },
+        Kaç: { id: 'Kc', type: 'formula', formula: { type: 'number', number: 0 } },
+      });
+    }
+    const more = Array.from({ length: 25 }, (_, i) => id(0x800 + i));
+    Object.assign(ws.pages.get(IDS.row2)!.properties, { Bağlı: { id: PROPS.link, type: 'relation', relation: more.map((x) => ({ id: x })), has_more: true } });
+    await extracted(ws);
+    const items = join(dir, 'extract', 'property_items', `${IDS.row2}.json`);
+    if (existsSync(items)) {
+      const kept = JSON.parse(readFileSync(items, 'utf8')) as Record<string, unknown>;
+      for (const k of Object.keys(kept)) if (k === PROPS.link) delete kept[k];
+      writeFileSync(items, JSON.stringify(kept));
+    }
+    const m = mirror();
+    rowOf(m, IDS.row1).computed.Yr = { t: 'date', v: { start: '2026-12-05T08:00', end: null, tz: 'Europe/Istanbul' } };
+    m.at.set(IDS.row1, { Yr: { t: 'date', v: { start: '2026-11-28T13:00', end: null, tz: 'Europe/Istanbul' } } });
+    rowOf(m, IDS.row2).computed.Kc = { t: 'number', v: 30 };
+    const r = await run(m);
+    expect(r.diffs.filter((d) => d.kind === 'computed')).toEqual([]);
+    expect(r.timeDependent).toMatchObject([{ row: IDS.row1, property: 'Yr' }]);
+    expect(r.notionTruncated).toEqual(expect.arrayContaining([{ row: IDS.row2, property: 'Kc' }]));
+  });
+
+  it('a formula returning pages, which Notion\'s API gives as their titles joined by a space, compares equal to ErNation\'s page list', async () => {
+    const { ws } = extended();
+    Object.assign(ws.dataSources.get(IDS.dataSource)!.properties, { Liste: { id: 'Ls', name: 'Liste', type: 'formula', formula: { expression: 'prop("Bağlı")' } } });
+    const titleOf = (rid: string) => ((ws.pages.get(rid)!.properties.Ad as unknown as { title: { plain_text: string }[] }).title.map((t) => t.plain_text).join(''));
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3, IDS.trashedRow]) Object.assign(ws.pages.get(rid)!.properties, { Liste: { id: 'Ls', type: 'formula', formula: { type: 'string', string: null } } });
+    Object.assign(ws.pages.get(IDS.row1)!.properties, {
+      Bağlı: { id: PROPS.link, type: 'relation', relation: [{ id: IDS.row3 }, { id: IDS.row2 }], has_more: false },
+      Liste: { id: 'Ls', type: 'formula', formula: { type: 'string', string: `${titleOf(IDS.row3)} ${titleOf(IDS.row2)}` } },
+    });
+    await extracted(ws);
+    const m = mirror();
+    rowOf(m, IDS.row1).computed.Ls = { t: 'list', v: [{ t: 'page', v: IDS.row3 }, { t: 'page', v: IDS.row2 }] };
+    expect((await run(m)).diffs.filter((d) => d.kind === 'computed')).toEqual([]);
+    rowOf(m, IDS.row1).computed.Ls = { t: 'list', v: [{ t: 'page', v: IDS.row3 }] };
+    expect((await run(m)).diffs.filter((d) => d.kind === 'computed')).toMatchObject([{ row: IDS.row1, property: 'Ls' }]);
+  });
+
   it('a round() formula that differs is listed under the round rule', async () => {
     await extracted(extended().ws);
     const m = mirror();

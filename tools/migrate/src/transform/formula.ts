@@ -1,7 +1,7 @@
 // Formulas: Notion's expression tokens rewritten to ErNation's `prop("…")` (F13), and the strict
 // check every rewritten formula passes before any load (F14). A refusal names the database, the
 // property and the construct ErNation cannot run, never the formula's text.
-import { strictFormulaCheck, type FormulaConstruct, type Schema, type StrictCheck } from '@ernation/shared';
+import { cleanName, FormulaSyntaxFail, lexFormula, strictFormulaCheck, type FormulaConstruct, type Schema, type StrictCheck } from '@ernation/shared';
 import type { TransformCtx } from './context';
 
 /** `{{notion:block_property:<propId>:<dataSourceId>:…}}`: the data source is all zeros for the formula's own. */
@@ -29,15 +29,68 @@ export function rewriteFormula(expression: string, resolve: (dataSourceId: strin
     }
     return `prop(${literal(name)})`;
   });
-  return unknown.length > 0 ? { ok: false, unknown } : { ok: true, text };
+  return unknown.length > 0 ? { ok: false, unknown } : { ok: true, text: cleanPropNames(text) };
 }
 
-/** The pairs a Notion expression reads (its tokens), the own data source as `ownDs`. */
-export function formulaTokens(expression: string, ownDs: string): { dataSourceId: string; propId: string }[] {
-  return [...expression.matchAll(TOKEN)].map((m) => {
+/**
+ * Every `prop("<name>")` literal (own row or through `current`/a relation) whose name ErNation's
+ * name cleaning changes → the cleaned name: the API gives formulas with Notion's names as typed,
+ * while the schema keeps cleaned names (F12). Cleaning depends on the name alone, so the scope of
+ * the call does not matter. Text that does not lex is returned unchanged (the strict check names it).
+ */
+function cleanPropNames(text: string): string {
+  let toks;
+  try {
+    toks = lexFormula(text);
+  } catch (e) {
+    if (e instanceof FormulaSyntaxFail) return text;
+    throw e;
+  }
+  const spans: { start: number; end: number; name: string }[] = [];
+  for (let i = 0; i + 3 < toks.length; i++) {
+    const [p, open, name, close] = [toks[i]!, toks[i + 1]!, toks[i + 2]!, toks[i + 3]!];
+    if (p.k !== 'ident' || p.v !== 'prop' || open.k !== 'op' || open.v !== '(' || name.k !== 'str' || close.k !== 'op' || close.v !== ')') continue;
+    const cleaned = cleanName(name.v);
+    if (cleaned !== null && cleaned !== name.v) spans.push({ start: name.start, end: name.end, name: cleaned });
+  }
+  let out = text;
+  for (const s of spans.reverse()) out = out.slice(0, s.start) + literal(s.name) + out.slice(s.end);
+  return out;
+}
+
+/**
+ * The pairs a Notion expression reads, the own data source as `ownDs`: its tokens, and (the API's
+ * plain form) every `prop("<name>")` on the formula's own row whose name is one of `ownNames`
+ * (Notion name → property id). A `prop` call after `.` reads a related page, whose data source
+ * the text does not say: not listed.
+ */
+export function formulaTokens(expression: string, ownDs: string, ownNames?: ReadonlyMap<string, string>): { dataSourceId: string; propId: string }[] {
+  const out = [...expression.matchAll(TOKEN)].map((m) => {
     const ds = m[2]!.toLowerCase();
     return { dataSourceId: ds === OWN_DATA_SOURCE ? ownDs : ds, propId: m[1]! };
   });
+  if (!ownNames || ownNames.size === 0) return out;
+  let toks;
+  try {
+    toks = lexFormula(expression.replace(TOKEN, '0'));
+  } catch (e) {
+    if (e instanceof FormulaSyntaxFail) return out;
+    throw e;
+  }
+  for (let i = 0; i + 3 < toks.length; i++) {
+    const [p, open, name, close] = [toks[i]!, toks[i + 1]!, toks[i + 2]!, toks[i + 3]!];
+    if (p.k !== 'ident' || p.v !== 'prop' || open.k !== 'op' || open.v !== '(' || name.k !== 'str' || close.k !== 'op' || close.v !== ')') continue;
+    const before = toks[i - 1];
+    if (before?.k === 'op' && before.v === '.') continue;
+    const id = ownNames.get(name.v);
+    if (id !== undefined && !out.some((t) => t.dataSourceId === ownDs && t.propId === id)) out.push({ dataSourceId: ownDs, propId: id });
+  }
+  return out;
+}
+
+/** A data source's Notion property names → ids (what plain `prop("…")` formulas name). */
+export function propertyNames(properties: Readonly<Record<string, { id: string; name?: string }>>): Map<string, string> {
+  return new Map(Object.entries(properties).map(([key, p]) => [p.name ?? key, p.id]));
 }
 
 /** A property id as written in a token, or its other URL encoding (Notion ids are URL-encoded). */
