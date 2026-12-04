@@ -44,7 +44,7 @@ Komutlar:
 
 Seçenekler:
   --settle-now      load, delta: hesaplamayı gece penceresini (00:00–07:00 TSİ) beklemeden çalıştırır
-  --comments-sweep  delta: her sayfanın yorumlarını yeniden okur (geçiş günü)
+  --comments-sweep  delta: her sayfanın, satırın ve bloğun yorumlarını yeniden okur (geçiş günü)
 
 Çalıştırma klasörü: ${defaultBase()}/<ad> (yalnız sizin okuyabileceğiniz klasörler).
 Notion anahtarı anahtar zincirinden okunur; komut satırına yazılmaz.`;

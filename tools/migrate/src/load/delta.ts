@@ -7,7 +7,8 @@
 // source's current rows are listed (`query` with `filter_properties=title`); a row an earlier load
 // sent that Notion no longer lists, and that is not in Notion's trash as the extract read it, becomes
 // a `trash` record (stamped at import time by the server, F25). `commentsSweep` reads every page's
-// page-level comments again (P8-R65: the cutover run's sweep for comments on unchanged pages).
+// and row's comments again, page-level and on every block (P8-R65, P8-R99: the cutover run's sweep
+// for comments on unchanged pages).
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -15,7 +16,9 @@ import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { cursorParam, extract, writePrivate, type ExtractResult } from '../extract/walk';
 import { INVENTORY_FILE, readInventory } from '../inventory';
 import type { NotionClient } from '../notion/client';
-import type { NotionComment, NotionPage } from '../notion/types';
+import type { NotionBlockTree, NotionComment, NotionPage } from '../notion/types';
+import { richTextBlockIds } from '../extract/blocks';
+import type { Ledger } from '../ledger';
 import { MigrateError } from '../config';
 import { unreachedNodes } from './plan';
 import { assertExtractComplete, EXIT_RECORDS_FAILED, INCOMPLETE_EXTRACT_MESSAGE, load, LoadStop, type LoadCtx, type LoadResult } from './send';
@@ -28,7 +31,7 @@ export type DeltaCtx = LoadCtx & {
   fileHosts?: readonly string[];
   /** The extract's clock (tests). */
   extractNow?: () => Date;
-  /** `--comments-sweep`: read every page's page-level comments again. */
+  /** `--comments-sweep`: read every page's comments again, page-level and on every block (P8-R99). */
   commentsSweep?: boolean;
 };
 
@@ -67,7 +70,7 @@ export async function delta(ctx: DeltaCtx): Promise<DeltaResult> {
   const unreached = await changedOutside(ctx.client, ctx.dir, ctx.since);
   await writePrivate(join(ctx.dir, 'report', 'delta-unreached.json'), `${JSON.stringify(unreached)}\n`);
   await writePrivate(join(ctx.dir, 'report', 'delta-gone.json'), `${JSON.stringify(await classifyUnreached(ctx.client, ctx.dir, loaded))}\n`);
-  if (ctx.commentsSweep) await sweepComments(ctx.client, ctx.dir);
+  if (ctx.commentsSweep) await sweepComments(ctx.client, ctx.dir, ctx.ledger, ctx.extractNow ?? (() => new Date(ctx.now?.() ?? Date.now())));
   const gone = await goneRows(ctx.client, ctx.dir, loaded);
   const result = await load({ ...ctx, inventory, gone });
   return { ...result, trashed: [...gone].sort(), unreached, extract: ex };
@@ -163,18 +166,43 @@ async function goneRows(client: NotionClient, dir: string, loaded: (id: string) 
   return gone;
 }
 
-/** Every page's and row's page-level comments read again; block-level ones the extract read are kept. */
-async function sweepComments(client: NotionClient, dir: string): Promise<void> {
+/** Where an unfinished comment sweep keeps its start, so a run that stopped resumes it (P8-R99). */
+const SWEEP_FILE = 'comments-sweep.json';
+
+/**
+ * Every page's and row's comments read again (P8-R65, P8-R99 review 4): the page-level list and the
+ * list of every block a comment can sit on (`richTextBlockIds` over the page's extracted tree), so a
+ * comment added after the full read on a page or row whose edit time did not move is not lost. Each
+ * page is a ledger unit keyed by the sweep's start (`map/comments-sweep.json`): a sweep that stopped
+ * is resumed by the next run; a finished one starts afresh. Calls: one per page and row plus one per
+ * such block (≈ 53k blocks of rows in the rehearsal workspace, ~5 h 52 min at 2.5 rps).
+ */
+async function sweepComments(client: NotionClient, dir: string, ledger: Ledger, now: () => Date): Promise<void> {
+  const marker = join(dir, 'map', SWEEP_FILE);
+  const open = existsSync(marker) ? (JSON.parse(readFileSync(marker, 'utf8')) as { started?: string; done?: boolean }) : {};
+  const started = open.started && !open.done ? open.started : now().toISOString();
+  await mkdir(join(dir, 'map'), { recursive: true, mode: 0o700 });
+  await writePrivate(marker, JSON.stringify({ started, done: false }));
+  const list = async (blockId: string): Promise<NotionComment[]> => {
+    const out: NotionComment[] = [];
+    for await (const c of client.paginate<NotionComment>((cursor) => client.get(`/v1/comments?block_id=${blockId}&page_size=100${cursorParam(cursor)}`))) out.push(c);
+    return out;
+  };
   const pages = extracted<NotionPage>(dir, 'pages').filter((p) => !p.in_trash);
   for (const p of pages) {
-    const fresh: NotionComment[] = [];
-    const list = client.paginate<NotionComment>((cursor) => client.get(`/v1/comments?block_id=${p.id}&page_size=100${cursorParam(cursor)}`));
-    for await (const c of list) fresh.push(c);
+    const key = `sweep:comments:${p.id}`;
+    if (ledger.get(key)?.stage === 'extracted' && ledger.get(key)?.edited === started) continue;
+    const treePath = join(dir, 'extract', 'blocks', `${p.id}.json`);
+    const tree = existsSync(treePath) ? (JSON.parse(readFileSync(treePath, 'utf8')) as NotionBlockTree[]) : [];
+    const fresh = await list(p.id);
+    for (const b of richTextBlockIds(tree)) fresh.push(...(await list(b)));
     const path = join(dir, 'extract', 'comments', `${p.id}.json`);
-    const kept = existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as NotionComment[]).filter((c) => c.parent.type === 'block_id') : [];
-    const all = [...new Map([...fresh, ...kept].map((c) => [c.id, c])).values()];
-    if (all.length === 0 && !existsSync(path)) continue;
-    await mkdir(join(dir, 'extract', 'comments'), { recursive: true, mode: 0o700 });
-    await writePrivate(path, JSON.stringify(all));
+    const all = [...new Map(fresh.map((c) => [c.id, c])).values()];
+    if (all.length > 0 || existsSync(path)) {
+      await mkdir(join(dir, 'extract', 'comments'), { recursive: true, mode: 0o700 });
+      await writePrivate(path, JSON.stringify(all));
+    }
+    await ledger.mark(key, 'extracted', { edited: started, read: now().toISOString() });
   }
+  await writePrivate(marker, JSON.stringify({ started, done: true }));
 }

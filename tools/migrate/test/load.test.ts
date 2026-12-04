@@ -506,6 +506,38 @@ describe('load', () => {
     expect(ern.threads.get(discussion)).toMatchObject({ page: IDS.row1, anchor: { kind: 'page' } });
   });
 
+  // P8-R99 (review 4): the cutover sweep reads every block's comments again too, a block without
+  // text included (review 11), resumable through the ledger by the sweep's start.
+  it('--comments-sweep reads block comments of unchanged pages and rows again, an image without a caption included', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const onRowBlock = id(0x2d1);
+    const onImage = id(0x2d3);
+    ws.comments.push(
+      {
+        object: 'comment', id: id(0x2d0), discussion_id: onRowBlock, parent: { type: 'block_id', block_id: IDS.row1Text },
+        created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:30:00.000Z', rich_text: text('Satır bloğuna yorum'),
+      },
+      {
+        object: 'comment', id: id(0x2d2), discussion_id: onImage, parent: { type: 'block_id', block_id: IDS.image },
+        created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:31:00.000Z', rich_text: text('Görsele yorum'),
+      },
+    );
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(ern.threads.has(onRowBlock)).toBe(false);
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(ern.threads.get(onRowBlock)).toMatchObject({ page: IDS.row1, anchor: { kind: 'block', block: IDS.row1Text } });
+    expect(ern.threads.has(onImage)).toBe(true);
+    // Each page's sweep is a ledger unit keyed by the sweep's start; a finished sweep is not resumed.
+    const ledger = await Ledger.open(dir);
+    expect(ledger.get(`sweep:comments:${IDS.row1}`)?.stage).toBe('extracted');
+    const calls = notion.log.filter((r) => r.path === '/v1/comments').length;
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    expect(notion.log.filter((r) => r.path === '/v1/comments').length).toBeGreaterThan(calls);
+  });
+
   it('a favorite of a row is kept; a favorite of a placeholder is not sent', async () => {
     const inv = withFavorite(inventory());
     inv.favorites.push({ notion_user: IDS.ayse, page: IDS.row2 }, { notion_user: IDS.bora, page: IDS.child });

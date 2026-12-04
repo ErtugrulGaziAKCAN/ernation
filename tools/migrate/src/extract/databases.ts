@@ -133,7 +133,11 @@ async function extractRow(w: Walk, row: NotionPage, ds: NotionDataSource, databa
     if (!found.tree && w.store.has('blocks', row.id)) found.tree = await w.store.read<NotionBlockTree[]>('blocks', row.id);
   }
   if (found.tree) {
-    w.rows.push({ row: row.id, database: databaseId, blocks: richTextBlockIds(found.tree) });
+    // A linked copy lists the same rows again: each row once (review 12).
+    if (!w.rowIds.has(row.id)) {
+      w.rowIds.add(row.id);
+      w.rows.push({ row: row.id, database: databaseId, blocks: richTextBlockIds(found.tree) });
+    }
     w.addTree(row.id, found.tree);
   }
   await pageFiles(w, row.id);
