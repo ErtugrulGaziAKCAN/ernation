@@ -31,6 +31,9 @@ const OUT = 'Satır sayfaya dönüştü; alan değerleri kaldırıldı.';
 
 /** A mouse drag from `from` to the middle of `to` (HTML5 drag and drop, as the table's row specs drag). */
 async function drag(p: Page, from: Locator, to: Locator) {
+  // A sidebar holding other specs' pages may put both rows below the fold: scroll them in first.
+  await to.scrollIntoViewIfNeeded();
+  await from.scrollIntoViewIfNeeded();
   const a = (await from.boundingBox())!;
   await p.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
   await p.mouse.down();
