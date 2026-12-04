@@ -158,13 +158,16 @@ v1Blocks.get('/:id/children', async (c) => {
   return answer(c, await roomStub(c.env, l.pageId).blockChildren(l.isPage ? null : id, cursor, size, viewOf(c, me, l)));
 });
 
-/** Notion's `children` of a write → blocks, every refusal before any D1 read (P7-R64). */
-export function blocksIn(input: unknown, origin: string): Block[] {
+/**
+ * Notion's `children` of a write → blocks, every refusal before any D1 read (P7-R64). `listFormats`:
+ * the list_format each numbered item asked for, checked against its place (`listFormatRefused`).
+ */
+export function blocksIn(input: unknown, origin: string): { blocks: Block[]; listFormats: Record<string, string> } {
   const parsed = fromNotionBlocks(input, () => crypto.randomUUID(), { origin });
   if (!parsed.ok) return fail(400, parsed.code, parsed.params ? { params: parsed.params } : undefined);
   // Media blocks naming a staged upload (`file_upload:<id>`, P7-R39/F32) are attached by the writer
   // once the page is known (Task 7's resolveBlockUploads), before the room writes them.
-  return parsed.blocks;
+  return { blocks: parsed.blocks, listFormats: parsed.listFormats ?? {} };
 }
 
 const by = (me: AuthUser) => ({ id: me.id, ...(me.connection ? { connection: me.connection.id } : {}), ...(isAgent(me) ? { agent: true } : {}) });
@@ -178,12 +181,12 @@ v1Blocks.patch('/:id/children', async (c) => {
   const id = idOf(c.req.param('id'));
   const body = await bodyOf(c);
   if (Object.keys(body).some((k) => k !== 'children' && k !== 'after')) fail(400, 'invalid_request');
-  const blocks = blocksIn(body.children, originOf(c));
+  const { blocks, listFormats } = blocksIn(body.children, originOf(c));
   const after = body.after === undefined || body.after === null ? undefined : uuidOf(body.after) ?? fail(400, 'invalid_request');
   const l = await located(c, me, id, { write: true });
   // Staged uploads (Task 7) attach to the page first; a write the room refuses stages them again.
   const files = await resolveBlockUploads(c.env, me, l.pageId, blocks);
-  const op: BlockOp = { op: 'append', parent: l.isPage ? null : id, ...(after ? { after } : {}), blocks: files.blocks };
+  const op: BlockOp = { op: 'append', parent: l.isPage ? null : id, ...(after ? { after } : {}), blocks: files.blocks, ...(Object.keys(listFormats).length ? { listFormats } : {}) };
   try {
     const r = await roomStub(c.env, l.pageId).blockOps([op], by(me), viewOf(c, me, l));
     if (!r.ok) await files.undo();
@@ -218,7 +221,7 @@ v1Blocks.patch('/:id', async (c) => {
     const type = keys[0] ?? fail(400, 'invalid_request');
     const r = fromNotionBlockUpdate(type, body[type]);
     if (!r.ok) fail(400, r.code, r.params ? { params: r.params } : undefined);
-    op = { op: 'update', id, type, block: { props: r.props, ...(r.content ? { content: r.content } : {}) }, ...(r.color !== undefined ? { color: r.color } : {}), ...(r.table ? { table: r.table } : {}) };
+    op = { op: 'update', id, type, block: { props: r.props, ...(r.content ? { content: r.content } : {}) }, ...(r.color !== undefined ? { color: r.color } : {}), ...(r.table ? { table: r.table } : {}), ...(r.listFormat ? { listFormat: r.listFormat } : {}) };
   }
   const l = await located(c, me, id, { write: true });
   notAPageWrite(l);

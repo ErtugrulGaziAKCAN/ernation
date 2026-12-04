@@ -206,6 +206,7 @@ export const ERRORS = {
   invalid_block: 'Blok geçersiz.',
   too_many_blocks: 'Bir istekte en çok {max} blok gönderilebilir.',
   table_has_merged_cells: 'Birleştirilmiş hücreleri olan bir tablo API ile değiştirilemez.',
+  list_format_by_depth: 'Numaralı listenin biçimi (1., a., i.) iç içelik derinliğinden gelir; bu yerde başka biçim kullanılamaz.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek harfle başlar; en çok 10 büyük harf, rakam ve kısa çizgidir, kısa çizgiyle bitemez.',

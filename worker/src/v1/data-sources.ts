@@ -63,7 +63,11 @@ export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: 
     description: db.description,
     properties: notionProperties(schema, { id: row.id, ds }, related),
     parent: { type: 'database_id', database_id: row.id },
+    // The database's own parent (a page, the block holding it, or the workspace when hidden) and
+    // layout; ErNation has no typed databases (Notion's `database_type`, null for a regular one).
     database_parent: db.parent,
+    is_inline: db.is_inline,
+    database_type: null,
     icon: db.icon,
     cover: db.cover,
     created_time: db.created_time,

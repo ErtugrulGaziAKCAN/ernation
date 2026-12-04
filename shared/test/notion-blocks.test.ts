@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 import { applyBlockOps, readBlocks, writeBlocks } from '../src/blocks/yjs';
 import type { Block, InlineContent } from '../src/blocks/types';
 import {
-  colorUpdate, containerIds, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
+  colorUpdate, containerIds, nestedOwnBlocks, childrenDepth, childrenDepths, listFormatRefused, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
   tableRowId, toNotionBlock, type BlockCtx,
 } from '../src/notion';
 
@@ -180,6 +180,15 @@ describe('toNotionBlock and fromNotionBlocks', () => {
     expect(toNotionBlock(blk('subpage', { pageId: SEEN, label: 'Eski ad' }), CTX)).toMatchObject({ id: SEEN, type: 'child_page', child_page: { title: 'Görünen sayfa' }, has_children: true });
   });
 
+  it('a full-page database\'s subpage block → child_database with its title (Task 9c round 1); a hidden database reads exactly as a missing one', () => {
+    expect(toNotionBlock(blk('subpage', { pageId: DB, label: 'Eski ad' }), CTX)).toMatchObject({ id: DB, type: 'child_database', child_database: { title: 'Görevler' }, has_children: false });
+    expect(notionBlockType(blk('subpage', { pageId: DB }))).toBe('child_page');
+    const hidden = toNotionBlock({ ...blk('subpage', { pageId: HIDDEN_DB, label: 'Gizli tablo' }), id: 'h' }, CTX);
+    const missing = toNotionBlock({ ...blk('subpage', { pageId: '99999999-9999-4999-8999-999999999999', label: 'Yok' }), id: 'h' }, CTX);
+    expect(hidden).toEqual(missing);
+    expect(JSON.stringify(hidden)).not.toMatch(/Gizli tablo|child_database/);
+  });
+
   it('child_page, link_to_page and child_database of hidden pages carry no id or title; a hidden page and a missing one read alike', () => {
     const missing = '99999999-9999-4999-8999-999999999999';
     const label = 'Erişilemeyen sayfa';
@@ -260,6 +269,69 @@ describe('toNotionBlock and fromNotionBlocks', () => {
   });
 });
 
+describe('numbered list format by nesting depth (Task 9c round 1, P7-R111)', () => {
+  it('list_format follows the web editor: numbers at the top, letters one block in, roman two in, then again; columns add no depth', () => {
+    const fmt = (depth: number) => (toNotionBlock(blk('numberedListItem', {}, [t('x')]), { ...CTX, depth }) as any).numbered_list_item.list_format;
+    expect([0, 1, 2, 3, 4, 5].map(fmt)).toEqual(['numbers', 'letters', 'roman', 'numbers', 'letters', 'roman']);
+    expect((toNotionBlock(blk('numberedListItem', {}, [t('x')]), CTX) as any).numbered_list_item.list_format).toBe('numbers');
+    // Children one level down: a numbered item in a numbered item, in a toggle; inside a column, the column's own depth.
+    const deep = blk('numberedListItem', {}, [t('c')]);
+    const mid = blk('numberedListItem', {}, [t('b')], [deep]);
+    const top = blk('numberedListItem', {}, [t('a')], [mid]);
+    const inCol = blk('numberedListItem', {}, [t('sütun')]);
+    const col = blk('column', {}, undefined, [inCol]);
+    const list = blk('columnList', {}, undefined, [col, blk('column', {}, undefined, [blk('paragraph', {}, [t('p')])])]);
+    const toggle = blk('toggleListItem', {}, [t('aç')], [list]);
+    const page = [top, toggle];
+    expect((notionChildren(top, CTX)[0] as any).numbered_list_item.list_format).toBe('letters');
+    expect((notionChildren(mid, { ...CTX, depth: 1 })[0] as any).numbered_list_item.list_format).toBe('roman');
+    expect(childrenDepth(page, null)).toBe(0);
+    expect(childrenDepth(page, top.id)).toBe(1);
+    expect(childrenDepth(page, mid.id)).toBe(2);
+    expect(childrenDepth(page, toggle.id)).toBe(1);
+    expect(childrenDepth(page, list.id)).toBe(1);
+    expect(childrenDepth(page, col.id)).toBe(1);
+    expect((notionChildren(col, { ...CTX, depth: childrenDepth(page, list.id) })[0] as any).numbered_list_item.list_format).toBe('letters');
+    expect(childrenDepth(page, 'yok')).toBe(0);
+    // A read written back (PATCH) keeps working: list_format is taken and ignored.
+    expect(fromNotionBlockUpdate('numbered_list_item', { rich_text: [{ type: 'text', text: { content: 'y' } }], list_format: 'letters' })).toMatchObject({ ok: true });
+  });
+});
+
+describe('review round 2 (Task 9c)', () => {
+  it('finding 4: childrenDepths answers every parent asked in one walk of the body', () => {
+    const deep = blk('numberedListItem', {}, [t('c')]);
+    const mid = blk('numberedListItem', {}, [t('b')], [deep]);
+    const top = blk('numberedListItem', {}, [t('a')], [mid]);
+    const col = blk('column', {}, undefined, [blk('paragraph', {}, [t('p')])]);
+    const list = blk('columnList', {}, undefined, [col, blk('column', {}, undefined, [blk('paragraph', {}, [t('q')])])]);
+    const body = [top, list, ...Array.from({ length: 50 }, () => blk('paragraph', {}, [t('x')]))];
+    let walks = 0;
+    const counted = new Proxy(body, { get(target, k, r) { if (k === Symbol.iterator) walks++; return Reflect.get(target, k, r); } });
+    const depths = childrenDepths(counted, [null, top.id, mid.id, col.id, 'yok']);
+    expect(walks).toBe(1);
+    expect([null, top.id, mid.id, col.id, 'yok'].map((k) => depths.get(k))).toEqual([0, 1, 2, 0, 0]);
+    expect(childrenDepths(counted, [null]).get(null)).toBe(0);
+    expect(walks).toBe(1);
+  });
+
+  it('finding 7: notionBlockType names a full-page database\'s sub-page block child_database when the reader\'s refs say so; list_format reads back as a field an update carries', () => {
+    const ref = CTX.ref!;
+    expect(notionBlockType(blk('subpage', { pageId: DB }), ref)).toBe('child_database');
+    expect(notionBlockType(blk('subpage', { pageId: SEEN }), ref)).toBe('child_page');
+    expect(notionBlockType(blk('subpage', { pageId: HIDDEN_DB }), ref)).toBe('child_page');
+    expect(fromNotionBlockUpdate('numbered_list_item', { list_format: 'letters' })).toMatchObject({ ok: true, listFormat: 'letters' });
+    expect(fromNotionBlockUpdate('numbered_list_item', { list_format: 'kare' })).toEqual({ ok: false, code: 'invalid_block' });
+    const parsed = fromNotionBlocks([{ type: 'numbered_list_item', numbered_list_item: { rich_text: [], list_format: 'numbers', children: [{ type: 'numbered_list_item', numbered_list_item: { rich_text: [], list_format: 'roman' } }] } }], id);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(Object.values(parsed.listFormats ?? {}).sort()).toEqual(['numbers', 'roman']);
+    expect(listFormatRefused(parsed.blocks, 0, parsed.listFormats ?? {})).toBe(true);
+    expect(listFormatRefused(parsed.blocks, 2, { [parsed.blocks[0]!.id]: 'roman', [parsed.blocks[0]!.children[0]!.id]: 'numbers' })).toBe(false);
+    expect(listFormatRefused(parsed.blocks, 0, {})).toBe(false);
+  });
+});
+
 describe('the container index and block updates', () => {
   it('containerIds: blocks with children, tables and layout blocks; never a sub-page or database block, nor a button template', () => {
     const inner = blk('paragraph', {}, [t('a')]);
@@ -271,6 +343,24 @@ describe('the container index and block updates', () => {
     const sub = blk('subpage', { pageId: SEEN }, undefined, [blk('paragraph')]);
     const button = blk('button', { blocks: JSON.stringify([blk('toggleListItem', {}, [], [blk('paragraph')])]) });
     expect(containerIds([toggle, table, list, sub, button, blk('paragraph')])).toEqual([toggle.id, table.id, list.id, col1.id, col2.id].sort());
+  });
+
+  it('nestedOwnBlocks (Task 9c): a database or page whose own block sits in a column or toggle, with that block; never at the top, a linked view, a button template', () => {
+    const [a, b, c, d, e] = ['a', 'b', 'c', 'd', 'e'].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`) as [string, string, string, string, string];
+    const inline = blk('database', { databaseId: a, linkId: '' });
+    const col1 = blk('column', {}, undefined, [blk('paragraph'), inline]);
+    const list = blk('columnList', {}, undefined, [col1, blk('column', {}, undefined, [blk('paragraph')])]);
+    const sub = blk('subpage', { pageId: b, label: 'B' });
+    const toggle = blk('toggleListItem', {}, [t('t')], [blk('toggleListItem', {}, [t('u')], [sub])]);
+    // At the top first, then again in a column: the first one decides (the top).
+    const topC = blk('database', { databaseId: c, linkId: '' });
+    const laterC = blk('column', {}, undefined, [blk('database', { databaseId: c, linkId: '' })]);
+    // A linked view of d is no block of d's own; e only in a button's template.
+    const linked = blk('column', {}, undefined, [blk('database', { databaseId: d, linkId: 'view-1' })]);
+    const button = blk('button', { blocks: JSON.stringify([blk('toggleListItem', {}, [], [blk('subpage', { pageId: e })])]) });
+    const inner = toggle.children[0]!;
+    expect(nestedOwnBlocks([list, toggle, topC, blk('columnList', {}, undefined, [laterC, linked]), button])).toEqual([[a, col1.id], [b, inner.id]]);
+    expect(nestedOwnBlocks([])).toEqual([]);
   });
 
   it('fromNotionBlockUpdate: the fields of the type, nothing else; notionBlockType tells whether it matches', () => {

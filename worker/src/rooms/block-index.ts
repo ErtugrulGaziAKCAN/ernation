@@ -80,6 +80,21 @@ export function budgetClaimStmt(db: D1Database, c: BudgetClaim): D1PreparedState
     .bind(BLOCK_INDEX_DAY_KEY, c.day, c.n, c.nonce, c.cap);
 }
 
+/**
+ * Gives back to today's spend the part of claim `c` its write did not use: placed right after that one
+ * write (SQLite's `changes()` is its row count), it lowers the spend by `n - changes()` while the claim
+ * holds. A pass that may write fewer rows than it claimed (a room wrote some meanwhile) is charged only
+ * for the rows it wrote (Task 9c review round 2).
+ */
+export function budgetRefundStmt(db: D1Database, c: BudgetClaim): D1PreparedStatement {
+  return db
+    .prepare(
+      `UPDATE meta SET value = substr(value, 1, 10) || ' ' || MAX(0, ${spentSql('substr(value, 1, 10)')} - (?2 - changes())) || ' ' || ?3
+       WHERE key = ?1 AND value LIKE '% ' || ?3 AND ?2 > changes()`,
+    )
+    .bind(BLOCK_INDEX_DAY_KEY, c.n, c.nonce);
+}
+
 /** SQL true while claim `?p` (its nonce) holds: the statements that write index rows guard on it. */
 export const claimHeldSql = (p: string) => `EXISTS (SELECT 1 FROM meta WHERE key = '${BLOCK_INDEX_DAY_KEY}' AND value LIKE '% ' || ${p})`;
 

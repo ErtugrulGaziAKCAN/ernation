@@ -526,6 +526,39 @@ describe('template content through /v1/blocks (P7-R68, Task 5)', () => {
   const para = (text: string, inline: unknown[] = []) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }, ...inline], children: [] as unknown[] });
   const toggle = (kids: unknown[]) => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: kids });
 
+  it('an `after` naming template content by its page id is refused as a missing id; a child_database of template content reads as a missing one (Task 9c)', async () => {
+    const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Şablona bakan sıra' });
+    const page = ((await json(p)) as { page: { id: string } }).page.id;
+    const blocks = [
+      { id: crypto.randomUUID(), type: 'subpage', props: { pageId: tc.template, label: 'Şablon' }, children: [] },
+      { id: crypto.randomUUID(), type: 'database', props: { databaseId: tc.inner, linkId: '' }, children: [] },
+      para('son'),
+    ];
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks })).status).toBe(200);
+    const append = (after: string) => rest('PATCH', `/v1/blocks/${page}/children`, { after, children: [{ type: 'divider', divider: {} }] });
+    const missing = await append(crypto.randomUUID());
+    expect(missing.status, missing.text).toBe(400);
+    for (const id of [tc.template, tc.inner]) {
+      const got = await append(id);
+      expect({ status: got.status, code: got.code }, id).toEqual({ status: missing.status, code: missing.code });
+    }
+    // The listed child_page and child_database read as ones of missing pages: no id of template content.
+    const listed = (await rest('GET', `/v1/blocks/${page}/children`)).text;
+    for (const id of Object.values(tc)) expect(listed).not.toContain(id);
+    const q = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Eksiğe bakan sıra' });
+    const twin = ((await json(q)) as { page: { id: string } }).page.id;
+    const twinBlocks = [
+      { ...blocks[0]!, id: crypto.randomUUID(), props: { pageId: crypto.randomUUID(), label: 'Şablon' } },
+      { ...blocks[1]!, id: crypto.randomUUID(), props: { databaseId: crypto.randomUUID(), linkId: '' } },
+      para('son'),
+    ];
+    expect((await send('PUT', `/api/pages/${twin}/content`, owner, { mode: 'replace', blocks: twinBlocks })).status).toBe(200);
+    const strip = (text: string) => (JSON.parse(text) as { results: Record<string, unknown>[] }).results.map((o) => ({ ...o, id: '-', parent: '-', created_time: '-', last_edited_time: '-' }));
+    expect(strip(listed)).toEqual(strip((await rest('GET', `/v1/blocks/${twin}/children`)).text));
+    // Nothing was appended by the refused writes.
+    expect((JSON.parse(listed) as { results: unknown[] }).results).toHaveLength(3);
+  });
+
   it('a container in a template body answers as a missing block; a block naming template content reads as one naming missing pages', async () => {
     const inTemplate = toggle([para('şablon içi')]);
     expect((await send('PUT', `/api/pages/${tc.template}/content`, owner, { mode: 'replace', blocks: [inTemplate] })).status).toBe(200);
