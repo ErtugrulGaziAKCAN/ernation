@@ -581,7 +581,8 @@ type SettleOutcome = { state: 'done' | 'waiting' | 'budget'; problems: SettlePro
 /**
  * POST /api/import/settle/:db until `done` for every database of a relation component whose loaded
  * content changed since it was last settled (review M2: a rollup reads the other databases of its
- * component), keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
+ * component), then once more for each (Task 11: the second pass reads the others' settled values),
+ * keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
  * window unless `settleNow`; the cursor is kept in `map/settle.json`, so a stop resumes mid-database.
  */
 const SETTLE_PROBLEMS = 'settle-problems.json';
@@ -625,37 +626,47 @@ async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: E
   const open = () => ctx.settleNow === true || inSettleWindow(now(), ctx.config.settleWindow);
   if (!open()) return { state: 'waiting', problems };
   const progressPath = join(ctx.dir, 'map', 'settle.json');
-  const progress: Record<string, { digest: string; cursor: string | null }> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
-  for (const { db, digest } of needs) {
-    let cursor = progress[db]?.digest === digest ? progress[db]!.cursor : null;
-    for (;;) {
-      if (!open()) return { state: 'waiting', problems };
-      if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
-      const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
-      if (res.status !== 200) {
-        const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
-        throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
-      }
-      const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
-      const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
-      await ctx.ledger.addRowsWritten(rows);
-      // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
-      if ((b.problems ?? []).length > 0) {
-        for (const p of b.problems!) {
-          const item = { db, row: p.row, property: p.property, code: p.code };
-          if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+  type Progress = { digest: string; cursor: string | null; pass?: 1 | 2 };
+  const progress: Record<string, Progress> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
+  // Two passes (Task 11 rehearsal): a rollup reads the other databases of its component, so once every
+  // database is settled each is settled once more with the others' values in place.
+  for (const pass of [1, 2] as const) {
+    for (const { db, digest } of needs) {
+      const saved = progress[db]?.digest === digest ? progress[db]! : null;
+      const at = saved?.pass ?? 1;
+      if (at > pass) continue;
+      let cursor = at === pass ? (saved?.cursor ?? null) : null;
+      for (;;) {
+        if (!open()) return { state: 'waiting', problems };
+        if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
+        const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
+        if (res.status !== 200) {
+          const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
+          throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
         }
-        await writeSettleProblems(ctx.dir, problems);
-      }
-      if (b.done) {
-        await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
-        delete progress[db];
+        const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
+        const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
+        await ctx.ledger.addRowsWritten(rows);
+        // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
+        if ((b.problems ?? []).length > 0) {
+          for (const p of b.problems!) {
+            const item = { db, row: p.row, property: p.property, code: p.code };
+            if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+          }
+          await writeSettleProblems(ctx.dir, problems);
+        }
+        if (b.done) {
+          if (pass === 2) {
+            await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
+            delete progress[db];
+          } else progress[db] = { digest, cursor: null, pass: 2 };
+          await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
+          break;
+        }
+        cursor = b.cursor ?? null;
+        progress[db] = { digest, cursor, pass };
         await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
-        break;
       }
-      cursor = b.cursor ?? null;
-      progress[db] = { digest, cursor };
-      await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
     }
   }
   return { state: 'done', problems };
