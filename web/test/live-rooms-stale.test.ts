@@ -61,7 +61,7 @@ describe('a stale room nobody watches', () => {
     expect(live.isLive('p1')).toBe(false);
     expect(first.destroyed).toBe(true);
     expect(unsynced.hasUnsynced('p1')).toBe(false);
-    await vi.waitFor(() => expect(deleted).toEqual(['ern-page-u-p1']));
+    await vi.waitFor(() => expect(deleted).toEqual(['ern-v2-page-u-p1']));
     const second = live.acquireRoom('p1');
     expect(second).not.toBe(first);
     live.releaseRoom('p1');
@@ -79,6 +79,6 @@ describe('a stale room nobody watches', () => {
     live.acquireRoom('p9');
     live.releaseRoom('p9');
     expect(openedWith[0]!.persistAs).toBeUndefined();
-    expect(openedWith[1]!.persistAs).toBe('ern-page-u-p9');
+    expect(openedWith[1]!.persistAs).toBe('ern-v2-page-u-p9');
   });
 });

@@ -61,7 +61,7 @@ import {
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
-import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL, visibleSql } from '../export/export';
 import { aclsOf, emailReadOf, refReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -71,6 +71,7 @@ import { isZone } from './compute';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
 import type { ActorView } from './schema-ops';
 import { noTemplatesFor, type Caller } from './stub';
+import { unavailableSigner } from '../files/signed';
 
 // Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
 // sub-item scope, paging) and row reads, each answered as JSON text the Worker passes through.
@@ -1398,7 +1399,8 @@ export function exportRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
     const [flags, seen] = ids.length
       ? await ctx.d1.batch<Record<string, unknown>>([
           ctx.d1.prepare(rowFlagsSql(by.role)).bind(JSON.stringify(ids), by.id),
-          ...(mentioned.length ? [ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(mentioned), by.id)] : []),
+          // As the Markdown export's /visible (P6-R78): a guest's export names only pages they have full access to.
+          ...(mentioned.length ? [ctx.d1.prepare(visibleSql(by.role)).bind(JSON.stringify(mentioned), by.id, null)] : []),
         ])
       : [];
     const flagOf = new Map(((flags?.results ?? []) as { id: string; has_body: number; has_pages: number }[]).map((r) => [r.id, r]));
@@ -1796,12 +1798,13 @@ function filePathsOf(schema: Schema, rows: Iterable<CachedRow>, keep: ReadonlySe
 /**
  * The NotionCtx `signedFile` of an answer naming file `paths` (Task 3/4 + Task 7, P7-R76): signed in
  * one pass by the DO's signer; none when no file is named. A production host without
- * FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+ * FILE_URL_SECRET gives no file address (P7-R89): each file object is null with its error, the
+ * answer still comes (P7-R113).
  */
 async function fileSignerOf(ctx: RowsCtx, origin: string, paths: string[]): Promise<DbResult<Pick<NotionCtx, 'signedFile'>>> {
   if (paths.length === 0 || !ctx.signFiles) return ok({});
   const signed = await ctx.signFiles(origin, paths);
-  if (!signed) return refuse(503, 'file_urls_unavailable');
+  if (!signed) return ok({ signedFile: unavailableSigner() });
   return ok({ signedFile: (path: string) => signed.get(path) });
 }
 

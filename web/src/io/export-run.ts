@@ -31,8 +31,9 @@ export type ExportDeps = {
   plan(root: string, subpages: boolean, signal?: AbortSignal): Promise<ExportPlanPage[]>;
   /** The pages under rows (≤ 1,000 rows a call: those a CSV call flagged `has_pages`). */
   planRows(rows: string[], signal?: AbortSignal): Promise<ExportPlanPage[]>;
-  pages(ids: string[], signal?: AbortSignal): Promise<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>;
-  visible(ids: string[], signal?: AbortSignal): Promise<string[]>;
+  /** `root`: the export's root (a page or a database): template content comes only when it is one (P6-R78). */
+  pages(ids: string[], root: string, signal?: AbortSignal): Promise<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>;
+  visible(ids: string[], root: string, signal?: AbortSignal): Promise<string[]>;
   csv(db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal): Promise<ExportCsvAnswer>;
   file(url: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** The workspace's address, for pages and files the export does not hold. */
@@ -225,7 +226,7 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
       let chunk = want.slice(i, i + PAGE_IDS);
       while (chunk.length) {
         aborted(signal);
-        const a = await deps.pages(chunk, signal);
+        const a = await deps.pages(chunk, root, signal);
         for (const p of a.pages) bodies.set(p.id, blocksOf(p.content));
         chunk = a.next === null ? [] : chunk.filter((id) => id >= a.next!);
       }
@@ -238,7 +239,7 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
     for (let i = 0; i < ask.length; i += VISIBLE_IDS) {
       aborted(signal);
       total++;
-      for (const id of await deps.visible(ask.slice(i, i + VISIBLE_IDS), signal)) seen.add(id);
+      for (const id of await deps.visible(ask.slice(i, i + VISIBLE_IDS), root, signal)) seen.add(id);
       yield step();
     }
 

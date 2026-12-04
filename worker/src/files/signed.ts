@@ -10,8 +10,9 @@ import type { Env } from '../env';
 // moved, purged or staged again is refused). The key is the Worker secret FILE_URL_SECRET (set with
 // `wrangler secret put FILE_URL_SECRET`, at least 32 characters). Without it, only a development
 // host (localhost, *.localhost, *.test: wrangler dev, the e2e server and the tests) signs with a
-// fixed development key; a production host signs nothing (503 file_urls_unavailable, P7-R89) and
-// refuses every signed address.
+// fixed development key; a production host signs nothing and refuses every signed address (P7-R89):
+// the MCP tools that exist to give addresses answer 503 file_urls_unavailable, a /v1 answer gives
+// each file object as null with `ernation_error: 'file_urls_unavailable'` (P7-R113).
 
 /** How long a signed address works. */
 export const SIGNED_FILE_MS = 3_600_000;
@@ -82,8 +83,14 @@ export async function verifyFileSignature(env: Env, origin: string, page: string
   return textEqual(sig, await signature(key, page, file, at));
 }
 
-/** A NotionCtx's `signedFile`: the address of a file path signed in advance (`signFileUrls`), else none. */
-export type FileSigner = (path: string) => SignedFile | undefined;
+/** A NotionCtx's `signedFile`: the address of a file path signed in advance (`signFileUrls`), else none; null: no address can be given (P7-R113). */
+export type FileSigner = (path: string) => SignedFile | null | undefined;
+
+/** The signer of a host that may sign nothing (P7-R89): every file object of the answer is null with its error (P7-R113). Logged once per answer. */
+export function unavailableSigner(): FileSigner {
+  console.error('FILE_URL_SECRET_MISSING');
+  return () => null;
+}
 
 /** The file path (`/api/files/<page>/<file>`) of a page column's `file:<page>/<file>` icon or cover; null for anything else. */
 export function imageFilePath(v: string | null | undefined): string | null {
@@ -93,11 +100,13 @@ export function imageFilePath(v: string | null | undefined): string | null {
 /**
  * The signer of a Notion-shaped answer naming file `paths` (Task 3/4 objects, P7-R76): each signed
  * once, in one pass; undefined when the answer names no file (no key needed then). A production host
- * without FILE_URL_SECRET refuses with 503 file_urls_unavailable (P7-R89), as `signFileUrls` does.
+ * without FILE_URL_SECRET (P7-R89) gets `unavailableSigner`: the answer still comes, each file
+ * object null with its error (P7-R113).
  */
 export async function fileSigner(env: Env, origin: string, paths: Iterable<string | null | undefined>): Promise<FileSigner | undefined> {
   const list = [...new Set([...paths].filter((p): p is string => typeof p === 'string' && FILE_PATH.test(p)))];
   if (list.length === 0) return undefined;
+  if (fileSigningKey(env, origin) === null) return unavailableSigner();
   const signed = await signFileUrls(env, origin, list);
   return (path) => signed.get(path);
 }

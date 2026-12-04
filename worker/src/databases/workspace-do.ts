@@ -730,18 +730,20 @@ export class Workspace extends DurableObject {
   /**
    * A backfill step inside the lock; the next one is due BACKFILL_STEP_MS later, none once done.
    * The search pass while it is not done, then the block_index pass (Plan 7 Task 5, its own
-   * watermark; at most BLOCK_INDEX_DAY_CONTAINERS containers a UTC day, with the rooms' baselines; then it waits for the next daily
-   * cron): a step is one pass's batch, both only in the step where the search pass ends. A failure
+   * watermark), then the parent_block pass: all three within BLOCK_INDEX_DAY_CONTAINERS units a UTC
+   * day, with the rooms' baselines (P7-R113); past it, they wait for the next daily cron. A step is
+   * one pass's batch, two only in the step where the search pass ends. A failure
    * is retried with the pending recompute's backoff, at most RETRY_MAX_TRIES times in a row; the
    * next daily cron starts it again.
    */
   private async backfillStep(): Promise<{ done: boolean }> {
     let done = false;
     try {
-      const search = await runBackfillStep(this.d1, this.backfillBatchBytes);
+      // The search pass (Plan 6), on the same daily budget as the index passes (P7-R113).
+      const search = await runBackfillStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
       // Once the search pass is done, the block_index pass's step (one read when it is done too),
       // within its daily budget of rows written; past it, the next daily cron resumes it.
-      let paused = false;
+      let paused = search.paused === true;
       if (search.done) {
         // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
         const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EDITOR_SCHEMA_VERSION } from '@ernation/shared';
 import { memoryStorage } from './memory-storage';
 
 // room.ts's wiring of the rooms epoch (Plan 8 Task 5; N1, review 5, 9b): the epoch a connect claims,
@@ -38,6 +39,7 @@ class FakeProvider {
     this.connects++;
   }
   sendMessage() {}
+  _reconnectWS() {}
   destroy() {}
 }
 vi.mock('y-partyserver/provider', () => ({ default: FakeProvider }));
@@ -107,19 +109,19 @@ describe('room.ts and the rooms epoch', () => {
 
   it('a document with no copy claims `new`, and after the first hello the epoch it holds', async () => {
     const { provider, claim } = await open();
-    expect(await claim()).toEqual({ epoch: 'new' });
+    expect(await claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: 'new' });
     hello(provider, '3');
     await vi.advanceTimersByTimeAsync(0);
-    expect(await claim()).toEqual({ epoch: '3' });
+    expect(await claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: '3' });
   });
 
   it('a hello that comes before the copy opens sets the epoch the document holds: a reconnect claims it, never `new` (O1)', async () => {
     // The copy cannot open yet (its lock is not granted): the document holds only what the room sent.
     const { provider, claim } = await open(true, new Promise(() => {}));
-    expect(await claim()).toEqual({ epoch: 'new' });
+    expect(await claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: 'new' });
     hello(provider, '3');
     await vi.advanceTimersByTimeAsync(0);
-    expect(await claim()).toEqual({ epoch: '3' });
+    expect(await claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: '3' });
   });
 
   it('a 4410 sets the room closed: a copy the pending wait would open afterwards is never recreated (O4)', async () => {
@@ -134,9 +136,9 @@ describe('room.ts and the rooms epoch', () => {
 
   it('a device copy that has not opened yet claims its own stamp, a legacy one claims 0, never `new` (N1)', async () => {
     copies.set(NAME, '2');
-    expect(await (await open()).claim()).toEqual({ epoch: '2' });
+    expect(await (await open()).claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: '2' });
     copies.set(NAME, null);
-    expect(await (await open()).claim()).toEqual({ epoch: '0' });
+    expect(await (await open()).claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: '0' });
   });
 
   it('a copy the 2.5 s wait opens before a slow hello keeps claiming its own epoch and is stamped with it', async () => {
@@ -146,7 +148,7 @@ describe('room.ts and the rooms epoch', () => {
     await room.loaded;
     expect(opened).toEqual([NAME]);
     expect(stamps.get(NAME)).toBe('2');
-    expect(await claim()).toEqual({ epoch: '2' });
+    expect(await claim()).toEqual({ schema: String(EDITOR_SCHEMA_VERSION), epoch: '2' });
     // The slow hello agrees: nothing happens. (A disagreeing one is the 4410 path below.)
     hello(provider, '2');
     await flush();

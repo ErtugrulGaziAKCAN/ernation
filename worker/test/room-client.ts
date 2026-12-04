@@ -1,5 +1,5 @@
 import { SELF } from 'cloudflare:test';
-import { FRAGMENT } from '@ernation/shared';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, FRAGMENT } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import * as awarenessProtocol from 'y-protocols/awareness';
@@ -17,7 +17,8 @@ const CUSTOM = '__YPS:';
 /** Transaction origin of updates that came from the room (not sent back). */
 const REMOTE = Symbol('remote');
 
-export type Credential = { cookie?: string; token?: string; origin?: string; query?: string; headers?: Record<string, string> };
+/** `schema`: the editor schema version sent in the query (default: the current one; null: none, as Plan 5's bundle). */
+export type Credential = { cookie?: string; token?: string; origin?: string; query?: string; headers?: Record<string, string>; schema?: number | null };
 
 export type RoomClient = {
   doc: Y.Doc;
@@ -50,7 +51,10 @@ export function roomRequest(pageId: string, cred: Credential = {}, upgrade = tru
   if (cred.cookie) headers.cookie = cred.cookie;
   if (cred.token) headers.authorization = `Bearer ${cred.token}`;
   if (cred.origin) headers.origin = cred.origin;
-  return SELF.fetch(`${ORIGIN}/api/rooms/${pageId}${cred.query ?? ''}`, { headers });
+  const query = new URLSearchParams(cred.query ?? '');
+  if (cred.schema !== null) query.set(EDITOR_SCHEMA_PARAM, String(cred.schema ?? EDITOR_SCHEMA_VERSION));
+  const search = query.toString();
+  return SELF.fetch(`${ORIGIN}/api/rooms/${pageId}${search ? `?${search}` : ''}`, { headers });
 }
 
 /** Connects to the room of `pageId` and starts the sync; fails unless the upgrade succeeds. */

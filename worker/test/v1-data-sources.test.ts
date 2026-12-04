@@ -834,28 +834,28 @@ describe('database description and self relation pairs (P7-R78)', () => {
     expect(after).toEqual(before);
     // A new pair sent from both ends in one PATCH: the second key is the partner the first one made.
     const pair = {
-      'Alt Ekranlar': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Üst Ekran' } } },
-      'Üst Ekran': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Alt Ekranlar' } } },
+      'Alt öğeler': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Üst öğe' } } },
+      'Üst öğe': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Alt öğeler' } } },
     };
     const made = (await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, { properties: pair })).properties;
-    expect(made['Alt Ekranlar'].relation.dual_property).toEqual({ synced_property_id: made['Üst Ekran'].id, synced_property_name: 'Üst Ekran' });
-    expect(made['Üst Ekran'].relation.dual_property).toEqual({ synced_property_id: made['Alt Ekranlar'].id, synced_property_name: 'Alt Ekranlar' });
+    expect(made['Alt öğeler'].relation.dual_property).toEqual({ synced_property_id: made['Üst öğe'].id, synced_property_name: 'Üst öğe' });
+    expect(made['Üst öğe'].relation.dual_property).toEqual({ synced_property_id: made['Alt öğeler'].id, synced_property_name: 'Alt öğeler' });
     // Naming another property as the partner of an existing two-way relation is still refused.
     await v1err(await v1('PATCH', `/v1/data_sources/${db.id}`, memberToken, { properties: { Bağımlı: { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Başka' } } } } }), 400, 'validation_error', 'invalid_request');
   });
 
   it('a self relation pair: dual_property names the partner; PATCH data source with synced_property_name makes the pair, its own name a self-partner', async () => {
-    const db = await newDb(owner, 'Mekanikler', [], [[member, 'edit']]);
+    const db = await newDb(owner, 'Görevler', [], [[member, 'edit']]);
     const out = await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, {
       properties: {
-        'Bağımlı Olduğu': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Bunu Bekleyen' } } },
+        'Önce': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Sonra' } } },
         İlgili: { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'İlgili' } } },
       },
     });
     const p = out.properties;
-    expect(Object.keys(p).sort()).toEqual(['Ad', 'Bağımlı Olduğu', 'Bunu Bekleyen', 'İlgili'].sort());
-    expect(p['Bağımlı Olduğu'].relation).toEqual({ data_source_id: db.id, database_id: db.id, type: 'dual_property', dual_property: { synced_property_id: p['Bunu Bekleyen'].id, synced_property_name: 'Bunu Bekleyen' } });
-    expect(p['Bunu Bekleyen'].relation).toMatchObject({ type: 'dual_property', dual_property: { synced_property_id: p['Bağımlı Olduğu'].id, synced_property_name: 'Bağımlı Olduğu' } });
+    expect(Object.keys(p).sort()).toEqual(['Ad', 'Önce', 'Sonra', 'İlgili'].sort());
+    expect(p['Önce'].relation).toEqual({ data_source_id: db.id, database_id: db.id, type: 'dual_property', dual_property: { synced_property_id: p['Sonra'].id, synced_property_name: 'Sonra' } });
+    expect(p['Sonra'].relation).toMatchObject({ type: 'dual_property', dual_property: { synced_property_id: p['Önce'].id, synced_property_name: 'Önce' } });
     expect(p.İlgili.relation).toMatchObject({ dual_property: { synced_property_id: p.İlgili.id, synced_property_name: 'İlgili' } });
   });
 });

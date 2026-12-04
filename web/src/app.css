@@ -949,6 +949,21 @@ body.resizing {
   flex: none;
   color: var(--icon-secondary);
 }
+/* An old device copy kept for recovery (editor/LegacyCopyView.tsx, P6-R80): its text, read-only and selectable. */
+.legacy-copy-text {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 0 0 16px;
+  padding: 12px;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-block);
+  background: var(--gray-bg);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font: inherit;
+}
 .lock-banner {
   background: var(--blue-bg);
 }

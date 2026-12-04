@@ -426,9 +426,9 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
   });
 
   it('restore keeps a self relation pair with a separate partner symmetric (P7-R78): 001 gains no dependency', async () => {
-    const { id: db } = await newDb('Mekanikler');
-    const s = await ops(db, [{ op: 'add', property: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Bunu Bekleyen' } }]);
-    const [deps, waiting] = [pid(s, 'Bağımlı Olduğu'), pid(s, 'Bunu Bekleyen')];
+    const { id: db } = await newDb('Görevler');
+    const s = await ops(db, [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Sonra' } }]);
+    const [deps, waiting] = [pid(s, 'Önce'), pid(s, 'Sonra')];
     const [m001, m027] = await rows(db, [{ title: '001' }, { title: '027' }]);
     await write(m027!.id, { [deps]: [m001!.id] });
     await snapshotNow();

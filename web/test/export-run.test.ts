@@ -29,6 +29,8 @@ type Page = { id: string; parent_id: string | null; kind: 'page' | 'database' | 
 /** Deps over an in-memory workspace; every call is recorded. */
 function fake(pages: Page[], opts: { files?: Record<string, Uint8Array>; visible?: string[]; hold?: Promise<void> } = {}) {
   const calls: string[] = [];
+  /** The export root each `pages` / `visible` call named (P6-R78). */
+  const roots: string[] = [];
   const deps: ExportDeps = {
     origin: ORIGIN, tz: 'Europe/Istanbul', locale: 'tr', text: { inaccessible: 'Erişilemeyen sayfa', untitled: 'Adsız' },
     async plan(root, subpages) {
@@ -39,16 +41,18 @@ function fake(pages: Page[], opts: { files?: Record<string, Uint8Array>; visible
       const out = (subpages ? pages : pages.filter((p) => p.id === root)).filter((p) => p.kind !== 'row' && !(p.parent_id && rowIds.has(p.parent_id)));
       return out.map(({ id, parent_id, kind, title }) => ({ id, parent_id, kind, title, icon: null }));
     },
-    async pages(ids) {
+    async pages(ids, root) {
       calls.push(`pages ${ids.length}`);
+      roots.push(`pages ${root}`);
       return { pages: pages.filter((p) => ids.includes(p.id)).map((p) => ({ id: p.id, title: p.title, content: p.body })), next: null };
     },
     async planRows(rows) {
       calls.push(`planRows ${rows.length}`);
       return pages.filter((p) => p.parent_id !== null && rows.includes(p.parent_id)).map(({ id, parent_id, kind, title }) => ({ id, parent_id, kind, title, icon: null }));
     },
-    async visible(ids) {
+    async visible(ids, root) {
       calls.push(`visible ${ids.length}`);
+      roots.push(`visible ${root}`);
       return ids.filter((id) => (opts.visible ?? []).includes(id));
     },
     async csv() {
@@ -61,7 +65,7 @@ function fake(pages: Page[], opts: { files?: Record<string, Uint8Array>; visible
       return data;
     },
   };
-  return { deps, calls };
+  return { deps, calls, roots };
 }
 
 const ALL: ExportOptions = { subpages: true, folders: true, files: true, db_scope: 'all', row_bodies: false };
@@ -114,6 +118,14 @@ describe('runExport', () => {
     expect(files.get('Proje/Notlar.md')).toContain('[Proje](../Proje.md)');
     expect(files.get('Proje/Plan.md')).toContain('Erişilemeyen sayfa');
     expect(files.get('Proje/Plan.md')).not.toContain('Maaşlar');
+  });
+
+  it('bodies and visibility are asked with the export root, so the server applies template content and the guest rule as /plan does (P6-R78)', async () => {
+    const { deps, roots } = fake([
+      { id: ROOT, parent_id: null, kind: 'page', title: 'Kök', body: [para('Bkz. ', mention(HIDDEN, 'Başka'))] },
+    ]);
+    await drain(runExport({ page: ROOT }, ALL, deps));
+    expect(roots).toEqual([`pages ${ROOT}`, `visible ${ROOT}`]);
   });
 
   it('one page without files gives a single .md', async () => {

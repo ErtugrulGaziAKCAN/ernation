@@ -1,7 +1,7 @@
 import { bumpRoomsEpoch } from '../src/changes';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
-import { FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
+import { EDITOR_SCHEMA_VERSION, FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import type { Env } from '../src/env';
@@ -136,7 +136,7 @@ describe('an epoch the room cannot read (P8-R84 F5)', () => {
         close: (code: number, reason: string) => void closes.push([code, reason]),
         setState(v: unknown) { (this as { state: unknown }).state = v; },
       };
-      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now(), schema: EDITOR_SCHEMA_VERSION });
       // D1 fails for the epoch lookup only.
       holder.env = { ...live, DB: new Proxy(live.DB, { get: (t, p) => (p === 'prepare' ? () => { throw new Error('D1 unavailable (test)'); } : Reflect.get(t, p)) }) };
       try {

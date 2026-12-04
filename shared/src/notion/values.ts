@@ -42,11 +42,21 @@ export function notionUser(id: string, ctx: NotionCtx): NotionUser {
   return name === null ? { object: 'user', id } : { object: 'user', id, name };
 }
 
-/** An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object): the signed one when the context has it (P7-R76). */
-export function notionFile(url: string, ctx: NotionCtx): { url: string; expiry_time: string } {
+/**
+ * An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object): the
+ * signed one when the context has it (P7-R76); null when the server may give none (`signedFile` null).
+ */
+export function notionFile(url: string, ctx: NotionCtx): { url: string; expiry_time: string } | null {
   const signed = ctx.signedFile?.(url);
   if (signed) return signed;
+  if (signed === null) return null;
   return { url: ctx.origin.replace(/\/+$/, '') + url, expiry_time: new Date(ctx.now + HOUR).toISOString() };
+}
+
+/** The `file` field of a Notion file object, or (no address can be given, P7-R89) null with its per-field error (P7-R113). */
+export function notionFileField(url: string, ctx: NotionCtx): { file: { url: string; expiry_time: string } } | { file: null; ernation_error: 'file_urls_unavailable' } {
+  const file = notionFile(url, ctx);
+  return file ? { file } : { file: null, ernation_error: 'file_urls_unavailable' };
 }
 
 const dateOf = (v: unknown): NotionDate | null => {
@@ -245,7 +255,7 @@ export function toNotionValue(prop: PropertyDef, value: unknown, ctx: NotionCtx)
       return out(
         (Array.isArray(v) ? v : []).flatMap((f) => {
           if (!isObj(f) || typeof f.name !== 'string' || typeof f.url !== 'string' || unseenHref(f.url, ctx.origin, ctx.visible)) return [];
-          return [OWN_FILE.test(f.url) ? { name: f.name, type: 'file', file: notionFile(f.url, ctx) } : { name: f.name, type: 'external', external: { url: f.url } }];
+          return [OWN_FILE.test(f.url) ? { name: f.name, type: 'file', ...notionFileField(f.url, ctx) } : { name: f.name, type: 'external', external: { url: f.url } }];
         }),
       );
     case 'checkbox':

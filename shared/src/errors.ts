@@ -151,6 +151,7 @@ export const ERRORS = {
 
   // Page rooms (live editing)
   websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
+  client_update_required: 'ErNation güncellendi. Düzenlemeye devam etmek için sayfayı yenileyin.',
   database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
 
   // Page content (REST and MCP)

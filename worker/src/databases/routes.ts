@@ -600,7 +600,8 @@ resolve.get('/:ref', async (c) => {
   const a = addressOf(c.req.param('ref'));
   if (!a) fail(404, 'page_not_found');
   const row = await addressesStmt(c.env.DB, [a], me.id).first<AddressRow>();
-  if (!row) fail(404, 'page_not_found');
+  // A row of template content does not exist for a token (P7-R68, final review F2).
+  if (!row || (isAgent(me) && row.tpl)) fail(404, 'page_not_found');
   return c.json({ id: row.id });
 });
 

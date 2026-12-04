@@ -1,5 +1,5 @@
 import {
-  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
+  applyBlockEdits, applyBlockOps, blockRefs, blocksToMarkdown, childrenDepth, childrenDepths, containerIds, nestedOwnBlocks, copyFragment, editRefIds, EDITOR_SCHEMA_VERSION, exportBlocks, findBlock, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP,
   hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES,
   MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, tableRowId, toNotionBlock, writeBlocks,
   type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
@@ -18,14 +18,14 @@ import { checkRoomAccessAndMaintenance, checkRoomAccessMany, EPOCH_HEADER, IDENT
 import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
-import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
+import { fileSigner, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
 import { MAINTENANCE_ABORT_SQL } from '../maintenance';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
-import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
+import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 import { VISIBLE_SQL } from '../export/export';
 
@@ -177,8 +177,12 @@ function connectionUid(connection: Connection): string | null {
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
-/** A connection that may not read comments (a token without `read_comments`, P7-R51): it never gets the `threads` map. */
-const commentBlind = (connection: Connection): boolean => identityOf(connection)?.comments === false;
+
+/** Whether the connection's editor knows the room's schema (P6-R77): its kept identity carries a version at least EDITOR_SCHEMA_VERSION. */
+function current(connection: Connection): boolean {
+  const schema = (connection.state as { schema?: unknown } | null)?.schema;
+  return typeof schema === 'number' && schema >= EDITOR_SCHEMA_VERSION;
+}
 
 /** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
@@ -208,6 +212,37 @@ function awarenessMessage(update: Uint8Array): Uint8Array {
 function awarenessIdsOf(c: Connection): number[] {
   const ids = (c.state as Record<string, unknown> | null)?.[AWARENESS_IDS];
   return Array.isArray(ids) ? (ids as number[]) : [];
+}
+
+/** Mention authors a room keeps per D1 copy window at most (one entry per `<block>:<user>` key). */
+const MAX_MENTION_AUTHORS = 500;
+
+/**
+ * Records `uid` as the author of every user mention transaction `tr` inserted (P6-R78), by the
+ * `<block>:<user>` key blockRefs gives it: the mention elements among the items the transaction
+ * added (its clocks past `beforeState`), with their block, the nearest `blockContainer` (its id).
+ */
+function recordMentionAuthors(doc: Y.Doc, tr: Y.Transaction, uid: string, into: Record<string, string>): void {
+  for (const [client, after] of tr.afterState) {
+    const before = tr.beforeState.get(client) ?? 0;
+    if (after <= before) continue;
+    const structs = doc.store.clients.get(client);
+    if (!structs) continue;
+    for (let i = Y.findIndexSS(structs, before); i < structs.length && structs[i]!.id.clock < after; i++) {
+      const s = structs[i];
+      if (!(s instanceof Y.Item) || s.deleted || !(s.content instanceof Y.ContentType)) continue;
+      const el = s.content.type;
+      if (!(el instanceof Y.XmlElement) || el.nodeName !== 'mention') continue;
+      const user = el.getAttribute('id');
+      if ((el.getAttribute('kind') ?? 'user') !== 'user' || typeof user !== 'string' || user === '') continue;
+      let block: Y.AbstractType<unknown> | null = el.parent;
+      while (block && !(block instanceof Y.XmlElement && block.nodeName === 'blockContainer')) block = block.parent;
+      const id = block instanceof Y.XmlElement ? block.getAttribute('id') : undefined;
+      if (typeof id !== 'string') continue;
+      const k = `${id}:${user}`;
+      if (k in into || Object.keys(into).length < MAX_MENTION_AUTHORS) into[k] = uid;
+    }
+  }
 }
 
 /** Sends, ignoring a socket that is closing. */
@@ -288,8 +323,6 @@ export class PageRoom extends YServer {
   recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
-  /** The agent connection of the socket whose message is applied (a token's, P7-C1), else null. */
-  editorVia: string | null = null;
   /** The in-memory cap of the document (tests set a small one). */
   maxDocBytes: number = ROOM_MAX_DOC_BYTES;
   /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
@@ -415,9 +448,15 @@ export class PageRoom extends YServer {
     // Registered before the library's broadcast (onStart runs onLoad first): connections whose
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
+    // Who added each user mention (P6-R78): the mention elements a writer's transaction inserted.
+    this.document.on('afterTransaction', (tr: Y.Transaction) => {
+      const origin = tr.origin;
+      if (origin === SEED || origin === LOAD || origin === THREAD_OP) return;
+      const uid = this.editor ?? originUid(origin);
+      // The author is kept as a writer key (uid, plus the agent connection a server-side write came through, P7-C1).
+      if (uid !== null) recordMentionAuthors(this.document, tr, writerKey(uid, this.editor !== null ? null : originVia(origin)), this.clock.mentionBy);
+    });
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
-      // Only once the library listens (onLoad's seed and load updates come before it and go to no one).
-      if (this.started) this.contentBroadcast = true;
       this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
       this.updates++;
@@ -428,8 +467,9 @@ export class PageRoom extends YServer {
       // Nor is the import's body (importContent): D1 holds it already and it is no version (F42).
       if (origin === THREAD_OP || origin === IMPORT) return;
       const uid = this.editor ?? originUid(origin);
-      // Who wrote, with the agent connection it came through: their mentions use its budget (P7-C1).
-      const via = this.editor !== null ? this.editorVia : originVia(origin);
+      // Who wrote, with the agent connection a server-side write came through: their mentions use its
+      // budget (P7-C1). A socket is always a web session's (P7-R113).
+      const via = this.editor !== null ? null : originVia(origin);
       const now = Date.now();
       const c = this.clock;
       c.d1Dirty = true;
@@ -501,6 +541,13 @@ export class PageRoom extends YServer {
       closeQuietly(connection, 1008, 'identity_required');
       return;
     }
+    // An editor older than the room's schema deletes the nodes and marks it does not know, and the
+    // deletion would sync to everyone (P6-R77): closed before anything is sent or read (no state, so
+    // onMessage drops whatever it sent meanwhile). The client reloads for the current bundle.
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     connection.setState(identity);
     // Until the epoch check passed, nothing this connection sends is read (P8-R83).
     this.unverified.add(connection.id);
@@ -556,6 +603,14 @@ export class PageRoom extends YServer {
    * arriving meanwhile wait behind it. Other connections are not held up.
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    // A connection onConnect refused (no identity, an old editor schema) is never read. One kept
+    // from before the version rule (open across a deploy, its identity without `schema`) is closed now.
+    const identity = identityOf(connection);
+    if (identity === null) return;
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     const id = connection.id;
     if (this.unverified.has(id)) return;
     const waiting = this.queues.get(id);
@@ -575,50 +630,20 @@ export class PageRoom extends YServer {
 
   /**
    * The connections the library broadcasts content and presence to: everyone but those held
-   * back by a running recheck, and while a document update goes out (`contentBroadcast`) the
-   * comment-blind ones (P7-R51), which get it without its threads from `sendBlind`. The room's
-   * own bookkeeping uses `everyone()`.
+   * back by a running recheck. The room's own bookkeeping uses `everyone()`.
    */
   getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
     const all = super.getConnections<TState>(tag);
-    const content = this.contentBroadcast;
-    if (this.held.size === 0 && !content) return all;
     const held = this.held;
+    // A connection kept from before the version rule (P6-R77) never gets content or presence: an old
+    // editor that learned a new node or mark would delete it, in its tab and in its device copy (P6-R79 A).
     return (function* () {
-      for (const c of all) if (!held.has(c.id) && !(content && commentBlind(c as Connection))) yield c;
+      for (const c of all) if (!held.has(c.id) && current(c)) yield c;
     })();
   }
 
-  /**
-   * True from the room's first `update` listener to the last one: the library's own listener in
-   * between broadcasts the update through `getConnections`, which then leaves comment-blind
-   * connections out.
-   */
-  private contentBroadcast = false;
   /** Connections whose epoch check is still running: their messages are not read (P8-R83). */
   private unverified = new Set<string>();
-  /** The library's listeners are registered (onStart is done). */
-  private started = false;
-
-  /** Registered after the library's listeners: the update, without its threads, to the comment-blind connections it skipped. */
-  async onStart(): Promise<void> {
-    await super.onStart();
-    this.started = true;
-    this.document.on('update', (update: Uint8Array) => {
-      this.contentBroadcast = false;
-      this.sendBlind(update);
-    });
-  }
-
-  /** `update` without its threads (P7-R51) to every open comment-blind connection not held back by a recheck (those get it at its end). */
-  private sendBlind(update: Uint8Array): void {
-    let message: Uint8Array | null = null;
-    for (const c of this.everyone()) {
-      if (c.readyState !== OPEN || this.held.has(c.id) || !commentBlind(c)) continue;
-      message ??= updateMessage(withoutThreads(this.document, update));
-      sendQuietly(c, message);
-    }
-  }
 
   private everyone(): Iterable<Connection> {
     return super.getConnections();
@@ -707,12 +732,12 @@ export class PageRoom extends YServer {
         return;
       }
       const identity = identityOf(c)!;
-      const write = access.contentWrite && roomWrite(access.level, access.trashed, access.template, identity.credential.kind);
+      const write = roomWrite(access.level, access.trashed, access.template);
       c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
       allowed.add(c.id);
       if (updates.length > 0) {
         const merged = Y.mergeUpdates(updates);
-        sendQuietly(c, updateMessage(identity.comments ? merged : withoutThreads(this.document, merged)));
+        sendQuietly(c, updateMessage(merged));
       }
       if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
       if (missedFits) this.sendCustomMessage(c, JSON.stringify({ type: 'fits' }));
@@ -792,16 +817,6 @@ export class PageRoom extends YServer {
         // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
         // only writer, F2), and within the in-memory cap.
         const sub = kind === MESSAGE_SYNC ? decoding.readVarUint(d) : -1;
-        // A comment-blind connection's sync step 1 (P7-R51): the room's answer without its threads.
-        if (kind === MESSAGE_SYNC && sub === syncProtocol.messageYjsSyncStep1 && commentBlind(connection)) {
-          const missing = Y.encodeStateAsUpdate(this.document, decoding.readVarUint8Array(d));
-          const out = encoding.createEncoder();
-          encoding.writeVarUint(out, MESSAGE_SYNC);
-          encoding.writeVarUint(out, syncProtocol.messageYjsSyncStep2);
-          encoding.writeVarUint8Array(out, withoutThreads(this.document, missing));
-          sendQuietly(connection, encoding.toUint8Array(out));
-          return;
-        }
         if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
           const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
           if (verdict === 'threads' || verdict === 'forged') {
@@ -833,12 +848,10 @@ export class PageRoom extends YServer {
       }
     }
     this.editor = connectionUid(connection);
-    this.editorVia = identityOf(connection)?.via ?? null;
     try {
       super.handleMessage(connection, message);
     } finally {
       this.editor = null;
-      this.editorVia = null;
     }
     // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
     // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
@@ -1019,11 +1032,13 @@ export class PageRoom extends YServer {
       const covered = this.updates;
       // The editors of this window: back into the clock unless the copy lands (F19).
       const actors = c.flushActors;
+      const authors = c.mentionBy;
       c.flushActors = [];
+      c.mentionBy = {};
       const prevRefs = this.refState();
       const prevIndex = this.indexState();
       const prevPlaced = this.placementState();
-      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true, prevIndex, prevPlaced);
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, authors, now, opts.quiet === true, prevIndex, prevPlaced);
       if (out === null) {
         tooLarge = true;
         copy = 'refused';
@@ -1064,7 +1079,10 @@ export class PageRoom extends YServer {
           }
         }
       }
-      if (!flushed) c.flushActors = [...new Set([...actors, ...c.flushActors])];
+      if (!flushed) {
+        c.flushActors = [...new Set([...actors, ...c.flushActors])];
+        c.mentionBy = { ...authors, ...c.mentionBy };
+      }
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -1132,14 +1150,14 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
-   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by their `authors`, else `actors`; none
    * when `quiet`) ride in the same batch; `refs` is what to store once it landed. So does the
    * difference of the page's container ids (block-index.ts, against `prevIndex`, Plan 7 Task 5);
    * `index` is what to store then. And the databases nested in blocks (db-parent.ts, against
    * `prevPlaced`, Task 9c): one statement only when they changed; `placed` is what to store then.
    */
   private d1Copy(
-    db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState, prevPlaced: PlacementState,
+    db: D1Database, prev: RefState, actors: string[], authors: Record<string, string>, now: number, quiet: boolean, prevIndex: IndexState, prevPlaced: PlacementState,
   ): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; idx: IndexStatements; placed: [string, string][] } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
@@ -1154,7 +1172,7 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet, authors });
     const index = containerIds(blocks);
     const idx = blockIndexStatements(db, this.name, index, prevIndex);
     const placed = nestedOwnBlocks(blocks);
@@ -1440,7 +1458,7 @@ export class PageRoom extends YServer {
     if (ids.length > 0) {
       try {
         // An agent (a token or AI connection) sees no template content (P7-R68): it is a missing page.
-        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string }>()).results.map((r) => r.id));
+        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, { templates: by.agent !== true }).all<{ id: string }>()).results.map((r) => r.id));
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
         return editRefused(503, 'content_save_retry');
@@ -1600,12 +1618,11 @@ export class PageRoom extends YServer {
   /**
    * The signer of the workspace files `blocks` show (P7-R76, the Task 5 + Task 7 merge): every file
    * object of a block answer is a signed address. None for blocks naming no file; a production host
-   * without FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+   * without FILE_URL_SECRET gives no file address (P7-R89): each file object null with its error (P7-R113).
    */
   private async blockFiles(blocks: Block[], origin: string): Promise<{ ok: true; signedFile?: FileSigner } | BlockRefusal> {
     const paths = filePathsIn(blocks);
     if (paths.length === 0) return { ok: true };
-    if (fileSigningKey(this.roomEnv, origin) === null) return { ok: false, status: 503, code: 'file_urls_unavailable' };
     const signedFile = await fileSigner(this.roomEnv, origin, paths);
     return { ok: true, ...(signedFile ? { signedFile } : {}) };
   }
@@ -1616,7 +1633,7 @@ export class PageRoom extends YServer {
     const ids = refIdsOf(blocks.map((b) => ({ ...b, children: [] })), view.origin).filter((id) => id !== view.pageId);
     const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
     if (ids.length > 0) {
-      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, { templates: !view.agent }).all<{ id: string; title: string; kind: string; has_body: number }>();
       for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
     }
     const c = this.clock;
@@ -1786,7 +1803,7 @@ export class PageRoom extends YServer {
     if (ids.length > 0) {
       try {
         // An agent sees no template content (P7-R68): it is a missing page.
-        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string; has_body: number }>();
+        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, { templates: !view.agent }).all<{ id: string; title: string; kind: string; has_body: number }>();
         for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind, has_body: r.has_body === 1 });
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
@@ -1809,10 +1826,9 @@ export class PageRoom extends YServer {
     const plan = planBlockOps(current, ops, refView, (id) => refs.get(id)?.title);
     lap();
     if (!plan.ok) return plan;
-    // The answer's file objects are signed (P7-R76): a host that cannot sign refuses before anything
-    // is written (a synchronous check: nothing may run between the plan and its transaction).
+    // The answer's file objects are signed (P7-R76); a host that cannot sign answers them null with
+    // their error, after the write (P7-R113).
     const touched = plan.touched.flatMap((t) => t.blocks);
-    if (filePathsIn(touched).length > 0 && fileSigningKey(this.roomEnv, view.origin) === null) return { ok: false, status: 503, code: 'file_urls_unavailable' };
     // 3. One transaction, then D1 at once. The writer with its connection: a token's mentions use
     // that connection's notification budget (P7-C1).
     const origin = { uid: by.id, ...(by.connection ? { via: by.connection } : {}) };

@@ -111,6 +111,43 @@ describe('the search backfill', () => {
     expect(await progress()).toBe('done');
   });
 
+  it('joins the daily index budget: a page costs one unit and one per 3 links; past the budget the pass waits for the next daily cron (P7-R113)', async () => {
+    const target = await insertPage({ title: 'Hedef', createdBy: owner.id, teamspace: genel });
+    const mention = { type: 'mention', props: { kind: 'page', id: target, date: '', label: 'Hedef etiketi' }, content: undefined } as InlineContent;
+    const ids: string[] = [];
+    for (const n of [1, 2, 3]) {
+      const id = await insertPage({ title: `Bütçe ${n}`, createdBy: owner.id, teamspace: genel });
+      await oldBody(id, [para(t(`Bütçe gövdesi ${n} `), mention)]);
+      ids.push(id);
+    }
+    const text = (id: string) => e.DB.prepare('SELECT content_text FROM pages WHERE id = ?').bind(id).first<string>('content_text');
+    const links = async () => Number(await e.DB.prepare('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?').bind(target).first('n'));
+    await setProgress(String((await ridOf(ids[0]!)) - 1));
+    // Four units left today: each page costs 2 (itself, and its one link).
+    const today = new Date().toISOString().slice(0, 10);
+    await e.DB.prepare(`INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(BLOCK_INDEX_DAY_KEY, `${today} ${BLOCK_INDEX_DAY_CONTAINERS - 4} x`).run();
+    const budgetStep = () => runInDurableObject(ws(), async (inst: Workspace, state: DurableObjectState) => {
+      inst.backfillStepMs = 3_600_000;
+      const r = await inst.backfill();
+      return { ...r, at: await state.storage.get<number>(BACKFILL_AT_KEY), progress: await progress() };
+    });
+    expect(await budgetStep()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[1]!)) });
+    expect(await text(ids[0]!)).not.toContain('Hedef etiketi');
+    expect(await text(ids[1]!)).not.toContain('Hedef etiketi');
+    expect(await text(ids[2]!)).toContain('Hedef etiketi');
+    expect(await links()).toBe(2);
+    expect(await e.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(BLOCK_INDEX_DAY_KEY).first<string>('value')).toMatch(new RegExp(`^${today} ${BLOCK_INDEX_DAY_CONTAINERS}(\\.0)? `));
+    // Spent: another step writes nothing and still waits.
+    expect(await budgetStep()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[1]!)) });
+    expect(await text(ids[2]!)).toContain('Hedef etiketi');
+    // The next day the rest.
+    await e.DB.prepare(`UPDATE meta SET value = '2000-01-01 0 x' WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    await runAll();
+    expect(await progress()).toBe('done');
+    expect(await text(ids[2]!)).not.toContain('Hedef etiketi');
+    expect(await links()).toBe(3);
+  });
+
   it('a batch stops once the bodies pass 4 MB; a single 1.7 MB page comes alone', async () => {
     // 1.7 MB of block JSON whose text is one word (a D1 row holds json, markdown and text together
     // in 1.8 MB, so a body this large is mostly structure: here image URLs).
@@ -549,7 +586,8 @@ describe('the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2)', () =
     await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key IN ('backfill', 'block_index_backfill')`).run();
     await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
     // Both other passes done: the daily cron still starts the job, since databases wait for a place.
-    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: true });
+    // Writes are counted from the start: the alarm startBackfill sets may run the first step before
+    // the direct call does (under load), and either one's writes count.
     const counted = await runInDurableObject(ws(), async (inst: Workspace) => {
       inst.backfillStepMs = 3_600_000;
       const holderEnv = inst as unknown as { env: Env };
@@ -557,6 +595,7 @@ describe('the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2)', () =
       const c = countingDb(real.DB);
       holderEnv.env = { ...real, DB: c.db };
       try {
+        expect(await inst.startBackfill()).toEqual({ started: true });
         await inst.backfill();
       } finally {
         holderEnv.env = real;
