@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DERIVED, type Cell, type Manifest } from '@ernation/shared/backup';
 import { cellIndex, dumpIds, dumpRows, fetchById, keyOf, NdjsonWriter } from './dump';
-import { loadManifest, openD1, openPart, ndjson } from './restore';
+import type { Orphans } from './consistency';
+import { DROPPED_FILE, loadManifest, openD1, openPart, ndjson, readDropped } from './restore';
 import { gunzipSync } from 'node:zlib';
 import type { BackupStore } from './store/types';
 import { TargetError, type CatalogTable, type Target } from './target';
@@ -30,6 +31,11 @@ export type CheckContext = {
   repoDir?: string;
   /** Files a `--files-max-bytes` restore left out: listed in the report, not diffs. */
   skippedFiles?: string[];
+  /**
+   * Rows the restore left out because the night lacks their parent (P9-R85): listed in the report, not diffs.
+   * Default: the restore's `restore-dropped.json` in `reportDir`.
+   */
+  dropped?: Orphans[];
   log?: (line: string) => void;
 };
 
@@ -73,6 +79,9 @@ export async function check(ctx: CheckContext): Promise<CheckResult> {
   // A report of an earlier run never stands for this one: it goes before anything is read.
   await rm(join(reportDir, 'report.md'), { force: true });
   await rm(join(reportDir, 'report.json'), { force: true });
+  const dropped = ctx.dropped ?? (await readDropped(join(reportDir, DROPPED_FILE)));
+  const droppedKeys = new Map<string, Set<string>>();
+  for (const o of dropped) droppedKeys.set(o.table, new Set([...(droppedKeys.get(o.table) ?? []), ...o.keys]));
   try {
     manifest = await loadManifest(ctx.store, ctx.manifestId, join(ctx.tmp, 'manifest'));
     const d1 = await openD1(ctx.store, manifest, ctx.identity, ctx.tmp);
@@ -118,7 +127,10 @@ export async function check(ctx: CheckContext): Promise<CheckResult> {
         });
         await mine.close();
         const skip = t.name === 'meta' ? metaSkip(table) : leftOut(table);
-        const a = await hashLines(join(d1, `${t.name}.ndjson`), skip);
+        // The night's side leaves out the rows the restore dropped (their parent is not in the night).
+        const gone = droppedKeys.get(t.name);
+        const nightSkip = gone ? (row: Cell[]) => gone.has(JSON.stringify(keyOf(table, row))) || (skip?.(row) ?? false) : skip;
+        const a = await hashLines(join(d1, `${t.name}.ndjson`), nightSkip);
         const b = await hashLines(mine.path, skip);
         await rm(mine.path, { force: true });
         if (a.rows !== b.rows || a.sha !== b.sha) diff({ table: t.name, kind: 'rows' });
@@ -190,7 +202,7 @@ export async function check(ctx: CheckContext): Promise<CheckResult> {
     return { diffs, warnings };
   } finally {
     // The report says "no differences" only for a check that ran to its end; an aborted one says it did not finish.
-    if (complete && manifest) await writeReport(reportDir, manifest, { diffs, warnings }, ctx.skippedFiles ?? [], later);
+    if (complete && manifest) await writeReport(reportDir, manifest, { diffs, warnings }, ctx.skippedFiles ?? [], later, dropped);
     else await writeIncompleteReport(reportDir, ctx.manifestId);
     await rm(join(ctx.tmp, 'd1x'), { recursive: true, force: true });
   }
@@ -294,7 +306,7 @@ const KIND_TEXT: Record<Diff['kind'], string> = {
 };
 
 /** `report.md` (Turkish: Özet, Farklar, Uyarılar, Atlanan dosyalar, Sonraki göçler) and `report.json`; counts, table names and ids only. */
-async function writeReport(dir: string, m: Manifest, r: CheckResult, skipped: string[], later: string[]): Promise<void> {
+async function writeReport(dir: string, m: Manifest, r: CheckResult, skipped: string[], later: string[], dropped: Orphans[] = []): Promise<void> {
   await mkdir(dir, { recursive: true });
   const md = [
     '# Geri yükleme kontrolü',
@@ -317,13 +329,19 @@ async function writeReport(dir: string, m: Manifest, r: CheckResult, skipped: st
     '',
     skipped.length === 0 ? 'Yok.' : `${skipped.length} dosya geri yüklenmedi (dosya sınırı); \`ernation-backup heal\` sonradan yükler.`,
     '',
+    '## Bırakılan satırlar',
+    '',
+    ...(dropped.length === 0
+      ? ['Yok.']
+      : dropped.map((o) => `- ${o.table}: ${o.keys.length} satır (üst satırı ${o.parent} tablosunda gecede yok; yedek okunurken silinmiş): ${o.keys.join(', ')}`)),
+    '',
     '## Sonraki göçler',
     '',
     later.length === 0 ? 'Yok.' : later.map((n) => `- ${n}`).join('\n'),
     '',
   ].join('\n');
   await writeFile(join(dir, 'report.md'), md);
-  await writeFile(join(dir, 'report.json'), JSON.stringify({ manifest: m.id, complete: true, diffs: r.diffs, warnings: r.warnings, skipped: skipped.length, later }, null, 2));
+  await writeFile(join(dir, 'report.json'), JSON.stringify({ manifest: m.id, complete: true, diffs: r.diffs, warnings: r.warnings, skipped: skipped.length, later, dropped }, null, 2));
 }
 
 /** `report.md` of a check that stopped before its end: no result, never "fark yok". */

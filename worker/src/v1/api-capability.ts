@@ -162,7 +162,8 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/import/settle/:dbId', WRITE],
   ['POST', '/api/import/users', NONE],
   ['POST', '/api/import/batch', NONE],
-  ['POST', '/api/import/file', NONE], // Task 4: the import key's file upload  // The backup door (Plan 9, P9-R69/F14): backup key only, never requireUser; a token or a session is
+  ['POST', '/api/import/file', NONE], // Task 4: the import key's file upload
+  // The backup door (Plan 9, P9-R69/F14): backup key only, never requireUser; a token or a session is
   // 401 backup_key_invalid at the door, so these rows never open a route to one. A route of the door
   // that needs the owner's session (GET /api/backup/status, Plan 9 Task 3) gets its own row above this one.
   // Settings › Yedekler (Plan 9 Task 3): the owner's web session (an access token gets 403

@@ -209,7 +209,8 @@ backupRestore.put('/files/:id', requireBackupKey, async (c) => {
 });
 
 /**
- * PUT /rooms/:id/state?size= with `exportState`'s bytes → `{ ok }`: `PageRoom.importState`. The page must exist
+ * PUT /rooms/:id/state?size= with `exportState`'s bytes → `{ ok }`: `PageRoom.importState` (size 0: nothing to
+ * restore, `{ ok, skipped }`, the room untouched, P9-R89). The page must exist
  * (404 `file_not_found`), the state must be a Yjs update of exactly `size` bytes (400), and the room must be
  * empty and unloaded (409 `room_not_empty`: reset the rooms first, `ernation-backup reset-rooms`).
  */
@@ -218,6 +219,11 @@ backupRestore.put('/rooms/:id/state', requireBackupKey, restoreOnly, async (c) =
   const size = Number(c.req.query('size'));
   if (!Number.isSafeInteger(size) || size < 0) fail(400, 'invalid_request');
   if (!(await c.env.DB.prepare('SELECT 1 AS x FROM pages WHERE id = ?1').bind(id).first())) fail(404, 'file_not_found');
+  // An empty state holds nothing to restore (a stale lag row exported 0 bytes, P9-R89): the room stays as it is.
+  if (size === 0) {
+    await c.req.raw.body?.cancel();
+    return c.json({ ok: true, skipped: true }, 200, jsonNoStore);
+  }
   let out: Awaited<ReturnType<ReturnType<typeof roomStub>['importState']>>;
   try {
     out = await roomStub(c.env, id).importState(c.req.raw.body ?? new Blob([]).stream(), size);

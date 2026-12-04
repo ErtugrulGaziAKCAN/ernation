@@ -58,6 +58,18 @@ export type Manifest = {
    * They are counted only: never downloaded, never in `files`; their rows travel in d1/files.ndjson.
    */
   stats: { requests: number; rows: number; seconds: number; first_night: boolean; staged: number };
+  /**
+   * The night's consistency check (P9-R85; absent on nights before it). The full tables are read one after
+   * another, not as one snapshot: a write between two reads can leave a row whose parent the night lacks, or
+   * one half of a pair. Such tables are read again once (`rereads`); what still does not hold is recorded
+   * here, never failing the night. `orphans`: rows (their paging key as JSON) naming a parent row the night
+   * lacks (the restore leaves them out); `pairs`: rows of `table` whose `child` half disagrees.
+   */
+  consistency?: {
+    rereads: string[];
+    orphans: { table: string; parent: string; keys: string[] }[];
+    pairs: { table: string; child: string; keys: string[] }[];
+  };
 };
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
@@ -99,6 +111,13 @@ export const manifestSchema: z.ZodType<Manifest> = z.strictObject({
   rooms_part: asset.nullable(),
   dangling: z.strictObject({ files: z.array(name) }),
   stats: z.strictObject({ requests: count, rows: count, seconds: z.number().nonnegative(), first_night: z.boolean(), staged: count }),
+  consistency: z
+    .strictObject({
+      rereads: z.array(name),
+      orphans: z.array(z.strictObject({ table: name, parent: name, keys: z.array(z.string()) })),
+      pairs: z.array(z.strictObject({ table: name, child: name, keys: z.array(z.string()) })),
+    })
+    .optional(),
 });
 
 /**

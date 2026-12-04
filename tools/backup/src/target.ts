@@ -2,7 +2,7 @@
 // answer or a network failure is retried 3 times (after 2, 4 and 8 s), then the run fails with
 // `target_unavailable`. The backup key is sent only as the bearer and never logged.
 import { execFile } from 'node:child_process';
-import type { Cell, Cursor, TableKind } from '@ernation/shared/backup';
+import type { Cell, Cursor, Reference, TableKind } from '@ernation/shared/backup';
 
 export type CatalogTable = {
   name: string;
@@ -14,6 +14,8 @@ export type CatalogTable = {
   key: string[] | null;
   without_rowid: boolean;
   foreign: string[];
+  /** Its foreign keys column by column (P9-R85); a door before them lists none. */
+  references?: Reference[];
 };
 
 export type Catalog = {
@@ -23,6 +25,8 @@ export type Catalog = {
   migrations: string[];
   tables: CatalogTable[];
   next: string | null;
+  /** An open restore on this Worker (P9-R86): the nightly skips. Absent from a door before it. */
+  restoring?: { manifest: string | null } | null;
 };
 
 export type RowsAnswer = { rows: Cell[][]; next: Cursor | null };

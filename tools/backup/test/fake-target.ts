@@ -47,8 +47,14 @@ export class FakeTarget {
   migrations = ['0001_init.sql', '0002_pages.sql'];
   /** The next this many requests answer 503. */
   failNext = 0;
+  /** The catalog's `restoring` (P9-R86): an open restore on this door. */
+  restoring: { manifest: string | null } | null = null;
+  /** Called before a `rows` window is answered (a write between two table reads, P9-R85). */
+  beforeRows?: (table: string, after: Cursor | null) => void;
 
   constructor() {
+    // Foreign keys hold here as in D1 (a purge cascades).
+    this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec(SCHEMA);
   }
 
@@ -75,7 +81,10 @@ export class FakeTarget {
     const method = init?.method ?? 'GET';
     try {
       if (method === 'GET' && path === '/catalog') return json(this.catalog());
-      if (method === 'GET' && parts[0] === 'rows' && parts.length === 2) return json(this.rows(this.table(parts[1]!), cursorParam(url, 'after')));
+      if (method === 'GET' && parts[0] === 'rows' && parts.length === 2) {
+        this.beforeRows?.(parts[1]!, cursorParam(url, 'after'));
+        return json(this.rows(this.table(parts[1]!), cursorParam(url, 'after')));
+      }
       if (method === 'GET' && parts[0] === 'ids' && parts.length === 2) return json(this.ids(this.table(parts[1]!), cursorParam(url, 'after')));
       if (method === 'POST' && parts[0] === 'rows' && parts[2] === 'by-id') return json(this.byId(this.table(parts[1]!), JSON.parse(String(init?.body)) as string[]));
       if (method === 'GET' && parts[0] === 'cell' && parts.length === 3) return this.cell(this.table(parts[1]!), parts[2]!, cursorParam(url, 'key')!, Number(url.searchParams.get('offset')));
@@ -117,6 +126,7 @@ export class FakeTarget {
       migrations: [...this.migrations],
       tables: names.map((n) => this.describe(n)),
       next: null,
+      restoring: this.restoring,
     };
   }
 
@@ -133,7 +143,24 @@ export class FakeTarget {
       alias,
       key: pk.length > 0 ? pk.map((c) => c.name) : null,
       without_rowid: withoutRowid,
-      foreign: [],
+      ...this.foreignKeys(name),
+    };
+  }
+
+  /** The door's `foreign` and `references` (worker/src/backup/catalog.ts) from pragma_foreign_key_list. */
+  private foreignKeys(name: string): Pick<CatalogTable, 'foreign' | 'references'> {
+    const keys = this.db.prepare('SELECT id, "table" AS parent, "from" AS col, "to" AS ref FROM pragma_foreign_key_list(?) ORDER BY id, seq').all(name) as { id: number; parent: string; col: string; ref: string | null }[];
+    const byId = new Map<number, typeof keys>();
+    for (const k of keys) byId.set(k.id, [...(byId.get(k.id) ?? []), k]);
+    const pkOf = (t: string) => (this.db.prepare('SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk').all(t) as { name: string }[]).map((r) => r.name);
+    return {
+      foreign: [...new Set(keys.map((k) => k.parent))].sort(),
+      references: [...byId.values()].map((cols) => ({
+        table: name,
+        columns: cols.map((c) => c.col),
+        parent: cols[0]!.parent,
+        parent_columns: cols.map((c, i) => c.ref ?? pkOf(cols[0]!.parent)[i] ?? ''),
+      })),
     };
   }
 

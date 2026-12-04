@@ -25,13 +25,21 @@ Her D1 geri sarması aynı yoldan geçer; yoksa geride kalmış bir oda kendi (d
      && npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "INSERT INTO meta (key, value) VALUES ('maintenance', '1') ON CONFLICT (key) DO UPDATE SET value = '1'"
    ```
 
+   **Birkaç saniyelik boşluk:** geri yükleme bitip `&&` bakım bayrağını yeniden yazana kadar bayrak yoktur. Bu saniyelerde, bakımın daha önce reddettiği kopyasını yeniden deneyen bir oda geri sarılan andan sonraki gövdesini satırın üstüne yazabilir (adım 5 onu odaya geri yükler). Bayrak yazıldıktan hemen sonra denetleyin; `<an-ms>`, geri sarılan an (milisaniye):
+
+   ```sh
+   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "SELECT COUNT(*) AS n FROM pages WHERE content_edited_at > <an-ms>"
+   ```
+
+   `n` 0 değilse adım 2'yi aynı anla bir kez daha çalıştırın (bakım artık açık olduğundan ikinci geri yüklemeden sonra hiçbir oda kopyası inmez) ve denetimi yineleyin.
+
 3. **(sahip)** Yer iminden sonra eklenen göçler geri yüklenen D1'de yoktur; uygulayın:
 
    ```sh
    npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc
    ```
 
-4. **(sahip)** Workspace DO'nun önbelleğini ve geri sarılan andan sonra öğrendiği geçici durumu bıraktırın (yedek anahtarıyla; anahtar ortam değişkeninden okunur ve curl'e komut satırıyla değil standart girdiyle verilir):
+4. **(sahip)** Workspace DO'nun önbelleğini ve geri sarılan andan sonra öğrendiği geçici durumu bıraktırın (yedek anahtarıyla; anahtar ortam değişkeninden okunur ve curl'e komut satırıyla değil standart girdiyle verilir). Bu yol ve adım 5'teki oda sıfırlaması yalnız bakım açıkken ya da `RESTORE_MODE` açıkken çalışır; aksi hâlde `409 maintenance_required` der (gecelik yedeğin anahtarı canlı çalışma alanını sıfırlayamaz):
 
    ```sh
    printf 'Authorization: Bearer %s' "$ERNATION_BACKUP_KEY" | curl -sS -X POST -H @- <adres>/api/backup/workspace/reset
@@ -67,7 +75,7 @@ Tek bir sayfayı geri getirmek için D1'i geri sarmayın: sayfanın sürüm geç
 
 Hiç eski bir commit'e dönmeyin: D1 göçleri kodun önünde koşar, eski kod yeni şemayı tanımaz. `main`'in en yeni halini kullanın. Geri yükleme günlük D1 yazma bütçesiyle (varsayılan 50.000 satır) günlere yayılır; bütçe dolunca komut **75** koduyla çıkar, "Günlük D1 yazma bütçesi doldu ({n}); 03:00'ten (TSİ) sonra aynı komutla devam edin." der ve aynı komutla kaldığı yerden sürer.
 
-1. **(sahip)** `main`'e birleştirmeyi durdurun (Workers Builds dağıtımları duraklatın ya da dal korumasını kapatmadan kimseye birleştirmeyin).
+1. **(sahip)** `main`'e birleştirmeyi durdurun (Workers Builds dağıtımları duraklatın ya da dal korumasını kapatmadan kimseye birleştirmeyin). Yedek deposunda `yedek` iş akışını da duraklatın (Actions › yedek › **Disable workflow**); unutulsa bile gecelik yedek, hedefte geri yükleme açıkken (`RESTORE_MODE` ya da açık bir geri yükleme) hiçbir şey okumadan, budamadan ve raporlamadan atlanır ve çalışmaya "Yedek atlandı: hedefte açık bir geri yükleme var" uyarısını yazar; sabah izlemesi eksik geceyi her gün bildirir. Bittiğinde (adım 8'den sonra) iş akışını yeniden açın.
 2. **(sahip)** Yeni D1'i açın ve kimliğini not edin:
 
    ```sh
@@ -93,13 +101,13 @@ Hiç eski bir commit'e dönmeyin: D1 göçleri kodun önünde koşar, eski kod y
    npx wrangler deploy --config worker/wrangler.jsonc
    ```
 
-6. **(sahip)** Günlerce, `done` diyene kadar aynı komut (kimlik dosyası yalnız yolla verilir; içeriği hiçbir yere yazılmaz). Açık bir geri yükleme başka bir geceyle sürdürülmez (`restore_manifest_mismatch`). Odalar varsayılan olarak sıfırlanır (yeni oda dönemi, her oda boşaltılır); yalnız bilerek atlamak için `--no-reset-rooms`:
+6. **(sahip)** Günlerce, `done` diyene kadar aynı komut (kimlik dosyası yalnız yolla verilir; içeriği hiçbir yere yazılmaz). Açık bir geri yükleme başka bir geceyle sürdürülmez (`restore_manifest_mismatch`). Odalar varsayılan olarak sıfırlanır (yeni oda dönemi, her oda boşaltılır); yalnız bilerek atlamak için `--no-reset-rooms`. Geri yükleme başlarken geceyi yedek deposunda sabitler (`geri-yukleme/<gece>.acik`: budama o geceyi ve parçalarını silmez) ve bitince sabitlemeyi kaldırır; yarıda bırakılan bir geri yüklemenin sabitlemesini elle silin (Releases › `geri-yukleme`). Gece tek bir an değildir: okunurken silinmiş bir üst satırın alt satırları (ör. kalıcı silinmiş bir sayfanın sık kullanılanı) geri yüklenmez, çıktıda "bırakılan satırlar" olarak sayılır ve listesi `reports/<gece>/restore-dropped.json` dosyasındadır:
 
    ```sh
    GITHUB_TOKEN=$(gh auth token) AGE_IDENTITY=<kimlik-dosyası> npx tsx tools/backup/src/cli.ts restore --target <adres> --store github:<yedek-deposu>
    ```
 
-7. **(sahip)** Doğrulayın; rapor `report.md` olarak çalışma klasörüne yazılır (konumu çıktıda). Çıkış kodu 0 yalnız fark yokken:
+7. **(sahip)** Doğrulayın; rapor `report.md` olarak çalışma klasörüne yazılır (konumu çıktıda). Geri yüklemenin bıraktığı satırlar fark sayılmaz, "Bırakılan satırlar" başlığında listelenir. Çıkış kodu 0 yalnız fark yokken:
 
    ```sh
    GITHUB_TOKEN=$(gh auth token) AGE_IDENTITY=<kimlik-dosyası> npx tsx tools/backup/src/cli.ts check --target <adres> --store github:<yedek-deposu>
@@ -157,6 +165,9 @@ GITHUB_TOKEN=$(gh auth token) npx tsx tools/backup/src/cli.ts mirror --store git
 - **`prune_limit`, `prune_store_shrank` (budama reddi):** hiçbir şey silinmedi; deponun listesi eksik ya da kısaldı. Elle silinen bir gece için bölümün sonundaki `forget-night`.
 - **`restore_target_not_empty`:** hedefte kullanıcı var; geri yükleme yalnız boş bir veritabanına yapılır.
 - **`room_not_empty`:** oda boş değil; önce `reset-rooms`.
+- **`maintenance_required`** (`/api/backup/rooms/reset`, `/api/backup/workspace/reset`, `reset-rooms`): bu sıfırlamalar yalnız bakım ya da `RESTORE_MODE` açıkken çalışır; §1'de önce bakımı açın.
+- **"Yedek atlandı: hedefte açık bir geri yükleme var":** hedefte `RESTORE_MODE` açık ya da kapanmamış bir geri yükleme var; o gece hiçbir şey alınmaz ve budanmaz. Geri yükleme bittiyse `RESTORE_MODE`'u silin (§3 adım 8).
+- **"tutarlılık: … satırın üst satırı yok, … eş tutmuyor":** gece okunurken yapılan yazılar yüzünden bazı satırlar ilk okumada tutmadı; ilgili tablolar bir kez daha okundu ve kalanlar gecenin manifest'ine (`consistency`) yazıldı. Gece geçerlidir; geri yükleme üst satırı olmayan satırları bırakır ve listeler (§3 adım 6). Sık görülürse gece yedeğini içe aktarmanın çalıştığı saatlerden uzak tutun.
 - **`restore_manifest_mismatch`:** hedefte başka bir gecenin geri yüklemesi açık; o geceyle sürdürün ya da D1'i silip yeniden oluşturun.
 - **Şifresi çözülmüş geçici dosyalar:** geri yükleme günlerce sürerken `<çalışma-klasörü>/restore/<gece>` çalışma alanının açık metnini tutar. Tamamlanan geri yükleme bu klasörü kendisi siler; bırakılan ya da yarıda kalan bir geri yüklemeden sonra `<çalışma-klasörü>/restore` klasörünü silin. `check`, `heal` ve `migrate`'in `tools/backup/.tmp` altındaki geçici klasörleri komut bitince, SIGINT/SIGTERM'de ve (SIGKILL sonrası) bir sonraki komutun başında silinir.
 - **Elle yedek** (araç çalışmazsa): her `full` tablo için `npx wrangler d1 export ernation --remote --table <tablo> --no-schema --output <dosya>`; şema `worker/migrations`'tandır. Dışa aktarma D1'i kilitler: ekibin uyuduğu saatte yapın.

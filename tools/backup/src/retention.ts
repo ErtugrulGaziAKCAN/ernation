@@ -21,6 +21,10 @@
 // remaining night still names is refused (`prune_still_referenced`). None of the 7 newest `gece-*` sets is
 // ever deleted. Each plan names the nights to record for the next run (`nights`).
 //
+// Pinned nights (P9-R86): a restore records the night it restores as `geri-yukleme/<night>.acik` when it starts
+// and deletes the record when it is done. A pinned night is kept whatever its age, with every part it names, so
+// a restore that takes days never loses its night to the paced prune.
+//
 // Forgotten nights (P9-R84, `ernation-backup forget-night`): a night the owner deleted by hand is recorded
 // as `unutulan/<night>.unutuldu` and is no longer expected; the record is deleted once the newest night's
 // own record no longer names the night.
@@ -41,6 +45,18 @@ export const MANIFEST = 'manifest.json.gz';
 /** The set holding the records of forgotten nights (P9-R84), `<night>.unutuldu` each. */
 export const FORGOTTEN_SET = 'unutulan';
 export const FORGOTTEN_SUFFIX = '.unutuldu';
+/** The set holding the pins of open restores (P9-R86), `<night>.acik` each. */
+export const PIN_SET = 'geri-yukleme';
+export const PIN_SUFFIX = '.acik';
+
+/** The nights an open restore pins (the listing's `geri-yukleme/<night>.acik` records). */
+export function pinnedNights(sets: SetInfo[]): string[] {
+  return (sets.find((s) => s.name === PIN_SET)?.assets ?? [])
+    .map((a) => a.name)
+    .filter((n) => n.endsWith(PIN_SUFFIX) && nightOrder(n.slice(0, -PIN_SUFFIX.length)) !== null)
+    .map((n) => n.slice(0, -PIN_SUFFIX.length))
+    .sort();
+}
 const DAY_MS = 86_400_000;
 
 export type PruneRefusal = 'prune_listing_incomplete' | 'prune_manifest_unreadable' | 'prune_still_referenced';
@@ -93,6 +109,8 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   const missing = [...new Set([...expected.filter((n) => !nightNames.includes(n)), ...unlisted])];
   // A missing night's creation time is unknown: the end of its day (later is safer: kept more often).
   const kept = keptManifests([...listed, ...missing.map((id) => ({ id, created_at: nightTimeUpper(id) }))], now);
+  // An open restore's night stays, whatever its age (P9-R86).
+  for (const night of pinnedNights(sets)) kept.add(night);
   const missingKept = missing.filter((n) => kept.has(n) || unlisted.includes(n));
   const carried = [...new Set([...nightNames, ...missingKept])].sort(compare);
   const refuse = (refused: PruneRefusal): PrunePlan => ({ deleteSets: [], deleteAssets: [], refused, nights: carried });

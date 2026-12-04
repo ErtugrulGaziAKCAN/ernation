@@ -132,6 +132,23 @@ export class FakeRestoreDoor extends FakeTarget {
     this.sent.push({ table: name, rows });
     const cols = t.key ? t.columns : ['rowid', ...t.columns];
     let inserted = 0;
+    // One window is one batch with foreign keys deferred to its end, as the real door: a window naming a parent the
+    // target lacks is refused whole (409 restore_order).
+    this.db.exec('BEGIN');
+    this.db.exec('PRAGMA defer_foreign_keys = ON');
+    try {
+      inserted = this.insertWindow(name, cols, rows);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      if (String(e).includes('FOREIGN KEY')) return json({ code: 'restore_order' }, 409);
+      throw e;
+    }
+    return json({ inserted, rows_written: inserted * 2 });
+  }
+
+  private insertWindow(name: string, cols: string[], rows: Cell[][]): number {
+    let inserted = 0;
     for (const row of rows) {
       const values = row.map((c) => {
         if (c === null || typeof c !== 'object') return c;
@@ -147,7 +164,7 @@ export class FakeRestoreDoor extends FakeTarget {
       }
       inserted += Number(this.db.prepare(`INSERT OR IGNORE INTO ${q(name)} (${cols.map(q).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...(values as never[])).changes);
     }
-    return json({ inserted, rows_written: inserted * 2 });
+    return inserted;
   }
 
   private cellIn(table: string, column: string, url: URL, hex: string): Response {

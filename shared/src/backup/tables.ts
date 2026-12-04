@@ -49,6 +49,35 @@ export const DERIVED: { metaKeys: string[]; tables: string[]; columns: Record<st
   rows: { files: 'page_id IS NULL' },
 };
 
+/**
+ * A reference from rows of `table` to rows of `parent` (P9-R85): the values of `columns` name a row whose
+ * `parent_columns` hold them (a row with a NULL in `columns` names nothing). The catalog lists every
+ * foreign key of the schema as one (`references`); LOGICAL_REFERENCES adds those the schema keeps without
+ * a foreign key. The nightly checks each one on what it read, the restore drops a row whose parent is gone.
+ */
+export type Reference = { table: string; columns: string[]; parent: string; parent_columns: string[] };
+
+/**
+ * References without a foreign key in the schema; each one applies only when the catalog has both tables and
+ * all their columns (Plan 5b's `row_access` is checked once it exists).
+ */
+export const LOGICAL_REFERENCES: Reference[] = [
+  { table: 'databases', columns: ['page_id'], parent: 'pages', parent_columns: ['id'] },
+  { table: 'row_access', columns: ['page_id'], parent: 'pages', parent_columns: ['id'] },
+];
+
+/**
+ * Pairs whose two halves live in two tables (P9-R85): a row of `table` has `column` = `value` exactly when
+ * `child` has a row whose `child_column` is the row's `key`. A database page has its `databases` row; a row
+ * page has `row_granted` = 1 exactly while `row_access` holds a grant for it (Plan 5b). Checked only when
+ * the catalog has both tables and all the columns.
+ */
+export type Pair = { table: string; key: string; column: string; value: string | number; child: string; child_column: string };
+export const PAIRS: Pair[] = [
+  { table: 'pages', key: 'id', column: 'kind', value: 'database', child: 'databases', child_column: 'page_id' },
+  { table: 'pages', key: 'id', column: 'row_granted', value: 1, child: 'row_access', child_column: 'page_id' },
+];
+
 /** Rows in one answer of the backup door. */
 export const WINDOW_ROWS = 500;
 /** UTF-8 bytes of one answer's JSON (F5; a lone row larger than this comes with its largest cells as `$big`). */

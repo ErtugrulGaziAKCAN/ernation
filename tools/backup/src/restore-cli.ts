@@ -13,7 +13,7 @@ import { drill } from './drill';
 import { heal } from './heal';
 import { migrate } from './migrate';
 import { errorCode } from './nightly';
-import { loadManifest, EXIT_BUDGET, DEFAULT_BUDGET, resetRooms, restore } from './restore';
+import { droppedFile, loadManifest, EXIT_BUDGET, DEFAULT_BUDGET, resetRooms, restore } from './restore';
 import { loadManifests, newestManifest } from './retention';
 import { runDir } from './rundir';
 import { installSignalCleanup, makeTmp, removeTmp, sweepStaleTmp } from './tmp';
@@ -168,6 +168,9 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
       });
       if (!out.done) return EXIT_BUDGET;
       console.log(`tamam: ${out.rowsWritten} satır yazıldı, ${out.skippedFiles.length} dosya atlandı`);
+      const dropped = out.dropped.reduce((n, o) => n + o.keys.length, 0);
+      // Rows whose parent the night lacks (P9-R85): their list is beside the check's report.
+      if (dropped > 0) console.log(`bırakılan satırlar: ${dropped} (${out.dropped.map((o) => `${o.table} ${o.keys.length}`).join(', ')}); liste: ${droppedFile(dir, manifestId)}`);
       return 0;
     }
     await mkdirTmp(tmpRoot);

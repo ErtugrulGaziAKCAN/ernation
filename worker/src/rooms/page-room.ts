@@ -2441,6 +2441,10 @@ export class PageRoom extends YServer {
    * edited answers `room_not_empty`; the restore resets rooms first). Its derived storage (`refs`,
    * `containers`, `placements`, `cursors`) is cleared, so the next copy writes baselines (P9-R65), and
    * the clock is dirty at the current rooms epoch, so the next run copies the document to D1 or records the lag.
+   * The flush is armed at once (P9-R87): an alarm for that run, and a `room_d1_lag` row (`retrying`, written
+   * unguarded like `purge`'s delete, since the restored D1 holds none: the table is not backed up), so the room
+   * is in every later nightly until its copy lands, even if nobody opens the page. Under RESTORE_MODE the alarm's
+   * copy waits (roomBatch) and retries until the restore is over.
    * `size` must equal the body's length; the bytes must apply as a Yjs update and stay within the room's cap.
    */
   async importState(body: ReadableStream<Uint8Array>, size: number): Promise<{ ok: true } | { ok: false; code: 'room_not_empty' }> {
@@ -2464,7 +2468,9 @@ export class PageRoom extends YServer {
     } catch (e) {
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
     }
-    const clock: RoomClock = { ...newClock(), d1Dirty: true, lastEditAt: Date.now(), roomsEpoch: epoch };
+    const now = Date.now();
+    // `flushedAt` now: the copy is due one flush interval later (the alarm below), not the moment the room wakes.
+    const clock: RoomClock = { ...newClock(), d1Dirty: true, lastEditAt: now, flushedAt: now, roomsEpoch: epoch };
     const n = Math.max(1, Math.ceil(bytes.byteLength / CHUNK));
     this.ctx.storage.transactionSync(() => {
       // Their rows are what the last landed copy of the replaced life knew; onLoad creates the tables when they are not there yet.
@@ -2474,6 +2480,17 @@ export class PageRoom extends YServer {
       for (let i = 0; i < n; i++) sql.exec('INSERT INTO ydoc (i, data) VALUES (?, ?)', i, bytes.slice(i * CHUNK, (i + 1) * CHUNK).buffer);
       sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(clock));
     });
+    // The room's content is newer than D1's row until its copy lands: the next nightly takes its state. A failed
+    // write leaves `lag` unset, so the room's own copy failures record it later.
+    try {
+      await this.roomEnv.DB.batch([
+        this.roomEnv.DB.prepare('INSERT INTO room_d1_lag (page_id, since, reason) VALUES (?1, ?2, ?3) ON CONFLICT (page_id) DO UPDATE SET since = excluded.since, reason = excluded.reason').bind(this.name, now, 'retrying'),
+      ]);
+      sql.exec('UPDATE clock SET json = ? WHERE id = 1', JSON.stringify({ ...clock, lag: 'retrying' }));
+    } catch (e) {
+      this.warnOnce('ROOM_LAG_NOTE_FAILED', errorKind(e));
+    }
+    await this.ctx.storage.setAlarm(nextAlarm(clock, now, this.timing) ?? now);
     return { ok: true };
   }
 

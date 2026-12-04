@@ -178,7 +178,7 @@ describe('the backup door', () => {
     expect(c.tables.find((t) => t.name === 'acl_grants')).toMatchObject({ kind: 'full', alias: null, key: ['acl_id', 'principal'] });
     expect([...c.tables.find((t) => t.name === 'favorites')!.foreign].sort()).toEqual(['pages', 'users']);
     // Skip tables are listed with their class only: their columns are never read.
-    expect(c.tables.find((t) => t.name === 'sessions')).toEqual({ name: 'sessions', kind: 'skip', columns: [], alias: null, key: null, without_rowid: false, foreign: [] });
+    expect(c.tables.find((t) => t.name === 'sessions')).toEqual({ name: 'sessions', kind: 'skip', columns: [], alias: null, key: null, without_rowid: false, foreign: [], references: [] });
     expect(c.epoch).toBe(await env.DB.prepare(`SELECT value FROM meta WHERE key = 'epoch'`).first<string>('value'));
     const applied = (await env.DB.prepare('SELECT name FROM d1_migrations ORDER BY id').all<{ name: string }>()).results.map((r) => r.name);
     expect(c.migrations).toEqual(applied);

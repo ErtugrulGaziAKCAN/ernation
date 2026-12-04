@@ -11,7 +11,8 @@
 // none), GITHUB_TOKEN or GH_TOKEN (a `github:` store; in the workflows `github.token`, by hand
 // `GITHUB_TOKEN=$(gh auth token)`). A missing setting stops the run before anything is read, naming the
 // setting, never a value. Exit 0: done; 1: the run failed (a nightly reports `ok: false` when the door
-// could be reached; a refused prune fails the night after it is stored).
+// could be reached; a refused prune fails the night after it is stored). A nightly skipped because a restore is
+// open on the target exits 0 with a workflow warning (P9-R86).
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,7 @@ import { parseArgs } from 'node:util';
 import { compactPlan } from './compact';
 import { AGE_RECIPIENT } from './crypt';
 import { mirror } from './mirror';
-import { errorCode, NightAlertError, nightly } from './nightly';
+import { errorCode, NightAlertError, nightly, NightSkippedError } from './nightly';
 import { applyPrune, chooseNights, forgetNight, planStorePrune } from './prune';
 import { loadManifests } from './retention';
 import { DirStore } from './store/dir';
@@ -175,6 +176,12 @@ async function main(): Promise<number> {
     log(`tamam: ${manifest.id}, ${manifest.stats.rows} satır, ${manifest.stats.requests} istek, ${manifest.stats.seconds} sn, ${manifest.stats.staged} bekleyen yükleme`);
     return 0;
   } catch (e) {
+    if (e instanceof NightSkippedError) {
+      // Not a failure: the owner is restoring (docs/YEDEK.md §3). The annotation shows on the workflow run, and the
+      // morning watch reports the missing night while it lasts.
+      console.log(`::warning::Yedek atlandı: hedefte açık bir geri yükleme var${e.manifest ? ` (${e.manifest})` : ''}; budama yapılmadı.`);
+      return 0;
+    }
     if (e instanceof NightAlertError) console.error(`Uyarı: ${e.code} (gece yedeği alındı: ${e.manifest})`);
     else console.error(`Yedek başarısız: ${errorCode(e)}`);
     return 1;

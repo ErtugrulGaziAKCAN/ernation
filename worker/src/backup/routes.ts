@@ -25,8 +25,12 @@ const cursorOf = (c: Context<AppEnv>, name: string) => c.req.query(name);
  */
 export const backup = new Hono<AppEnv>();
 
-/** GET /catalog → the tables, their classes, columns and paging keys, `meta.epoch` and the applied migrations. 2 D1 calls. */
-backup.get('/catalog', requireBackupKey, async (c) => jsonText(c, JSON.stringify(await readCatalog(c.env.DB))));
+/**
+ * GET /catalog → the tables, their classes, columns, paging keys and foreign keys, `meta.epoch`, the applied
+ * migrations and `restoring` (an open restore: RESTORE_MODE or `_restore_state`, P9-R86). 2 D1 calls (3 while a
+ * restore's bookkeeping exists).
+ */
+backup.get('/catalog', requireBackupKey, async (c) => jsonText(c, JSON.stringify(await readCatalog(c.env.DB, restoreModeOn(c.env)))));
 
 /** GET /rows/:table?after=<JSON Cursor> → `{ rows, next }` (read.ts readRows). 2 D1 calls. */
 backup.get('/rows/:table', requireBackupKey, async (c) => {

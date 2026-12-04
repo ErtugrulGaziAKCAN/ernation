@@ -6,6 +6,11 @@
 // manifest leaves a gece set with d1 alone, which every reader (retention, watch, the next night) ignores
 // as a night and retention deletes once it is not among the 7 newest. Every upload but the manifest is
 // checked to be age ciphertext first (P9-R82).
+//
+// Before all of it the catalog is read: a restore open on the target (RESTORE_MODE or `_restore_state`) skips the
+// night with nothing pruned, read or reported (P9-R86). After the full tables are read their references and
+// pairs are checked (consistency.ts, P9-R85): the tables involved are read once more, and what still does not
+// hold goes into the manifest's `consistency` without failing the night.
 import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, open, rm, writeFile } from 'node:fs/promises';
@@ -14,10 +19,12 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip, gzipSync } from 'node:zlib';
 import { manifestAssets, manifestSchema, type AppendPart, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
 import { itemKey, type LiveItems } from './compact';
+import { checkConsistency, involvedTables } from './consistency';
 import { assertUploadable, encryptFile, tar, tarGz } from './crypt';
 import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
 import { migrationHashes } from './migrations';
 import { applyPrune, chooseNights, freshNightId, planStorePrune } from './prune';
+import { ndjson, restoreOrder } from './restore';
 import { loadManifests, MANIFEST } from './retention';
 import type { BackupStore } from './store/types';
 import { REPORT_CODE, type CatalogTable, type Target } from './target';
@@ -73,6 +80,20 @@ export class NightAlertError extends BackupError {
   }
 }
 
+/**
+ * The night was not taken: a restore is open on the target (P9-R86: RESTORE_MODE or `_restore_state`). Nothing
+ * was read, uploaded, pruned or reported (a report would write into the database being restored); the CLI says
+ * why and the morning watch notices the missing night.
+ */
+export class NightSkippedError extends BackupError {
+  readonly manifest: string | null;
+  constructor(manifest: string | null) {
+    super('restore_open');
+    this.name = 'NightSkippedError';
+    this.manifest = manifest;
+  }
+}
+
 /** Table names, file ids and page ids become file names inside the parts. */
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 
@@ -90,6 +111,10 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
   let stored = false;
   try {
     await mkdir(ctx.tmp, { recursive: true });
+
+    // The catalog first: a restore open on the target pauses the night before anything is pruned (P9-R86).
+    const catalog = await target.catalog();
+    if (catalog.restoring) throw new NightSkippedError(catalog.restoring.manifest);
 
     // 0. Retention, before anything is uploaded.
     const listed = await store.listSets();
@@ -120,8 +145,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
       return asset;
     };
 
-    // 1. Catalog, full tables and the segment tables' live ids → d1.tar.gz.age.
-    const catalog = await target.catalog();
+    // 1. Full tables and the segment tables' live ids → d1.tar.gz.age.
     // Checked before anything is read or uploaded: the manifest names the epoch its change-log chain is on.
     if (!catalog.epoch) throw new BackupError('catalog_epoch_missing');
     const migrations = await migrationHashes(catalog.migrations, ctx.repoDir);
@@ -147,6 +171,31 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
         tables.push({ name: table.name, kind: 'segment', rows: items.length, plain_sha256: sha256 });
       }
     }
+    // The reads were not one snapshot (P9-R85): what does not hold is read again once, then recorded.
+    const fullTables = catalog.tables.filter((t) => t.kind === 'full');
+    const linesOf = (name: string) => ndjson(join(d1Root, 'd1', `${name}.ndjson`));
+    let consistency = await checkConsistency(fullTables, linesOf);
+    const rereads = involvedTables(consistency);
+    if (rereads.length > 0) {
+      ctx.log(`tutarlılık: ${rereads.length} tablo yeniden okunuyor (${rereads.join(', ')})`);
+      for (const name of restoreOrder({ tables: fullTables }).filter((n) => rereads.includes(n))) {
+        const table = fullTables.find((t) => t.name === name)!;
+        if (name === 'files') {
+          fileRows.live = [];
+          fileRows.staged = 0;
+        }
+        const onRow = name === 'files' ? fileRowReader(table, fileRows) : undefined;
+        const dumped = await dumpTable(target, table, join(d1Root, 'd1', `${name}.ndjson`), onRow);
+        const at = tables.findIndex((t) => t.name === name);
+        tables[at] = { name, kind: 'full', rows: dumped.rows, plain_sha256: dumped.plain_sha256 };
+        rowsRead += dumped.rows;
+      }
+      consistency = await checkConsistency(fullTables, linesOf);
+    }
+    const orphanRows = consistency.orphans.reduce((n, o) => n + o.keys.length, 0);
+    const pairRows = consistency.pairs.reduce((n, p) => n + p.keys.length, 0);
+    // Counts and table names only in the log; the keys go to the manifest.
+    if (orphanRows + pairRows > 0) ctx.log(`tutarlılık: ${orphanRows} satırın üst satırı yok, ${pairRows} eş tutmuyor (geceye kaydedildi)`);
     const d1Plain = join(ctx.tmp, 'd1.tar.gz');
     const d1Sealed = `${d1Plain}.age`;
     await tarGz(d1Root, d1Plain);
@@ -294,7 +343,8 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
       for (const room of lagging) {
         if (!SAFE_NAME.test(room.page_id)) throw new BackupError('room_id_invalid');
         const state = await target.roomState(room.page_id);
-        if (!state) continue;
+        // Gone since the list, or empty (a stale lag row: nothing to restore, P9-R89).
+        if (!state || state.length === 0) continue;
         await writeFile(join(roomsDir, room.page_id), state);
         rooms.push({ page_id: room.page_id, sha256: createHash('sha256').update(state).digest('hex') });
       }
@@ -337,6 +387,7 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
         first_night: previous === null,
         staged: fileRows.staged,
       },
+      consistency: { rereads, orphans: consistency.orphans, pairs: consistency.pairs },
     } satisfies Manifest);
     const manifestFile = join(ctx.tmp, 'manifest.json.gz');
     await writeFile(manifestFile, gzipSync(JSON.stringify(manifest)));
@@ -368,6 +419,10 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     return manifest;
   } catch (e) {
     if (stored) throw e;
+    if (e instanceof NightSkippedError) {
+      ctx.log(`yedek atlandı: hedefte açık bir geri yükleme var${e.manifest ? ` (${e.manifest})` : ''}`);
+      throw e;
+    }
     const code = errorCode(e);
     ctx.log(`yedek başarısız: ${code}`);
     try {

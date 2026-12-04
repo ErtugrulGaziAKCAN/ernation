@@ -14,7 +14,8 @@ const e = env as unknown as Env;
 let owner: Who;
 let ts = '';
 const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
-const reset = () => backupDoor('/api/backup/workspace/reset', { method: 'POST', body: '{}' });
+// A restore is open (RESTORE_MODE): the route refuses otherwise unless maintenance is on (P9-R88, backup-gates.test.ts).
+const reset = () => backupDoor('/api/backup/workspace/reset', { method: 'POST', body: '{}', extraEnv: { RESTORE_MODE: 'on' } });
 const TABLES = ['snapshot_due', 'snapshot_last', 'duplicate_log', 'import_log', 'form_log', 'move_cleanup'] as const;
 const KEYS = ['pending_recompute', 'pending_recompute_tries', 'pending_recompute_at', 'purge_cleanup_tries', 'purge_cleanup_at'] as const;
 

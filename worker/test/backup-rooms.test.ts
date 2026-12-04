@@ -313,6 +313,25 @@ describe('exportState and importState', () => {
     });
   });
 
+  it('importState arms the flush: an alarm and a room_d1_lag row, gone once the copy lands (P9-R87)', async () => {
+    const a = await newPage(md('Geri yüklenen oda.'));
+    const b = await newPage(md('Eski D1 metni.'));
+    await room(e, a);
+    const state = await bytesOf(await roomStub(e, a).exportState());
+    expect(await roomStub(e, b).importState(new Response(state).body!, state.byteLength)).toEqual({ ok: true });
+    // Nobody opened the page: the nightly's list names it and the room's alarm is set.
+    expect((await lagRow(b))?.reason).toBe('retrying');
+    expect(await runInDurableObject(roomStub(e, b), (_i: PageRoom, s) => s.storage.getAlarm())).not.toBeNull();
+    const rooms = (await e.DB.prepare('SELECT page_id FROM room_d1_lag').all<{ page_id: string }>()).results.map((r) => r.page_id);
+    expect(rooms).toContain(b);
+    const stub = await room(e, b);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      expect((await inst.runDue(Date.now() + 30_000, { force: true })).flushed).toBe(true);
+    });
+    expect(await pageText(b)).toBe('Geri yüklenen oda.');
+    expect(await lagRow(b)).toBeNull();
+  });
+
   it('importState into an edited room → room_not_empty', async () => {
     const a = await newPage(md('Kaynak.'));
     const b = await newPage(md('Düzenlenmiş.'));

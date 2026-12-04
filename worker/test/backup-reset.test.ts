@@ -16,7 +16,8 @@ let owner: Who;
 const pages: string[] = [];
 const room = (id: string) => e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id));
 const stored = (id: string) => runInDurableObject(room(id), async (_i: PageRoom, state) => [...(await state.storage.list()).keys()]);
-const backupReset = (body: Record<string, unknown> = {}) => backupDoor('/api/backup/rooms/reset', { method: 'POST', body: JSON.stringify(body) });
+// A restore is open (RESTORE_MODE): the route refuses otherwise unless maintenance is on (P9-R88, backup-gates.test.ts).
+const backupReset = (body: Record<string, unknown> = {}) => backupDoor('/api/backup/rooms/reset', { method: 'POST', body: JSON.stringify(body), extraEnv: { RESTORE_MODE: 'on' } });
 const dirtyWorkspace = () =>
   runInDurableObject(workspaceStub(), (_i: Workspace, state) => {
     state.storage.sql.exec(`INSERT INTO form_log (actor, at, rows) VALUES ('a', ${Date.now()}, 1)`);
@@ -97,7 +98,7 @@ describe('the backup rooms/reset', () => {
       idFromName: (n: string) => e.PAGE_ROOM.idFromName(n),
       get: () => ({ purge: () => Promise.reject(new Error('room unreachable')) }),
     };
-    const failed = (await (await backupDoor('/api/backup/rooms/reset', { method: 'POST', body: '{}', extraEnv: { PAGE_ROOM: broken } })).json()) as { done: boolean; cursor: string | null; reset: number };
+    const failed = (await (await backupDoor('/api/backup/rooms/reset', { method: 'POST', body: '{}', extraEnv: { PAGE_ROOM: broken, RESTORE_MODE: 'on' } })).json()) as { done: boolean; cursor: string | null; reset: number };
     expect(failed).toMatchObject({ done: false, cursor: '', reset: 0 });
     const retry = (await (await backupReset({ cursor: failed.cursor })).json()) as { done: boolean };
     expect(typeof retry.done).toBe('boolean');
