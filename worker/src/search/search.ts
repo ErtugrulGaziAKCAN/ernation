@@ -1,4 +1,5 @@
 import { cursorJson, isObj, parseSearchQuery, SEARCH_KINDS, type SearchInput, type SearchKind, type SearchSort } from '@ernation/shared';
+import { parentBlockSql } from '../rooms/db-parent';
 import { myAclsSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
@@ -88,7 +89,9 @@ function liveVisibleSql(a: string, walk = false): string {
  * a hidden one is left out, so its relations are masked). Data source ids are Task 3's
  * (`COALESCE(databases.data_source_id, page_id)`, P7-R14/F7): a database's own (`db.ds`), each
  * related database's, and a row's database's (`parent_ds`, only with its parent). A database's columns
- * (`db`) are the ones Task 3's data source builder takes (`DatabaseRow`: the schema as text).
+ * (`db`) are the ones Task 3's data source builder takes (`DatabaseRow`: the schema as text), with
+ * `parent_block` (Task 9c: the block holding it in its parent page's body; v1/search.ts shows it
+ * only with `parent_id`, i.e. to a reader who sees that page).
  */
 export function v1ItemSql(): string {
   const parent = `(SELECT pp.id FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND ${liveVisibleSql('pp')})`;
@@ -99,7 +102,8 @@ export function v1ItemSql(): string {
     'title_name', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
       WHERE d.page_id = p.parent_id AND j.value ->> '$.type' = 'title' LIMIT 1) END,
     'parent_ds', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT COALESCE(d.data_source_id, d.page_id) FROM databases d WHERE d.page_id = p.parent_id) END,
-    'db', CASE WHEN p.kind = 'database' THEN (SELECT json_object('schema', d.schema, 'ds', COALESCE(d.data_source_id, d.page_id), 'inline', d.inline, 'description', d.description) FROM databases d WHERE d.page_id = p.id) END,
+    'db', CASE WHEN p.kind = 'database' THEN (SELECT json_object('schema', d.schema, 'ds', COALESCE(d.data_source_id, d.page_id), 'inline', d.inline, 'description', d.description,
+      'parent_block', CASE WHEN p.parent_kind = 'page' AND d.parent_block IS NOT NULL THEN ${parentBlockSql('d.parent_block', 'p.parent_id')} END) FROM databases d WHERE d.page_id = p.id) END,
     'related', CASE WHEN p.kind = 'database' THEN (SELECT json_group_object(r.id, json_object('ds', r.ds, 'schema', json(r.schema))) FROM (
       SELECT DISTINCT t.page_id AS id, COALESCE(t.data_source_id, t.page_id) AS ds, t.schema AS schema FROM databases y, json_each(y.schema, '$.properties') x
         JOIN databases t ON t.page_id = x.value ->> '$.config.target' JOIN pages tp ON tp.id = t.page_id

@@ -394,6 +394,8 @@ describe('the route census', () => {
       renameOwned: 'the system: new ids for copied blocks it does not own (block_index), inside ensureIndexed and the D1 copy',
       currentBlocks: 'a read', blockRoom: 'a read (the room a block call runs in)', blockContext: 'a read', blockChildren: 'a read (GET /v1/blocks/:id/children)',
       blockRead: 'a read (GET /v1/blocks/:id)', blockFiles: 'a read (signed file urls)', blockOpsNow: 'inside blockOps', blockOpsPlanned: 'inside blockOps',
+      // Plan 7 Task 9c: where the body's databases sit (databases.parent_block), written with the D1 copy of what was accepted.
+      placementState: 'its own stored placement state', savePlacements: 'its own stored placement state',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);

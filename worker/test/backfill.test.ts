@@ -1,4 +1,4 @@
-import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -6,7 +6,7 @@ import { BACKFILL_AT_KEY, BACKFILL_KICK, BACKFILL_KICK_KEY, BLOCK_INDEX_DAY_CONT
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, ORIGIN, send, type Who } from './helpers';
 
 // The search backfill (Plan 6 Task 1, F17, F18): one resumable Workspace DO job that brings pages
 // written before migration 0022 to what the write paths now keep: content_text and search_body
@@ -492,5 +492,150 @@ describe('the block_index pass (Plan 7 Task 5, P7-R25/F18)', () => {
     expect(r.done).toBe(true);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id IN (?, ?)').bind(page, empty).first('n')).toBe(0);
     expect(await blockProgress()).toBe('done');
+  });
+});
+
+describe('the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2)', () => {
+  const blk = (type: string, props: Record<string, unknown>, children: Block[] = [], id: string = crypto.randomUUID()): Block =>
+    ({ id, type, props, ...(type === 'paragraph' || type === 'toggleListItem' ? { content: [t('x')] } : {}), children }) as unknown as Block;
+  const placed = async (id: string) => (await e.DB.prepare('SELECT parent_block FROM databases WHERE page_id = ?').bind(id).first<{ parent_block: string | null }>())!.parent_block;
+  const spentToday = async () => {
+    const v = await e.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(BLOCK_INDEX_DAY_KEY).first<string>('value');
+    return v ? Number(v.split(' ')[1]) : 0;
+  };
+  /** Every database without a known place but `keep` is given one (other tests' leftovers out of the way). */
+  const settleOthers = (keep: string[]) => e.DB.prepare(`UPDATE databases SET parent_block = '' WHERE parent_block IS NULL AND page_id NOT IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(keep)).run();
+  const stepAll = async () => {
+    for (let i = 0; i < 10; i++) {
+      const r = await runInDurableObject(ws(), (inst: Workspace) => {
+        inst.backfillStepMs = 3_600_000;
+        return inst.backfill();
+      });
+      if (r.done) return;
+    }
+    throw new Error('the backfill did not end');
+  };
+
+  it('0038 leaves the block_index pass alone; every database with no known place gets one from its parent\'s D1 body, charged only for the rows it writes; the cron starts it while one is left', async () => {
+    const migration = (e as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS.find((m) => m.name.startsWith('0038'))!;
+    expect(migration.queries.join('\n')).not.toContain('block_index_backfill');
+    expect(BACKFILL_KICK).toBe('0038');
+
+    const holder = await insertPage({ title: 'Eski tutucu', createdBy: owner.id, teamspace: genel });
+    const inline = (await newDb(owner, 'Eski satır içi', [], [], { parent: holder, subpageBlock: false })).id;
+    const full = (await newDb(owner, 'Eski tam sayfa', [], [], { parent: holder, subpageBlock: false })).id;
+    const top = (await newDb(owner, 'Eski üstte', [], [], { parent: holder, subpageBlock: false })).id;
+    const loose = (await newDb(owner, 'Gövdesiz', [], [], { parent: holder, subpageBlock: false })).id;
+    const tsTop = (await (await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: genel }, title: 'Teamspace tablosu', properties: [] })).json() as { page: { id: string } }).page.id;
+    const c1 = crypto.randomUUID();
+    const c2 = crypto.randomUUID();
+    const body = [
+      blk('database', { databaseId: top, linkId: '' }),
+      blk('columnList', {}, [blk('column', {}, [blk('database', { databaseId: inline, linkId: '' })], c1), blk('column', {}, [blk('subpage', { pageId: full, label: 'Eski tam sayfa' })], c2)]),
+    ];
+    // A body written before 0038 (no room opened since), its containers indexed (the block_index pass did that long ago).
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1').bind(holder, JSON.stringify(body)).run();
+    await e.DB.prepare('INSERT INTO block_index (block_id, page_id) VALUES (?1, ?3), (?2, ?3)').bind(c1, c2, holder).run();
+    // Another page naming `top` in a column is not its parent.
+    const stray = await insertPage({ title: 'Başka sayfa', createdBy: owner.id, teamspace: genel });
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1')
+      .bind(stray, JSON.stringify([blk('columnList', {}, [blk('column', {}, [blk('subpage', { pageId: top, label: 'x' })]), blk('column', {}, [blk('paragraph', {})])])])).run();
+    const mine = [inline, full, top, loose, tsTop];
+    await e.DB.prepare('UPDATE databases SET parent_block = NULL WHERE page_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(mine)).run();
+    // One already known: no write, no budget.
+    const known = (await newDb(owner, 'Bilinen', [], [], { parent: holder, subpageBlock: false })).id;
+    await e.DB.prepare(`UPDATE databases SET parent_block = '' WHERE page_id = ?`).bind(known).run();
+    await settleOthers(mine);
+    await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key IN ('backfill', 'block_index_backfill')`).run();
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    // Both other passes done: the daily cron still starts the job, since databases wait for a place.
+    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: true });
+    const counted = await runInDurableObject(ws(), async (inst: Workspace) => {
+      inst.backfillStepMs = 3_600_000;
+      const holderEnv = inst as unknown as { env: Env };
+      const real = holderEnv.env;
+      const c = countingDb(real.DB);
+      holderEnv.env = { ...real, DB: c.db };
+      try {
+        await inst.backfill();
+      } finally {
+        holderEnv.env = real;
+      }
+      return { written: c.rowsWritten() };
+    });
+    await stepAll();
+    expect([await placed(inline), await placed(full), await placed(top), await placed(loose), await placed(tsTop), await placed(known)]).toEqual([c1, c2, '', '', '', '']);
+    // The day's budget: the five rows written, not the containers (already indexed) nor the known one.
+    expect(await spentToday()).toBe(5);
+    expect(counted.written).toBeGreaterThan(0);
+    // Nothing left: the cron starts nothing.
+    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: false });
+    const token = ((await (await send('POST', '/api/tokens', owner, { label: 'Geri doldurma' })).json()) as { token: string }).token;
+    const ds = (await (await SELF.fetch(`${ORIGIN}/v1/data_sources/${inline}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } })).json()) as { database_parent: unknown };
+    expect(ds.database_parent).toEqual({ type: 'block_id', block_id: c1 });
+  });
+
+  it('a race: a room copy landing between the pass\'s read and its write keeps the room\'s value (the pass writes only into a still-unknown place of a body it read)', async () => {
+    const holder = await insertPage({ title: 'Yarışan tutucu', createdBy: owner.id, teamspace: genel });
+    const db = (await newDb(owner, 'Yarışan kaynak', [], [], { parent: holder, subpageBlock: false })).id;
+    const col = crypto.randomUUID();
+    const roomCol = crypto.randomUUID();
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, content_edited_at = 5 WHERE id = ?1')
+      .bind(holder, JSON.stringify([blk('columnList', {}, [blk('column', {}, [blk('database', { databaseId: db, linkId: '' })], col), blk('column', {}, [blk('paragraph', {})])])])).run();
+    await e.DB.prepare('UPDATE databases SET parent_block = NULL WHERE page_id = ?').bind(db).run();
+    await settleOthers([db]);
+    await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    const { parentBlockStep } = await import('../src/databases/backfill');
+    // Between the step's read and its write a room copies a newer body, with the database now in another column.
+    let n = 0;
+    const racing = new Proxy(e.DB, {
+      get(target, prop) {
+        if (prop !== 'batch') return Reflect.get(target, prop).bind(target);
+        return async (stmts: D1PreparedStatement[]) => {
+          if (n++ === 1) {
+            await e.DB.batch([
+              e.DB.prepare('UPDATE pages SET content_edited_at = 9 WHERE id = ?').bind(holder),
+              e.DB.prepare('UPDATE databases SET parent_block = ? WHERE page_id = ?').bind(roomCol, db),
+            ]);
+          }
+          return target.batch(stmts);
+        };
+      },
+    });
+    const r = await parentBlockStep(racing as D1Database);
+    expect(n).toBe(2);
+    expect(r.placed).toBe(0);
+    expect(await placed(db)).toBe(roomCol);
+    // Charged only for rows written: the claimed row went back to the day's budget.
+    expect(await spentToday()).toBe(0);
+    // Without the race the same step writes it.
+    await e.DB.prepare('UPDATE databases SET parent_block = NULL WHERE page_id = ?').bind(db).run();
+    await e.DB.prepare('UPDATE pages SET content_edited_at = 5 WHERE id = ?').bind(holder).run();
+    expect((await parentBlockStep(e.DB)).placed).toBe(1);
+    expect(await placed(db)).toBe(col);
+    expect(await spentToday()).toBe(1);
+  });
+
+  it('one daily budget for both passes: what the block_index pass spent today the parent_block pass cannot, and it waits for the next day', async () => {
+    const holder = await insertPage({ title: 'Bütçe tutucu', createdBy: owner.id, teamspace: genel });
+    const dbs = [
+      (await newDb(owner, 'Bütçe 1', [], [], { parent: holder, subpageBlock: false })).id,
+      (await newDb(owner, 'Bütçe 2', [], [], { parent: holder, subpageBlock: false })).id,
+    ];
+    await e.DB.prepare('UPDATE databases SET parent_block = NULL WHERE page_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(dbs)).run();
+    await settleOthers(dbs);
+    const { parentBlockStep } = await import('../src/databases/backfill');
+    const today = new Date().toISOString().slice(0, 10);
+    // The block_index pass spent all but one container row of today's cap: the parent_block pass places one, then waits.
+    await e.DB.prepare(`INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(BLOCK_INDEX_DAY_KEY, `${today} ${BLOCK_INDEX_DAY_CONTAINERS - 1} x`).run();
+    expect(await parentBlockStep(e.DB)).toEqual({ done: false, placed: 1, paused: true });
+    expect(await spentToday()).toBe(BLOCK_INDEX_DAY_CONTAINERS);
+    expect(await parentBlockStep(e.DB)).toEqual({ done: false, placed: 0, paused: true });
+    expect((await Promise.all(dbs.map(placed))).filter((v) => v === null)).toHaveLength(1);
+    // The next day the shared budget is fresh: the last one is placed.
+    await e.DB.prepare(`UPDATE meta SET value = '2000-01-01 0 x' WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
+    expect((await parentBlockStep(e.DB)).placed).toBe(1);
+    expect((await Promise.all(dbs.map(placed))).filter((v) => v === null)).toHaveLength(0);
+    expect(await spentToday()).toBe(1);
   });
 });

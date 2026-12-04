@@ -3,7 +3,8 @@
 // Read: every block is `{ object: 'block', id, parent, created_time, last_edited_time, created_by,
 // last_edited_by, has_children, archived: false, in_trash: false, type, [type] }`; a block's times
 // and authors are its page's (BlockNote keeps none of its own). A sub-page block is the page itself
-// (`child_page`, its id the page's id), an inline database block the database (`child_database`);
+// (`child_page`, its id the page's id; a full-page database's sub-page block `child_database`, Task 9c
+// round 1), an inline database block the database (`child_database`);
 // a table's rows are its children (`table_row`, ids derived from the table's). A linked database
 // view and a button have no Notion shape (`unsupported`), nor has any other block type.
 //
@@ -67,14 +68,21 @@ export type BlockCtx = NotionCtx & {
   parentId?: string | null;
   times: BlockTimes;
   ref?(id: string): { title: string; kind: string; has_body?: boolean } | null | undefined;
+  /**
+   * How deep these blocks are nested (`childrenDepth`): the blocks around them, a column list and a
+   * column not counted (the editor's own nesting); 0 or absent at the top. A numbered item's
+   * `list_format` follows it (Task 9c round 1).
+   */
+  depth?: number;
 };
 
 export type FromNotionBlocksResult =
-  | { ok: true; blocks: Block[] }
+  /** `listFormats`: the `list_format` each numbered item asked for, by its new id (checked against its place by `listFormatRefused`). */
+  | { ok: true; blocks: Block[]; listFormats?: Record<string, ListFormat> }
   | { ok: false; code: 'invalid_block' | 'too_many_blocks' | 'text_too_long'; params?: { max: number } };
 
 export type BlockUpdateResult =
-  | { ok: true; props: Block['props']; content?: InlineContent[]; color?: string; table?: { headerRows: number; headerCols: number } }
+  | { ok: true; props: Block['props']; content?: InlineContent[]; color?: string; table?: { headerRows: number; headerCols: number }; listFormat?: ListFormat }
   | { ok: false; code: 'invalid_block' | 'text_too_long'; params?: { max: number } };
 
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -142,8 +150,13 @@ export function tableHasMergedCells(b: Block): boolean {
   return tc.rows.some((r) => r.cells.some((c) => (c.props?.colspan ?? 1) > 1 || (c.props?.rowspan ?? 1) > 1));
 }
 
-/** The Notion type a block reads as when every page it names is visible (an update must name it). */
-export function notionBlockType(b: Block): string {
+/**
+ * The Notion type a block reads as when every page it names is visible (an update must name it).
+ * `ref` (the reader's, as BlockCtx's): a full-page database's sub-page block reads `child_database`;
+ * without it (or for a page `ref` does not know) a sub-page block is `child_page`.
+ */
+export function notionBlockType(b: Block, ref?: BlockCtx['ref']): string {
+  if (b.type === 'subpage' && ref?.(str(b.props.pageId))?.kind === 'database') return 'child_database';
   const fixed = TEXT_TYPES[b.type];
   if (fixed) return fixed;
   switch (b.type) {
@@ -195,6 +208,7 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
   if (text) {
     const value: Record<string, unknown> = { rich_text: rich(b.content, ctx) };
     if (b.type === 'checkListItem') value.checked = b.props.checked === true;
+    if (b.type === 'numberedListItem') value.list_format = listFormat(ctx.depth ?? 0);
     if (b.type === 'codeBlock') {
       const lang = str(b.props.language);
       return own('code', { caption: textOf(b.props.caption, ctx), rich_text: value.rich_text, language: lang === 'text' || lang === '' ? 'plain text' : lang });
@@ -225,8 +239,10 @@ function body(b: Block, ctx: BlockCtx): { id: string; type: string; value: Recor
     case 'subpage': {
       const page = str(b.props.pageId);
       if (blockHidden(b, ctx)) return own('child_page', { title: label(ctx) }, false);
-      // The page itself: its id, its current title, its body as children.
+      // The page itself: its id, its current title, its body as children. A full-page database's
+      // block is Notion's child_database (no children: its rows are read through its data source).
       const ref = ctx.ref?.(page);
+      if (ref?.kind === 'database') return { id: page, type: 'child_database', value: { title: ref.title }, children: false };
       return { id: page, type: 'child_page', value: { title: ref?.title ?? str(b.props.label) }, children: ref?.has_body ?? true };
     }
     case 'database': {
@@ -275,6 +291,65 @@ function envelope(id: string, parentId: string | null | undefined, ctx: BlockCtx
   };
 }
 
+/** Blocks that lay out others without nesting them (the editor's column list and column: no blockContainer). */
+const LAYOUT: ReadonlySet<string> = new Set(['columnList', 'column']);
+export const LIST_FORMATS = ['numbers', 'letters', 'roman'] as const;
+export type ListFormat = (typeof LIST_FORMATS)[number];
+/** A numbered item's marker style at `depth`, as the editor draws it (web list-markers.ts: 1., a., i., then again). */
+export const listFormat = (depth: number): ListFormat => LIST_FORMATS[((depth % 3) + 3) % 3]!;
+
+/**
+ * The nesting depth of each asked parent's children in `blocks` (BlockCtx `depth`), in one walk of the
+ * body: 0 at the top (null), else the parent's own depth plus one, a column list or column adding
+ * none. An id not found is 0. A request computes it once, never once per block it answers.
+ */
+export function childrenDepths(blocks: Block[], parentIds: readonly (string | null)[]): Map<string | null, number> {
+  const out = new Map<string | null, number>();
+  const want = new Set<string>();
+  for (const id of parentIds) {
+    if (id === null) out.set(null, 0);
+    else want.add(id);
+  }
+  if (want.size > 0) {
+    const stack: [Block[], number][] = [[blocks, 0]];
+    let guard = 0;
+    while (stack.length > 0 && want.size > out.size - (out.has(null) ? 1 : 0) && guard++ < 1_000_000) {
+      const [list, depth] = stack.pop()!;
+      for (const b of list) {
+        if (!b || typeof b !== 'object') continue;
+        const inner = depth + (LAYOUT.has(b.type) ? 0 : 1);
+        if (want.has(b.id)) out.set(b.id, inner);
+        if (Array.isArray(b.children) && b.children.length > 0) stack.push([b.children, inner]);
+      }
+    }
+  }
+  for (const id of want) if (!out.has(id)) out.set(id, 0);
+  return out;
+}
+
+/** The nesting depth of `parentId`'s children (`childrenDepths` for one parent). */
+export const childrenDepth = (blocks: Block[], parentId: string | null): number => childrenDepths(blocks, [parentId]).get(parentId) ?? 0;
+
+/**
+ * Whether new blocks placed at depth `base` (`childrenDepth` of their parent) ask a `list_format`
+ * (`formats`, by block id: fromNotionBlocks' `listFormats`) other than the one their place draws.
+ * ErNation draws a numbered list by nesting depth, so another format cannot be applied: the write is
+ * refused (400 `list_format_by_depth`), never silently changed.
+ */
+export function listFormatRefused(blocks: Block[], base: number, formats: Record<string, string>): boolean {
+  if (Object.keys(formats).length === 0) return false;
+  const stack: [Block[], number][] = [[blocks, base]];
+  while (stack.length > 0) {
+    const [list, depth] = stack.pop()!;
+    for (const b of list) {
+      const asked = formats[b.id];
+      if (asked !== undefined && b.type === 'numberedListItem' && asked !== listFormat(depth)) return true;
+      if (b.children?.length) stack.push([b.children, depth + (LAYOUT.has(b.type) ? 0 : 1)]);
+    }
+  }
+  return false;
+}
+
 /** Block `b` (in `ctx.parentId`, or at the top of page `ctx.pageId`) as Notion's block object. */
 export function toNotionBlock(b: Block, ctx: BlockCtx): NotionBlock {
   const { id, type, value, children } = body(b, ctx);
@@ -288,7 +363,7 @@ export function toNotionBlock(b: Block, ctx: BlockCtx): NotionBlock {
 export function notionChildren(b: Block, ctx: BlockCtx): NotionBlock[] {
   const own = body(b, ctx);
   if (!own.children || own.id !== b.id) return [];
-  const inner = { ...ctx, parentId: b.id };
+  const inner = { ...ctx, parentId: b.id, depth: (ctx.depth ?? 0) + (LAYOUT.has(b.type) ? 0 : 1) };
   if (b.type === 'table') {
     const grid = tableGrid(b.content as TableContent | undefined);
     return grid.rows.map((cells, i) => envelope(tableRowId(b.id, i), b.id, inner, false, 'table_row', { cells: cells.map((c) => (c ? rich(c.content, ctx) : [])) }));
@@ -324,6 +399,36 @@ export function containerIds(blocks: Block[]): string[] {
     for (const c of kids) if (c && typeof c === 'object') stack.push(c);
   }
   return out.sort();
+}
+
+/**
+ * The pages and databases whose own block (a `subpage` block, an inline `database` block without a
+ * link) sits inside another block, with that block's id: `[page or database id, holding block id]`,
+ * sorted by id. Notion names that block as such a database's parent (`database_parent.block_id`,
+ * Plan 7 Task 9c). The first own block of an id in document order decides: one at the top of the
+ * body is none. Never the blocks of a button's template.
+ */
+export function nestedOwnBlocks(blocks: Block[]): [string, string][] {
+  const seen = new Set<string>();
+  const out: [string, string][] = [];
+  // Depth first in document order: [block, the block holding it (null at the top)].
+  const stack: [Block, string | null][] = [];
+  const push = (list: unknown, parent: string | null) => {
+    const kids = Array.isArray(list) ? (list as Block[]).filter((b) => b && typeof b === 'object') : [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i]!, parent]);
+  };
+  push(blocks, null);
+  while (stack.length > 0) {
+    const [b, parent] = stack.pop()!;
+    const props = (b.props ?? {}) as Record<string, unknown>;
+    const own = b.type === 'subpage' ? props.pageId : b.type === 'database' && !props.linkId ? props.databaseId : undefined;
+    if (typeof own === 'string' && own !== '' && !seen.has(own)) {
+      seen.add(own);
+      if (parent !== null) out.push([own, parent]);
+    }
+    push(b.children, b.id);
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
 // ---------- Notion's inputs ----------
@@ -467,7 +572,8 @@ function tableIn(v: Record<string, unknown>, rows: unknown): TableContent {
   return out;
 }
 
-type Walk = { count: number; newId: () => string; origin?: string };
+type Walk = { count: number; newId: () => string; origin?: string; listFormats: Record<string, ListFormat> };
+const isListFormat = (v: unknown): v is ListFormat => (LIST_FORMATS as readonly unknown[]).includes(v);
 
 /** One request block (and its children) → a BlockNote block. `level`: 1 at the top; `inColumns`: a column list's child. */
 function blockIn(raw: unknown, level: number, w: Walk, inColumns: boolean): Block {
@@ -544,6 +650,11 @@ function blockIn(raw: unknown, level: number, w: Walk, inColumns: boolean): Bloc
   if (type === 'column' && children.length === 0) return invalid();
   const out: Block = { id: w.newId(), type: bn, props, children };
   if (content !== undefined) out.content = content;
+  // A numbered item's list_format is checked against its place (listFormatRefused), never ignored.
+  if (type === 'numbered_list_item' && v.list_format !== undefined) {
+    if (!isListFormat(v.list_format)) return invalid();
+    w.listFormats[out.id] = v.list_format;
+  }
   return out;
 }
 
@@ -557,9 +668,10 @@ function blockIn(raw: unknown, level: number, w: Walk, inColumns: boolean): Bloc
 export function fromNotionBlocks(input: unknown, newId: () => string, opts: { origin?: string } = {}): FromNotionBlocksResult {
   if (!Array.isArray(input)) return { ok: false, code: 'invalid_block' };
   if (input.length > MAX_BLOCKS_PER_REQUEST) return { ok: false, code: 'too_many_blocks', params: { max: MAX_BLOCKS_PER_REQUEST } };
-  const w: Walk = { count: input.length, newId, ...(opts.origin ? { origin: opts.origin } : {}) };
+  const w: Walk = { count: input.length, newId, ...(opts.origin ? { origin: opts.origin } : {}), listFormats: {} };
   try {
-    return { ok: true, blocks: input.map((b) => blockIn(b, 1, w, false)) };
+    const blocks = input.map((b) => blockIn(b, 1, w, false));
+    return { ok: true, blocks, ...(Object.keys(w.listFormats).length ? { listFormats: w.listFormats } : {}) };
   } catch (e) {
     if (e instanceof Refused) return { ok: false, code: e.code, ...(e.params ? { params: e.params } : {}) };
     throw e;
@@ -573,7 +685,8 @@ const UPDATABLE: Record<string, readonly string[]> = {
   heading_2: ['rich_text', 'color', 'is_toggleable'],
   heading_3: ['rich_text', 'color', 'is_toggleable'],
   bulleted_list_item: ['rich_text', 'color'],
-  numbered_list_item: ['rich_text', 'color'],
+  // `list_format` is checked against the item's depth by the room (the format it reads is accepted, another refused).
+  numbered_list_item: ['rich_text', 'color', 'list_format'],
   to_do: ['rich_text', 'color', 'checked'],
   toggle: ['rich_text', 'color'],
   quote: ['rich_text', 'color'],
@@ -600,8 +713,14 @@ export function fromNotionBlockUpdate(type: string, fields: unknown): BlockUpdat
     let content: InlineContent[] | undefined;
     let color: string | undefined;
     let table: { headerRows: number; headerCols: number } | undefined;
+    let listFormat: ListFormat | undefined;
     for (const [k, v] of Object.entries(fields)) {
       if (!allowed.includes(k)) return invalid();
+      if (k === 'list_format') {
+        if (!isListFormat(v)) return invalid();
+        listFormat = v;
+        continue;
+      }
       if (k === 'rich_text') content = type === 'code' ? plainRich(v) : richIn(v);
       else if (k === 'color') color = colorName(v);
       else if (k === 'checked') props.checked = bool(v);
@@ -618,7 +737,7 @@ export function fromNotionBlockUpdate(type: string, fields: unknown): BlockUpdat
     if (type === 'table' && (fields.has_column_header !== undefined || fields.has_row_header !== undefined)) {
       table = { headerRows: bool(fields.has_column_header) ? 1 : 0, headerCols: bool(fields.has_row_header) ? 1 : 0 };
     }
-    return { ok: true, props, ...(content !== undefined ? { content } : {}), ...(color !== undefined ? { color } : {}), ...(table ? { table } : {}) };
+    return { ok: true, props, ...(content !== undefined ? { content } : {}), ...(color !== undefined ? { color } : {}), ...(table ? { table } : {}), ...(listFormat ? { listFormat } : {}) };
   } catch (e) {
     if (e instanceof Refused) return { ok: false, code: e.code === 'text_too_long' ? 'text_too_long' : 'invalid_block', ...(e.params ? { params: e.params } : {}) };
     throw e;

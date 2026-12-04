@@ -361,6 +361,21 @@ describe('the Markdown endpoints', () => {
     expect(await threadsOf(page)).toEqual([thread]);
   });
 
+  it('PATCH markdown update_content inside a ```mermaid diagram and a code block in any language (Task 9c round 1): matched and updated, the rest of the page kept', async () => {
+    const page = await bodyPage('Bağımlılıklar\n\n```mermaid\ngraph TD\n  A[Hub] --> B[Atlas]\n```\n\n```python\nx = 1\n```');
+    const r = await ok(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'update_content', update_content: { content_updates: [
+      { old_str: 'A[Hub] --> B[Atlas]', new_str: 'A[Hub] --> B[Atlas]\n  B --> C[ErNation]' },
+      { old_str: 'x = 1', new_str: 'x = 2' },
+    ] } }));
+    expect(r.warnings).toEqual([]);
+    const md = (await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken))).markdown as string;
+    expect(md).toContain('```mermaid\ngraph TD\n  A[Hub] --> B[Atlas]\n  B --> C[ErNation]\n```');
+    expect(md).toContain('x = 2');
+    expect(md).toContain('Bağımlılıklar');
+    // The D1 copy has it too (the room copied it at once).
+    expect(await e.DB.prepare('SELECT content_md FROM pages WHERE id = ?').bind(page).first<string>('content_md')).toContain('B --> C[ErNation]');
+  });
+
   it('PATCH markdown update_content: an inline comment on the edited paragraph outside the replaced text survives; one inside it ends at the range edge', async () => {
     const page = await bodyPage('Başlık satırı\nBirinci paragraf metni');
     const outside = await comment(page, 1, 0, 7); // "Birinci"

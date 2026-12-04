@@ -46,6 +46,10 @@ export default defineConfig({
           BOOTSTRAP_SECRET: 'test-bootstrap',
           GOOGLE_CLIENT_ID: 'test-client.apps.googleusercontent.test',
           GOOGLE_CLIENT_SECRET: 'fake-google-secret',
+          // The backfill starts only when a test asks (Workspace.kickBackfill / startBackfill). Task 8's
+          // round 3 dropped this line with the config's rewrite: every test file's first wake then ran
+          // the backfill passes beside the tests (their D1 calls landing in measured windows).
+          BACKFILL_AUTOSTART: 'off',
         },
         // The suite calls far more than 180 times a minute with one token; the limit itself is
         // tested with a counting stub in place of API_LIMIT (v1-door.test.ts).
