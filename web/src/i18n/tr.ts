@@ -634,6 +634,9 @@ export const tr = {
     tooLarge: 'Bu sayfa çok büyük: arama ve dışa aktarma kopyası artık güncellenmiyor. Sayfayı alt sayfalara bölün.',
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',
+    /** The room needs a newer editor (close 4426, P6-R77): the tab reloads by itself, at most once a minute. */
+    update: 'ErNation güncellendi. Yeni sürüm için sayfa yenileniyor.',
+    reload: 'Yenile',
     locked: 'Bu sayfa kilitli.',
     unlockForMe: 'Bana aç',
     unlockForEveryone: 'Herkese aç',

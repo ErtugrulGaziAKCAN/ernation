@@ -71,6 +71,12 @@ Work test-first: write the failing test, run it and see it fail for the right re
 - Colours, sizes and spacing come from CSS variables in `web/src/theme.css` (values from the parity spec's "Görsel tasarım değerleri"); never hard-code a colour in a component. Text must pass WCAG 2.1 AA in light and dark (`web/test/contrast.test.ts`; add new foreground/background pairs to `web/test/contrast-lib.ts`).
 - The look follows Notion, but never Notion's name, logo, icons or code. Icons are Lucide; fonts are openly licensed.
 
+## The editor schema version
+
+Rooms refuse editors older than the page schema (P6-R77). y-prosemirror deletes every node or mark the editor's schema does not know from the shared document, and that deletion syncs to everyone, so a browser tab or desktop window still running an older bundle would erase new blocks and marks for the whole team. The web editor sends `EDITOR_SCHEMA_VERSION` (`shared/src/blocks/spec.ts`) in the room URL (`?schema=`). The route refuses an upgrade without one (`426 client_update_required`), and the room closes a connection below the version with `4426 'update'` before it reads any message. On 4426 the client reloads for the new bundle, at most once a minute (`web/src/editor/update-reload.ts`), and shows the update notice. The desktop app loads the same bundle from the server, so a reload updates it too.
+
+**Raise `EDITOR_SCHEMA_VERSION` whenever the editor schema gains or changes a node or mark** (a block type, an inline content type, a style, a mark from an extension such as comments), in the same change. Then update the pin in `web/test/editor-schema.test.ts`, which fails when the editor's nodes or marks change without a new version.
+
 ## Reading the tree
 
 `GET /api/tree` returns pages **unsorted** (D1 builds the JSON without an `ORDER BY`, to keep the request inside its CPU budget). Every consumer — the web sidebar, the MCP tools, Atlas — sorts siblings by `position` itself (fractional keys compared as plain strings, `id` breaking a tie, as `web/src/shell/tree-model.ts` does). Do not add a sort to the tree query; the MCP tools that list pages (`fetch` children, `get-teamspace` pages) sort in SQL because they read a bounded slice.

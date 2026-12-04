@@ -202,6 +202,34 @@ describe('live rooms and the unsynced marker', () => {
     expect(marker()).toEqual([]);
   });
 
+  it('a room ended for an update (close 4426) closes but keeps its copy and mark: the reloaded bundle sends them', async () => {
+    acquireRoom('p10');
+    const f = fakes.get('p10')!;
+    f.status('synced');
+    f.loaded();
+    f.pending(true);
+    await tick();
+    expect(marker()).toContain('p10');
+    (f.room.ended as unknown as { set(v: RoomEnd): void }).set('update');
+    releaseRoom('p10');
+    await tick();
+    expect(isLive('p10')).toBe(false);
+    expect(f.destroyed).toBe(true);
+    expect(marker()).toContain('p10');
+    // An ended room for no access drops its copy and mark (P6-R76), as before.
+    acquireRoom('p11');
+    const g = fakes.get('p11')!;
+    g.status('synced');
+    g.loaded();
+    g.pending(true);
+    await tick();
+    expect(marker()).toContain('p11');
+    (g.room.ended as unknown as { set(v: RoomEnd): void }).set('no_access');
+    releaseRoom('p11');
+    await tick();
+    expect(marker()).not.toContain('p11');
+  });
+
   it('a copy that cannot be read again is kept with its mark', async () => {
     localStorage.setItem(`ern.unsynced.${UID}`, JSON.stringify(['p7']));
     acquireRoom('p7');

@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { parseRoomMessage, reconnectNow, trackStatus, type ProviderEvents, type RoomStatus } from '../src/editor/room';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION } from '@ernation/shared';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  holdAfterRefusals, parseRoomMessage, reconnectNow, REFUSED_FIRST_MS, REFUSED_MAX_MS, refusedDelay, ROOM_PARAMS, trackStatus,
+  type ProviderEvents, type RoomStatus,
+} from '../src/editor/room';
 
 // The editor's connection state (spec §14: "WebSocket koparsa editör 'yeniden bağlanıyor'
 // gösterir, Yjs yerelde biriktirir ve bağlanınca birleştirir"), from the y-partyserver
@@ -81,6 +85,94 @@ describe('room status', () => {
     p.emit('connection-close', { code: 4404 });
     expect(ended.get()).toBe('deleted');
     expect(p.disconnected()).toBe(1);
+  });
+});
+
+describe('the editor schema version (P6-R77)', () => {
+  it('the room URL carries the editor schema version', () => {
+    expect(ROOM_PARAMS).toEqual({ [EDITOR_SCHEMA_PARAM]: String(EDITOR_SCHEMA_VERSION) });
+    expect(EDITOR_SCHEMA_VERSION).toBeGreaterThanOrEqual(2);
+  });
+
+  it('close code 4426 (the room needs a newer editor) is final: the provider stops and the room ends with `update`', () => {
+    const p = fakeProvider();
+    const { status, ended } = trackStatus(p);
+    p.emit('connection-close', { code: 4426, reason: 'update' });
+    expect(ended.get()).toBe('update');
+    expect(p.disconnected()).toBe(1);
+    p.emit('status', { status: 'disconnected' });
+    expect(status.get()).toBe('connecting');
+  });
+});
+
+describe('reconnects after a refused threads write (close 4400)', () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** A provider whose own reconnect (`_reconnectWS`, called by its close handler) is counted. */
+  function holdable() {
+    const p = fakeProvider() as ReturnType<typeof fakeProvider> & { shouldConnect: boolean; ws: unknown; _reconnectWS(): unknown; reconnects: number };
+    p.shouldConnect = true;
+    p.ws = null;
+    p.reconnects = 0;
+    p._reconnectWS = () => void p.reconnects++;
+    return p;
+  }
+  /** The provider's close: its event, then (≥ 100 ms later) its own reconnect. */
+  const close = (p: ReturnType<typeof holdable>, code: number) => {
+    p.emit('connection-close', { code });
+    p._reconnectWS();
+  };
+
+  it('the delay starts at 1 s and doubles up to 30 s', () => {
+    expect([1, 2, 3, 4, 5, 6, 7, 20].map(refusedDelay)).toEqual([1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+    expect(REFUSED_FIRST_MS).toBe(1000);
+    expect(REFUSED_MAX_MS).toBe(30_000);
+  });
+
+  it('each 4400 in a row waits longer before the next attempt; a sync ends the backoff', () => {
+    vi.useFakeTimers();
+    const p = holdable();
+    const hold = holdAfterRefusals(p);
+    for (const wait of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+      const before = p.reconnects;
+      close(p, 4400);
+      expect(hold.held()).toBe(true);
+      vi.advanceTimersByTime(wait - 1);
+      expect(p.reconnects, `after ${wait - 1} ms`).toBe(before);
+      vi.advanceTimersByTime(1);
+      expect(p.reconnects).toBe(before + 1);
+      expect(hold.held()).toBe(false);
+    }
+    // The room took the copy (the reset was handled): synced, and the next refusal starts at 1 s again.
+    p.emit('sync', true);
+    const before = p.reconnects;
+    close(p, 4400);
+    vi.advanceTimersByTime(999);
+    expect(p.reconnects).toBe(before);
+    vi.advanceTimersByTime(1);
+    expect(p.reconnects).toBe(before + 1);
+    hold.stop();
+  });
+
+  it('other closes reconnect with the provider’s own backoff; a stopped provider is not reconnected', () => {
+    vi.useFakeTimers();
+    const p = holdable();
+    const hold = holdAfterRefusals(p);
+    close(p, 1006);
+    expect(p.reconnects).toBe(1);
+    expect(hold.held()).toBe(false);
+    close(p, 4400);
+    p.shouldConnect = false; // destroyed or ended meanwhile
+    vi.advanceTimersByTime(60_000);
+    expect(p.reconnects).toBe(1);
+    // stop() gives the provider its own reconnect back and drops a waiting attempt.
+    p.shouldConnect = true;
+    close(p, 4400);
+    hold.stop();
+    vi.advanceTimersByTime(60_000);
+    expect(p.reconnects).toBe(1);
+    p._reconnectWS();
+    expect(p.reconnects).toBe(2);
   });
 });
 

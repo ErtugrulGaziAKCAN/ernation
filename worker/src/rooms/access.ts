@@ -8,7 +8,8 @@ export const IDENTITY_HEADER = 'x-ern-identity';
  * Who a room connection belongs to, set by the Worker route (`x-ern-identity`) and kept as the
  * connection's state: `write` is the content-write right, `credential` the SHA-256 of the
  * session or access token that proved it (rechecked while the socket is open), `checkedAt`
- * when the access was last read from D1.
+ * when the access was last read from D1, `schema` the editor schema version the client sent
+ * (P6-R77; the room refuses a connection without one, or below EDITOR_SCHEMA_VERSION).
  */
 export type RoomIdentity = {
   uid: string;
@@ -16,6 +17,7 @@ export type RoomIdentity = {
   write: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
+  schema?: number;
 };
 
 /**
@@ -49,7 +51,8 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   if (typeof o.uid !== 'string' || typeof o.name !== 'string' || typeof o.write !== 'boolean'
     || typeof o.checkedAt !== 'number' || !cred || typeof cred !== 'object'
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
-  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  const schema = typeof o.schema === 'number' && Number.isSafeInteger(o.schema) ? { schema: o.schema } : {};
+  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt, ...schema };
 }
 
 /** The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now. */

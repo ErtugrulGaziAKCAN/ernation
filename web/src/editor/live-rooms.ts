@@ -5,7 +5,9 @@ import { openRoom, type Room } from './room';
 // unmounts (another tab, a sidebar click, a closed tab): a room with edits it could still deliver
 // stays open in the background until the room holds them, so leaving a page while offline loses
 // nothing; then it closes and its IndexedDB copy is deleted. Taking a page again while its room is
-// still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted.
+// still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted; one
+// that ended for an update (this editor is older than the room's schema, P6-R77) closes at once and
+// keeps its copy and mark untouched: the reloaded bundle opens the room again and sends them.
 //
 // The copy is shared by every tab of this browser that has the page open, and a tab's document
 // holds only what it loaded and typed: another tab's edits written to the copy later (typed offline,
@@ -63,6 +65,8 @@ export function acquireRoom(pageId: string): Room {
   const stored = owner !== null && storedUnsynced(owner, pageId);
   entry.marked = stored;
   const follow = () => {
+    // The tab reloads for the new editor: the mark stays as it is, for the reloaded bundle.
+    if (room.ended.get() === 'update') return closeIfDone(pageId, entry);
     const ended = !!room.ended.get();
     const own = room.pending.get() && !ended;
     if (own) {
@@ -110,7 +114,8 @@ export function releaseRoom(pageId: string) {
  */
 function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
-  if (entry.room.ended.get()) return close(pageId, entry);
+  const end = entry.room.ended.get();
+  if (end) return close(pageId, entry, { keep: end === 'update' });
   if (!entry.loaded || entry.room.pending.get()) return;
   if (entry.settled || entry.keep) close(pageId, entry);
   else void settle(pageId, entry);

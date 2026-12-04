@@ -1,3 +1,4 @@
+import { EDITOR_SCHEMA_PARAM } from '@ernation/shared';
 import { Hono } from 'hono';
 import { pageAccess } from '../acl/acl';
 import { sha256Hex } from '../auth/crypto';
@@ -31,11 +32,25 @@ function forwarded(request: Request, identity: RoomIdentity): Request {
   return new Request(url, { headers });
 }
 
+/**
+ * The editor schema version in the upgrade's query (`?schema=`, P6-R77), or null when absent or not
+ * a plain number. The room refuses a version below its minimum with close 4426, which a current
+ * bundle understands (it reloads). A bundle that sends none (Plan 5's, before the rule) is refused here,
+ * before the upgrade: an accepted socket that the room then closes resets that bundle's backoff, and it
+ * would reconnect every 100 ms; a refused upgrade backs it off to one try per 30 s.
+ */
+function editorSchemaOf(url: string): number | null {
+  const v = new URL(url).searchParams.get(EDITOR_SCHEMA_PARAM);
+  return v !== null && /^\d{1,6}$/.test(v) ? Number(v) : null;
+}
+
 rooms.get('/:id', async (c) => {
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') fail(426, 'websocket_required');
   // A page on another site can open a WebSocket with the victim's cookie (no CORS for sockets).
   const origin = c.req.header('origin');
   if (origin !== undefined && origin !== new URL(c.req.url).origin) fail(403, 'forbidden');
+  const schema = editorSchemaOf(c.req.url);
+  if (schema === null) fail(426, 'client_update_required');
   const me = await requireUser(c);
   const pageId = c.req.param('id');
   const { access } = await pageAccess(c.env.DB, me, pageId);
@@ -51,6 +66,7 @@ rooms.get('/:id', async (c) => {
     write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
+    schema,
   };
   const res = await (await room(c.env, pageId)).fetch(forwarded(c.req.raw, identity));
   if (res.status !== 101 || !res.webSocket) return res;

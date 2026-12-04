@@ -1,5 +1,5 @@
 import {
-  blockRefs, blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  blockRefs, blocksToMarkdown, copyFragment, EDITOR_SCHEMA_VERSION, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -457,6 +457,13 @@ export class PageRoom extends YServer {
       closeQuietly(connection, 1008, 'identity_required');
       return;
     }
+    // An editor older than the room's schema deletes the nodes and marks it does not know, and the
+    // deletion would sync to everyone (P6-R77): closed before anything is sent or read (no state, so
+    // onMessage drops whatever it sent meanwhile). The client reloads for the current bundle.
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
@@ -474,6 +481,14 @@ export class PageRoom extends YServer {
    * arriving meanwhile wait behind it. Other connections are not held up.
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    // A connection onConnect refused (no identity, an old editor schema) is never read. One kept
+    // from before the version rule (open across a deploy, its identity without `schema`) is closed now.
+    const identity = identityOf(connection);
+    if (identity === null) return;
+    if (identity.schema === undefined || identity.schema < EDITOR_SCHEMA_VERSION) {
+      closeQuietly(connection, 4426, 'update');
+      return;
+    }
     const id = connection.id;
     const waiting = this.queues.get(id);
     if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {

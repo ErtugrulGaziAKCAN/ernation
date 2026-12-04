@@ -192,6 +192,7 @@ export const en: Messages = {
 
     // Page rooms (live editing)
     websocket_required: 'This address expects a WebSocket connection.',
+    client_update_required: 'ErNation was updated. Reload the page to keep editing.',
     database_has_no_content: 'A database page has no text content.',
 
     // Page content (REST and MCP)
@@ -830,6 +831,8 @@ export const en: Messages = {
     tooLarge: 'This page is too large: its search and export copy is no longer updated. Split it into sub-pages.',
     noAccess: 'You no longer have access to this page.',
     deleted: 'This page was deleted for good.',
+    update: 'ErNation was updated. Reloading for the new version.',
+    reload: 'Reload',
     locked: 'This page is locked.',
     unlockForMe: 'Unlock for me',
     unlockForEveryone: 'Unlock for everyone',
