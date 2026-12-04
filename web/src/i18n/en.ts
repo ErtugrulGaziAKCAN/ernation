@@ -445,6 +445,7 @@ export const en: Messages = {
       people: 'People',
       teamspaces: 'Teamspaces',
       import: 'Import from Notion',
+      backups: 'Backups',
     },
     importer: {
       hint: 'The migration tool (tools/migrate) loads the Notion workspace with this key. The import happens once; pages that come from Notion stay read-only until it is finished.',
@@ -468,6 +469,18 @@ export const en: Messages = {
       kinds: { users: 'People', teamspaces: 'Teamspaces', pages: 'Pages', databases: 'Databases', rows: 'Rows', threads: 'Comment threads', files: 'Files' },
       locked: 'Read-only pages',
       bytes: 'File size',
+      backupsHint: 'To go back to a backup: Settings › Backups.',
+    },
+    backups: {
+      lastNightly: 'Last nightly backup',
+      lastNightlyValue: (when: string, size: string, files: number, filesText: string) => `${when} ago · ${size} · ${filesText} ${files === 1 ? 'file' : 'files'}`,
+      lastFailure: 'Last failure: {code}',
+      lastDrill: 'Last restore drill',
+      lastDrillValue: '{when} ago',
+      lastDrillFailed: '{when} ago · failed',
+      none: 'None yet',
+      notSetUp: 'Backups are not set up. Steps: docs/KURULUM.md §10',
+      timeTravel: (days: number) => `Time travel: any minute of the last ${days === 1 ? 'day' : `${days} days`} can be restored. Steps: docs/YEDEK.md §1`,
     },
     // My account
     profile: 'Profile',
@@ -678,6 +691,7 @@ export const en: Messages = {
     confirmBody: (title: string) => `“${title}” and everything in it will be deleted for good. This can’t be undone.`,
     confirm: 'Yes, delete permanently',
     cancel: 'Cancel',
+    confirmBackups: 'Encrypted backups keep it for up to 6 months; a restore returns to that night.',
     deleted: 'Page deleted permanently.',
   },
   inbox: {
@@ -712,6 +726,11 @@ export const en: Messages = {
     someone: 'Someone',
     failed: 'Couldn’t update the Inbox. Try again.',
     send: 'Send',
+    system: {
+      backup_stale: 'The nightly backup hasn’t run for {hours} hours.',
+      backup_failed: 'The last nightly backup failed ({code}).',
+      drill_due: 'No restore drill for {days} days.',
+    },
   },
   home: {
     title: 'Home',

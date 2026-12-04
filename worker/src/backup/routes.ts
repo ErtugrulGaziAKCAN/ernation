@@ -1,10 +1,12 @@
 import { BY_ID_MAX } from '@ernation/shared/backup';
 import { Hono, type Context } from 'hono';
-import { fail } from '../auth/http';
+import { fail, jsonBody } from '../auth/http';
+import { isAgent, requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { readCatalog, readTable } from './catalog';
 import { requireBackupKey } from './door';
 import { parseCursor, readCell, readIds, readRows } from './read';
+import { backupStatus, parseReport, recordReport, REPORT_BODY_BYTES } from './report';
 
 /** A by-id body: a JSON array of ≤ 500 ids (UUIDs and the like) fits in 40,000 bytes. */
 const BY_ID_BODY_BYTES = 40_000;
@@ -63,4 +65,29 @@ backup.get('/cell/:table/:column', requireBackupKey, async (c) => {
   if (key === undefined || !/^\d{1,10}$/.test(offset)) fail(400, 'invalid_request');
   const piece = await readCell(c.env.DB, t, c.req.param('column'), parseCursor(key, t), Number(offset));
   return c.body(piece.hex, 200, { 'content-type': 'text/plain; charset=UTF-8', 'cache-control': 'no-store', 'x-total-bytes': String(piece.total) });
+});
+
+/**
+ * POST /api/backup/report (Plan 9 Task 3): the tool's run report → 201 `{ ok: true }`, one
+ * `backup_runs` row; a failed nightly tells every active owner in their Inbox at once. The same run
+ * again (kind and start time: the tool's retry) → 200 `{ ok: true, duplicate: true }`, nothing
+ * written. A bad body or untrustworthy times → 400 `invalid_request` (F39). 1 D1 call.
+ */
+backup.post('/report', requireBackupKey, async (c) => {
+  const now = Date.now();
+  const report = parseReport(await jsonBody(c, REPORT_BODY_BYTES), now);
+  const fresh = await recordReport(c.env.DB, report, now);
+  return fresh ? c.json({ ok: true }, 201) : c.json({ ok: true, duplicate: true }, 200);
+});
+
+/**
+ * GET /api/backup/status (Plan 9 Task 3, Settings › Yedekler): the owner's web session, never the
+ * backup key (F37: no `requireBackupKey`; a backup key alone is no session → 401). Others 403
+ * `forbidden`; an access token 403 `workspace_session_required`. 1 D1 call (and the session's).
+ */
+backup.get('/status', async (c) => {
+  const me = await requireUser(c);
+  if (isAgent(me)) fail(403, 'workspace_session_required');
+  if (me.role !== 'owner') fail(403, 'forbidden');
+  return jsonText(c, await backupStatus(c.env.DB));
 });

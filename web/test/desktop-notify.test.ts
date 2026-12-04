@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { InboxItem } from '../src/api';
+import type { InboxItem, PageInboxItem, SystemInboxItem } from '../src/api';
 import { setLocale } from '../src/i18n';
 import { desktopNotify, shouldNotify, startDesktopNotifications, type NotifyState } from '../src/inbox/desktop-notify';
 import type { InboxStore } from '../src/inbox/inbox-store';
@@ -10,7 +10,7 @@ import type { InboxStore } from '../src/inbox/inbox-store';
 // per item. A click brings the window forward (focusWindow when the shell has it, else
 // window.focus for shells 0.1.0–0.1.3) and opens the item.
 
-const item = (id: string, createdAt = 2000, o: Partial<InboxItem> = {}): InboxItem => ({
+const item = (id: string, createdAt = 2000, o: Partial<PageInboxItem> = {}): PageInboxItem => ({
   id, kind: 'mention', page: { id: 'p1', title: 'Plan', icon: null, kind: 'page', parent_id: null, parent_title: null },
   thread_id: 't1', comment_id: 'c1', block_id: null, property_id: null, property_name: null,
   actor: { id: 'u1', name: 'Ali', avatar: null }, snippet: 'Bakar mısın?', created_at: createdAt, read: false, archived: false, resolved: false, can_reply: true, ...o,
@@ -56,6 +56,16 @@ describe('desktopNotify', () => {
   it('shows "{actor} · {page}" with the snippet, tagged with the item id', () => {
     desktopNotify(item('a'), () => {});
     expect(made.map((x) => [x.title, x.opts])).toEqual([['Ali · Plan', { body: 'Bakar mısın?', tag: 'a' }]]);
+  });
+
+  it('a backup alert (Plan 9 Task 3) shows "Yedekler" with its sentence', () => {
+    const sys: SystemInboxItem = {
+      id: 's', kind: 'system', page: null, thread_id: null, comment_id: null, block_id: null, property_id: null, property_name: null, actor: null,
+      snippet: 'backup_failed:door_unreachable', created_at: 2000, read: false, archived: false, resolved: false, can_reply: false,
+    };
+    const items: InboxItem[] = [sys];
+    desktopNotify(items[0]!, () => {});
+    expect(made.map((x) => [x.title, x.opts])).toEqual([['Yedekler', { body: 'Son gece yedeği başarısız oldu (door_unreachable).', tag: 's' }]]);
   });
 
   it('a click calls focusWindow when the shell has it, else window.focus', () => {

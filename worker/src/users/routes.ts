@@ -105,7 +105,8 @@ const PREF_VALUES: Record<string, readonly string[] | 'tz' | 'kinds'> = {
   time_zone: 'tz',
   lang: ['tr', 'en'],
   // The Inbox kinds the person does not want listed or counted (Plan 6 Task 7, F33): a
-  // comma-separated list of notification kinds ("mention,assigned"), each once.
+  // comma-separated list of notification kinds ("mention,assigned"), each once. INBOX_KINDS has no
+  // `system` (the owners' backup alerts, Plan 9 Task 3): it is refused like any unknown kind.
   inbox_hidden: 'kinds',
 };
 

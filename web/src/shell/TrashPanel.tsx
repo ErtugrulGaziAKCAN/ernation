@@ -87,13 +87,17 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
   );
 }
 
-/** "Kalıcı olarak silinsin mi?": it cannot be undone. Escape, the backdrop and Vazgeç keep the page. */
+/**
+ * "Kalıcı olarak silinsin mi?": it cannot be undone, and the encrypted nightly backups keep the page
+ * for up to 6 months (Plan 9, F33). Escape, the backdrop and Vazgeç keep the page.
+ */
 export function PurgeConfirm({ title, onCancel, onConfirm }: { title: string; onCancel: () => void; onConfirm: () => void }) {
   const m = useT();
   return (
     <Modal label={m.trash.confirmTitle} onClose={onCancel} className="narrow">
       <div className="modal-body" data-testid="purge-confirm">
         <p className="modal-text">{m.trash.confirmBody(title)}</p>
+        <p className="modal-text purge-confirm-backups" data-testid="purge-confirm-backups">{m.trash.confirmBackups}</p>
         <div className="modal-actions">
           <button type="button" className="secondary-button" onClick={onCancel}>
             {m.trash.cancel}

@@ -634,3 +634,19 @@
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
+
+/* Yedekler (Plan 9 Task 3). */
+.settings-backups-state {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--menu-text-size);
+}
+.settings-backups-value {
+  color: var(--text-secondary);
+  font-size: var(--menu-text-size);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.settings-backups-failing {
+  color: var(--danger-text);
+}
