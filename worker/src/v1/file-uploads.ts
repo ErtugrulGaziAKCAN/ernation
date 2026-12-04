@@ -14,7 +14,7 @@ import { v1User } from './door';
 // - POST /v1/file_uploads {mode?: 'single_part', filename, content_type?} → a `pending` upload,
 //   valid for an hour (`expiry_time`), sent once to its `upload_url`;
 // - POST /v1/file_uploads/:id/send (multipart `file`, the last part, at most 20 MB and the
-//   workspace's `max_file_mb`) → `uploaded`: the part streams (files/multipart.ts) into a Files
+//   workspace's `max_file_mb`) → `uploaded`: the part streams (files/multipart.ts: the Worker reads its headers only) into a Files
 //   shard as a `files` row with no page (`file_uploads.file_id`), so it is reserved in `files_bytes`
 //   and `file_shards` like any file, under the upload (the daily recount sees it too); a person
 //   holds at most 200 MB staged (413 upload_quota, P7-R82);
@@ -145,7 +145,7 @@ async function send(c: Context<AppEnv>): Promise<Response> {
   // `size` is the most the part can hold; it may be 2 bytes shorter (its envelope's last line break).
   const size = part.size;
   if (size - 2 > MAX_UPLOAD_MB * MB) {
-    await part.body.cancel().catch(() => {});
+    await part.body.stream.cancel().catch(() => {});
     fail(400, 'file_too_large', { params: { max: MAX_UPLOAD_MB } });
   }
   // Its type: the create call's, else the part's own, else its name's, else octet-stream (F10).
@@ -172,7 +172,7 @@ async function send(c: Context<AppEnv>): Promise<Response> {
     db.prepare(`SELECT ${staged.replace('?7', '?1')} AS staged`).bind(me.id),
   ]);
   if (!reserved!.meta.changes) {
-    await part.body.cancel().catch(() => {});
+    await part.body.stream.cancel().catch(() => {});
     const max = (limits!.results[0] as { max: number }).max;
     if (size - 2 > max * MB) fail(400, 'file_too_large', { params: { max } });
     if ((quota!.results[0] as { staged: number }).staged + size > UPLOAD_QUOTA_BYTES) fail(413, 'upload_quota', { params: { max: UPLOAD_QUOTA_BYTES / MB } });

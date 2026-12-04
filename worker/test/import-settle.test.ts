@@ -488,6 +488,22 @@ describe('files (POST /api/import/file)', () => {
     expect(((await third.json()) as { file: { id: string } }).file.id).not.toBe(a.file.id);
   });
 
+  it('a 10 MB file is stored byte for byte: the Files object finds the end of the part (P8-R112)', async () => {
+    const page = uuid();
+    await batch([pageRec(page, { title: 'Büyük ama sınırda' })]);
+    const bytes = new Uint8Array(10 * 1024 * 1024 + 123);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + 5) % 256;
+    const before = Number((await one(`SELECT value FROM meta WHERE key = 'files_bytes'`))!.value);
+    const res = await upload(page, hex(32), 'kayıt.mp4', bytes, 'video/mp4');
+    expect(res.status, await res.clone().text()).toBe(201);
+    const id = ((await res.json()) as { file: { id: string } }).file.id;
+    expect(await one('SELECT name, mime, size, chunks FROM files WHERE id = ?', id)).toEqual({ name: 'kayıt.mp4', mime: 'video/mp4', size: bytes.byteLength, chunks: 11 });
+    expect(Number((await one(`SELECT value FROM meta WHERE key = 'files_bytes'`))!.value)).toBe(before + bytes.byteLength);
+    const got = new Uint8Array(await (await send('GET', `/api/files/${page}/${id}`, owner)).arrayBuffer());
+    expect(got.byteLength).toBe(bytes.byteLength);
+    expect(got.every((b, i) => b === bytes[i])).toBe(true);
+  });
+
   it('a file over max_file_mb → 413 file_too_large', async () => {
     const page = uuid();
     await batch([pageRec(page, { title: 'Büyük dosya' })]);

@@ -5,6 +5,7 @@ import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { CHUNK_BYTES, filesStub, isStorageFull, type PutResult } from './files-do';
+import type { PartBody } from './multipart';
 import { verifyFileSignature } from './signed';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
@@ -258,13 +259,16 @@ export async function addPageFile(
 /**
  * Streams `body` into file `id`'s chunks (tagged with page `pageId`) in shard `shard`; a failure gives
  * the reservation back and refuses (400 invalid_file, 413 storage_full). `upTo`: the body may be
- * shorter than `size` (Files.put); the bytes stored are returned.
+ * shorter than `size` (Files.put); the bytes stored are returned. A multipart part body (`filePart`)
+ * goes to the object unread, with where its file starts (P8-R112).
  */
-export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number, upTo = false): Promise<number> {
+export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | PartBody | null, size: number, upTo = false): Promise<number> {
   const stub = filesStub(env, shard);
   let stored: PutResult;
   try {
-    stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size, upTo ? { upTo } : {});
+    stored = body === null || body instanceof ReadableStream
+      ? await stub.put(id, pageId, body ?? new Blob([]).stream(), size, upTo ? { upTo } : {})
+      : await stub.put(id, pageId, body.stream, size, { upTo, part: { boundary: body.boundary, skip: body.skip } });
   } catch (e) {
     // The call itself failed (the object reports its own stream errors as `stream_error`): it may have written chunks.
     await Promise.allSettled([unreserve(env.DB, id, size), stub.deleteFile(id)]);
@@ -348,7 +352,7 @@ export async function storeImportFile(
   sourceKey: string,
   name: string,
   size: number,
-  body: ReadableStream<Uint8Array>,
+  body: PartBody,
   opts: { owner: string; mime: string; run: string },
 ): Promise<ImportFileOut> {
   const db = env.DB;
@@ -373,7 +377,7 @@ export async function storeImportFile(
   ]);
   const max = (limits!.results[0] as { max: number }).max;
   if (!reserved!.meta.changes) {
-    await body.cancel().catch(() => {});
+    await body.stream.cancel().catch(() => {});
     if (!live!.results.length) fail(404, 'page_not_found');
     if (!open!.results.length) fail(409, 'import_closed');
     const have = existing!.results[0] as ImportedFile | undefined;

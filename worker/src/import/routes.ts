@@ -632,7 +632,7 @@ async function importFile(c: Context<AppEnv>): Promise<Response> {
   if (part === null) fail(400, 'invalid_file');
   const name = fileName(part.fields.name);
   if (name === null) {
-    await part.body.cancel().catch(() => {});
+    await part.body.stream.cancel().catch(() => {});
     fail(400, 'invalid_file');
   }
   const named = part.type && part.type !== 'application/octet-stream' ? cleanMime(part.type) : null;
