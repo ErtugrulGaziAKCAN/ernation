@@ -28,25 +28,20 @@ const PERMANENT: Allowed[] = [
   { file: 'v1/blocks.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: 'lists the grants of the page ACL (acl_grants), not a rank lookup' },
 ];
 
-// Fixed by Task 6 (and `v1/blocks.ts` by Task 7): each entry is deleted with its site.
-const FIXED_BY_TASK_6: Allowed[] = [
-  { file: 'search/search.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'Task 6' },
-  { file: 'search/search.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: 'Task 6' },
-  { file: 'search/search.ts', pattern: 'acl_id = sub.acl', count: 1, why: 'Task 6' },
-  { file: 'inbox/inbox.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 2, why: 'Task 6' },
-  { file: 'inbox/inbox.ts', pattern: 'p_acl IN (SELECT', count: 2, why: 'Task 6' },
-  { file: 'pages/backlinks.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'Task 6' },
-  { file: 'export/export.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 4, why: 'Task 6' },
-  { file: 'export/export.ts', pattern: 'acl_id = sub.acl', count: 1, why: 'Task 6: the same-ACL shortcut in the walk (F1)' },
-  { file: 'export/csv-rows.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'Task 6' },
-  { file: 'export/csv-rows.ts', pattern: '+c.acl_id = p.acl_id OR', count: 1, why: 'Task 6' },
-  { file: 'comments/agent.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 2, why: 'Task 6' },
-  { file: 'mcp/tools.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'Task 6' },
-  { file: 'mcp/tools.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: 'Task 6' },
+// The walk shortcuts that stay are gated by `via_acl` (R6/F1): a child inherits its parent's ACL only while
+// the parent itself was reached through that ACL, never through a row grant on it.
+const VIA_ACL = 'gated by via_acl (F1)';
+const WALKS: Allowed[] = [
+  { file: 'search/search.ts', pattern: 'acl_id = sub.acl', count: 1, why: VIA_ACL },
+  { file: 'search/search.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: 'the walk\'s own c: ACLs of the reader (a page with its own ACL; its r: grants are the other arm of `own`)' },
+  { file: 'search/search.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 1, why: 'the walk root\'s via flag: reached through its ACL, not a row grant (F1)' },
+  { file: 'export/export.ts', pattern: 'acl_id = sub.acl', count: 1, why: VIA_ACL },
+  { file: 'export/export.ts', pattern: 'x.acl_id = y.acl_id)', count: 1, why: VIA_ACL },
+  { file: 'export/export.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 3, why: 'the walk\'s child test and the roots\' via flags: ACL-only by design, the row grant is not an ACL (F1)' },
+  { file: 'export/csv-rows.ts', pattern: 'acl_id IN (SELECT acl_id FROM', count: 2, why: 'has_pages: a child under the row\'s own ACL (gated by via_acl, F1) or under an ACL the caller holds' },
 ];
 
-const ALLOWED = [...PERMANENT, ...FIXED_BY_TASK_6];
-const TASK_6_FILES = new Set(FIXED_BY_TASK_6.map((a) => a.file));
+const ALLOWED = [...PERMANENT, ...WALKS];
 
 const files = Object.entries(SOURCES)
   .map(([path, text]) => [path.replace('../../worker/src/', ''), text] as const)
@@ -74,11 +69,5 @@ describe('visibility sites', () => {
   it('every allowlist entry names a real file', () => {
     const names = new Set(files.map(([f]) => f));
     expect(ALLOWED.filter((a) => !names.has(a.file)).map((a) => a.file)).toEqual([]);
-  });
-
-  it('the temporary block holds only the Task 6 sites', () => {
-    expect([...TASK_6_FILES].sort()).toEqual(
-      ['comments/agent.ts', 'export/csv-rows.ts', 'export/export.ts', 'inbox/inbox.ts', 'mcp/tools.ts', 'pages/backlinks.ts', 'search/search.ts'],
-    );
   });
 });

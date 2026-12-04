@@ -1,4 +1,4 @@
-import { checkLevel, myAclsSql, pageAccess, rankOnPageSql } from '../acl/acl';
+import { checkLevel, myAclsSql, pageAccess, pageSeenSql, rankOnPageSql } from '../acl/acl';
 import type { AuthUser } from '../auth/session';
 import { pageDetailJson } from './tree';
 
@@ -17,7 +17,7 @@ export const BACKLINKS_FIRST = 20;
 const VISIBLE_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2')}),
   bl AS MATERIALIZED (
     SELECT f.id, f.title, f.icon, f.kind, f.edited_at FROM page_links l JOIN pages f ON f.id = l.from_id
-    WHERE l.to_id = ?1 AND f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND f.acl_id IN (SELECT acl_id FROM my_acl))`;
+    WHERE l.to_id = ?1 AND f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND ${pageSeenSql('f', 'my_acl')})`;
 
 /** JSON array of the newest `limit` rows of `bl` (edited_at, then id). */
 const listJson = (limit: number) =>

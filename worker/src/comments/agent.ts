@@ -2,7 +2,7 @@ import {
   blocksToMarkdown, cursorJson, fromRichText, INACCESSIBLE_PAGE, isObj, markdownToBlocks, mergeHiddenRefs, refsOfHref, toRichText,
   type Block, type InlineContent, type Level, type NotionRichText, type ThreadData,
 } from '@ernation/shared';
-import { myAclsSql, pageAccess, type PageAccess } from '../acl/acl';
+import { myAclsSql, pageAccess, pageSeenSql, type PageAccess } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import type { Env } from '../env';
@@ -71,7 +71,7 @@ export function decodeCommentCursor(raw: string | undefined): Key | null {
 
 /** The page row aliased `p` may show its comments to the reader (`my_acl` in scope): theirs, not template content, not a database. */
 const COMMENTS_VISIBLE = (p: string) =>
-  `${p}.acl_id IN (SELECT acl_id FROM my_acl) AND ${p}.template = 0 AND ${p}.under_template = 0 AND ${p}.kind <> 'database'`;
+  `${pageSeenSql(p, 'my_acl')} AND ${p}.template = 0 AND ${p}.under_template = 0 AND ${p}.kind <> 'database'`;
 
 /**
  * The comments of `target` the reader ?1 can see: a page's threads (?2 a page id) or a block's
@@ -158,7 +158,7 @@ export function visiblePagesStmt(db: D1Database, me: AuthUser, ids: readonly str
   return db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
      SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2)) AND p.trashed_at IS NULL
-       AND p.acl_id IN (SELECT acl_id FROM my_acl) AND p.template = 0 AND p.under_template = 0`,
+       AND ${pageSeenSql('p', 'my_acl')} AND p.template = 0 AND p.under_template = 0`,
   ).bind(me.id, JSON.stringify(ids));
 }
 const idsOf = (res: D1Result | undefined) => new Set(((res?.results ?? []) as { id: string }[]).map((r) => r.id));

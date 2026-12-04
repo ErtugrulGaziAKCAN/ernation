@@ -28,7 +28,7 @@ import {
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { myAclsSql, pageAccess, rankOnPageSql, templateFreeSql, UUID } from '../acl/acl';
+import { levelOfRankSql, myAclsSql, pageAccess, pageRankInSql, pageSeenSql, rankOnPageSql, templateFreeSql, UUID } from '../acl/acl';
 import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
@@ -388,13 +388,12 @@ const search: ToolDef<typeof SEARCH_INPUT> = {
  * for a join that sorts afterwards. Sibling keys are unique (fresh random
  * fractional keys), so position alone orders them.
  */
-const visibleChildrenSql = (where: string, limit: number) =>
+export const visibleChildrenSql = (where: string, limit: number) =>
   `WITH my_acl AS MATERIALIZED (${myAclsSql('?2')})
    SELECT c.id, c.title, c.icon, c.kind,
-          (CASE (SELECT m.r FROM my_acl m WHERE m.acl_id = c.acl_id)
-             WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END) AS level
+          ${levelOfRankSql(`MAX(1, ${pageRankInSql('c', 'my_acl')})`)} AS level
    FROM pages c
-   WHERE ${where} AND c.trashed_at IS NULL AND c.acl_id IN (SELECT acl_id FROM my_acl WHERE r > 0)
+   WHERE ${where} AND c.trashed_at IS NULL AND ${pageSeenSql('c', 'my_acl')}
    ORDER BY c.position LIMIT ${limit}`;
 
 type Crumb = { id: string | null; title: string | null; icon: string | null; depth: number; seen: number };

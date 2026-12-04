@@ -1,5 +1,5 @@
 import { atLeast, type Level } from '@ernation/shared';
-import { myAclsSql, templateFreeSql, UUID } from '../acl/acl';
+import { myAclsSql, pageRankInSql, pageSeenSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 
@@ -44,12 +44,15 @@ export const exportRankSql = (role: string) => (role === 'guest' ? '5' : '1');
  * carrying the columns the plan lists. A database is listed but not walked into: its rows come
  * through its CSV, and the pages under them through a plan from those rows (review I2), so no
  * export reads every row. A child under its parent's ACL is visible without a probe into the
- * caller's ACLs (a probe counts as a read); `+` keeps SQLite on the parent index (P4-R83 I2, F47).
+ * caller's ACLs (a probe counts as a read) while the parent itself was reached through that ACL
+ * (`via_acl = 1`); a row reached only through the caller's grant on it (`via_acl = 0`) hands nothing
+ * to its sub-pages, which inherit the database's ACL, so each needs the caller's own ACL (R6/F1).
+ * `+` keeps SQLite on the parent index (P4-R83 I2, F47).
  */
 const walkSql = (minRank: string, inside: string) => `UNION ALL
-       SELECT c.id, sub.depth + 1, c.parent_id, c.kind, c.title, c.icon, c.acl_id
+       SELECT c.id, sub.depth + 1, c.parent_id, c.kind, c.title, c.icon, c.acl_id, 1
        FROM sub JOIN pages c ON sub.kind <> 'database' AND c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
-       WHERE +c.trashed_at IS NULL AND (+c.acl_id = sub.acl_id OR +c.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${minRank}))
+       WHERE +c.trashed_at IS NULL AND ((sub.via_acl = 1 AND +c.acl_id = sub.acl_id) OR +c.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${minRank}))
          AND ${notTemplateSql('c', inside)}
        ORDER BY 2`;
 
@@ -64,8 +67,8 @@ export function planSql(subpages: boolean, role: string): string {
   const inside = `(SELECT t FROM tpl)`;
   return `WITH RECURSIVE vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2')}),
     tpl(t) AS (SELECT template = 1 OR under_template = 1 FROM pages WHERE id = ?1),
-    sub(id, depth, parent_id, kind, title, icon, acl_id) AS (
-      SELECT p.id, 0, NULL, p.kind, p.title, p.icon, p.acl_id FROM pages p WHERE p.id = ?1
+    sub(id, depth, parent_id, kind, title, icon, acl_id, via_acl) AS (
+      SELECT p.id, 0, NULL, p.kind, p.title, p.icon, p.acl_id, +p.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${exportRankSql(role)}) FROM pages p WHERE p.id = ?1
       ${subpages ? walkSql(exportRankSql(role), inside) : ''}),
     listed AS (SELECT id, parent_id, kind, title, icon FROM sub LIMIT ?3)
     SELECT COUNT(*) AS n, json_group_array(json_object('id', id, 'parent_id', parent_id, 'kind', kind, 'title', title, 'icon', icon)) AS j FROM listed`;
@@ -79,9 +82,9 @@ export function planSql(subpages: boolean, role: string): string {
 export function rowsPlanSql(role: string): string {
   const rank = exportRankSql(role);
   return `WITH RECURSIVE vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2')}),
-    sub(id, depth, parent_id, kind, title, icon, acl_id) AS (
-      SELECT r.id, 0, NULL, r.kind, r.title, r.icon, r.acl_id FROM json_each(?1) j CROSS JOIN pages r ON r.id = j.value
-      WHERE +r.kind = 'row' AND +r.trashed_at IS NULL AND ${notTemplateSql('r')} AND +r.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${rank})
+    sub(id, depth, parent_id, kind, title, icon, acl_id, via_acl) AS (
+      SELECT r.id, 0, NULL, r.kind, r.title, r.icon, r.acl_id, +r.acl_id IN (SELECT acl_id FROM vis WHERE r >= ${rank}) FROM json_each(?1) j CROSS JOIN pages r ON r.id = j.value
+      WHERE +r.kind = 'row' AND +r.trashed_at IS NULL AND ${notTemplateSql('r')} AND ${pageRankInSql('r', 'vis')} >= ${rank}
       ${walkSql(rank, '0')}),
     listed AS (SELECT id, parent_id, kind, title, icon FROM sub WHERE depth > 0 LIMIT ?3)
     SELECT COUNT(*) AS n, json_group_array(json_object('id', id, 'parent_id', parent_id, 'kind', kind, 'title', title, 'icon', icon)) AS j FROM listed`;
@@ -129,7 +132,7 @@ export const PAGES_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')}),
       SUM(COALESCE(length(CAST(p.content_json AS BLOB)), 0)) OVER (ORDER BY p.id) AS upto,
       ROW_NUMBER() OVER (ORDER BY p.id) AS k
     FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
-    WHERE +p.trashed_at IS NULL AND +p.acl_id IN (SELECT acl_id FROM vis)),
+    WHERE +p.trashed_at IS NULL AND ${pageSeenSql('p', 'vis')}),
   kept AS (SELECT id, title, content_json FROM picked WHERE upto <= ?3 OR k = 1 ORDER BY id)
   SELECT json_object(
     'pages', (SELECT json_group_array(json_object('id', id, 'title', title, 'content', CASE WHEN json_valid(content_json) THEN json(content_json) END)) FROM kept),
@@ -142,7 +145,7 @@ export const PAGES_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')}),
  */
 export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')})
   SELECT json_object('visible', json_group_array(p.id)) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
-  WHERE +p.trashed_at IS NULL AND +p.acl_id IN (SELECT acl_id FROM vis)`;
+  WHERE +p.trashed_at IS NULL AND ${pageSeenSql('p', 'vis')}`;
 
 /**
  * VISIBLE_SQL for a token caller (/v1, MCP; P7-R68): a template and every page under one are not
