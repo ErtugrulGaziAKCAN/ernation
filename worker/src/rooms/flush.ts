@@ -1,3 +1,4 @@
+import { MAINTENANCE_ABORT_SQL } from '../maintenance';
 import { blocksToMarkdown, blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, rowFits, type Block } from '@ernation/shared';
 import type { RoomClock } from './schedule';
 
@@ -23,6 +24,9 @@ export function flushStatements(db: D1Database, pageId: string, blocks: Block[],
   // edited_at never goes back past a later write of the row (a title or icon change);
   // content_edited_at / content_edited_by are the body's own (0012), the conflict check's time.
   return [
+    // Refused while the owner's maintenance is on (P8-R101): the whole batch aborts, so a room still
+    // holding the document from before a D1 restore never writes it into the restored D1.
+    db.prepare(MAINTENANCE_ABORT_SQL),
     db.prepare(
       `UPDATE pages SET content_json = ?1, content_md = ?2, content_text = ?3, search_body = ?4,
          edited_at = MAX(edited_at, ?5),

@@ -1,9 +1,9 @@
-import { IMPORT_MAX_BATCH_BYTES } from '@ernation/shared';
+import { blocksToSearchText, IMPORT_MAX_BATCH_BYTES, notionChildren, refIdsOf, toNotionBlock, type Block, type BlockCtx, type NotionBlock } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import { randomToken, sha256Hex } from '../auth/crypto';
 import { errorBody, fail, jsonBody, requireJson, UUID } from '../auth/http';
-import { bumpEpoch } from '../changes';
+import { bumpEpoch, bumpRoomsEpoch } from '../changes';
 import { unwrap } from '../databases/result';
 import { workspace } from '../databases/stub';
 import { isZone } from '../databases/compute';
@@ -11,6 +11,9 @@ import { filePart } from '../files/multipart';
 import { claimImported, cleanMime, fileName, IMPORTED_FILE_SQL, MB, storeImportFile, typeOfName, type ImportedFile } from '../files/routes';
 import type { AppEnv } from '../env';
 import { importUsers, parseImportUsers } from './users';
+import { CRON_SUBREQUESTS } from '../cron-budget';
+import { PURGE_MAX_PAGES, purgeStatements, type PurgedRow } from '../pages/write';
+import { drainRoomPurges } from '../rooms/purge';
 import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
 
 // /api/import (Plan 8 Task 1, spec §11): one import run, resumable over days and closed for good
@@ -27,8 +30,11 @@ importRoutes.use('*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
 });
 
-/** `closing`: the close started and a retry finishes it (P8-R73). */
-type RunRow = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at: number | null };
+/**
+ * `closing`: the close started and a retry finishes it (P8-R73). `discarding`/`discarded`: the owner
+ * threw the open run away (Plan 8 Task 12, P8-R97); a discarded run never reopens, a new run may start.
+ */
+type RunRow = { id: string; state: 'open' | 'closing' | 'closed' | 'discarding' | 'discarded'; created_at: number; closed_at: number | null };
 
 /** The import counts by item kind (import_items.kind → the key status answers). */
 /** `teamspace_existing`: an ErNation teamspace the run maps (Task 3, P8-R81), counted with the teamspaces it made. */
@@ -85,16 +91,16 @@ importRoutes.post('/runs', async (c) => {
   const [ins, , existing] = await db.batch([
     db.prepare(
       `INSERT INTO import_runs (id, source, state, created_by, created_at)
-       SELECT ?1, 'notion', 'open', ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM import_runs)
+       SELECT ?1, 'notion', 'open', ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM import_runs WHERE state <> 'discarded')
          AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`,
     ).bind(id, me.id, now),
     stmt,
-    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id <> ?1 ORDER BY created_at DESC LIMIT 1`).bind(id),
+    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id <> ?1 AND state <> 'discarded' ORDER BY created_at DESC LIMIT 1`).bind(id),
   ]);
   if (!ins?.meta.changes) {
     const run = existing?.results[0] as RunRow | undefined;
-    // A closing run is still the one run: its close is finished, never a new run opened.
-    if (run?.state === 'open' || run?.state === 'closing') openRunConflict(run);
+    // A closing run is still the one run: its close is finished, never a new run opened; so is one being discarded.
+    if (run?.state === 'open' || run?.state === 'closing' || run?.state === 'discarding') openRunConflict(run);
     if (run?.state === 'closed') fail(409, 'import_closed');
     fail(403, 'forbidden');
   }
@@ -115,6 +121,7 @@ function runId(c: Context<AppEnv>): string {
 async function refuseRun(db: D1Database, id: string): Promise<never> {
   const run = await db.prepare('SELECT state FROM import_runs WHERE id = ?').bind(id).first<{ state: string }>();
   if (run?.state === 'closed' || run?.state === 'closing') fail(409, 'import_closed');
+  if (run?.state === 'discarded' || run?.state === 'discarding') fail(409, 'import_discarded');
   if (run) fail(403, 'forbidden');
   fail(404, 'not_found');
 }
@@ -205,10 +212,184 @@ importRoutes.post('/runs/:id/close', async (c) => {
     bumpEpoch(db, closing, [id]),
     // The rooms epoch (Plan 8 Task 5, P8-R86): in this batch, so a retry from 'closing' that bumped nothing
     // bumps it now and a closed run never does; a room refuses sockets of the old epoch (4410).
-    db.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch' AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'closing')`).bind(id),
+    bumpRoomsEpoch(db, closing, [id]),
     db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?2 WHERE id = ?1 AND state = 'closing'`).bind(id, now),
   ]);
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
+});
+
+/** The rooms left a discard answer counts at most (`rooms_left`; `rooms_more` when more are left). */
+export const DISCARD_ROOMS_COUNTED = 500;
+/** Pages one discard call deletes at most (as one "Kalıcı olarak sil"). */
+export const DISCARD_BATCH = PURGE_MAX_PAGES;
+/**
+ * The D1 rows discard calls may write and read in one UTC day (D1's free plan: 100,000 written and
+ * 5,000,000 read a day, reset at 00:00 UTC; P8-R105). A call starts only while the day's tally is under
+ * these, and one call writes ~20,000 rows at most (1,000 content-bearing pages), so the team keeps
+ * ≥ 20,000 writes for its own work on a discard day. Past them a call answers `paused`; the next call
+ * after 00:00 UTC goes on where it stopped.
+ */
+export const DISCARD_DAY_WRITES = 60_000;
+export const DISCARD_DAY_READS = 2_500_000;
+/** Where the day's tally is kept: `{ day: 'YYYY-MM-DD' (UTC), read, written }`. */
+const DISCARD_DAY_KEY = 'discard_day';
+/**
+ * A discard call's own subrequests besides its drain (≤ 50 in all, P8-R101): the session and the run
+ * batch; the purge batch and the Workspace DO's relation cleanup when it deletes pages; after the
+ * drain, the count, and at the end the run's databases, the DO's `forget` and the last batch.
+ */
+const DISCARD_CALLS = { always: 2, purging: 2, after: 4 };
+
+type DayTally = { day: string; read: number; written: number };
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+/** 00:00 UTC after `ms`: when D1's daily limits reset. */
+const nextUtcMidnight = (ms: number) => {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+};
+/** Adds a call's rows to the day's tally (a new day starts from them). */
+const tallyStatement = (db: D1Database, day: string, read: number, written: number) =>
+  db.prepare(
+    `INSERT INTO meta (key, value) VALUES ('${DISCARD_DAY_KEY}', json_object('day', ?1, 'read', ?2, 'written', ?3))
+     ON CONFLICT (key) DO UPDATE SET value = CASE WHEN json_extract(meta.value, '$.day') = ?1
+       THEN json_object('day', ?1, 'read', json_extract(meta.value, '$.read') + ?2, 'written', json_extract(meta.value, '$.written') + ?3)
+       ELSE excluded.value END`,
+  ).bind(day, read, written);
+
+/**
+ * POST /api/import/runs/:id/discard (the owner's web session; Plan 8 Task 12, P8-R97): the open run
+ * thrown away before close, for good. The first call marks the run 'discarding' (its keys revoked,
+ * the start kept in `closed_at`, the stamp every page of the run is queued under). Each call then
+ * deletes up to DISCARD_BATCH of the run's pages (rows first) through the trash purge's own
+ * statements (`purgeStatements`, as "Kalıcı olarak sil": tombstones in `purged_rows`, files, threads,
+ * links, history; the Workspace DO drops the deleted rows from other rows' relations) with their
+ * import items and file records, and drains their rooms and file chunks with the subrequests left;
+ * once no page is left, the rest of the queue. When both are empty, one batch deletes what is left of
+ * the run's items, moves the change-log epoch and the rooms epoch and marks the run 'discarded': it
+ * never reopens, a new run may start (the Notion objects are new to it). Resumable: the owner's next
+ * call continues; Settings calls until `done` or `paused`. Each call adds the D1 rows it read and
+ * wrote to the day's tally (`meta.discard_day`); past DISCARD_DAY_WRITES or DISCARD_DAY_READS a call
+ * deletes nothing and answers `paused` with `resume_at` (00:00 UTC, P8-R105). Answers
+ * `{ done, pages_left, rooms_left, rooms_more, deleted, drained }` (`run` when done). 409
+ * import_closed for a closed or closing run, import_discarded for a discarded one.
+ */
+importRoutes.post('/runs/:id/discard', async (c) => {
+  const me = await requireOwnerSession(c);
+  await body(c);
+  const id = runId(c);
+  const db = c.env.DB;
+  const now = Date.now();
+  const day = utcDay(now);
+  let read = 0;
+  let written = 0;
+  const count = (results: D1Result[]) => {
+    for (const r of results) {
+      read += r.meta.rows_read ?? 0;
+      written += r.meta.rows_written ?? 0;
+    }
+    return results;
+  };
+  const owner = `EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`;
+  const going = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state IN ('open', 'discarding')) AND ${owner}`;
+  const size = Math.min(DISCARD_BATCH, Number(c.env.IMPORT_DISCARD_BATCH) || DISCARD_BATCH);
+  const [, marked, runRes, rowsRes, othersRes, tallyRes] = count(await db.batch([
+    db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${going}`).bind(id, me.id, now),
+    db.prepare(
+      `UPDATE import_runs SET state = 'discarding', closed_at = CASE WHEN state = 'discarding' THEN closed_at ELSE ?3 END
+       WHERE id = ?1 AND state IN ('open', 'discarding') AND ${owner}`,
+    ).bind(id, me.id, now),
+    db.prepare('SELECT closed_at FROM import_runs WHERE id = ?1').bind(id),
+    // Rows first: a database goes after its rows, so their relation cleanup still finds it.
+    db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind = 'row' LIMIT ?2`).bind(id, size),
+    db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind <> 'row' LIMIT ?2`).bind(id, size),
+    db.prepare(`SELECT value FROM meta WHERE key = '${DISCARD_DAY_KEY}'`),
+  ]));
+  if (!marked?.meta.changes) await refuseRun(db, id);
+  const stamp = (runRes?.results[0] as { closed_at: number }).closed_at;
+  const stored = (tallyRes?.results[0] as { value: string } | undefined)?.value;
+  const tally = stored ? (JSON.parse(stored) as DayTally) : null;
+  const cap = {
+    written: Number(c.env.IMPORT_DISCARD_DAY_WRITES) || DISCARD_DAY_WRITES,
+    read: Number(c.env.IMPORT_DISCARD_DAY_READS) || DISCARD_DAY_READS,
+  };
+  const spent = tally?.day === day && (tally.written >= cap.written || tally.read >= cap.read);
+  const rowIds = ((rowsRes?.results ?? []) as { id: string }[]).map((r) => r.id);
+  const ids = spent ? [] : rowIds.length > 0 ? rowIds : ((othersRes?.results ?? []) as { id: string }[]).map((r) => r.id);
+  const budget = CRON_SUBREQUESTS - DISCARD_CALLS.always - (ids.length > 0 ? DISCARD_CALLS.purging : 0) - DISCARD_CALLS.after;
+  if (ids.length > 0) {
+    const set = `SELECT p.id AS id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2`;
+    const results = count(await db.batch([
+      // Tombstones, as "Kalıcı olarak sil" writes them (a database version restore never re-creates these
+      // rows), only for rows whose database stays: the run's own databases go too, and their tombstones
+      // would be written now and deleted with them (~12k rows written over a 6,000-row run).
+      db.prepare(
+        `INSERT OR IGNORE INTO purged_rows (row_id, database_id, purged_at)
+         SELECT p.id, p.parent_id, ?3 FROM pages p WHERE p.id IN (${set}) AND p.kind = 'row' AND p.parent_id NOT IN (${set})
+           AND NOT EXISTS (SELECT 1 FROM pages dp WHERE dp.id = p.parent_id AND dp.import_run = ?2)`,
+      ).bind(JSON.stringify(ids), id, stamp),
+      ...purgeStatements(db, set, [JSON.stringify(ids), id], stamp),
+      // The pages' import items and file records go with them (spread over the calls, P8-R105: in the
+      // last batch they were ~18,000 writes at once); the run's databases' items stay for `forget`.
+      db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(JSON.stringify(ids)),
+      db.prepare(
+        `DELETE FROM import_items WHERE run_id = ?2 AND kind NOT IN ('database', 'data_source') AND target_id IN (SELECT value FROM json_each(?1))
+           AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_items.target_id)`,
+      ).bind(JSON.stringify(ids), id),
+    ]));
+    const rows = (results[1]?.results ?? []) as PurgedRow[];
+    if (rows.length) {
+      try {
+        await workspace(c.env).purgedRows(rows);
+      } catch (e) {
+        console.error('DISCARD_RELATIONS_FAILED', e);
+      }
+    }
+  }
+  let drained = 0;
+  if (!spent) {
+    try {
+      // With `reset`: a room still in memory ends itself, so a re-import of the same id starts afresh.
+      drained = await drainRoomPurges(c.env, now, budget, stamp, { reset: true, tally: count });
+    } catch (e) {
+      console.error('DISCARD_DRAIN_FAILED', e);
+    }
+  }
+  // The rooms left are counted up to DISCARD_ROOMS_COUNTED (a full count read the whole queue on every
+  // call: ~450k rows over a 6,000-page discard); `deleted` and `drained` say whether the call moved on.
+  // The call's rows go to the day's tally in the same batch.
+  const [pagesLeft, roomsLeft] = await db.batch([
+    db.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1').bind(id),
+    db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM room_purge_queue WHERE queued_at = ?1 LIMIT ${DISCARD_ROOMS_COUNTED + 1})`).bind(stamp),
+    tallyStatement(db, day, read, written),
+  ]);
+  const rooms = (roomsLeft?.results[0] as { n: number }).n;
+  const left = {
+    pages_left: (pagesLeft?.results[0] as { n: number }).n,
+    rooms_left: Math.min(rooms, DISCARD_ROOMS_COUNTED),
+    rooms_more: rooms > DISCARD_ROOMS_COUNTED,
+    deleted: ids.length,
+    drained,
+  };
+  if (spent) return c.json({ done: false, paused: true, resume_at: nextUtcMidnight(now), ...left });
+  if (left.pages_left > 0 || left.rooms_left > 0) return c.json({ done: false, ...left });
+  const discarding = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'discarding')`;
+  // The Workspace DO forgets the run's databases (deleted now), so nothing stale is served or reused.
+  const dbIds = ((await db.prepare(`SELECT target_id FROM import_items WHERE run_id = ?1 AND kind IN ('database', 'data_source')`).bind(id).all<{ target_id: string }>()).results).map((r) => r.target_id);
+  if (dbIds.length > 0) {
+    try {
+      await workspace(c.env).forget([...new Set(dbIds)]);
+    } catch (e) {
+      console.error('DISCARD_FORGET_FAILED', e);
+    }
+  }
+  await db.batch([
+    db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT target_id FROM import_items WHERE run_id = ?1) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(id),
+    db.prepare(`DELETE FROM import_items WHERE run_id = ?1 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),
+    bumpEpoch(db, discarding, [id]),
+    bumpRoomsEpoch(db, discarding, [id]),
+    db.prepare(`UPDATE import_runs SET state = 'discarded' WHERE id = ?1 AND state = 'discarding'`).bind(id),
+  ]);
+  return c.json({ done: true, ...left, run: { id, state: 'discarded' } });
 });
 
 // --- the import key's reads (F7: run items only) ------------------------------------------------
@@ -222,7 +403,8 @@ const MANIFEST_PAGE = 1000;
 /**
  * GET /api/import/manifest?cursor= (import key): the run's items by Notion id, 1,000 a page, as D1
  * builds them (`{ items: [{ source_id, kind, hash, content_chars, threads, comments, files, bytes,
- * target_id }], next }`), run items only (F7). For a page, database or row: `content_chars` is the
+ * views, target_id }], next }`), run items only (F7). `views`: a database's or linked view's view count
+ * (Task 11 review 13), null for the other kinds. For a page, database or row: `content_chars` is the
  * length of its body's plain text as stored (`content_text`: `blocksToSearchText`, so the verify
  * report compares the same text), `threads` and `comments` its live comment threads and comments,
  * `files` and `bytes` its files; null for the other kinds. One D1 call (besides the key's); rows read:
@@ -240,6 +422,8 @@ importRoutes.get('/manifest', async (c) => {
               'comments', ${paged} (SELECT COUNT(*) FROM comments WHERE page_id = target_id AND deleted_at IS NULL) END,
               'files', ${paged} (SELECT COUNT(*) FROM files WHERE page_id = target_id) END,
               'bytes', ${paged} (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id = target_id) END,
+              'views', CASE WHEN kind = 'database' THEN (SELECT json_array_length(views) FROM databases WHERE page_id = target_id)
+                            WHEN kind = 'linked_view' THEN (SELECT json_array_length(views) FROM linked_views WHERE id = target_id) END,
               'target_id', target_id) ORDER BY source_id) AS items,
             CASE WHEN COUNT(*) = ?3 THEN MAX(source_id) END AS next FROM page`,
   ).bind(run, cursor, MANIFEST_PAGE).first<{ items: string; next: string | null }>();
@@ -286,6 +470,92 @@ importRoutes.post('/settle/:dbId', async (c) => {
   const cursor = b.cursor === undefined || b.cursor === null ? null : typeof b.cursor === 'string' && b.cursor.length <= 200 ? b.cursor : fail(400, 'invalid_cursor');
   const text = unwrap(await workspace(c.env).importSettle(run, db, cursor));
   return c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+/** Items one Notion-shaped read-back answers at most (a page's whole body each). */
+const NOTION_READ_MAX = 25;
+
+type NotionReadRow = {
+  source_id: string; target_id: string; kind: string; title: string | null; parent_kind: string | null; parent_id: string | null; space_kind: string | null;
+  space_id: string | null; content_json: string | null; created_at: number; created_by: string; edited_at: number; edited_by: string; schema: string | null;
+};
+type NotionTree = NotionBlock & { children?: NotionTree[] };
+
+/**
+ * POST /api/import/notion { ids } (import key; at most 25 of the run's items by Notion id): each item
+ * as Notion's API would show it (P8-R103), for the verify report: `{ items: [{ source_id, id, kind,
+ * title, parent: { kind, id }, blocks, schema, comments }] }`. `blocks` is the page's body as Plan
+ * 7's /v1 renderer gives it (`toNotionBlock`, a table's rows through `notionChildren`), every block's
+ * children nested under `children`, built from D1's copy of the body; `schema` a database's
+ * properties; `comments` the live comments with their thread, block, author and text. Two D1 calls
+ * besides the key's (the items with their pages, databases and comments; the referenced titles, limited to the run's own pages: a reference to any other page renders as the neutral unresolved label).
+ * Bodies hold page references by id only (P5b-R45): sub-page blocks and page mentions read the run
+ * page's current title from that second call.
+ */
+importRoutes.post('/notion', async (c) => {
+  const { runId: run } = await requireImportKey(c);
+  requireJson(c);
+  const b = await jsonBody(c, 64 * 1024);
+  const ids = Array.isArray(b.ids) && b.ids.length > 0 && b.ids.length <= NOTION_READ_MAX && b.ids.every((x) => typeof x === 'string' && UUID.test(x)) ? (b.ids as string[]) : fail(400, 'invalid_request');
+  const db = c.env.DB;
+  const [rows, comments] = await db.batch([
+    db.prepare(
+      `SELECT i.source_id, i.target_id, p.kind, p.title, p.parent_kind, p.parent_id, p.space_kind, p.space_id, p.content_json,
+              p.created_at, p.created_by, p.edited_at, p.edited_by, d.schema
+       FROM import_items i JOIN pages p ON p.id = i.target_id LEFT JOIN databases d ON d.page_id = p.id
+       WHERE i.source_id IN (SELECT value FROM json_each(?1)) AND +i.run_id = ?2 AND i.kind IN ('page', 'database', 'row')`,
+    ).bind(JSON.stringify(ids), run),
+    db.prepare(
+      `SELECT c.page_id, c.thread_id, c.block_id, c.author_id, c.body, c.body_text FROM comments c
+       WHERE c.page_id IN (SELECT i.target_id FROM import_items i WHERE i.source_id IN (SELECT value FROM json_each(?1)) AND +i.run_id = ?2) AND c.deleted_at IS NULL
+       ORDER BY c.created_at, c.id`,
+    ).bind(JSON.stringify(ids), run),
+  ]);
+  const found = (rows?.results ?? []) as NotionReadRow[];
+  if (new Set(found.map((r) => r.source_id)).size !== new Set(ids).size) fail(404, 'page_not_found');
+  const origin = new URL(c.req.url).origin;
+  const bodies = new Map(found.map((r) => [r.target_id, r.content_json ? (JSON.parse(r.content_json) as Block[]) : []]));
+  const refIds = [...new Set([...bodies.values()].flatMap((blocks) => refIdsOf(blocks, origin)))];
+  const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
+  if (refIds.length > 0) {
+    const r = await db.prepare(`SELECT id, title, kind, COALESCE(length(CAST(content_json AS BLOB)), 0) > 2 AS has_body FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND id IN (SELECT target_id FROM import_items WHERE +run_id = ?2 AND kind IN ('page', 'database', 'row'))`)
+      .bind(JSON.stringify(refIds), run).all<{ id: string; title: string; kind: string; has_body: number }>();
+    for (const x of r.results) refs.set(x.id, { title: x.title, kind: x.kind, has_body: x.has_body === 1 });
+  }
+  const byPage = new Map<string, Record<string, unknown>[]>();
+  for (const x of (comments?.results ?? []) as { page_id: string; thread_id: string; block_id: string | null; author_id: string; body: string; body_text: string }[]) {
+    let text = x.body_text;
+    if (!text) {
+      try {
+        text = blocksToSearchText(JSON.parse(x.body) as Block[]);
+      } catch {
+        text = '';
+      }
+    }
+    byPage.set(x.page_id, [...(byPage.get(x.page_id) ?? []), { thread: x.thread_id, block: x.block_id, author: x.author_id, text }]);
+  }
+  const items = found.map((r) => {
+    const ctx: BlockCtx = {
+      origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: 'en', dataSourceOf: (id) => id,
+      visible: (id) => id === r.target_id || refs.has(id), ref: (id) => refs.get(id) ?? null,
+      // A body names pages by id only (P5b-R45): a page mention reads its run page's title here.
+      titleOf: (id) => refs.get(id)?.title,
+      pageId: r.target_id, times: { created_at: r.created_at, edited_at: r.edited_at, created_by: r.created_by, edited_by: r.edited_by },
+    };
+    const tree = (list: Block[], parentId: string | null): NotionTree[] =>
+      list.map((blk) => {
+        const nb: NotionTree = toNotionBlock(blk, { ...ctx, parentId });
+        if (nb.has_children && nb.id === blk.id) nb.children = blk.type === 'table' ? notionChildren(blk, { ...ctx, parentId }) : tree(blk.children ?? [], blk.id);
+        return nb;
+      });
+    const parent = r.parent_kind === 'page' || r.parent_kind === 'database' ? { kind: r.parent_kind, id: r.parent_id } : { kind: r.space_kind, id: r.space_id };
+    return {
+      source_id: r.source_id, id: r.target_id, kind: r.kind, title: r.title ?? '', parent,
+      ...(r.kind === 'database' ? { schema: r.schema ? (JSON.parse(r.schema) as unknown) : null } : { blocks: tree(bodies.get(r.target_id) ?? [], null) }),
+      comments: byPage.get(r.target_id) ?? [],
+    };
+  });
+  return c.json({ items });
 });
 
 /** The highest `max_file_mb` a workspace may set (workspace.ts): a body over it is refused before it is read. */

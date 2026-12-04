@@ -237,6 +237,10 @@ describe('Notion ids, authors, times and numbers (F11)', () => {
     const r = await pageRow(ROWS[4]!);
     expect(r).toMatchObject({ id: ROWS[4], kind: 'row', parent_id: GOREVLER, title: 'Görev 5', created_at: T0 + 4, edited_by: ayse.id, edited_at: T0 + 1004, acl_id: `t:${TS}` });
     expect(r?.computed).toBeNull();
+    // Every imported row's properties clock is set, to Notion's last edit (/chairman-memory's lock passes
+    // it back as properties_if_unchanged_since; Task 12 round 1): never NULL on a row.
+    expect(r?.props_edited_at).toBe(T0 + 1004);
+    expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1 AND kind = 'row' AND props_edited_at IS NULL`, run)).toBe(0);
     // The Notion data source id is kept (F19/P7): in import_items (its key, F8) and Plan 7's databases.data_source_id (Task 3b).
     const ds = await e.DB.prepare(`SELECT source_id FROM import_items WHERE kind = 'data_source' AND target_id = ?`).bind(GOREVLER).first<{ source_id: string }>();
     expect(ds?.source_id).toBe(fixture.gorevler.data_source_id);
@@ -351,7 +355,7 @@ describe('idempotency (Review Focus 1, F25)', () => {
     const a = await batch([edited]);
     expect(statusOf(a, ROWS[1]!)?.status).toBe('applied');
     const after = await pageRow(ROWS[1]!);
-    expect(after).toMatchObject({ rid: before!.rid, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, unique_num: 2, import_run: run });
+    expect(after).toMatchObject({ rid: before!.rid, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, props_edited_at: T0 + 99_000, unique_num: 2, import_run: run });
     expect(after!.dbv).toBeGreaterThan(before!.dbv);
     // The DO's warm cache has it too (no reconcile, no stale title).
     const read = await query(owner, GOREVLER, {});
@@ -546,6 +550,47 @@ describe('inline databases and linked views (F19)', () => {
     const body = JSON.parse((await pageRow(host))!.content_json);
     expect(body[1]).toMatchObject({ type: 'database', props: { databaseId: inline, linkId: '' } });
     expect(await pageRow(inline)).toMatchObject({ parent_id: host, parent_kind: 'page', acl_id: `t:${TS}` });
+  });
+
+  // Task 11b (Plan 7 Task 9c's databases.parent_block): the import places its databases as it writes
+  // them, so none waits for the daily parent_block pass (each would cost that pass a block-index row).
+  it('parent_block: a database inside a column or toggle takes that block, one at the top or outside a page takes \'\'', async () => {
+    const [host, inCol, inToggle, top, outside] = [uuid(), uuid(), uuid(), uuid(), uuid()];
+    const col = { id: uuid(), type: 'column', props: { width: 1 }, children: [paragraph('Sol')] };
+    const col2 = { id: uuid(), type: 'column', props: { width: 1 }, children: [{ id: uuid(), type: 'database', props: { databaseId: inCol, linkId: '' }, children: [] }] };
+    const toggle = { id: uuid(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: [{ id: uuid(), type: 'subpage', props: { pageId: inToggle, label: '' }, children: [] }] };
+    const content = [paragraph('Üstte'), { id: uuid(), type: 'columnList', props: {}, children: [col, col2] }, toggle, { id: uuid(), type: 'database', props: { databaseId: top, linkId: '' }, children: [] }];
+    const a = await batch([
+      pageRec(host, { kind: 'teamspace', id: TS }, { title: 'Ev sahibi', content }),
+      dbRec(inCol, { kind: 'page', id: host }, 'Sütunda', [], { inline: true }),
+      dbRec(inToggle, { kind: 'page', id: host }, 'Açılırda', []),
+      dbRec(top, { kind: 'page', id: host }, 'Üstte', [], { inline: true }),
+      dbRec(outside, { kind: 'teamspace', id: TS }, 'Dışarıda', []),
+    ]);
+    expect(a.results.map((r) => r.status), JSON.stringify(a.results)).toEqual(['applied', 'applied', 'applied', 'applied', 'applied']);
+    const placed = async (id: string) => (await e.DB.prepare('SELECT parent_block FROM databases WHERE page_id = ?').bind(id).first<{ parent_block: string | null }>())!.parent_block;
+    expect(await placed(inCol)).toBe(col2.id);
+    expect(await placed(inToggle)).toBe(toggle.id);
+    expect(await placed(top)).toBe('');
+    expect(await placed(outside)).toBe('');
+  });
+
+  it('parent_block: a database sent in a later batch than its parent\'s body is placed from the stored body, with the block ids as remapped at import', async () => {
+    const [host, nested] = [uuid(), uuid()];
+    const X = uuid();
+    // Another page owns X in the block index: the import gives the host's column a new id (P8-R93).
+    const ordinary = (await json(await send('POST', '/api/pages', ayse, { parent: { kind: 'teamspace', id: TS }, title: 'Sahibi' }))).page.id as string;
+    await e.DB.prepare('INSERT INTO block_index (block_id, page_id) VALUES (?1, ?2) ON CONFLICT (block_id) DO NOTHING').bind(X, ordinary).run();
+    const content = [{ id: uuid(), type: 'columnList', props: {}, children: [
+      { id: X, type: 'column', props: { width: 1 }, children: [{ id: uuid(), type: 'database', props: { databaseId: nested, linkId: '' }, children: [] }] },
+      { id: uuid(), type: 'column', props: { width: 1 }, children: [paragraph('Sağ')] },
+    ] }];
+    expect((await batch([pageRec(host, { kind: 'teamspace', id: TS }, { title: 'Önce gelen', content })])).applied).toBe(1);
+    expect((await batch([dbRec(nested, { kind: 'page', id: host }, 'Sonra gelen', [], { inline: true })])).applied).toBe(1);
+    const stored = JSON.parse((await pageRow(host))!.content_json);
+    const remapped = stored[0].children[0].id as string;
+    expect(remapped).not.toBe(X);
+    expect((await e.DB.prepare('SELECT parent_block FROM databases WHERE page_id = ?').bind(nested).first<{ parent_block: string | null }>())!.parent_block).toBe(remapped);
   });
 
   it('a linked_view record creates one linked_views row with the given id', async () => {

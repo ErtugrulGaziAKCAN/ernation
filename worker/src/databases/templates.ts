@@ -654,7 +654,7 @@ export function applyTemplate(
       if (!w.ok) {
         // The copied sub-pages go to the trash with the failed body, so a retry starts clean.
         const copies = [...plan.map.values()].filter((id) => id !== rowId);
-        if (copies.length) await ctx.d1.prepare('UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at IS NULL').bind(JSON.stringify(copies), Date.now()).run();
+        if (copies.length) await ctx.d1.prepare('UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT value FROM json_each(?1)) AND +trashed_at IS NULL').bind(JSON.stringify(copies), Date.now()).run();
         if (w.code === 'page_conflict') return refuse(409, 'row_not_empty');
         return refuse(w.code === 'page_content_full' ? 413 : 409, w.code === 'page_content_full' ? 'page_content_full' : 'content_save_retry');
       }

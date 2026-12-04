@@ -13,7 +13,11 @@ export type Req = { method: string; path: string; search: URLSearchParams; body?
 
 type Fault = { status: number; code: string; times: number; headers?: Record<string, string> };
 
-export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean } = {}) {
+/**
+ * `partialViews`: the views list answers each view as `{ object, id }` only (as the real API did in
+ * the Task 11 rehearsal) and `GET /v1/views/:id` gives the whole view.
+ */
+export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean; partialViews?: boolean; me?: Record<string, unknown> } = {}) {
   const pageSize = o.pageSize ?? 2;
   const log: Req[] = [];
   const fileLog: { url: string; status: number }[] = [];
@@ -39,7 +43,12 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
 
   function route(method: string, path: string, q: URLSearchParams, body: Record<string, unknown> | undefined): Response {
     let m: RegExpMatchArray | null;
+    // The integration itself (Task 12's preflight): an internal integration is a bot owned by the workspace.
+    if (method === 'GET' && path === '/v1/users/me') return json(200, o.me ?? { object: 'user', id: 'b0700000-0000-4000-8000-000000000001', type: 'bot', name: 'Deneme taşıma botu', bot: { owner: { type: 'workspace', workspace: true } } });
     if (method === 'GET' && path === '/v1/users') return json(200, list(ws.users, q.get('start_cursor'), q.get('page_size')));
+    if (method === 'GET' && (m = path.match(/^\/v1\/(pages|databases|data_sources|blocks)\/([^/]+)$/)) && ws.outsideTrashed?.has(m[2]!)) {
+      return json(200, { object: m[1] === 'data_sources' ? 'data_source' : m[1]!.slice(0, -1), id: m[2], in_trash: true });
+    }
     if (method === 'GET' && (m = path.match(/^\/v1\/pages\/([^/]+)$/))) {
       const p = ws.pages.get(m[1]!);
       return p ? json(200, fresh(p)) : notFound();
@@ -99,7 +108,12 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
     }
     if (method === 'GET' && path === '/v1/views' && o.viewsEndpoint) {
       const views = ws.views.get(q.get('database_id') ?? '');
-      return views ? json(200, list(views, q.get('start_cursor'), q.get('page_size'))) : notFound();
+      const shown = o.partialViews ? views?.map((v) => ({ object: 'view', id: (v as { id: string }).id })) : views;
+      return shown ? json(200, list(shown, q.get('start_cursor'), q.get('page_size'))) : notFound();
+    }
+    if (method === 'GET' && o.viewsEndpoint && (m = path.match(/^\/v1\/views\/([^/]+)$/))) {
+      const v = [...ws.views.values()].flat().find((x) => (x as { id?: string }).id === m![1]);
+      return v ? json(200, fresh(v)) : notFound();
     }
     return error(400, 'invalid_request_url');
   }

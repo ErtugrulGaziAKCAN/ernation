@@ -2,7 +2,7 @@ import {
   cutPoints, fillMarkdownTitles, fillRefTitles, markdownToBlocks, maskBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
-import { checkLevel, hidesTemplates, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
+import { checkLevel, pageAccess, templatesFor, visibleIdsStmt, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 import type { Env } from '../env';
@@ -581,7 +581,7 @@ export type Viewer = { id: string; via?: string };
 /** Which of `ids` `viewer` can see, each with its title (none asked: none read). */
 export async function visibleIds(db: D1Database, ids: string[], viewer: Viewer): Promise<Map<string, string>> {
   if (ids.length === 0) return new Map();
-  const rows = (await visibleIdsStmt(db, ids, viewer.id, hidesTemplates(viewer)).all<{ id: string; title: string | null }>()).results;
+  const rows = (await visibleIdsStmt(db, ids, viewer.id, templatesFor(viewer)).all<{ id: string; title: string | null }>()).results;
   return new Map(rows.map((r) => [r.id, r.title ?? '']));
 }
 

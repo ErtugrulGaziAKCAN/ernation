@@ -744,8 +744,11 @@ export const SCREENS: Screen[] = [
       await seededPage(page, seed, 'taskRow');
       await expect(page.getByTestId('row-properties')).toBeVisible();
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
-      // The relation shows its project's title once the related database answered.
-      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+      // The relation shows its project's title once the related database answered. The property's row is
+      // `.row-prop`: once the room has synced, its comment button (inside the row) carries the same data-property.
+      const proje = page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps.Proje}"]`);
+      await expect(proje).toContainText('Web sitesi');
+      await expect(proje.getByTestId('property-comment-button')).toHaveCount(1);
     },
   },
   // ---- backlinks and the people notify setting (Plan 6 Task 6) ----
@@ -828,8 +831,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await seededPage(page, seed, 'taskTemplate');
       await expect(page.getByTestId('template-banner')).toContainText(m.templates.editing(TITLES.tasks));
-      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Sorumlu}"]`)).toContainText(m.templates.me);
-      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps['Bitiş']}"]`)).toContainText(m.templates.today);
+      await expect(page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps.Sorumlu}"]`)).toContainText(m.templates.me);
+      await expect(page.getByTestId('row-properties').locator(`.row-prop[data-property="${seed.taskProps['Bitiş']}"]`)).toContainText(m.templates.today);
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
       await expect(page.getByTestId('editor-body')).toContainText('Gündem');
     },

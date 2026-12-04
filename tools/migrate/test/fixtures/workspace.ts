@@ -107,6 +107,8 @@ function page(pageId: string, parent: NotionPage['parent'], properties: NotionPa
     last_edited_time: edited,
     last_edited_by: who(IDS.ayse),
     in_trash: false,
+    // Notion's lock flag, as the API gives it (P8-R103: no lock:unknown item names every page).
+    is_locked: false,
     properties,
   };
 }
@@ -146,6 +148,8 @@ export type FakeWorkspace = {
   files: Map<string, { bytes: Uint8Array; mime: string }>;
   /** Views through the REST endpoint, when the fake serves one. */
   views: Map<string, object[]>;
+  /** Ids outside the extract that Notion answers as objects in its trash (verify's probe). */
+  outsideTrashed?: Set<string>;
 };
 
 /** A fresh copy of the invented workspace (tests may change it). */
@@ -226,6 +230,7 @@ export function workspace(): FakeWorkspace {
     created_time: T0,
     last_edited_time: T0,
     in_trash: false,
+    is_locked: false,
     is_inline: true,
     data_sources: [{ id: IDS.dataSource, name: 'Görevler' }],
   };

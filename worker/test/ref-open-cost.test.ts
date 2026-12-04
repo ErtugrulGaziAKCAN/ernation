@@ -1,5 +1,5 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
-import type { Block } from '@ernation/shared';
+import { EDITOR_SCHEMA_VERSION, type Block } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import type { Env } from '../src/env';
@@ -49,7 +49,7 @@ async function openCost(who: Who): Promise<{ worker: number; room: number }> {
   const counting = countingDb(e.DB);
   const ctx = createExecutionContext();
   try {
-    const res = await worker.fetch(new Request(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', cookie: who.cookie } }), { ...e, DB: counting.db } as never, ctx);
+    const res = await worker.fetch(new Request(`${ORIGIN}/api/rooms/${page}?schema=${EDITOR_SCHEMA_VERSION}`, { headers: { upgrade: 'websocket', cookie: who.cookie } }), { ...e, DB: counting.db } as never, ctx);
     expect(res.status).toBe(101);
     const client = attach(res.webSocket!);
     await client.synced;

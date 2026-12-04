@@ -3,7 +3,7 @@ import { parseCsv, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
-import { EXPORT_CHUNK_BYTES, PAGES_SQL, planSql, rowsPlanSql, VISIBLE_SQL } from '../src/export/export';
+import { EXPORT_CHUNK_BYTES, pagesSql, planSql, rowsPlanSql, visibleSql } from '../src/export/export';
 import { dbHelpers, json, ops, pid, refusal, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
 
@@ -169,8 +169,8 @@ describe('export plan', () => {
     };
     // The 6-page plan above (the database's rows are not walked): measured, see spec §12.
     const planRows = await run(planSql(true, 'member'), root, ali.id, 5001);
-    const pageRows = await run(PAGES_SQL, JSON.stringify([root, a, a1]), bea.id, EXPORT_CHUNK_BYTES);
-    const visibleRows = await run(VISIBLE_SQL, JSON.stringify([root, a, gizli, crypto.randomUUID()]), bea.id);
+    const pageRows = await run(pagesSql('member'), JSON.stringify([root, a, a1]), bea.id, EXPORT_CHUNK_BYTES, null);
+    const visibleRows = await run(visibleSql('member'), JSON.stringify([root, a, gizli, crypto.randomUUID()]), bea.id, null);
     console.log(`export rows read: plan(6 pages) ${planRows}, pages(3) ${pageRows}, visible(4) ${visibleRows}`);
     expect(planRows).toBeLessThanOrEqual(3 * 6 + 40);
     expect(pageRows).toBeLessThanOrEqual(3 * 3 + 40);
@@ -259,6 +259,50 @@ describe('export pages and visible', () => {
     expect(((await json(await visibleOf(ali, [ids[0]!, hidden, unknown]))) as { visible: string[] }).visible.sort()).toEqual([ids[0]!, hidden].sort());
     expect(await refusal(await visibleOf(bea, Array.from({ length: 1001 }, () => unknown)))).toEqual({ status: 400, code: 'invalid_request' });
     expect(await refusal(await visibleOf(bea, [1 as unknown as string]))).toEqual({ status: 400, code: 'invalid_request' });
+  });
+});
+
+describe('export pages and visible: the guest rule and templates (P6-R78)', () => {
+  const pagesWith = (who: Who, body: Record<string, unknown>) => send('POST', '/api/export/pages', who, body);
+  const visibleWith = (who: Who, body: Record<string, unknown>) => send('POST', '/api/export/visible', who, body);
+  const pageIds = async (res: Response) => ((await json(res)) as { pages: { id: string }[] }).pages.map((p) => p.id).sort();
+  const visibleIds = async (res: Response) => ((await json(res)) as { visible: string[] }).visible.sort();
+
+  it('a guest gets bodies and visibility only of pages they have full access to, as /plan requires', async () => {
+    const viewOnly = await pageFor([[ali, 'full'], [misafir, 'view']], 'Misafir görür');
+    const full = await pageFor([[ali, 'full'], [misafir, 'full']], 'Misafirin tam erişimi');
+    const ids = [viewOnly, full];
+    expect(await pageIds(await pagesWith(misafir, { ids }))).toEqual([full]);
+    expect(await visibleIds(await visibleWith(misafir, { ids }))).toEqual([full]);
+    // The same answer as for an id they cannot see at all: nothing names the view-only page.
+    expect(await (await pagesWith(misafir, { ids: [viewOnly] })).text()).not.toContain('Misafir görür');
+    // A member needs only `view`.
+    await ownAcl(viewOnly, [[bea, 'view']]);
+    expect(await pageIds(await pagesWith(bea, { ids }))).toEqual([viewOnly]);
+  });
+
+  it('template content is left out, unless the export starts inside it (`root`)', async () => {
+    const page = await pageFor([[ali, 'full'], [bea, 'view']], 'Şablonlu sayfa');
+    const normal = await insertPage({ title: 'Düz alt', createdBy: ali.id, parent: page });
+    const tpl = await insertPage({ title: 'Şablon sayfası', createdBy: ali.id, parent: page });
+    const under = await insertPage({ title: 'Şablonun altı', createdBy: ali.id, parent: tpl });
+    await e.DB.batch([
+      e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl),
+      e.DB.prepare('UPDATE pages SET under_template = 1 WHERE id = ?').bind(under),
+    ]);
+    const ids = [normal, tpl, under];
+    expect(await pageIds(await pagesWith(bea, { ids }))).toEqual([normal]);
+    expect(await visibleIds(await visibleWith(bea, { ids }))).toEqual([normal]);
+    expect(await pageIds(await pagesWith(bea, { ids, root: page }))).toEqual([normal]);
+    // Exported from the template itself (as /plan allows): its content comes.
+    expect(await pageIds(await pagesWith(bea, { ids, root: tpl }))).toEqual(ids.sort());
+    expect(await visibleIds(await visibleWith(bea, { ids, root: under }))).toEqual(ids.sort());
+    // A root the reader cannot see opens nothing; a root that is not an id is refused.
+    const hiddenTpl = await pageFor([[ali, 'full']], 'Gizli şablon');
+    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(hiddenTpl).run();
+    expect(await pageIds(await pagesWith(bea, { ids, root: hiddenTpl }))).toEqual([normal]);
+    expect(await refusal(await pagesWith(bea, { ids, root: 7 }))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await refusal(await visibleWith(bea, { ids, root: 'bozuk' }))).toEqual({ status: 400, code: 'invalid_request' });
   });
 });
 

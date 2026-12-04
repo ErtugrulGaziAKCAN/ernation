@@ -6,7 +6,7 @@ import type { InlineContent } from '../blocks/types';
 import type { PropertyDef, Schema } from '../database/types';
 import { toRichText, type NotionCtx } from './rich-text';
 import { UUID_PART } from './util';
-import { notionFile, toNotionValue } from './values';
+import { notionFileField, toNotionValue } from './values';
 
 /** A database row as the Workspace DO holds it. `hidden`: per property, how many related items the reader cannot see (never shown). */
 export type NotionRowInput = {
@@ -58,7 +58,7 @@ const WORKSPACE = { type: 'workspace', workspace: true } as const;
 function fileOrExternal(v: string | null, ctx: NotionCtx, emoji: boolean): Record<string, unknown> | null {
   if (v === null || v === '') return null;
   const file = FILE_REF.exec(v);
-  if (file) return { type: 'file', file: notionFile(`/api/files/${file[1]}`, ctx) };
+  if (file) return { type: 'file', ...notionFileField(`/api/files/${file[1]}`, ctx) };
   const url = v.startsWith('url:') ? v.slice(4) : v;
   if (/^https?:\/\//i.test(url)) return { type: 'external', external: { url } };
   if (emoji && !v.includes(':') && EMOJI.test(v)) return { type: 'emoji', emoji: v };

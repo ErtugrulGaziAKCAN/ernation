@@ -667,7 +667,7 @@ describe('fix round 1 (P6-R65)', () => {
     c.close();
     // For an access token, even with edit, the template does not exist (P7-R68): no room, no REST content write.
     const token = await mintToken(ali);
-    expect((await roomRequest(tpl, { token })).status).toBe(404);
+    expect((await roomRequest(tpl, { token })).status).toBe(403); // no token opens a room (P7-R113)
     expect(await roomText(tpl)).not.toContain('Anahtarın satırı');
     const auth = { authorization: `Bearer ${token}` };
     expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, null, { mode: 'replace', markdown: 'ajan' }, auth))).toEqual({ status: 404, code: 'page_not_found' });
@@ -843,7 +843,7 @@ describe('fix round 2 (P6-R68)', () => {
     expect(await refusal(await send('POST', '/api/pages', null, { parent: { kind: 'page', id: sub }, title: 'Ajanın sayfası', subpage_block: false }, auth))).toEqual(missing);
     expect(await refusal(await send('DELETE', `/api/pages/${deep}`, null, undefined, auth))).toEqual(missing);
     expect((await pageRow(deep)).trashed_at).toBeNull();
-    expect((await roomRequest(sub, { token })).status).toBe(404);
+    expect((await roomRequest(sub, { token })).status).toBe(403); // no token opens a room (P7-R113)
     expect(await roomText(sub)).not.toContain('Anahtarın alt satırı');
     // The web session with edit writes it.
     expect((await put(sub, ali, 'sahip yazdı')).status).toBe(200);

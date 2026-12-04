@@ -15,7 +15,7 @@ import {
 } from '@ernation/shared';
 import { kindFor, type ReportItem, type ReportKey } from '../report-keys';
 import { TransformError, type Drop, type NotionDataSource, type NotionPropertySchema, type TransformCtx } from './context';
-import { formulaTokens, resolverFor, rewriteFormula } from './formula';
+import { formulaTokens, propertyNames, resolverFor, rewriteFormula } from './formula';
 import { mapOptionId } from './options';
 
 /** Notion property types ErNation has no property for (phase 2), by the report key. */
@@ -31,6 +31,12 @@ const safeDecode = (s: string) => {
     return s;
   }
 };
+
+/** The key `id` is stored under in `keys`, in either URL encoding (Notion writes a rollup's ids decoded, the properties' own encoded). */
+function keyIn(keys: { has(k: string): boolean }, id: string): string | undefined {
+  for (const form of [id, safeDecode(id), encodeURIComponent(id), encodeURIComponent(safeDecode(id))]) if (keys.has(form)) return form;
+  return undefined;
+}
 
 type Named = { name: string; change: 'none' | 'normalized' | 'empty' };
 
@@ -92,11 +98,12 @@ export function indexDataSources(list: NotionDataSource[], ctx: TransformCtx): v
       for (const p of [...own.values()]) {
         if (p.type !== 'rollup') continue;
         const c = configOf(p);
-        const relId = c.relation_property_id as string;
-        const targetId = c.rollup_property_id as string;
+        const relId = keyIn(own, c.relation_property_id as string) ?? (c.relation_property_id as string);
         const rel = own.get(relId);
         const targetDs = rel ? (configOf(rel).data_source_id as string) : null;
-        if (rel && kept.get(targetDs!)?.has(targetId)) continue;
+        const targetKept = targetDs ? kept.get(targetDs) : undefined;
+        const targetId = (targetKept && keyIn(targetKept, c.rollup_property_id as string)) ?? (c.rollup_property_id as string);
+        if (rel && targetKept?.has(targetId)) continue;
         // The same reason as the property it reads.
         const cause = rel ? ctx.dataSources.get(targetDs!)?.dropped?.get(targetId) : dropped.get(relId);
         dropped.set(p.id, { what: cause?.what ?? 'relation:target_missing', detail: `${p.id}:${rel ? targetId : relId}` });
@@ -174,18 +181,28 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
         def.config = { ...def.config, target: ctx.dataSources.get(def.config.target)!.databaseId };
         report('mapped', 'schema:default', `${p.id}:relation`);
         break;
+      case 'rollup': {
+        // The relation's and the target's own ids (kept rollups resolved in indexDataSources).
+        const relation = keyIn(index.props, def.config.relation) ?? def.config.relation;
+        const rel = ds.properties[Object.keys(ds.properties).find((k) => ds.properties[k]!.id === relation) ?? ''];
+        const targetDs = rel ? ctx.dataSources.get(configOf(rel).data_source_id as string) : undefined;
+        def.config = { ...def.config, relation, target: (targetDs && keyIn(targetDs.props, def.config.target)) ?? def.config.target };
+        break;
+      }
       case 'formula': {
         const source = def.config.expression;
         const rewritten = rewriteFormula(source, resolverFor(ctx, ds.id));
-        if (rewritten.ok) def.config = { expression: rewritten.text };
+        // The first property it reads that goes (a token, or a plain name on its own row).
+        const read = formulaTokens(source, ds.id, propertyNames(ds.properties))
+          .map((t) => ({ t, why: dropOf(t.dataSourceId, t.propId) }))
+          .find((x) => x.why !== undefined);
+        if (rewritten.ok && !read) def.config = { expression: rewritten.text };
         else {
           // Kept without its expression, so the column and its Notion values stay for verify.
           def.config = { expression: '' };
           // The reason of the first property it reads that goes, else a name nothing has.
-          const read = formulaTokens(source, ds.id)
-            .map((t) => ({ t, why: dropOf(t.dataSourceId, t.propId) }))
-            .find((x) => x.why !== undefined);
-          if (read) report(kindFor(read.why!.what), read.why!.what, `${p.id}:${read.t.propId}`);
+          // Its own key (P8-R99): never accepted under the key of the property it reads.
+          if (read) report('dropped', 'formula:reads_dropped', `${p.id}:${read.t.propId}`);
           else report('dropped', 'formula:unsupported', `${p.id}:unknown_property`);
         }
         break;

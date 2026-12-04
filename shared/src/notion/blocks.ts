@@ -29,7 +29,7 @@ import { isScriptUrl } from '../database/values';
 import { ownPathOf, refsOfHref, uuidOf } from './ids';
 import { fromRichText, INACCESSIBLE_PAGE, toRichText, type NotionColor, type NotionCtx, type NotionRichText } from './rich-text';
 import { OWN_FILE } from './util';
-import { notionFile } from './values';
+import { notionFileField } from './values';
 
 /** Blocks in one children array of a request (Notion's limit): more is `too_many_blocks`. */
 export const MAX_BLOCKS_PER_REQUEST = 100;
@@ -194,7 +194,7 @@ const label = (ctx: NotionCtx) => INACCESSIBLE_PAGE[ctx.lang];
 /** Where a block's file or link points, in Notion's shape: an uploaded file of this workspace (absolute, valid an hour), else external. */
 function fileValue(url: string, ctx: NotionCtx): Record<string, unknown> {
   const path = url === '' ? null : ownPathOf(url, ctx.origin);
-  if (path !== null && OWN_FILE.test(path)) return { type: 'file', file: notionFile(path, ctx) };
+  if (path !== null && OWN_FILE.test(path)) return { type: 'file', ...notionFileField(path, ctx) };
   return { type: 'external', external: { url } };
 }
 

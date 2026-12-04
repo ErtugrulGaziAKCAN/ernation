@@ -265,6 +265,9 @@ describe('backlinks and export', () => {
     const edit = await fixture('edit');
     const refusedPlan = await send('POST', '/api/export/plan', g, { root: edit.a, subpages: true });
     expect(refusedPlan.status).toBe(403);
+    // Below `full` (P6-R78, the stricter rule wins over the grant): neither the body nor the id of an edit-granted row.
+    expect((await json(await send('POST', '/api/export/pages', g, { ids: [edit.a], root: edit.a }))).pages ?? []).toEqual([]);
+    expect((await json(await send('POST', '/api/export/visible', g, { ids: [edit.a], root: edit.a }))).visible).toEqual([]);
     const full = await fixture('full');
     const planned = await send('POST', '/api/export/plan', g, { root: full.a, subpages: true });
     expect(planned.status, await planned.clone().text()).toBe(200);
@@ -276,6 +279,8 @@ describe('backlinks and export', () => {
     expect((pages.pages as { id: string }[]).map((p) => p.id)).toEqual([full.a]);
     const seen = await json(await send('POST', '/api/export/visible', g, { ids: [full.a, full.b, full.sa, full.sb, full.db, uuid()] }));
     expect(seen.visible).toEqual([full.a]);
+    // With its title alone (P5b-R45): no other id is named.
+    expect(Object.keys(seen.titles)).toEqual([full.a]);
     // B is a 404 root, as for any hidden page; G cannot export D's CSV.
     expect((await send('POST', '/api/export/plan', g, { root: full.b, subpages: true })).status).toBe(404);
     expect((await send('POST', `/api/databases/${full.db}/export`, g, { tz: 'Europe/Istanbul', locale: 'tr' })).status).toBe(404);

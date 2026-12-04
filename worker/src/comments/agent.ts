@@ -157,7 +157,7 @@ function refsOf(blocks: Block[], origin: string, out: Set<string>): void {
 export function visiblePagesStmt(db: D1Database, me: AuthUser, ids: readonly string[]): D1PreparedStatement {
   return db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
-     SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2)) AND p.trashed_at IS NULL
+     SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2)) AND +p.trashed_at IS NULL
        AND ${pageSeenSql('p', 'my_acl')} AND p.template = 0 AND p.under_template = 0`,
   ).bind(me.id, JSON.stringify(ids));
 }

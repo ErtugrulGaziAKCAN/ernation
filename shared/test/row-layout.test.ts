@@ -74,7 +74,7 @@ describe('layoutSections', () => {
   });
 
   it('a false formula result is empty, as an unchecked checkbox (review m6)', () => {
-    const schema: Schema = { properties: [...PROPS, { id: 'f', name: 'Bitti mi', type: 'formula', config: { expression: 'true' } } as PropertyDef], sub_items: null };
+    const schema: Schema = { properties: [...PROPS, { id: 'f', name: 'Onaylı mı', type: 'formula', config: { expression: 'true' } } as PropertyDef], sub_items: null };
     const layout = normalizeLayout(schema, { visibility: { f: 'hide_empty', onay: 'hide_empty' } });
     expect(ids(layoutSections(schema, layout, { f: { t: 'boolean', v: false }, onay: false }).hidden)).toEqual(['onay', 'f']);
     expect(ids(layoutSections(schema, layout, { f: { t: 'boolean', v: true }, onay: true }).hidden)).toEqual([]);

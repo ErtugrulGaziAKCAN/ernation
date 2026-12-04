@@ -106,9 +106,13 @@ export const tree = new Hono<AppEnv>();
 
 tree.get('/tree', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await treeBody(c.env.DB, me.id, me.role));
+  // A token never lists template content (P7-R68, final review F2), here or in the trash.
+  return jsonText(c, await treeBody(c.env.DB, me.id, me.role, isAgent(me)));
 });
-tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
+tree.get('/trash', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await trashBody(c.env.DB, me.id, isAgent(me)));
+});
 
 /**
  * Subrequests "Kalıcı olarak sil" spends before it drains: the session lookup, the purge batch and

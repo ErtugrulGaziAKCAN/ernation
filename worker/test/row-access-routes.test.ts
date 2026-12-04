@@ -1,4 +1,5 @@
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { EDITOR_SCHEMA_VERSION } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { checkRoomAccessMany } from '../src/rooms/access';
 import worker from '../src/index';
@@ -65,7 +66,7 @@ const credential = async (who: Who) => ({ kind: 'session' as const, hash: await 
 
 async function roomUpgrade(who: Who, page: string) {
   const ctx = createExecutionContext();
-  const res = await worker.fetch(new Request(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', cookie: who.cookie } }), e as never, ctx);
+  const res = await worker.fetch(new Request(`${ORIGIN}/api/rooms/${page}?schema=${EDITOR_SCHEMA_VERSION}`, { headers: { upgrade: 'websocket', cookie: who.cookie } }), e as never, ctx);
   await waitOnExecutionContext(ctx);
   if (res.webSocket) attach(res.webSocket).close();
   return res.status;
@@ -76,7 +77,7 @@ describe('a row grant through every Worker route that resolves a page (Plan 5b T
     const t = fx;
     // The room upgrade, and the write right it carries.
     expect(await roomUpgrade(g, t.a)).toBe(101);
-    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(g)])).toEqual([{ level: 'edit', trashed: false, template: false, contentWrite: true }]);
+    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(g)])).toEqual([{ level: 'edit', trashed: false, template: false }]);
     // The address GOREV-n (resolve), a file of A (cookie and token), A's history list, a title patch.
     expect(await json(await send('GET', `/api/resolve/${t.unique}`, g))).toEqual({ id: t.a });
     const file = (await json(await upload(g, t.a))).file as { url: string };
@@ -104,7 +105,7 @@ describe('a row grant through every Worker route that resolves a page (Plan 5b T
     }
     expect((await upload(g, t.b)).status).toBe(404);
     expect(await roomUpgrade(g, t.b)).toBe(404);
-    expect(await checkRoomAccessMany(e.DB, t.b, [await credential(g)])).toEqual([{ level: 'none', trashed: false, template: false, contentWrite: true }]);
+    expect(await checkRoomAccessMany(e.DB, t.b, [await credential(g)])).toEqual([{ level: 'none', trashed: false, template: false }]);
   });
 
   it('revocation is immediate on every route', async () => {
@@ -122,9 +123,9 @@ describe('a row grant through every Worker route that resolves a page (Plan 5b T
     expect((await upload(g, t.a)).status).toBe(404);
     expect((await send('PATCH', `/api/pages/${t.a}`, g, { title: 'Z' })).status).toBe(404);
     expect(await roomUpgrade(g, t.a)).toBe(404);
-    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(g)])).toEqual([{ level: 'none', trashed: false, template: false, contentWrite: true }]);
+    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(g)])).toEqual([{ level: 'none', trashed: false, template: false }]);
     // M keeps its grant: the write only removed G.
-    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(m)])).toEqual([{ level: 'edit', trashed: false, template: false, contentWrite: true }]);
+    expect(await checkRoomAccessMany(e.DB, t.a, [await credential(m)])).toEqual([{ level: 'edit', trashed: false, template: false }]);
   });
 
   it('moved out of the database, the row is 404 for G', async () => {

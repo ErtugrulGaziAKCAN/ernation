@@ -1014,7 +1014,7 @@ function addPartner(ctx: Ctx, target: Work, name: string, source: string): strin
 
 /**
  * Makes the separate partner of A's self relation `source`, named `wanted` (P7-R78: Notion's
- * "Bağımlı Olduğu" ↔ "Bunu Bekleyen"): a relation of A to A, no limit, after A's other properties;
+ * "Önce" ↔ "Sonra"): a relation of A to A, no limit, after A's other properties;
  * its id. Its name is checked as any property name of A (taken → property_name_taken).
  */
 function addSelfPartner(ctx: Ctx, wanted: string, source: string): string {

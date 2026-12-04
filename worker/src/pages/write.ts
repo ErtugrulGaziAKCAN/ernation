@@ -4,7 +4,7 @@ import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
 import {
-  aclRankSql, checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
+  aclRankSql, checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, templateFreeSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
@@ -597,7 +597,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}${agentTemplateRule(me)}`).bind(id, me.id, now),
     db.prepare(`${SUBTREE} ${bumpDatabasesSql('SELECT id FROM sub', 'EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)')}`).bind(id, now),
     db.prepare(
-      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
+      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
@@ -771,7 +771,7 @@ export async function movePage(
     parent.kind === 'page'
       ? [
           templateRoomStmt(db, parent.id),
-          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`).bind(id),
+          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`).bind(id),
           templateRoomStmt(db, id),
         ]
       : [];
@@ -980,7 +980,7 @@ export async function movePage(
         UNION ALL SELECT c.id, c.kind, c.template, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END, CASE WHEN ur.tpl = 1 OR ur.t = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v, under_template = ur.t FROM ur
-      WHERE pages.id = ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
+      WHERE pages.id = +ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
   );
   // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
   // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
@@ -1046,7 +1046,8 @@ function favoriteSlotStmt(db: D1Database, uid: string, pageId: string, after: Af
 export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, body: Record<string, unknown>) {
   if (!UUID.test(pageId)) fail(404, 'page_not_found');
   const after = parseAfter(body.after);
-  const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0)`;
+  // A token finds no template content (P7-R68, final review F2): as a missing page, and nothing written.
+  const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0${isAgent(me) ? ` AND ${templateFreeSql('p')}` : ''})`;
   const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
   const [vis, slot] = await db.batch([
     db.prepare(`SELECT ${visible} AS ok, ${isFavorite} AS fav`).bind(me.id, pageId),
@@ -1073,10 +1074,12 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
 /** DELETE /api/favorites/:pageId: removing a favorite that is not there changes nothing. One D1 call. */
 export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: string) {
   if (!UUID.test(pageId)) return { ok: true };
+  // A token's favorite of template content does not exist for it (P7-R68, final review F2): left as it is.
+  const free = isAgent(me) ? ` AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = ?2 AND NOT ${templateFreeSql('t')})` : '';
   await db.batch([
     changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
-      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
-    db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)${free}`, [me.id, pageId]),
+    db.prepare(`DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2${free}`).bind(me.id, pageId),
     bumpSeq(db),
   ]);
   return { ok: true };
@@ -1158,7 +1161,7 @@ export type PurgedRow = { id: string; db: string };
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
  */
-function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
+export function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
   const s = (sql: string) => db.prepare(sql).bind(...binds);
   return [
     s(`SELECT id, parent_id AS db FROM pages WHERE kind = 'row' AND id IN (${set})`),
@@ -1207,7 +1210,8 @@ export async function purgeTrash(db: D1Database, now: number): Promise<{ rows: P
  * refused (413 purge_too_large) and stays for the cron, which deletes it 30 days after it was
  * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write ~5,050 rows (the
  * page, its index entries and FTS row, its queue row and its index entry; its history, files and
- * favorites add theirs) and read ~60,000 (each statement walks the set again).
+ * favorites add theirs) and read ~69,300 (each statement walks the set again; the "nothing below is live" check reads the subtree's own
+ * pages, Plan 8 Task 12).
  */
 export const PURGE_MAX_PAGES = 1000;
 /** Rows a subtree walk yields at most: one past the cap, so an oversize subtree shows as such and nothing walks further. */
@@ -1225,7 +1229,7 @@ const purgeSubtree = (rootIf: string) => `WITH RECURSIVE
     sp(prop) AS MATERIALIZED (SELECT json_extract(d.schema, '$.sub_items.parent') FROM databases d, root WHERE root.kind = 'row' AND d.page_id = root.parent_id),
     item(id, up) AS MATERIALIZED (
       SELECT r.id, (SELECT json_extract(k.value, '$[0]') FROM json_each(r.props) k, sp WHERE k.key = sp.prop)
-      FROM root, pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
+      FROM root CROSS JOIN pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
       LIMIT ${WALK}),
     items(id) AS (SELECT id FROM root UNION SELECT i.id FROM item i JOIN items ON i.up = items.id LIMIT ${WALK}),
     walk(id) AS (SELECT id FROM items UNION SELECT c.id FROM pages c JOIN walk ON c.parent_id = walk.id AND c.parent_kind IN ('page', 'database') LIMIT ${WALK}),
@@ -1253,9 +1257,12 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
   // ACL-only, as every right a row grant never gives (R10/F5): the root needs ACL `full`
   // (hasFullSql) and `blocked` ranks the subtree's ACLs (aclRankSql), so a row's `full` grant never
-  // purges it or a subtree.
-  const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}`);
-  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
+  // purges it or a subtree. A token finds no template content (P7-R68): the statements below run in
+  // the access check's own batch, so their SQL refuses a template root itself (final review F2: a
+  // token's 404 had purged it).
+  const tokenRule = isAgent(me) ? ` AND ${templateFreeSql('r')}` : '';
+  const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}${tokenRule}`);
+  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND +s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
   const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)
       GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${aclRankSql('d', '?3')} < ${rankOf('full')})`;

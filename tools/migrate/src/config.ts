@@ -3,6 +3,8 @@
 // write budget. The file lives in the private run folder, never in the repo.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { UNIQUE_ID_PREFIX } from '@ernation/shared/src/database/schema';
+import { uuidOf } from '@ernation/shared/src/notion/ids';
 
 /** An error of the migrate tool: a stable `code` and a message for the owner. Never carries a secret. */
 export class MigrateError extends Error {
@@ -40,6 +42,11 @@ export type MigrateConfig = {
   settleWindow: { from: '00:00'; to: '07:00'; tz: 'Europe/Istanbul' };
   /** Largest file the run copies, in MB (≤ 100). */
   maxFileMb: number;
+  /**
+   * Notion database id → the unique-id prefix the user picked for it (F11): preflight lists prefixes
+   * ErNation refuses (`UNIQUE_ID_PREFIX`) and prefixes two databases share; the load writes these.
+   */
+  uidPrefixes: Record<string, string>;
 };
 
 export const CONFIG_FILE = 'migrate.config.json';
@@ -52,10 +59,13 @@ export const DEFAULT_CONFIG: MigrateConfig = Object.freeze({
   otherWritesPerDay: null,
   batchWriteReserve: 600,
   measuredRowsPerPage: null,
-  blockComments: 'auto',
+  // Every block comment is read (Task 11b, P8-R95 g): `auto` (scan rows' blocks only under the cap)
+  // left 18 databases unscanned in the rehearsal. The rehearsal workspace costs ~63.6k more calls.
+  blockComments: 'all',
   blockCommentCallCap: 30_000,
   settleWindow: Object.freeze({ from: '00:00', to: '07:00', tz: 'Europe/Istanbul' }),
   maxFileMb: 20,
+  uidPrefixes: Object.freeze({}),
 }) as MigrateConfig;
 
 /** D1 rows written per day for the whole account (Cloudflare free plan). */
@@ -141,6 +151,18 @@ function parseConfig(raw: unknown): MigrateConfig {
         // F16: the window is fixed for this run; the key may only restate it.
         if (!isObject(v) || JSON.stringify(v) !== JSON.stringify(DEFAULT_CONFIG.settleWindow)) throw invalid('settleWindow 00:00–07:00 Europe/Istanbul olmalı');
         break;
+      case 'uidPrefixes': {
+        if (!isObject(v)) throw invalid('uidPrefixes bir nesne olmalı (veritabanı kimliği → önek)');
+        const out: Record<string, string> = {};
+        for (const [db, prefix] of Object.entries(v)) {
+          const id = uuidOf(db);
+          if (id === null) throw invalid(`uidPrefixes.${db}: bir veritabanı kimliği olmalı`);
+          if (typeof prefix !== 'string' || !UNIQUE_ID_PREFIX.test(prefix)) throw invalid(`uidPrefixes.${db}: önek büyük harfle başlamalı; büyük harf, rakam ve tire (en çok 10)`);
+          out[id] = prefix;
+        }
+        c.uidPrefixes = out;
+        break;
+      }
       case 'maxFileMb':
         if (typeof v !== 'number' || !(v > 0 && v <= 100)) throw invalid('maxFileMb 0 ile 100 arasında olmalı');
         c.maxFileMb = v;

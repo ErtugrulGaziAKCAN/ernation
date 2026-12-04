@@ -192,7 +192,7 @@ describe('close (F8)', () => {
     expect(await versionsOf()).toBe(0);
     const epochBefore = (await json(await send('GET', '/api/changes?since=0', owner))).epoch;
     const seqBefore = (await e.DB.prepare(`SELECT MAX(seq) AS s FROM changes`).first<number>('s')) ?? 0;
-    const roomsEpoch = async () => Number(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value'));
+    const roomsEpoch = async () => (await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value'))!;
     const roomsBefore = await roomsEpoch();
     const stateOf = async () => e.DB.prepare('SELECT state FROM import_runs WHERE id = ?').bind(run).first<string>('state');
 
@@ -227,9 +227,12 @@ describe('close (F8)', () => {
     expect(await json(res)).toMatchObject({ run: { id: run, state: 'closed' }, databases: 1 });
     expect(await stateOf()).toBe('closed');
     // Close bumps the rooms epoch (P8-R86), once, whatever the retries before it did; a closed run answers 409 and bumps nothing.
-    expect(await roomsEpoch()).toBe(roomsBefore + 1);
+    // A fresh random value, never `+1` (Plan 9 pre-flight F2, P9-R57).
+    const roomsAfter = await roomsEpoch();
+    expect(roomsAfter).toMatch(/^[0-9a-f]{16}$/);
+    expect(roomsAfter).not.toBe(roomsBefore);
     expect((await send('POST', `/api/import/runs/${run}/close`, owner, {})).status).toBe(409);
-    expect(await roomsEpoch()).toBe(roomsBefore + 1);
+    expect(await roomsEpoch()).toBe(roomsAfter);
 
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run IS NOT NULL').first('n')).toBe(0);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM import_keys WHERE run_id = ? AND revoked_at IS NULL').bind(run).first('n')).toBe(0);

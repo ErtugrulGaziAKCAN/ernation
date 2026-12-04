@@ -733,7 +733,7 @@ describe('read-back', () => {
     expect(JSON.stringify(utc.rows[0]!.computed.simdi)).toContain('2025-01-01T12:00');
   });
 
-  it('manifest items carry content_chars, threads, comments, files and bytes', async () => {
+  it('manifest items carry content_chars, threads, comments, files, bytes and a database\'s views', async () => {
     const page = uuid();
     await batch([pageRec(page, { title: 'Sayımlı', content: [paragraph('Beş on')] })]);
     await batch([threadRec(page, [comment(ayse.id, 'Bir'), comment(bora.id, 'İki')]), threadRec(page, [comment(ayse.id, 'Üç')])]);
@@ -752,6 +752,11 @@ describe('read-back', () => {
     expect(items.find((x) => x.source_id === page)).toMatchObject({ kind: 'page', content_chars: 'Beş on'.length, threads: 2, comments: 3, files: 1, bytes: 5 });
     expect(items.find((x) => x.source_id === YUK_ROWS[0])).toMatchObject({ kind: 'row', content_chars: 'Merhaba dünya'.length, threads: 0, comments: 0, files: 0, bytes: 0 });
     expect(items.every((x) => typeof x.hash === 'string')).toBe(true);
+    // A database carries its view count (Task 11 review 13): verify compares it with Notion's.
+    const db = items.find((x) => x.kind === 'database')!;
+    const stored = await e.DB.prepare('SELECT json_array_length(views) AS n FROM databases WHERE page_id = ?').bind(db.target_id).first<{ n: number }>();
+    expect(db.views).toBe(stored!.n);
+    expect(items.find((x) => x.source_id === page)!.views).toBeNull();
     // Run items only (F7): an ordinary page never appears.
     const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan sayfa' }))).page.id as string;
     const everything: Rec[] = [];
@@ -764,6 +769,89 @@ describe('read-back', () => {
     expect(everything.length).toBeGreaterThan(200);
     expect(everything.some((x) => x.source_id === ordinary || x.target_id === ordinary)).toBe(false);
     expect(items.some((x) => x.kind === 'thread')).toBe(true);
+  });
+});
+
+// P8-R103: verify reads ErNation back in Notion's shape (the /v1 renderers), batched with the import key.
+describe('read-back in Notion shape (POST /api/import/notion)', () => {
+  it('answers each run item with its title, parent, block tree (nested, Notion types), schema and comments', async () => {
+    const page = uuid();
+    const child = uuid();
+    const todo = { id: uuid(), type: 'checkListItem', props: { checked: true }, content: [{ type: 'text', text: 'bitti', styles: { bold: true } }], children: [] };
+    const toggle = { id: uuid(), type: 'toggleListItem', props: {}, content: [{ type: 'link', href: 'https://example.test/a', content: [{ type: 'text', text: 'bağ', styles: {} }] }], children: [paragraph('iç', child)] };
+    await batch([pageRec(page, { title: 'Biçimli', content: [todo, toggle, { id: uuid(), type: 'divider', props: {}, children: [] }] })]);
+    await batch([threadRec(page, [comment(ayse.id, 'Bir yorum')])]);
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page, YUK] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const items = ((await res.json()) as { items: Rec[] }).items;
+    const p = items.find((x) => x.source_id === page) as { title: string; parent: Rec; blocks: Rec[]; comments: Rec[] };
+    expect(p.title).toBe('Biçimli');
+    expect(p.parent).toEqual({ kind: 'teamspace', id: TS });
+    expect(p.blocks.map((b) => b.type)).toEqual(['to_do', 'toggle', 'divider']);
+    expect(p.blocks[0]).toMatchObject({ to_do: { checked: true, rich_text: [{ plain_text: 'bitti', annotations: { bold: true } }] } });
+    expect(p.blocks[1]).toMatchObject({ has_children: true, toggle: { rich_text: [{ plain_text: 'bağ', href: 'https://example.test/a' }] } });
+    expect((p.blocks[1]!.children as Rec[]).map((b) => [b.id, b.type])).toEqual([[child, 'paragraph']]);
+    expect(p.comments).toEqual([expect.objectContaining({ author: ayse.id, text: 'Bir yorum', block: null })]);
+    const db = items.find((x) => x.source_id === YUK) as { kind: string; schema: { properties: Rec[] } };
+    expect(db.kind).toBe('database');
+    expect(db.schema.properties.map((x) => x.id)).toEqual(expect.arrayContaining(['title', 'puan', 'iki', 'bag', 'say']));
+    // Run items only (F7): an ordinary page is not answered.
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sıradan' }))).page.id as string;
+    const other = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [ordinary] }) });
+    expect(other.status).toBe(404);
+  });
+});
+
+describe('read-back references (P8-R103 item A)', () => {
+  it('a sub-page or database block naming a page outside the run reads as the neutral label, never its title or body', async () => {
+    const page = uuid();
+    const outside = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Gizli Başlık Xyz' }))).page.id as string;
+    await send('PUT', `/api/pages/${outside}/content`, owner, { mode: 'replace', blocks: [paragraph('gövde', uuid())] });
+    const inRun = uuid();
+    const sub = { id: uuid(), type: 'subpage', props: { pageId: outside, label: '' }, children: [] };
+    const inside = { id: uuid(), type: 'subpage', props: { pageId: inRun, label: '' }, children: [] };
+    const dbb = { id: uuid(), type: 'database', props: { databaseId: outside }, children: [] };
+    await batch([pageRec(inRun, { title: 'Çalışma Sayfası', content: [paragraph('x', uuid())] }), pageRec(page, { title: 'Başvuran', content: [sub, inside, dbb] })]);
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain('Gizli Başlık Xyz');
+    const blocks = (JSON.parse(text) as { items: { blocks: Rec[] }[] }).items[0]!.blocks;
+    expect(blocks[0]).toMatchObject({ type: 'child_page', has_children: false });
+    // A page of the run still resolves to its title.
+    expect(JSON.stringify(blocks[1])).toContain('Çalışma Sayfası');
+  });
+
+  it('a body and a comment are stored with page references by id only; the read-back fills the run page\'s title (P5b-R45)', async () => {
+    const [page, target] = [uuid(), uuid()];
+    const outside = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Dış Başlık Qrs' }))).page.id as string;
+    const STORED = 'Notion etiketi Klm';
+    const mention = (id: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label: STORED } });
+    const body = [
+      { id: uuid(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Bak ', styles: {} }, mention(target), { type: 'text', text: ' ve ', styles: {} }, mention(outside)], children: [] },
+      { id: uuid(), type: 'subpage', props: { pageId: target, label: STORED }, children: [] },
+    ];
+    await batch([pageRec(target, { title: 'Hedef Sayfa', content: [paragraph('x', uuid())] }), pageRec(page, { title: 'Bahseden', content: body })]);
+    const t = threadRec(page, [{ ...comment(ayse.id, ''), body: [{ id: uuid(), type: 'paragraph', props: {}, content: [mention(target)], children: [] }] }]);
+    expect(statusOf(await batch([t]), t.id as string)?.status).toBe('applied');
+    // Stored by id only: the page's D1 copy and the comment body carry no label.
+    const row = (await e.DB.prepare('SELECT content_json, content_md, content_text FROM pages WHERE id = ?').bind(page).first<Rec>())!;
+    expect(JSON.stringify(row)).not.toContain(STORED);
+    expect(String(row.content_json)).toContain(target);
+    const stored = await e.DB.prepare('SELECT body FROM comments WHERE page_id = ?').bind(page).all<{ body: string }>();
+    expect(stored.results).toHaveLength(1);
+    expect(stored.results[0]!.body).not.toContain(STORED);
+    expect(stored.results[0]!.body).toContain(target);
+    // The read-back names the run page by its title; a page outside the run stays the neutral label.
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain(STORED);
+    expect(text).not.toContain('Dış Başlık Qrs');
+    const blocks = (JSON.parse(text) as { items: { blocks: Rec[] }[] }).items[0]!.blocks;
+    const runs = (blocks[0]!.paragraph as { rich_text: Rec[] }).rich_text;
+    expect(runs.filter((x) => x.type === 'mention').map((x) => x.plain_text)).toEqual(['Hedef Sayfa']);
+    expect(blocks[1]).toMatchObject({ type: 'child_page', child_page: { title: 'Hedef Sayfa' } });
   });
 });
 

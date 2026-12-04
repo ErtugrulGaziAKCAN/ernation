@@ -48,6 +48,17 @@ export async function themeFindings(page: Page, want: 'light' | 'dark'): Promise
   return out;
 }
 export type Finding = { check: CheckName; detail: string };
+
+/**
+ * The open check's detail of a screen that threw: the error's first line, plus the line that says why
+ * when Playwright puts it further down ("Error: strict mode violation: …" under "expect(locator)…
+ * failed"), so the summary names an ambiguous locator instead of reading like a text mismatch.
+ */
+export function openFailureDetail(message: string): string {
+  const lines = message.replace(/\u001b\[[0-9;]*m/g, '').split('\n');
+  const why = lines.slice(1).find((l) => l.startsWith('Error: '));
+  return why ? `${lines[0]}: ${why.slice('Error: '.length)}` : lines[0]!;
+}
 export type Note = { target: string; text: string };
 
 /**

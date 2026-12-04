@@ -1473,6 +1473,22 @@ function culprit(schema: Schema, targets: ReadonlyMap<string, Schema>): { proper
   return {};
 }
 
+/**
+ * The moved rows ?1 (a JSON list) of run ?2 take their new database's version. `+import_run` keeps
+ * SQLite on the ids, not the pages_import_run index, which read every page of the run (Plan 8 Task 12;
+ * pinned in worker/test/hint-pins.test.ts). `open`: the run's guard.
+ */
+export const MOVED_ROWS_DBV_SQL = (open: string) =>
+  `UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id) WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND +import_run = ?2 AND ${open}`;
+
+/**
+ * The tree pages a batch created (?1, a JSON list) of run ?2, as `create` change rows (?3 actor, ?4
+ * time). `+` on import_run and trashed_at keeps SQLite on the ids, not the run's or the trash's index
+ * (Plan 8 Task 12; pinned in worker/test/hint-pins.test.ts).
+ */
+export const CREATED_TREE_PAGES_SQL = `SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?3 AS actor_id, ?4 AS at FROM pages p
+        WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2 AND p.kind <> 'row' AND +p.trashed_at IS NULL`;
+
 // --- the write ---------------------------------------------------------------------------------------
 
 /** Pages whose JSON is larger than this get a statement of their own, their body columns bound in pieces (`pieces`). */
@@ -1596,7 +1612,7 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
           FROM pages m WHERE m.id = ?1) WHERE v <> under_row
         UNION ALL SELECT c.id, c.kind, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
-      UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
+      UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = +ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
   );
   // A database leaving the pages is a full-page one (Plan 5 Task 10, as movePage).
   if (m.isDb && m.parentKind !== 'page') out.push(prep(d1, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
@@ -1605,7 +1621,7 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
     const pt = [...p, m.trashed];
     out.push(
       prep(d1, `${SUB} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, MARK)}`, pt),
-      prep(d1, `${SUB} UPDATE pages SET trashed_at = ?11, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND ${MARK}`, pt),
+      prep(d1, `${SUB} UPDATE pages SET trashed_at = ?11, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND ${MARK}`, pt),
     );
   }
   const moved = m.crossSpace ? `${SUB} SELECT id FROM sub` : m.newAcl !== m.oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
@@ -1735,11 +1751,37 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       plan.blockIndex,
     );
   }
+  // Plan 7 Task 9c's `databases.parent_block` (Task 11b): each new database, and each database under a
+  // body this batch writes, is placed from its parent page's stored body (the block ids as remapped at
+  // import, P8-R93), so none waits for the daily parent_block pass (databases/backfill.ts). As
+  // `nestedOwnBlocks` reads it: the block holding the database's own block (an inline `database`
+  // block without a link, or a `subpage` block), the first in document order; '' at the top of the
+  // body, not in it, or under a parent that is no page. Rows already placed are left alone.
+  const placeDbs = plan.dbsNew.map((d) => d.id);
+  const placeUnder = plan.pagesNew.filter((p) => p.cj !== null && (p.cj.includes('"database"') || p.cj.includes('"subpage"'))).map((p) => p.id);
+  if (placeDbs.length || placeUnder.length) {
+    const own = `t.type = 'object' AND (t.path = '$' OR t.path LIKE '%.children')
+      AND ((t.value ->> '$.type' = 'database' AND COALESCE(t.value ->> '$.props.linkId', '') = '' AND t.value ->> '$.props.databaseId' = p.id)
+        OR (t.value ->> '$.type' = 'subpage' AND t.value ->> '$.props.pageId' = p.id))`;
+    add(
+      `UPDATE databases SET parent_block = (
+         SELECT CASE WHEN p.parent_kind <> 'page' THEN '' ELSE COALESCE((
+           SELECT CASE WHEN t.path = '$' THEN '' ELSE json_extract(q.content_json, substr(t.path, 1, length(t.path) - length('.children')) || '.id') END
+           FROM pages q, json_tree(q.content_json) t
+           WHERE q.id = p.parent_id AND json_valid(q.content_json) AND ${own}
+           ORDER BY t.id LIMIT 1), '') END
+         FROM pages p WHERE p.id = databases.page_id)
+       WHERE databases.parent_block IS NULL AND ${open}
+         AND databases.page_id IN (SELECT id FROM pages WHERE import_run = ?2
+           AND (id IN (SELECT value FROM json_each(?1, '$.d')) OR parent_id IN (SELECT value FROM json_each(?1, '$.p'))))`,
+      JSON.stringify({ d: placeDbs, p: placeUnder }),
+    );
+  }
   // Moves (F10): one page a batch, `movePage`'s statements.
   for (const m of plan.moves) out.push(...moveStatements(d1, run, by, now, m));
   // A moved row's `dbv` is its new database's version (the update above read the old parent's).
   if (plan.movedRows.length) {
-    add(`UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id) WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND import_run = ?2 AND ${open}`, plan.movedRows);
+    add(MOVED_ROWS_DBV_SQL(open), plan.movedRows);
   }
   // Unique-id counters never go back (F11).
   if (plan.counters.size) {
@@ -1797,7 +1839,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       `${sub} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, open)}`,
       plan.trash,
     );
-    add(`${sub} UPDATE pages SET trashed_at = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND import_run = ?2 AND ${open}`, plan.trash, now);
+    add(`${sub} UPDATE pages SET trashed_at = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND import_run = ?2 AND ${open}`, plan.trash, now);
   }
   // The map (F7): an item backed by a page only when that page is the run's (F9), a favorite only
   // when it was written (P8-R82), and a key never changes kind (F8).
@@ -1820,8 +1862,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // The change log (F10): a page inserted in the trash is not a tree page.
   if (plan.creates.length) {
     add(
-      insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?3 AS actor_id, ?4 AS at FROM pages p
-        WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.import_run = ?2 AND p.kind <> 'row' AND p.trashed_at IS NULL`, by),
+      insertChangesSql(CREATED_TREE_PAGES_SQL, by),
       plan.creates, by.id, now,
     );
   }

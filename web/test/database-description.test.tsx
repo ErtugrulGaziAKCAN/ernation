@@ -39,11 +39,11 @@ describe('descriptionWrite', () => {
 describe('DatabaseDescription (static)', () => {
   it('shows the text; an editor gets the edit button, or "Açıklama ekle" when there is none; a reader with none sees nothing', () => {
     setLocale('tr');
-    const shown = renderToStaticMarkup(<DatabaseDescription db="d" value={[text('Mekanikler')]} canEdit={false} />);
+    const shown = renderToStaticMarkup(<DatabaseDescription db="d" value={[text('Görevler')]} canEdit={false} />);
     expect(shown).toContain('data-testid="db-description"');
-    expect(shown).toContain('Mekanikler');
+    expect(shown).toContain('Görevler');
     expect(shown).not.toContain('Açıklamayı düzenle');
-    const editable = renderToStaticMarkup(<DatabaseDescription db="d" value={[text('Mekanikler')]} canEdit />);
+    const editable = renderToStaticMarkup(<DatabaseDescription db="d" value={[text('Görevler')]} canEdit />);
     expect(editable).toContain('aria-label="Açıklamayı düzenle"');
     const empty = renderToStaticMarkup(<DatabaseDescription db="d" value={null} canEdit />);
     expect(empty).toContain('data-testid="db-description-add"');

@@ -315,8 +315,11 @@ describe('limits (free plan)', () => {
     // Re-measured 2026-12-02 with comment_threads in purgeStatements (Plan 6 Task 3, F37): 5,049 written
     // (no thread rows here), ~60,300 read (each statement walks the 1,000-page set again), 4 D1 calls.
     // Re-measured with block_index in purgeStatements (Plan 7 Task 5): the delete probes its page index per page, no measurable read.
+    // Re-measured 2026-12-04 (Plan 8 Task 12's planner audit): ~69,300 read. The "nothing below is live"
+    // check reads the subtree's own pages (`+s.trashed_at`, ~3 a page) instead of every live page of the
+    // workspace through the trashed_at index, which was cheaper only in a workspace this small.
     expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500 + PURGE_LINKS_WRITTEN);
-    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000 + PURGE_LINKS_READ);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(72_000 + PURGE_LINKS_READ);
     expect(counting.calls()).toBeLessThanOrEqual(4);
     expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?`, page)).toBe(0);
     expect(await count('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?1 OR from_id = ?2', page, outside)).toBe(0);

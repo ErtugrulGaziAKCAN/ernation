@@ -75,9 +75,11 @@ export type NotionCtx = {
   /**
    * The signed, hour-long address of an uploaded file (`/api/files/<page>/<file>`, P7-R76), as the
    * Worker signed it before building the object (worker/src/files/signed.ts `signFileUrls`); a file
-   * it has none for is given as its plain address.
+   * it has none for (undefined) is given as its plain address; null: the server may give no file
+   * address at all (a production host without FILE_URL_SECRET, P7-R89), so the file object is null
+   * with `ernation_error: 'file_urls_unavailable'` and the rest of the answer stands (P7-R113).
    */
-  signedFile?(path: string): { url: string; expiry_time: string } | undefined;
+  signedFile?(path: string): { url: string; expiry_time: string } | null | undefined;
   /** A visible page's title (P5b-R45: a body's page mention keeps only the page's id). */
   titleOf?(id: string): string | undefined;
 };

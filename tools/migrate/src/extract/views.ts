@@ -38,5 +38,22 @@ async function restViews(w: Walk, databaseId: string): Promise<object[] | null> 
     throw e;
   }
   w.viewsEndpoint = true;
-  return views;
+  // The list may answer a view as a reference only (`{ object, id }`, the Task 11 rehearsal): each
+  // such view is read whole by its id (Task 11b, P8-R95 d); one that cannot be read stays partial,
+  // which the transform reports (`view:unreadable`).
+  const whole: object[] = [];
+  for (const v of views) {
+    const ref = v as { id?: unknown; type?: unknown };
+    if (typeof ref.type === 'string' || typeof ref.id !== 'string' || !/^[0-9a-fA-F-]{32,36}$/.test(ref.id)) {
+      whole.push(v);
+      continue;
+    }
+    try {
+      whole.push(await w.client.get<object>(`/v1/views/${ref.id}`));
+    } catch (e) {
+      if (e instanceof MigrateError && e.notionCode === 'object_not_found') whole.push(v);
+      else throw e;
+    }
+  }
+  return whole;
 }

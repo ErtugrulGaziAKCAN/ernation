@@ -1,5 +1,7 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { visibleIdsStmt, visibleTitlesStmt } from '../src/acl/acl';
+import { app } from '../src/app';
 import { Workspace } from '../src/databases/workspace-do';
 import { TOOL_NAMES } from '../src/mcp/tools';
 import { v1 as v1App } from '../src/v1/routes';
@@ -21,7 +23,9 @@ let token = '';
 /** The template row, a sub-page of it, an inline database under it and that database's row. */
 const tc = { template: '', sub: '', inner: '', row: '' };
 /** A discussion on the template page and its first comment (Plan 7 Task 6's comment surfaces name them by id). */
-const tcc = { thread: '', comment: '', view: '', file: '' };
+const tcc = { thread: '', comment: '', view: '', file: '', link: '', trashed: '' };
+/** The block of the plain page that shows the linked view `tcc.link`. */
+const linkBlock = crypto.randomUUID();
 /** An ordinary page the owner may write: moves into template content start here. */
 let plain = '';
 /** The database that holds the template row (visible; its SQL table must not list the template). */
@@ -49,6 +53,23 @@ async function rest(method: string, path: string, body?: unknown): Promise<Answe
   }
   return { status: res.status, code, text };
 }
+
+/** A token request with its own headers and body (uploads, WebSocket upgrades). */
+async function raw(method: string, path: string, headers: Record<string, string>, body?: BodyInit): Promise<Answer & { text: string }> {
+  const res = await SELF.fetch(ORIGIN + path, { method, headers: { authorization: `Bearer ${token}`, ...headers }, ...(body !== undefined ? { body } : {}) });
+  const text = await res.text();
+  let code: string | null = null;
+  try {
+    code = (JSON.parse(text) as { code?: string }).code ?? null;
+  } catch {
+    // not JSON
+  }
+  return { status: res.status, code, text };
+}
+const upgrade = { upgrade: 'websocket' };
+/** The row of the template's inline database by its address (its unique id property), anything else by one that names nothing. */
+const refOf = (id: string) => (id === tc.row ? 'SBL-1' : 'YOK-1');
+const comment = { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Ajan', styles: {} }] }] };
 
 /** A tool answer with `id` (an address it was asked about and repeats) taken out; a download address left would still name it. */
 function masked(a: Answer & { text: string }, id: string): Answer & { text: string } {
@@ -242,6 +263,94 @@ const API: Record<string, Case[]> = {
   'POST /api/import/settle/:dbId': [{ byId: (id) => rest('POST', `/api/import/settle/${id}`, {}) }],
   'POST /api/import/runs/:id/close': [{ byId: (id) => rest('POST', `/api/import/runs/${id}/close`, {}) }],
   'POST /api/linked-views': [{ byId: (id) => rest('POST', '/api/linked-views', { host: plain, block: crypto.randomUUID(), database: id }) }],
+  // Final review F2 (P7-R113): every other route a token can reach that names or lists pages.
+  'POST /api/pages/previews': [{ byId: (id) => rest('POST', '/api/pages/previews', { ids: [id] }) }],
+  'POST /api/pages': [{ byId: (id) => rest('POST', '/api/pages', { parent: { kind: 'page', id }, title: 'Ajan', subpage_block: false }) }],
+  'PATCH /api/pages/:id': [{ byId: (id) => rest('PATCH', `/api/pages/${id}`, { title: 'Ajan' }) }],
+  'GET /api/pages/:id/share': [{ byId: (id) => rest('GET', `/api/pages/${id}/share`) }],
+  'PUT /api/pages/:id/share': [{ byId: (id) => rest('PUT', `/api/pages/${id}/share`, { principal: `u:${member.id}`, level: 'view' }) }],
+  'POST /api/pages/:id/share/reset': [{ byId: (id) => rest('POST', `/api/pages/${id}/share/reset`, {}) }],
+  'DELETE /api/pages/:id/share/:principal': [{ byId: (id) => rest('DELETE', `/api/pages/${id}/share/${encodeURIComponent(`u:${owner.id}`)}`) }],
+  'POST /api/pages/:id/threads/:t/addToDocument': [{ byId: (id) => rest('POST', `/api/pages/${id}/threads/${tcc.thread}/addToDocument`, { selection: { yjs: { anchor: 'x', head: 'x' } } }) }],
+  'PUT /api/pages/:id/threads/:t/comments/:c': [{ byId: (id) => rest('PUT', `/api/pages/${id}/threads/${tcc.thread}/comments/${tcc.comment}`, { comment }) }],
+  'DELETE /api/pages/:id/threads/:t/comments/:c': [{ byId: (id) => rest('DELETE', `/api/pages/${id}/threads/${tcc.thread}/comments/${tcc.comment}`) }],
+  'POST /api/pages/:id/threads/:t/resolve': [{ byId: (id) => rest('POST', `/api/pages/${id}/threads/${tcc.thread}/resolve`, {}) }],
+  'POST /api/pages/:id/threads/:t/unresolve': [{ byId: (id) => rest('POST', `/api/pages/${id}/threads/${tcc.thread}/unresolve`, {}) }],
+  'POST /api/pages/:id/threads/:t/comments/:c/reactions': [{ byId: (id) => rest('POST', `/api/pages/${id}/threads/${tcc.thread}/comments/${tcc.comment}/reactions`, { emoji: '👍' }) }],
+  'DELETE /api/pages/:id/threads/:t/comments/:c/reactions/:emoji': [{ byId: (id) => rest('DELETE', `/api/pages/${id}/threads/${tcc.thread}/comments/${tcc.comment}/reactions/${encodeURIComponent('👍')}`) }],
+  'GET /api/databases/:id/live': [{ byId: (id) => raw('GET', `/api/databases/${id}/live`, upgrade) }],
+  'GET /api/linked-views/:id': [{ byId: (id) => rest('GET', `/api/linked-views/${id}?database=${tc.inner}`), other: 'link' }],
+  'PATCH /api/linked-views/:id': [{ byId: (id) => rest('PATCH', `/api/linked-views/${id}`, { ops: [{ op: 'add', view: { type: 'list', name: 'Ajan' } }] }), other: 'link' }],
+  'DELETE /api/linked-views/:id': [{ byId: (id) => rest('DELETE', `/api/linked-views/${id}?block=${linkBlock}&host=${plain}`), other: 'link' }],
+  'GET /api/invites': [{ lists: () => rest('GET', '/api/invites') }],
+  'GET /api/resolve/:ref': [{ byId: (id) => rest('GET', `/api/resolve/${refOf(id)}`), ids: ['row'] }],
+  'GET /api/rooms/:id': [{ byId: (id) => raw('GET', `/api/rooms/${id}`, upgrade) }],
+  'POST /api/files': [{ byId: (id) => raw('POST', `/api/files?page=${id}&name=ajan.txt`, { 'content-type': 'text/plain' }, new Uint8Array([1])) }],
+  'POST /api/files/copy': [
+    { byId: (id) => rest('POST', '/api/files/copy', { page: id, url: `/api/files/${plain}/${crypto.randomUUID()}` }) },
+    { byId: (id) => rest('POST', '/api/files/copy', { page: plain, url: `/api/files/${tc.template}/${id}` }), other: 'file' },
+  ],
+  'GET /api/tree': [{ lists: () => rest('GET', '/api/tree') }],
+  'GET /api/trash': [{ lists: () => rest('GET', '/api/trash') }],
+  'DELETE /api/trash/:id': [{ byId: (id) => rest('DELETE', `/api/trash/${id}`) }, { byId: (id) => rest('DELETE', `/api/trash/${id}`), other: 'trashed' }],
+  'GET /api/changes': [{ lists: () => rest('GET', '/api/changes') }, { lists: () => rest('GET', '/api/changes?rows=1') }],
+  'PUT /api/favorites/:pageId': [{ byId: (id) => rest('PUT', `/api/favorites/${id}`, {}) }],
+  'DELETE /api/favorites/:pageId': [{ byId: (id) => rest('DELETE', `/api/favorites/${id}`) }],
+};
+
+/**
+ * Every other /api route a token can reach (final review F2, P7-R113), with why it needs no census
+ * case: `session` (the route refuses every token with 403 *_session_required, checked below), or
+ * the reason it never names nor lists a page, a database or a row. With API above it must name every
+ * mounted /api route: a new route fails the coverage test until it is placed in one of the two.
+ */
+const API_OUTSIDE: Record<string, 'session' | string> = {
+  'GET /api/health': 'no caller, no page',
+  'POST /api/tokens': 'session',
+  'GET /api/tokens': "the caller's own tokens",
+  'DELETE /api/tokens/:id': 'a token id; a token may revoke only itself',
+  'GET /api/connections': "the caller's own AI connections",
+  'DELETE /api/connections/:id': 'session',
+  'GET /api/users': 'people',
+  'GET /api/users/manage': 'people (emails only with read_user_email)',
+  'PATCH /api/users/:id': 'session',
+  'DELETE /api/invites/:id': 'session',
+  'GET /api/signups': 'session',
+  'POST /api/signups/:id/approve': 'session',
+  'POST /api/signups/:id/reject': 'session',
+  'PATCH /api/workspace': 'session',
+  'GET /api/workspace/usage': 'byte and row counts',
+  'GET /api/teamspaces': 'teamspaces and members, no page',
+  'POST /api/teamspaces': 'a new teamspace',
+  'GET /api/teamspaces/:id': 'a teamspace and its members, no page',
+  'PATCH /api/teamspaces/:id': "a teamspace's own settings",
+  'POST /api/teamspaces/:id/join': 'a membership',
+  'POST /api/teamspaces/:id/members': 'a membership',
+  'DELETE /api/teamspaces/:id/members/:userId': 'a membership',
+  'POST /api/teamspaces/:id/archive': "a teamspace's own state",
+  'POST /api/teamspaces/:id/restore': "a teamspace's own state",
+  'POST /api/databases': 'creates a database; its parent is checked by pageAccess (as POST /api/pages, in the census)',
+  'GET /api/link-preview': 'an outside web address, never a page',
+  'POST /api/export/plan': 'session',
+  'POST /api/export/pages': 'session',
+  'POST /api/export/visible': 'session',
+  'POST /api/pages/titles': 'session',
+  'GET /api/inbox/count': 'session',
+  'POST /api/inbox/read': 'session',
+  'POST /api/inbox/archive': 'session',
+  'GET /api/workspace/maintenance': 'session',
+  'POST /api/workspace/maintenance': 'session',
+  'POST /api/workspace/rooms/reset': 'session',
+  'POST /api/workspace/files/reconcile': 'session',
+  'POST /api/import/runs': 'session',
+  'POST /api/import/runs/:id/keys': 'session',
+  'POST /api/import/runs/:id/discard': 'session',
+  'GET /api/import/status': 'session',
+  'GET /api/import/manifest': 'the import key only (a token gets 401 import_key_invalid); the run’s own items',
+  'POST /api/import/notion': 'the import key only (a token gets 401 import_key_invalid); reads the run’s own items back',
+  'POST /api/import/file': 'the import key only (a token gets 401 import_key_invalid); a file of the run',
+  'POST /api/import/users': 'the import key only (a token gets 401 import_key_invalid); people of the run',
+  'POST /api/import/batch': 'the import key only (a token gets 401 import_key_invalid); the run’s records',
 };
 
 /**
@@ -283,6 +392,8 @@ const DO_ROUTES: Record<string, string[] | string> = {
   // Plan 8: the Notion import. Its key is no token caller (no AuthUser, no Caller): the template rule never applies to it.
   importBatch: 'POST /api/import/batch: the import key’s writer of the run’s records (no Caller, the plain lock)',
   importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
+  dropCache: 'POST /api/workspace/rooms/reset: the owner’s web session (a token gets 403 workspace_session_required); writes nothing',
+  forget: 'POST /api/import/runs/:id/discard: the owner’s web session (a token gets 403 import_session_required); writes nothing',
   importSettle: 'POST /api/import/settle/:dbId: the import key only (a token gets 401 import_key_invalid)',
   importValues: 'GET /api/import/values/:dbId: the import key only (a token gets 401 import_key_invalid)',
   // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.
@@ -370,7 +481,7 @@ const MCP: Record<string, Case[]> = {
 
 /** The template content's own columns and grants: nothing the census sends may change them. */
 async function snapshot() {
-  const ids = Object.values(tc);
+  const ids = [...Object.values(tc), tcc.trashed];
   const pages = await env.DB.prepare(
     `SELECT id, title, trashed_at, parent_id, acl_id, perm_custom, edited_at FROM pages WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY id`,
   ).bind(JSON.stringify(ids)).all();
@@ -378,13 +489,15 @@ async function snapshot() {
   const children = await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids)).first('n');
   // The inline database's schema, views, layout and placement, and the linked views showing it (P7-R88: DO writes too).
   const dbs = await env.DB.prepare(`SELECT page_id, schema, views, layout, inline FROM databases WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY page_id`).bind(JSON.stringify(ids)).all();
-  const links = await env.DB.prepare(`SELECT COUNT(*) AS n FROM linked_views WHERE database_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids)).first('n');
+  const links = (await env.DB.prepare(`SELECT id, views, version, deleted_at FROM linked_views WHERE database_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all()).results;
   // Plan 7 Task 6: the template content's discussions and comments (bodies, resolution, reactions, deletion).
   const threads = await env.DB.prepare(`SELECT id, resolved_at, deleted_at, updated_at FROM comment_threads WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
   const comments = await env.DB.prepare(`SELECT id, body, reactions, edited_at, deleted_at FROM comments WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
   // Plan 7 Task 7: the files of template content.
   const files = await env.DB.prepare(`SELECT id, page_id FROM files WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
-  return { pages: pages.results, grants, children, dbs: dbs.results, links, threads: threads.results, comments: comments.results, files: files.results };
+  // Final review F2: favorites of template content (the owner's, set up below) stay as they are.
+  const favorites = await env.DB.prepare(`SELECT user_id, page_id, position FROM favorites WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY user_id, page_id`).bind(JSON.stringify([...ids, tcc.trashed])).all();
+  return { pages: pages.results, grants, children, dbs: dbs.results, links, threads: threads.results, comments: comments.results, files: files.results, favorites: favorites.results };
 }
 
 beforeAll(async () => {
@@ -402,7 +515,9 @@ beforeAll(async () => {
   const sub = await send('POST', '/api/pages', owner, { parent: { kind: 'page', id: tc.template }, title: 'Şablon alt sayfası', subpage_block: false });
   expect(sub.status, await sub.clone().text()).toBe(201);
   tc.sub = ((await json(sub)) as { page: { id: string } }).page.id;
-  const inner = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: tc.template }, title: 'Şablon tablosu', inline: true, properties: [], subpage_block: false });
+  const inner = await send('POST', '/api/databases', owner, {
+    parent: { kind: 'page', id: tc.template }, title: 'Şablon tablosu', inline: true, properties: [{ name: 'Kod', type: 'unique_id', config: { prefix: 'SBL' } }], subpage_block: false,
+  });
   expect(inner.status, await inner.clone().text()).toBe(201);
   tc.inner = ((await json(inner)) as { page: { id: string } }).page.id;
   const [row] = await rows(owner, tc.inner, [{ title: 'Şablon satırı' }]);
@@ -424,6 +539,16 @@ beforeAll(async () => {
   expect(up.status, await up.clone().text()).toBe(201);
   tcc.file = ((await up.json()) as { file: { id: string } }).file.id;
   await env.DB.prepare('INSERT INTO favorites (user_id, page_id, position) VALUES (?1, ?2, 0), (?1, ?3, 1)').bind(owner.id, tc.template, tc.sub).run();
+  // Final review F2: a linked view of the template's inline database, and a trashed page under the template.
+  const link = await send('POST', '/api/linked-views', owner, { host: plain, block: linkBlock, database: tc.inner });
+  expect(link.status, await link.clone().text()).toBeLessThan(300);
+  tcc.link = ((await json(link)) as { link: { id: string } }).link.id;
+  const gone = await send('POST', '/api/pages', owner, { parent: { kind: 'page', id: tc.template }, title: 'Şablonun çöpü', subpage_block: false });
+  tcc.trashed = ((await json(gone)) as { page: { id: string } }).page.id;
+  expect((await send('DELETE', `/api/pages/${tcc.trashed}`, owner)).status).toBe(200);
+  // A pending guest invite to a template sub-page (the owner's people screen names its page).
+  await env.DB.prepare(`INSERT INTO invites (token_hash, id, email, role, page_id, level, created_by, expires_at) VALUES (?1, ?2, 'davet@census.test', 'guest', ?3, 'view', ?4, ?5)`)
+    .bind(crypto.randomUUID(), crypto.randomUUID(), tc.sub, owner.id, Date.now() + 86_400_000).run();
   // A page the owner sees that mentions template content: its backlinks must never list it (P7-R68).
   const mentioner = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Şablona bağlanan' });
   const mid = ((await json(mentioner)) as { page: { id: string } }).page.id;
@@ -443,6 +568,33 @@ describe('template census (P7-R68)', () => {
     for (const [m, routes] of Object.entries(DO_ROUTES)) if (Array.isArray(routes)) for (const r of routes) expect(Object.keys(API), `${m} → ${r}`).toContain(r);
   });
 
+  it('lists every /api route a token can reach, or why it needs no case; the session-only ones refuse a token (final review F2)', async () => {
+    const shape = (route: string) => route.replace(/:[^/ ]+/g, ':');
+    const mounted = [...new Set(app.routes.filter((r) => r.path.startsWith('/api/') && r.method !== 'ALL').map((r) => `${r.method} ${r.path}`))];
+    const placed = new Set([...Object.keys(API), ...Object.keys(API_OUTSIDE)].map(shape));
+    expect(mounted.filter((r) => !placed.has(shape(r))), 'token-reachable /api routes outside the census').toEqual([]);
+    const known = new Set(mounted.map(shape));
+    expect([...Object.keys(API), ...Object.keys(API_OUTSIDE)].filter((r) => !known.has(shape(r))), 'census rows naming no mounted route').toEqual([]);
+    expect(Object.keys(API).filter((r) => r in API_OUTSIDE)).toEqual([]);
+    const refused: string[] = [];
+    for (const [route, why] of Object.entries(API_OUTSIDE)) {
+      if (why !== 'session') continue;
+      const [method, path] = route.split(' ') as [string, string];
+      const got = await rest(method, path.replace(/:[^/]+/g, () => crypto.randomUUID()), method === 'GET' || method === 'DELETE' ? undefined : {});
+      if (got.status !== 403 || !/session_required$/.test(got.code ?? '')) refused.push(`${route}: ${got.status} ${got.code}`);
+    }
+    expect(refused, 'routes said to be session-only that answer a token otherwise').toEqual([]);
+  });
+
+  it('visibleIdsStmt and visibleTitlesStmt leave template content out unless the caller opts in (P7-R113)', async () => {
+    const ids = [...Object.values(tc), plain];
+    const got = async (stmt: D1PreparedStatement) => (await stmt.all<{ id: string }>()).results.map((r) => r.id).sort();
+    expect(await got(visibleIdsStmt(env.DB, ids, owner.id))).toEqual([plain]);
+    expect(await got(visibleTitlesStmt(env.DB, ids, owner.id))).toEqual([plain]);
+    expect(await got(visibleIdsStmt(env.DB, ids, owner.id, { templates: true }))).toEqual([...ids].sort());
+    expect(await got(visibleTitlesStmt(env.DB, ids, owner.id, { templates: true }))).toEqual([...ids].sort());
+  });
+
   for (const [surface, table] of [['/v1', V1], ['MCP', MCP], ['token /api', API]] as const) {
     it(`every ${surface} surface answers template content as a missing page and lists none of it`, async () => {
       const before = await snapshot();
@@ -452,7 +604,7 @@ describe('template census (P7-R68)', () => {
         for (const [i, c] of cases.entries()) {
           if ('lists' in c) {
             const { text } = await c.lists();
-            for (const id of Object.values(tc)) if (text.includes(id)) problems.push(`${name}: lists ${id}`);
+            for (const id of [...Object.values(tc), tcc.trashed]) if (text.includes(id)) problems.push(`${name}: lists ${id}`);
             continue;
           }
           const missing = await c.byId(crypto.randomUUID());

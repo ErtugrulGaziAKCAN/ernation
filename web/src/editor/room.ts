@@ -1,19 +1,23 @@
-import { FRAGMENT, THREADS_MAP } from '@ernation/shared';
+import { EDITOR_SCHEMA_PARAM, EDITOR_SCHEMA_VERSION, FRAGMENT, holdAfterRefusals, THREADS_MAP, type RefusalProvider } from '@ernation/shared';
 import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
 import { deleteCopy } from '../page/unsynced';
 import { createRetry, createStale, hasNotice, judgeHello, loadCopy, noticeDropped, peekCopy, rememberEpoch, STAMP_KEY, takeNotice, takeNoticeName } from './room-epoch';
+import { reloadForUpdate } from './update-reload';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
 // right), the connection state the editor shows, and the room's own messages:
 // `readonly` / `writable` (the write right changed; a frozen room is read-only until a version
 // restore thaws it), `too_large` (the D1 copy stopped), `fits` (it is current again) and
-// `meta` (cover, lock, view options or comment options changed). Close code 4403 (no access any more) and
-// 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
-// reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
-// them when the socket is back.
+// `meta` (cover, lock, view options or comment options changed). Close code 4403 (no access any more),
+// 4404 (the page was deleted for good) and 4426 (the room needs a newer editor: the URL carries
+// EDITOR_SCHEMA_VERSION, P6-R77; the tab reloads, update-reload.ts) are final: no reconnect loop.
+// A refused threads write (4400) reconnects after 1 s, doubling to 30 s, until the room accepts this
+// client's edits or a socket stays open 10 s without one (shared rooms/refusals.ts).
+// Every other close reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and
+// merges them when the socket is back.
 //
 // Unsynced edits (F2): this browser's own updates count as unsynced until the room's state vector
 // (asked with `sv?`, answered `sv`) holds them. A room opened with `persistAs` also keeps its
@@ -40,8 +44,8 @@ export type RoomMessage =
   | ({ type: 'meta' } & PageMeta)
   | { type: 'hello'; roomsEpoch: string }
   | { type: 'sv'; id: number; sv: Map<number, number> };
-/** Why the room ended for good: the access was taken away, or the page was deleted. */
-export type RoomEnd = 'no_access' | 'deleted';
+/** Why the room ended for good: the access was taken away, the page was deleted, or this editor is older than the room's schema. */
+export type RoomEnd = 'no_access' | 'deleted' | 'update';
 
 /** A value that React (useSyncExternalStore) and plain code can read and follow. */
 export type Store<T> = { get(): T; subscribe(listener: () => void): () => void };
@@ -70,7 +74,10 @@ export type ProviderEvents = {
   disconnect(): void;
 };
 
-const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted' };
+const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted', 4426: 'update' };
+
+/** The room URL's query: the editor schema version this bundle was built with (P6-R77). */
+export const ROOM_PARAMS: Record<string, string> = { [EDITOR_SCHEMA_PARAM]: String(EDITOR_SCHEMA_VERSION) };
 
 /**
  * The connection state from the provider's events: `connecting` until the first sync, then
@@ -180,6 +187,8 @@ export type Room = {
   ackDropped(): void;
   /** A copy found stale after it was open (the room was rolled back while this page was open): the page must reload. */
   stale: Store<boolean>;
+  /** The room refused this socket for the owner's maintenance (close 1013, P8-R105) and no hello came since: the page says so. */
+  maintenance: Store<boolean>;
   /** Resolves once the IndexedDB copy (if any) is in the document. */
   loaded: Promise<void>;
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
@@ -379,6 +388,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   const persistAs = opts.persistAs;
   const dropped = createStore(!!persistAs && hasNotice(persistAs));
   const stale = createStore(false);
+  const maintenance = createStore(false);
   // The room's hello (its rooms epoch) decides whether the device's copy may open (room-epoch.ts).
   let gotHello: (epoch: string) => void = () => {};
   const hello = new Promise<string | null>((resolve) => (gotHello = resolve));
@@ -440,12 +450,25 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
-        params: claim,
+        // The editor's schema version (P6-R77) and the epoch this document claims (Plan 8, P8-R83).
+        params: async () => {
+          const claimed = await claim();
+          // The library calls `connect()` again once this resolves, which switches a destroyed provider
+          // back on: a room given back before its first connect (or while it asks) must never open a
+          // socket, so a destroyed room's answer never comes.
+          if (closed) await new Promise<never>(() => undefined);
+          return { ...ROOM_PARAMS, ...claimed };
+        },
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
   window.addEventListener('pagehide', provider._unloadHandler);
   const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
+  const refusals = holdAfterRefusals(provider as unknown as RefusalProvider);
+  // A newer editor is needed (4426): the tab reloads for the current bundle, at most once a minute.
+  const offEnded = ended.subscribe(() => {
+    if (ended.get() === 'update') reloadForUpdate();
+  });
   const listeners = new Set<(msg: RoomMessage) => void>();
   let refusedFull = false;
   const tracker = trackUnsynced(doc, {
@@ -469,18 +492,29 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     markStale: () => stale.set(true),
   });
   const retry = createRetry(provider as unknown as { shouldConnect: boolean; connect(): unknown }, () => !closed);
-  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch (back off).
+  // 4410: the room refused this document's epoch; 1011: the room could not read its epoch; 1013: the
+  // owner's maintenance (P8-R105). The room accepted the socket before closing it, so the library would
+  // try again within 100 ms: both back off (1 s doubling up to 30 s) until a hello.
   const onClose = (e: { code?: number } | null) => {
     if (e?.code === 4410) goStale();
     else if (e?.code === 1011) retry.failed();
+    else if (e?.code === 1013) {
+      maintenance.set(true);
+      retry.failed();
+    }
   };
   provider.on('connection-close', onClose as never);
+  // The room's state vector covers this document's edits: it accepted them, so a 4400 backoff ends.
+  const offAccepted = tracker.unsynced.subscribe(() => {
+    if (!tracker.unsynced.get()) refusals.accepted();
+  });
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
     if (!msg) return;
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
     if (msg.type === 'hello') {
       retry.ok();
+      maintenance.set(false);
       gotHello(msg.roomsEpoch);
       rememberEpoch(opts.account ?? null, msg.roomsEpoch);
       // The copy is open already (offline start, or the room was rolled back while this page was
@@ -510,7 +544,9 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
     (provider.ws as RoomSocket | null)?.drop();
   };
   window.addEventListener('offline', onOffline);
-  const onOnline = () => reconnectNow(provider as unknown as Reconnectable);
+  const onOnline = () => {
+    if (!refusals.held()) reconnectNow(provider as unknown as Reconnectable);
+  };
   window.addEventListener('online', onOnline);
   return {
     doc,
@@ -528,6 +564,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       dropped.set(false);
     },
     stale,
+    maintenance,
     keepsLocal: () => tracker.unsynced.get() && !refusedFull && !stale.get(),
     async rereadLocal() {
       await loaded;
@@ -562,6 +599,9 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       provider.off('connection-close', onClose as never);
       tracker.stop();
       stop();
+      refusals.stop();
+      offAccepted();
+      offEnded();
       listeners.clear();
       if (local) void (local as IndexeddbPersistence).destroy().catch(() => undefined);
       provider.destroy();

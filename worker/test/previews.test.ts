@@ -1,4 +1,4 @@
-import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import type { Block, Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
@@ -7,7 +7,7 @@ import { PREVIEW_BLOCKS, PREVIEW_BYTES } from '../src/pages/previews';
 
 /** The rows read pinned for 50 previews (measured, spec §12). */
 const PREVIEWS_50_ROWS = 370;
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids ≤ 50 } answers the first ~2 KB
@@ -241,5 +241,71 @@ describe('POST /api/pages/previews', () => {
     // pages' access columns (by id, then from the materialized set), one rank for their one ACL, and
     // each visible body by id after it; the blocks are expressions, no rows.
     expect(counting.rowsRead()).toBeLessThanOrEqual(PREVIEWS_50_ROWS);
+  });
+});
+
+// A preview masks references to pages its reader cannot see, for every caller (final review F3,
+// P7-R113): a mention, a link and a sub-page block of a hidden page read exactly as ones of a page
+// that does not exist, with neither id nor title, for a web session and for an access token alike.
+describe('POST /api/pages/previews masks hidden references', () => {
+  const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
+  const naming = (id: string): Block[] =>
+    [
+      { id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Bak: ', styles: {} }, mention(id, 'Gizli plan'), { type: 'link', href: `/p/${id}`, content: [{ type: 'text', text: 'bağ', styles: {} }] }], children: [] },
+      { id: crypto.randomUUID(), type: 'subpage', props: { pageId: id, label: 'Gizli plan' }, children: [] },
+    ] as unknown as Block[];
+  /** The answer without block ids, which differ between two pages. */
+  const shape = (a: Answer) => JSON.stringify(a.previews.map((p) => p.blocks)).replaceAll(/"id":"[0-9a-f-]{36}",?/g, '');
+
+  it('a web session and a token read a hidden page mention as a missing one; a visible one stays, by id only (P5b-R45)', async () => {
+    const secret = await pageFor([], 'Gizli plan');
+    const open = await pageFor([[bea, 'view']], 'Açık plan');
+    const named = await pageFor([[bea, 'view']], 'Gizliye bakan');
+    const none = await pageFor([[bea, 'view']], 'Yoğa bakan');
+    const seen = await pageFor([[bea, 'view']], 'Açığa bakan');
+    await withBody(named, naming(secret));
+    await withBody(none, naming(crypto.randomUUID()));
+    await withBody(seen, naming(open));
+    const token = await mintToken(bea);
+    const asToken = async (ids: string[]) => {
+      const res = await SELF.fetch(`${ORIGIN}/api/pages/previews`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) });
+      return res;
+    };
+    for (const [who, read] of [
+      ['session', (ids: string[]) => previews(bea, ids)],
+      ['token', asToken],
+    ] as const) {
+      const a = (await (await read([named])).json()) as Answer;
+      const b = (await (await read([none])).json()) as Answer;
+      const text = JSON.stringify(a);
+      expect(text, who).not.toContain(secret);
+      expect(text, who).not.toContain('Gizli plan');
+      expect(shape(a), who).toBe(shape(b));
+      const c = JSON.stringify(await (await read([seen])).json());
+      expect(c, who).toContain(open);
+      // A visible page's reference stays, by its id only: a title stored before P5b-R45 is not served (the card draws the reader's).
+      expect(c, who).not.toContain('Gizli plan');
+    }
+  });
+
+  it('previews naming no page still answer in one D1 call after the session; naming pages costs one more', async () => {
+    const plain = await pageFor([[ali, 'view']], 'Düz');
+    await withBody(plain, [para('Sadece yazı')]);
+    const hidden = await pageFor([], 'Gizli');
+    const ref = await pageFor([[ali, 'view']], 'Bakan');
+    await withBody(ref, naming(hidden));
+    for (const [ids, calls] of [[[plain], 2], [[plain, ref], 3]] as const) {
+      const counting = countingDb(e.DB);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/api/pages/previews`, { method: 'POST', headers: { cookie: ali.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) }),
+        { ...e, DB: counting.db } as never,
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      expect(JSON.stringify(await res.json())).not.toContain(hidden);
+      expect(counting.calls()).toBe(calls);
+    }
   });
 });

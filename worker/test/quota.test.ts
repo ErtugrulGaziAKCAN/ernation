@@ -1,5 +1,5 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
-import { ALL_CAPABILITIES, type Schema, type SearchInput } from '@ernation/shared';
+import { ALL_CAPABILITIES, EDITOR_SCHEMA_VERSION, type Schema, type SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
 import { runTool } from '../src/mcp/tools';
@@ -1147,6 +1147,45 @@ describe('D1 rows of an export (Plan 6 Task 9, spec §12)', () => {
   });
 });
 
+describe('D1 rows of a page open with backlinks (P6-R78, spec §12)', () => {
+  /** `n` pages of the open teamspace (the member sees them) or of the closed one (hidden from the member) linking to `to`. */
+  const linkers = (to: string, n: number, hidden: boolean) =>
+    env.DB.batch([
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO pages (id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, 'teamspace', 'teamspace', ?2, ?3, 'Bağlayan ' || i, '', '', ?4, ?5, ?4, ?5 + i FROM n`,
+      ).bind(n, hidden ? arsiv : genel, hidden ? `t:${arsiv}` : `t:${genel}`, owner.id, Date.now()),
+      env.DB.prepare(`INSERT INTO page_links (from_id, to_id) SELECT id, ?1 FROM pages WHERE title LIKE 'Bağlayan %' AND id NOT IN (SELECT from_id FROM page_links WHERE to_id = ?1) AND space_id = ?2`)
+        .bind(to, hidden ? arsiv : genel),
+    ]);
+
+  it('a hub page linked from 2,000 visible pages: the count stops at 100 ("99+"), and the open reads a bounded number of rows', async () => {
+    const hub = await insertPage({ title: 'Merkez', createdBy: owner.id, teamspace: genel });
+    await linkers(hub, 2000, false);
+    const { rows, body } = await rowsOf(`/api/pages/${hub}`, member);
+    expect(body.page.backlinks.count).toBe(100);
+    expect(body.page.backlinks.first).toHaveLength(20);
+    // The same page with nothing linking to it: what the open reads besides the backlinks.
+    const lone = await insertPage({ title: 'Yalnız', createdBy: owner.id, teamspace: genel });
+    const base = (await rowsOf(`/api/pages/${lone}`, member)).rows;
+    console.log(`page open, hub with 2,000 visible backlinks: ${rows} rows read (${base} without links)`);
+    // Measured 519 over the base: 100 links, their pages, a probe of the reader's ACLs each, then the
+    // capped set read twice (the count, the newest 20). It no longer grows with the links (2,000 read 4,058 before).
+    expect(rows - base).toBeLessThanOrEqual(600);
+  });
+
+  it('a hub page linked from 2,000 pages the reader cannot see: the open still reads a bounded number of rows and counts none', async () => {
+    const hub = await insertPage({ title: 'Gizli merkez', createdBy: owner.id, teamspace: genel });
+    await linkers(hub, 2000, true);
+    const { rows, body } = await rowsOf(`/api/pages/${hub}`, member);
+    expect(body.page.backlinks.count).toBe(0);
+    console.log(`page open, hub with 2,000 hidden backlinks: ${rows} rows read`);
+    // At most BACKLINKS_SCAN (500) links are looked at, each with its page: ≤ ~1,000 rows plus the open's own.
+    expect(rows).toBeLessThanOrEqual(1_200);
+  });
+});
+
 describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
   it('200 rows in the cells form read and write what Plan 5\'s rows form does (+ the listable people): ≤ 2,700 read, ≤ 9.1 written a row, 2 D1 calls warm; the Worker makes 1 D1 call and 1 DO call', async () => {
     const caller = { id: owner.id, role: owner.role };
@@ -1219,7 +1258,7 @@ describe('the import lock (Plan 8 Task 1, F6)', () => {
   }
   const patch = (who: Who, id: string, title: string) =>
     measured(who, `/api/pages/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
-  const upgrade = (who: Who, id: string) => measured(who, `/api/rooms/${id}`, { headers: { upgrade: 'websocket' } });
+  const upgrade = (who: Who, id: string) => measured(who, `/api/rooms/${id}?schema=${EDITOR_SCHEMA_VERSION}`, { headers: { upgrade: 'websocket' } });
 
   // Measured on the base of Plan 8 Task 1 (d501518, no lock) with this very probe (a fresh member in
   // their own new teamspace), four runs: write 65–76 rows in 2 D1 calls, upgrade 13–15, recheck 17–21.
@@ -1339,7 +1378,7 @@ describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
       await inst.onLoad(); // the first load stores the page's seed
       const wake = await measure(() => inst.onLoad());
       const sent: string[] = [];
-      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now(), schema: EDITOR_SCHEMA_VERSION });
       const connect = () => {
         const fake = { id: 'c' + Math.random(), state: undefined, readyState: 1, send: (m: unknown) => void sent.push(String(m)), close() {}, setState(v: unknown) { (this as { state: unknown }).state = v; } };
         return inst.onConnect(fake as never, { request: new Request('https://ernation.test/', { headers: { [IDENTITY_HEADER]: identity } }) } as never);
@@ -1350,7 +1389,8 @@ describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
     });
     expect(rows.wake).toEqual({ rows: 0, calls: 0 });
     expect(rows.first.calls).toBe(1);
-    expect(rows.first.rows).toBeLessThanOrEqual(2);
+    // The epoch and the maintenance flag in one read (P8-R101): at most both rows and their lookup.
+    expect(rows.first.rows).toBeLessThanOrEqual(3);
     expect(rows.second).toEqual(rows.first);
     expect(rows.hellos).toBe(2);
   });

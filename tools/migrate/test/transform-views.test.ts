@@ -205,12 +205,25 @@ describe('transformViews', () => {
     expect(reports(ctx, 'view:')).toEqual([{ kind: 'manual', object: DB_TASKS, what: 'view:unreadable' }]);
   });
 
-  it('a view that does not read is reported with its name and type, and a database keeps one view', () => {
+  // Review 13: one item per skipped view (its id, never its name), so verify can count them.
+  it('a view that does not read is reported with its id and type (one item each), and a database keeps one view', () => {
     const { ctx, schema } = setup();
     const odd = { object: 'view', id: 'f4000000-0000-4000-8000-000000000004', name: 'Garip', type: 'board', filter: { property: 'yok', checkbox: { equals: true } }, sorts: [] };
-    const out = transformViews([odd], 'rest', schema, ctx, DB_TASKS);
+    const out = transformViews([odd, { object: 'view', id: 'f4000000-0000-4000-8000-000000000005' }, { object: 'view', id: 'f4000000-0000-4000-8000-000000000006' }], 'rest', schema, ctx, DB_TASKS);
     expect(out.map((v) => v.type)).toEqual(['table']);
-    expect(reports(ctx, 'view:')).toEqual([{ kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'Garip (board)' }]);
+    expect(reports(ctx, 'view:')).toEqual([
+      { kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'f4000000-0000-4000-8000-000000000004:skipped:board' },
+      { kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'f4000000-0000-4000-8000-000000000005:skipped:?' },
+      { kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'f4000000-0000-4000-8000-000000000006:skipped:?' },
+    ]);
+  });
+
+  it('a view with quick filters ErNation has no place for is reported view:quick_filters', () => {
+    const { ctx, schema } = setup();
+    const quick = { ...BOARD_REST, quick_filters: { st1: { status: { equals: 'Bitti' } } } };
+    const [view] = transformViews([quick, { ...BOARD_REST, id: 'f5000000-0000-4000-8000-000000000005', quick_filters: {} }], 'rest', schema, ctx, DB_TASKS);
+    expect(view).toMatchObject({ type: 'board' });
+    expect(reports(ctx, 'view:quick')).toEqual([{ kind: 'unsupported', object: DB_TASKS, what: 'view:quick_filters', detail: VIEW }]);
   });
 
   it('a database with templates gets one database:template and one page:layout report', () => {

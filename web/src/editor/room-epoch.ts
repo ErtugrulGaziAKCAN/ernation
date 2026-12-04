@@ -57,6 +57,23 @@ export function peekCopy(name: string): Promise<CopyPeek> {
   });
 }
 
+let staleHolds = 0;
+
+/**
+ * While this tab runs the owner's room reset (Settings, P8-R101 item 3), its own open rooms close with
+ * 4410 too: a tab reload would end the reset's loop, so a stale page reopens in place (no copy) instead.
+ * Returns the release; a second call of it does nothing.
+ */
+export function holdStaleReloads(): () => void {
+  staleHolds++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    staleHolds--;
+  };
+}
+
 /** A page reloads for a 4410 at most once in this long, and at most `STALE_RELOAD_MAX` times in ten of these. */
 export const STALE_RELOAD_WINDOW_MS = 60_000;
 const STALE_RELOAD_MAX = 3;
@@ -78,6 +95,7 @@ function reloadsOf(page: string, now: number): number[] {
  * sessionStorage, per page, says it already reloaded three times in ten minutes.
  */
 export function shouldReloadForStale(now = Date.now(), page = ''): boolean {
+  if (staleHolds > 0) return false;
   try {
     const at = (history.state as { ernStaleAt?: unknown } | null)?.ernStaleAt;
     if (typeof at === 'number' && now - at < STALE_RELOAD_WINDOW_MS) return false;

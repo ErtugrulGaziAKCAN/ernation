@@ -1,6 +1,7 @@
+import { bumpRoomsEpoch } from '../src/changes';
 import { env, runInDurableObject } from 'cloudflare:test';
 import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
-import { FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
+import { EDITOR_SCHEMA_VERSION, FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import type { Env } from '../src/env';
@@ -54,9 +55,11 @@ describe('the rooms epoch in the hello', () => {
     const id = await insertPage({ title: 'Oda', createdBy: owner.id, teamspace: ts });
     const first = await hello(id);
     expect(first.custom[0]).toEqual({ type: 'hello', roomsEpoch: '1' });
-    await e.DB.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'`).run();
+    await bumpRoomsEpoch(e.DB).run();
+    const bumped = (await e.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<string>('value'))!;
+    expect(bumped).toMatch(/^[0-9a-f]{16}$/);
     const second = await hello(id);
-    expect(second.custom[0]).toEqual({ type: 'hello', roomsEpoch: '2' });
+    expect(second.custom[0]).toEqual({ type: 'hello', roomsEpoch: bumped });
     first.close();
     second.close();
   });
@@ -133,7 +136,7 @@ describe('an epoch the room cannot read (P8-R84 F5)', () => {
         close: (code: number, reason: string) => void closes.push([code, reason]),
         setState(v: unknown) { (this as { state: unknown }).state = v; },
       };
-      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now(), schema: EDITOR_SCHEMA_VERSION });
       // D1 fails for the epoch lookup only.
       holder.env = { ...live, DB: new Proxy(live.DB, { get: (t, p) => (p === 'prepare' ? () => { throw new Error('D1 unavailable (test)'); } : Reflect.get(t, p)) }) };
       try {

@@ -581,7 +581,8 @@ type SettleOutcome = { state: 'done' | 'waiting' | 'budget'; problems: SettlePro
 /**
  * POST /api/import/settle/:db until `done` for every database of a relation component whose loaded
  * content changed since it was last settled (review M2: a rollup reads the other databases of its
- * component), keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
+ * component), then once more for each (Task 11: the second pass reads the others' settled values),
+ * keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
  * window unless `settleNow`; the cursor is kept in `map/settle.json`, so a stop resumes mid-database.
  */
 const SETTLE_PROBLEMS = 'settle-problems.json';
@@ -591,9 +592,15 @@ async function writeSettleProblems(dir: string, problems: SettleProblem[]): Prom
   await writePrivate(join(dir, 'report', SETTLE_PROBLEMS), `${JSON.stringify(problems, null, 2)}\n`);
 }
 
+/** Settle passes over one relation component at most (P8-R99). */
+export const SETTLE_MAX_PASSES = 10;
+
 async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: ErnationClient, now: () => number): Promise<SettleOutcome> {
   const known = join(ctx.dir, 'report', SETTLE_PROBLEMS);
   const problems: SettleProblem[] = existsSync(known) ? (JSON.parse(readFileSync(known, 'utf8')) as SettleProblem[]) : [];
+  const addProblem = (item: SettleProblem) => {
+    if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+  };
   const keysOf = new Map<string, string[]>();
   const componentOf = new Map<string, string[]>();
   for (const r of records) {
@@ -625,38 +632,70 @@ async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: E
   const open = () => ctx.settleNow === true || inSettleWindow(now(), ctx.config.settleWindow);
   if (!open()) return { state: 'waiting', problems };
   const progressPath = join(ctx.dir, 'map', 'settle.json');
-  const progress: Record<string, { digest: string; cursor: string | null }> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
-  for (const { db, digest } of needs) {
-    let cursor = progress[db]?.digest === digest ? progress[db]!.cursor : null;
-    for (;;) {
-      if (!open()) return { state: 'waiting', problems };
-      if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
-      const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
-      if (res.status !== 200) {
-        const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
-        throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
-      }
-      const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
-      const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
-      await ctx.ledger.addRowsWritten(rows);
-      // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
-      if ((b.problems ?? []).length > 0) {
-        for (const p of b.problems!) {
-          const item = { db, row: p.row, property: p.property, code: p.code };
-          if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+  /** Per database: its component's digest, the pass it is at (from 1), the step's cursor and the rows each pass wrote. */
+  type Progress = { digest: string; cursor: string | null; pass?: number; wrote?: number[] };
+  const progress: Record<string, Progress> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
+  const save = () => writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
+  // A component (databases joined by relations) is settled pass after pass until a pass changes no
+  // row (P8-R99, review 7): a rollup reads the others' values, and a chain of them needs one pass per
+  // link. A database alone needs one pass (the server repeats its own passes for a self relation). At
+  // most SETTLE_MAX_PASSES; a component still changing then is listed (settle_not_converged).
+  const byComponent = new Map<string, string[]>();
+  for (const { db, digest } of needs) byComponent.set(digest, [...(byComponent.get(digest) ?? []), db]);
+  for (const [digest, dbs] of byComponent) {
+    const alone = dbs.length === 1 && (componentOf.get(dbs[0]!) ?? [dbs[0]!]).length === 1;
+    let converged = false;
+    for (let pass = 1; pass <= SETTLE_MAX_PASSES && !converged; pass++) {
+      let wrote = 0;
+      for (const db of dbs) {
+        const saved = progress[db]?.digest === digest ? progress[db]! : null;
+        const at = saved?.pass ?? 1;
+        if (at > pass) {
+          wrote += saved?.wrote?.[pass] ?? 0;
+          continue;
         }
-        await writeSettleProblems(ctx.dir, problems);
+        let cursor = at === pass ? (saved?.cursor ?? null) : null;
+        const counts = [...(saved?.wrote ?? [])];
+        counts[pass] = at === pass ? (counts[pass] ?? 0) : 0;
+        for (;;) {
+          if (!open()) return { state: 'waiting', problems };
+          if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
+          const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
+          if (res.status !== 200) {
+            const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
+            throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
+          }
+          const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
+          const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
+          await ctx.ledger.addRowsWritten(rows);
+          counts[pass] = (counts[pass] ?? 0) + rows;
+          // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
+          if ((b.problems ?? []).length > 0) {
+            for (const p of b.problems!) addProblem({ db, row: p.row, property: p.property, code: p.code });
+            await writeSettleProblems(ctx.dir, problems);
+          }
+          if (b.done) {
+            progress[db] = { digest, cursor: null, pass: pass + 1, wrote: counts };
+            await save();
+            break;
+          }
+          cursor = b.cursor ?? null;
+          progress[db] = { digest, cursor, pass, wrote: counts };
+          await save();
+        }
+        wrote += counts[pass] ?? 0;
       }
-      if (b.done) {
-        await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
-        delete progress[db];
-        await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
-        break;
-      }
-      cursor = b.cursor ?? null;
-      progress[db] = { digest, cursor };
-      await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
+      converged = alone || (pass >= 2 && wrote === 0);
     }
+    if (!converged) {
+      for (const db of dbs) addProblem({ db, row: '', property: '', code: 'settle_not_converged' });
+      await writeSettleProblems(ctx.dir, problems);
+    }
+    for (const db of dbs) {
+      await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
+      delete progress[db];
+    }
+    await save();
   }
   return { state: 'done', problems };
 }
@@ -737,6 +776,8 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
       previousPositions: new Map(Object.entries(positions)),
       loaded: (k) => ctx.ledger.get(k)?.stage === 'loaded',
       ...(ctx.gone ? { gone: ctx.gone } : {}),
+      // F11: the prefixes the user picked after preflight listed Notion's.
+      ...(Object.keys(ctx.config.uidPrefixes ?? {}).length > 0 ? { uidPrefixes: new Map(Object.entries(ctx.config.uidPrefixes)) } : {}),
     },
     extras,
   );
@@ -791,14 +832,26 @@ export const CLOSE_RELATIONS_FILE = 'close-relations-dropped.json';
 /**
  * The close answer's `relations_dropped` (Task 4: relation ids that still named no page at close,
  * dropped by the server) into `report/close-relations-dropped.json` for verify and the owner. The
- * answer comes from the owner's close in Settings, saved to a file. Returns how many were dropped.
+ * answer comes from the owner's close in Settings ("JSON'u kopyala"), saved to a file. Returns how many
+ * were dropped. Refused (review round 1): an answer that is not a closed run's, a malformed
+ * `relations_dropped`, and the answer of another run than the one preflight saw open on this run's
+ * target (`map/import-run.json`), so staging's answer never lands in the live run's report.
  */
 export async function recordCloseAnswer(dir: string, answer: unknown): Promise<number> {
-  const raw = (answer as { relations_dropped?: { count?: unknown; items?: unknown } } | null)?.relations_dropped;
-  const dropped = {
-    count: typeof raw?.count === 'number' && Number.isInteger(raw.count) && raw.count >= 0 ? raw.count : 0,
-    items: Array.isArray(raw?.items) ? raw.items : [],
-  };
+  const a = answer as { run?: { id?: unknown; state?: unknown }; relations_dropped?: { count?: unknown; items?: unknown } | null } | null;
+  if (!a || typeof a !== 'object' || typeof a.run?.id !== 'string' || a.run.state !== 'closed') {
+    throw new MigrateError('close_answer_invalid', "Kapatma yanıtı kapanmış bir taşımanın değil: Ayarlar › Notion'dan taşıma › JSON'u kopyala ile alınmalı.");
+  }
+  const raw = a.relations_dropped ?? null;
+  if (raw !== null && (typeof raw !== 'object' || !(typeof raw.count === 'number' && Number.isInteger(raw.count) && raw.count >= 0) || !Array.isArray(raw.items))) {
+    throw new MigrateError('close_answer_invalid', 'Kapatma yanıtının relations_dropped alanı bozuk.');
+  }
+  const seen = join(dir, 'map', 'import-run.json');
+  if (existsSync(seen)) {
+    const run = (JSON.parse(readFileSync(seen, 'utf8')) as { run?: string }).run;
+    if (run && run !== a.run.id) throw new MigrateError('close_answer_other_run', `Kapatma yanıtı başka bir taşımanın (${a.run.id}); bu çalıştırmanın taşıması ${run}.`);
+  }
+  const dropped = { count: raw ? (raw.count as number) : 0, items: raw ? (raw.items as unknown[]) : [] };
   await mkdir(join(dir, 'report'), { recursive: true, mode: 0o700 });
   await writePrivate(join(dir, 'report', CLOSE_RELATIONS_FILE), `${JSON.stringify(dropped, null, 2)}\n`);
   return dropped.count;

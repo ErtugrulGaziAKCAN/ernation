@@ -1,6 +1,6 @@
 import { abortAllDurableObjects, env, evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import {
-  blocksToMarkdown, blocksToText, FRAGMENT, markdownToBlocks, normalizeForSearch, readBlocks, writeBlocks, type Block,
+  blocksToMarkdown, blocksToText, EDITOR_SCHEMA_VERSION, FRAGMENT, markdownToBlocks, normalizeForSearch, readBlocks, writeBlocks, type Block,
 } from '@ernation/shared';
 import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
@@ -46,7 +46,7 @@ const conn = (uid: string) =>
   ({ id: `c-${uid}`, state: { uid, write: true }, readyState: 1, send() {}, close() {}, setState(this: { state: unknown }, v: unknown) { this.state = v; } }) as never;
 /** The upgrade request as the Worker route forwards it: with the caller's identity (rooms/access.ts). */
 const joinRequest = (uid: string) => new Request('https://ernation.test/', {
-  headers: { [IDENTITY_HEADER]: identityHeader({ uid, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() }) },
+  headers: { [IDENTITY_HEADER]: identityHeader({ uid, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now(), schema: EDITOR_SCHEMA_VERSION }) },
 });
 
 function varUint(n: number): number[] {
@@ -374,7 +374,8 @@ describe('PageRoom review fixes', () => {
     // markdown and text are about 4,000 characters a paragraph each; the search body is cut to 100,000.
     expect(json + 2 * 150 * 4_000 + 100_000).toBeGreaterThan(1_800_000);
     expect(flushStatements(env.DB, 'p', blocks, newClock())).toEqual([]);
-    expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(1);
+    // The maintenance guard, then the page's UPDATE (P8-R101).
+    expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(2);
   });
 
   it('a failing D1 copy is its own state: retried by the alarm with a backoff up to 15 min until it lands, never "too large"; snapshots retry on their own', async () => {
@@ -700,10 +701,11 @@ describe('the container block index (Plan 7 Task 5, migration 0030)', () => {
       return { baseline, add, inside, removed };
     });
     console.log(`BLOCK_INDEX_FLUSH ${JSON.stringify(measured)}`);
-    expect(measured.inside.statements).toBe(1);
-    // The copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
-    expect(measured.add.statements).toBe(3);
-    expect(measured.removed.statements).toBe(2);
+    // Each copy starts with the maintenance guard (P8-R101): one statement more than its writes.
+    expect(measured.inside.statements).toBe(2);
+    // The guard, the copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
+    expect(measured.add.statements).toBe(4);
+    expect(measured.removed.statements).toBe(3);
     // One row over the copy's own writes: an insert counts the row and its two indexes, a delete the row (measured).
     expect(measured.add.written - measured.inside.written).toBe(BLOCK_INDEX_INSERT_WRITES);
     expect(measured.removed.written - measured.inside.written).toBe(1);

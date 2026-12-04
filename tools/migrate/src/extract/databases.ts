@@ -46,7 +46,10 @@ export async function extractDatabase(w: Walk, id: string, via: 'root' | 'block'
         await w.store.write('data_sources', ds.id, ds);
         await extractRows(w, ds, id);
       }
-      if (!fresh) await extractViews(w, id);
+      // Views cached as references (an extract before views were read whole) are read again (review 13).
+      const cached = fresh ? await w.store.read<{ source?: string | null; views?: unknown[] | null }>('views', id) : null;
+      const partial = cached?.source === 'rest' && (cached.views ?? []).some((v) => typeof (v as { type?: unknown }).type !== 'string');
+      if (!fresh || partial) await extractViews(w, id);
     }
     return fresh ? null : db.last_edited_time;
   });
@@ -133,7 +136,11 @@ async function extractRow(w: Walk, row: NotionPage, ds: NotionDataSource, databa
     if (!found.tree && w.store.has('blocks', row.id)) found.tree = await w.store.read<NotionBlockTree[]>('blocks', row.id);
   }
   if (found.tree) {
-    w.rows.push({ row: row.id, database: databaseId, blocks: richTextBlockIds(found.tree) });
+    // A linked copy lists the same rows again: each row once (review 12).
+    if (!w.rowIds.has(row.id)) {
+      w.rowIds.add(row.id);
+      w.rows.push({ row: row.id, database: databaseId, blocks: richTextBlockIds(found.tree) });
+    }
     w.addTree(row.id, found.tree);
   }
   await pageFiles(w, row.id);

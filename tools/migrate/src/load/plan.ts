@@ -111,7 +111,7 @@ export function cutBody(pageId: string, blocks: Block[], report: ReportSink, sla
 
 // --- the extract -----------------------------------------------------------------------------------
 
-function readAll<T>(dir: string, kind: string): Map<string, T> {
+export function readAll<T>(dir: string, kind: string): Map<string, T> {
   const folder = join(dir, 'extract', kind);
   const out = new Map<string, T>();
   if (!existsSync(folder)) return out;
@@ -262,12 +262,79 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const reachedRow = (id: string) => reached === null || reached.since !== null || reached.rows.has(id);
   const trashed = extras.gone;
 
+  // A Notion linked database (Task 11 rehearsal): another database object over data sources whose own
+  // database (each data source's parent) is in the extract. It is no database of its own: its block on
+  // the host page becomes a linked view of that database (one per data source when it shows several,
+  // P8-R99), with the views Notion lists for it. Copies of a data source whose own database is outside
+  // the extract are one group (P8-R99): the first (a root first, else the lowest id) is the database,
+  // the others are linked views of it.
+  const linkedCopies = new Map<string, string[]>();
+  const rootIds = new Set(inventory.roots.map((r) => r.id));
+  const sourceOf = (ref: { id: string }) => dataSources.get(ref.id) ?? dataSources.get(uuidOf(ref.id) ?? '');
+  const ownerOf = (ds: { parent?: unknown }) => {
+    const raw = (ds.parent as { database_id?: unknown } | undefined)?.database_id;
+    return typeof raw === 'string' ? (uuidOf(raw) ?? raw) : null;
+  };
+  const orphanGroups = new Map<string, string[]>();
+  /** Partial copies → the data sources an extracted original holds (left to it). */
+  const partialCopies = new Map<string, Set<string>>();
+  for (const db of databases.values()) {
+    const refs = db.data_sources ?? [];
+    const sources = refs.map(sourceOf);
+    if (refs.length === 0 || sources.some((x) => !x)) continue;
+    if (sources.some((x) => ownerOf(x!) === db.id)) continue; // an original: it owns a data source
+    const held = sources.map((x) => {
+      const owner = databases.get(ownerOf(x!) ?? '');
+      return owner !== undefined && (owner.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === x!.id);
+    });
+    if (held.every(Boolean)) linkedCopies.set(db.id, sources.map((x) => x!.id));
+    else if (held.some(Boolean)) {
+      // A partial copy (P8-R103): it loads as a database over its unheld data sources; the held ones
+      // belong to their original (their rows load there), so its view of them is reported, not kept.
+      partialCopies.set(db.id, new Set(sources.filter((_, i) => held[i]).map((x) => x!.id)));
+      ctx.report.add({ kind: 'dropped', object: db.id, what: 'database:partial_copy', detail: sources.filter((_, i) => held[i]).map((x) => x!.id).join(',') });
+    } else if (sources.length === 1) orphanGroups.set(sources[0]!.id, [...(orphanGroups.get(sources[0]!.id) ?? []), db.id]);
+  }
+  for (const [ds, group] of orphanGroups) {
+    if (group.length < 2) continue;
+    const host = group.find((d) => rootIds.has(d)) ?? [...group].sort()[0]!;
+    for (const d of group) if (d !== host) linkedCopies.set(d, [ds]);
+  }
+  // A linked database that is itself a root (Task 11b, P8-R95 f) has no host page: it becomes a page
+  // of its own (its title, icon, cover and place) whose body is one linked view block.
+  const linkBlockOf = new Map<string, string>();
+  for (const dbId of linkedCopies.keys()) {
+    if (!rootIds.has(dbId)) continue;
+    const db = databases.get(dbId)!;
+    const block = uuidv5(`${dbId}:linked-root-view`);
+    linkBlockOf.set(dbId, block);
+    const author = (u: unknown) => (typeof (u as { id?: unknown } | undefined)?.id === 'string' ? (u as { id: string }) : { object: 'user' as const, id: inventory.roots.find((r) => r.id === dbId)!.owner });
+    pages.set(dbId, {
+      object: 'page',
+      id: dbId,
+      parent: db.parent,
+      icon: db.icon,
+      cover: db.cover,
+      created_time: db.created_time,
+      created_by: author(db.created_by) as ExtractPage['created_by'],
+      last_edited_time: db.last_edited_time,
+      last_edited_by: author(db.last_edited_by ?? db.created_by) as ExtractPage['last_edited_by'],
+      in_trash: db.in_trash === true,
+      is_locked: db.is_locked === true,
+      properties: { title: { id: 'title', type: 'title', title: db.title ?? [] } as ExtractPage['properties'][string] },
+    });
+    const at = { created_time: db.created_time, last_edited_time: db.last_edited_time };
+    trees.set(dbId, [{ object: 'block', id: block, type: 'child_database', has_children: false, in_trash: false, ...at, child_database: { title: titleText(db.title) }, children: [] } as unknown as ExtractTree]);
+  }
+
   // Databases: one ErNation database per data source (P8-R88).
   const liveDbs = new Map<string, DbEntry>();
   const dbOfDs = new Map<string, string>();
   const ernOf = new Map<string, string[]>();
   for (const db of databases.values()) {
-    const refs = db.data_sources ?? [];
+    if (linkedCopies.has(db.id)) continue;
+    const leftOut = partialCopies.get(db.id);
+    const refs = (db.data_sources ?? []).filter((r) => !leftOut?.has(uuidOf(r.id) ?? r.id));
     const ids = refs.map((ref, i) => (i === 0 ? db.id : uuidOf(ref.id) ?? ref.id));
     ernOf.set(db.id, ids);
     if (db.in_trash || gone.has(db.id) || !reachedDb(db.id)) {
@@ -315,38 +382,15 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
   const migrated = new Set([...plain.keys(), ...liveDbs.keys(), ...rows.keys()]);
 
   // Schemas (F3, F11, F12): unique-id prefixes in capitals, self two-way pairs as one pair.
-  const uidPrefixes = new Map(ctx.uidPrefixes ?? []);
-  for (const [dbId, { ds }] of liveDbs) {
-    if (uidPrefixes.has(dbId)) continue;
-    const uid = Object.values(ds.properties).find((p) => p.type === 'unique_id');
-    const prefix = (uid?.unique_id as { prefix?: unknown } | undefined)?.prefix;
-    if (typeof prefix === 'string' && prefix !== '' && prefix.toUpperCase() !== prefix) uidPrefixes.set(dbId, prefix.toUpperCase());
-  }
   const tctx: TransformCtx = createTransformCtx({
     origin: ctx.origin,
     people: new Map(ctx.people),
     migrated,
     report: ctx.report,
     inventory: { templates: inventory.templates, ...(inventory.date_formats ? { date_formats: inventory.date_formats } : {}) },
-    uidPrefixes,
+    uidPrefixes: uidPrefixesFor(liveDbs, ctx.uidPrefixes),
   });
-  indexDataSources([...liveDbs.values()].map((x) => x.ds), tctx);
-  const phaseA = new Map<string, Schema>();
-  const full = new Map<string, Schema>();
-  const prefixes = new Map<string, string | null>();
-  for (const [dbId, { ds }] of liveDbs) {
-    const s = transformSchema(ds, tctx);
-    phaseA.set(dbId, s.phaseA);
-    full.set(dbId, s.full);
-    prefixes.set(dbId, s.uidPrefix);
-  }
-  pairPartners(full, liveDbs);
-  // Unique ids stay in step with the full schema's prefix (the DO checks them equal).
-  for (const [dbId, s] of full) {
-    const uid = s.properties.find((p) => p.type === 'unique_id');
-    const a = phaseA.get(dbId)!.properties.find((p) => p.type === 'unique_id');
-    if (uid && a) a.config = uid.config;
-  }
+  const { phaseA, full, prefixes } = transformSchemas(liveDbs, tctx);
 
   // Where every block lives, and the original synced blocks.
   const blockOwner = new Map<string, string>();
@@ -357,8 +401,39 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
       if (b.type === 'synced_block' && (b.synced_block as { synced_from?: unknown } | undefined)?.synced_from == null) synced.set(b.id, b as unknown as NotionBlockTree);
     });
   }
+  // A link or mention of a linked copy goes to the page that holds its linked view (P8-R99): the copy's
+  // block sits in that page's body (a root copy is a page of its own, linked by its own id).
+  const aliases = new Map<string, string>();
+  for (const dbId of linkedCopies.keys()) {
+    if (linkBlockOf.has(dbId)) continue;
+    const host = blockOwner.get(dbId) ?? (() => {
+      const p = databases.get(dbId)!.parent as { type?: string; page_id?: string; block_id?: string };
+      if (p.type === 'page_id' && p.page_id) return uuidOf(p.page_id) ?? p.page_id;
+      if (p.type === 'block_id' && p.block_id) return blockOwner.get(uuidOf(p.block_id) ?? p.block_id);
+      return undefined;
+    })();
+    if (host !== undefined && migrated.has(host)) {
+      aliases.set(dbId, host);
+      migrated.add(dbId);
+    }
+  }
+  tctx.aliases = aliases;
   const inlineDatabases = new Set([...liveDbs.values()].filter((x) => x.first && x.db.is_inline).map((x) => x.ern));
-  const viewsOf = (defs: object[] | null, dbId: string): FullView[] => transformViews(defs, 'mcp', full.get(dbId) ?? { properties: [], sub_items: null }, tctx, dbId, full);
+  // A linked database's views as the REST extract read them (the inventory's are MCP's).
+  const restViews = new WeakSet<object[]>();
+  const linkedOverrides: Record<string, { type: 'linked_view'; data_source_id: string; data_source_ids?: string[] }> = {};
+  const linkedViewDefs: Record<string, object[]> = {};
+  for (const [dbId, sources] of linkedCopies) {
+    const block = linkBlockOf.get(dbId) ?? dbId;
+    linkedOverrides[block] = { type: 'linked_view', data_source_id: sources[0]!, ...(sources.length > 1 ? { data_source_ids: sources } : {}) };
+    const v = viewFiles.get(dbId);
+    if (v?.views) {
+      linkedViewDefs[block] = v.views;
+      if (v.source !== 'mcp') restViews.add(v.views);
+    }
+  }
+  const viewsOf = (defs: object[] | null, dbId: string): FullView[] =>
+    transformViews(defs, defs !== null && restViews.has(defs) ? 'rest' : 'mcp', full.get(dbId) ?? { properties: [], sub_items: null }, tctx, dbId, full);
   const bodies = new Map<string, ReturnType<typeof transformBlocks>>();
   const bodyOf = (pageId: string) => {
     let b = bodies.get(pageId);
@@ -367,8 +442,8 @@ export function buildRecords(dir: string, inventory: Inventory, ctx: PlanCtx, ex
         ...tctx,
         pageId,
         dataSources: tctx.dataSources,
-        overrides: inventory.overrides,
-        ...(inventory.views ? { views: inventory.views } : {}),
+        overrides: { ...linkedOverrides, ...inventory.overrides },
+        views: { ...linkedViewDefs, ...(inventory.views ?? {}) },
         inlineDatabases,
         synced,
         viewsOf,
@@ -779,7 +854,55 @@ function sortedRows(rows: Map<string, { page: ExtractPage; db: string }>) {
  * target (ids and names differ in encoding across Notion's answers); a self two-way relation is one
  * pair whose sides name each other (P7 Task 9b gives ErNation distinct self partners), never two.
  */
-function pairPartners(full: Map<string, Schema>, dbs: Map<string, { ds: NotionDataSource }>): void {
+/**
+ * Database id → its unique-id prefix: the one the user picked (`migrate.config.json` `uidPrefixes`,
+ * F11), else Notion's in capitals when Notion's has lower-case letters (a prefix kept as it is needs
+ * no entry). Shared by buildRecords and preflight.
+ */
+export function uidPrefixesFor(dbs: ReadonlyMap<string, { ds: NotionDataSource }>, picked?: ReadonlyMap<string, string>): Map<string, string> {
+  const out = new Map(picked ?? []);
+  for (const [dbId, { ds }] of dbs) {
+    if (out.has(dbId)) continue;
+    const uid = Object.values(ds.properties).find((p) => p.type === 'unique_id');
+    const prefix = (uid?.unique_id as { prefix?: unknown } | undefined)?.prefix;
+    if (typeof prefix === 'string' && prefix !== '' && prefix.toUpperCase() !== prefix) out.set(dbId, prefix.toUpperCase());
+  }
+  return out;
+}
+
+/**
+ * The Phase A and full schema of every database in `dbs` (ErNation id → its data source, every data
+ * source of the run registered by this call), self two-way pairs as one pair, Phase A's unique id in
+ * step with the full schema's prefix (the DO checks them equal), and each database's transform
+ * warnings (what preflight stops on). `tctx.uidPrefixes` comes from uidPrefixesFor. Shared by
+ * buildRecords and preflight, so both judge the same schemas.
+ */
+export function transformSchemas(
+  dbs: ReadonlyMap<string, { ds: NotionDataSource }>,
+  tctx: TransformCtx,
+): { phaseA: Map<string, Schema>; full: Map<string, Schema>; prefixes: Map<string, string | null>; warnings: Map<string, string[]> } {
+  indexDataSources([...dbs.values()].map((x) => x.ds), tctx);
+  const phaseA = new Map<string, Schema>();
+  const full = new Map<string, Schema>();
+  const prefixes = new Map<string, string | null>();
+  const warnings = new Map<string, string[]>();
+  for (const [dbId, { ds }] of dbs) {
+    const s = transformSchema(ds, tctx);
+    phaseA.set(dbId, s.phaseA);
+    full.set(dbId, s.full);
+    prefixes.set(dbId, s.uidPrefix);
+    if (s.warnings.length > 0) warnings.set(dbId, s.warnings);
+  }
+  pairPartners(full, dbs);
+  for (const [dbId, s] of full) {
+    const uid = s.properties.find((p) => p.type === 'unique_id');
+    const a = phaseA.get(dbId)!.properties.find((p) => p.type === 'unique_id');
+    if (uid && a) a.config = uid.config;
+  }
+  return { phaseA, full, prefixes, warnings };
+}
+
+function pairPartners(full: Map<string, Schema>, dbs: ReadonlyMap<string, { ds: NotionDataSource }>): void {
   for (const [dbId, schema] of full) {
     const raw = dbs.get(dbId)!.ds.properties;
     for (const p of schema.properties) {

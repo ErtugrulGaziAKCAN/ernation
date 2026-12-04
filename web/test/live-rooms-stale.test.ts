@@ -15,13 +15,14 @@ type Fake = {
   loaded: Promise<void>; provider: unknown; keepsLocal(): boolean; destroyed: boolean; destroy(): void;
 };
 const rooms: Fake[] = [];
+let nextLoaded: Promise<void> | null = null;
 function fakeRoom(): Fake {
   const r: Fake = {
     pending: store(true),
     ended: store<null | 'no_access' | 'deleted'>(null),
     status: store<'connecting' | 'synced' | 'reconnecting'>('reconnecting'),
     stale: store(false),
-    loaded: Promise.resolve(),
+    loaded: nextLoaded ?? Promise.resolve(),
     provider: { awareness: { getLocalState: () => ({}), setLocalState: vi.fn() } },
     keepsLocal: () => true,
     destroyed: false,
@@ -61,7 +62,7 @@ describe('a stale room nobody watches', () => {
     expect(live.isLive('p1')).toBe(false);
     expect(first.destroyed).toBe(true);
     expect(unsynced.hasUnsynced('p1')).toBe(false);
-    await vi.waitFor(() => expect(deleted).toEqual(['ern-page-u-p1']));
+    await vi.waitFor(() => expect(deleted).toEqual(['ern-v2-page-u-p1']));
     const second = live.acquireRoom('p1');
     expect(second).not.toBe(first);
     live.releaseRoom('p1');
@@ -79,6 +80,31 @@ describe('a stale room nobody watches', () => {
     live.acquireRoom('p9');
     live.releaseRoom('p9');
     expect(openedWith[0]!.persistAs).toBeUndefined();
-    expect(openedWith[1]!.persistAs).toBe('ern-page-u-p9');
+    expect(openedWith[1]!.persistAs).toBe('ern-v2-page-u-p9');
+  });
+
+  it('a room given back before its copy opened closes at once (the copy waits for a hello a left page never gets), unless a mark names edits on the device', async () => {
+    const live = await import('../src/editor/live-rooms');
+    live.setRoomsOwner('u');
+    nextLoaded = new Promise(() => undefined); // the copy is still waiting for the room's first hello
+    const gone = live.acquireRoom('p-gone') as unknown as Fake;
+    nextLoaded = null;
+    gone.pending.set(false);
+    live.releaseRoom('p-gone'); // e.g. "Kalıcı olarak sil": the page is left, then deleted
+    expect(live.isLive('p-gone')).toBe(false);
+    expect(gone.destroyed).toBe(true);
+    expect(deleted).toEqual([]); // its copy is untouched
+
+    // A page with edits still on the device keeps its room until the copy is in the document.
+    const unsynced = await import('../src/page/unsynced');
+    unsynced.setUnsyncedOwner('u');
+    unsynced.markUnsynced('p-kept', { pending: true, atRisk: false });
+    nextLoaded = new Promise(() => undefined);
+    const kept = live.acquireRoom('p-kept') as unknown as Fake;
+    nextLoaded = null;
+    kept.pending.set(false);
+    live.releaseRoom('p-kept');
+    expect(live.isLive('p-kept')).toBe(true);
+    expect(kept.destroyed).toBe(false);
   });
 });

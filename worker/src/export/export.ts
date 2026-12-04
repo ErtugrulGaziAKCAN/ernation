@@ -1,5 +1,5 @@
 import { atLeast, type Level } from '@ernation/shared';
-import { myAclsSql, pageRankInSql, pageSeenProbeSql, pageSeenSql, templateFreeSql, UUID } from '../acl/acl';
+import { myAclsSql, pageRankAtLeastProbeSql, pageRankInSql, pageSeenProbeSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 
@@ -119,32 +119,55 @@ export function idList(v: unknown, max: number): string[] {
 }
 
 /**
- * The bodies of the pages ?1 (a JSON array) that user ?2 can see, live, in id order, until the
+ * Which of the ids `p` user ?2 may export (P6-R78), as `/plan` lists them: live, visible at the export
+ * rank (a guest needs `full`, exportRankSql), and no template content unless the export starts inside
+ * a template: `root` (the parameter holding the export's root) is template content the caller can see at that rank.
+ * `vis` is `myAclsSql(?2, 'none')`: a row the ACLs do not give that rank counts through the caller's grant on
+ * it at the same rank (one primary-key probe, final review I1), so a guest exports a granted row only with `full`.
+ */
+const exportableSql = (p: string, role: string, root: string) => {
+  const rank = exportRankSql(role);
+  const inside = `EXISTS (SELECT 1 FROM pages t WHERE t.id = ${root} AND (t.template = 1 OR t.under_template = 1) AND +t.trashed_at IS NULL
+    AND ${pageRankAtLeastProbeSql('t', 'vis', '?2', rank)})`;
+  return `+${p}.trashed_at IS NULL AND ${pageRankAtLeastProbeSql(p, 'vis', '?2', rank)} AND ${notTemplateSql(p, inside)}`;
+};
+
+/** The export's root from a `pages` / `visible` body (P6-R78): an id, or null when absent; anything else is refused. */
+export function exportRoot(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string' || !UUID.test(v)) fail(400, 'invalid_request');
+  return v;
+}
+
+/**
+ * The bodies of the pages ?1 (a JSON array) that user ?2 may export (exportableSql, root ?4), in id order, until the
  * running sum of their `content_json` sizes in bytes passes ?3 (the first page comes even when it
  * alone is larger). Each body is embedded as JSON (`content`, the blocks), not as an escaped string:
  * re-escaping a quote-dense 1.8 MB body passed D1's 2,000,000-byte limit on a value (review I1).
  * A D1 body is at most MAX_CONTENT_JSON_BYTES (1.8 MB), so a page alone, or a chunk of ≤ 1.5 MB,
  * stays under it. `next`: the first id left for the next call. One row, `j`, built by D1.
  */
-export const PAGES_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')}),
+export const pagesSql = (role: string) => `WITH vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2', 'none')}),
   picked AS (
     SELECT p.id, p.title, p.content_json,
       SUM(COALESCE(length(CAST(p.content_json AS BLOB)), 0)) OVER (ORDER BY p.id) AS upto,
       ROW_NUMBER() OVER (ORDER BY p.id) AS k
     FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
-    WHERE +p.trashed_at IS NULL AND ${pageSeenSql('p', 'vis')}),
+    WHERE ${exportableSql('p', role, '?4')}),
   kept AS (SELECT id, title, content_json FROM picked WHERE upto <= ?3 OR k = 1 ORDER BY id)
   SELECT json_object(
     'pages', (SELECT json_group_array(json_object('id', id, 'title', title, 'content', CASE WHEN json_valid(content_json) THEN json(content_json) END)) FROM kept),
     'next', (SELECT MIN(id) FROM picked WHERE NOT (upto <= ?3 OR k = 1))) AS j`;
 
 /**
- * The ids of ?1 (a JSON array) user ?2 can see, live; an unknown id and a hidden one are both left
- * out. Both id lookups are driven from the list (`CROSS JOIN`, `+`): driven by the ACL index,
- * SQLite read every page of the caller's ACLs. A row the ACLs do not show is seen through the
+ * The ids of ?1 (a JSON array) user ?2 can see, live: plain visibility, as the page tree and the
+ * room apply it (a guest's `view`, template content included); an unknown id and a hidden one are
+ * both left out. The masking of page mentions in database cells (query.ts) uses this, never the
+ * export rule below: a mention is hidden only from someone who cannot see the page. Both id lookups
+ * are driven from the list (`CROSS JOIN`, `+`). A row the ACLs do not show is seen through the
  * caller's grant on it (one primary-key probe), not through every grant they hold (final review I1).
- * `titles`: each visible page's title by id (a body names pages by id only, P5b-R45: an export and a
- * version read show the titles of the pages their reader sees).
+ * `titles`: each visible page's title by id (a body names pages by id only, P5b-R45: a version read
+ * shows the titles of the pages its reader sees).
  */
 export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2', 'none')})
   SELECT json_object('visible', json_group_array(p.id), 'titles', json_group_object(p.id, COALESCE(p.title, ''))) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
@@ -155,3 +178,14 @@ export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2', 'none')}
  * visible, so a mention of one or a link to one in a returned value reads as missing.
  */
 export const VISIBLE_NO_TEMPLATES_SQL = `${VISIBLE_SQL} AND ${templateFreeSql('p')}`;
+
+/**
+ * The ids of ?1 (a JSON array) user ?2 may export (exportableSql, root ?3), with their titles (`titles`,
+ * P5b-R45: an export shows the titles of the pages its reader may export); an unknown id and a hidden
+ * one are both left out. Both id lookups are driven from the list (`CROSS JOIN`, `+`): driven by the
+ * ACL index, SQLite read every page of the caller's ACLs.
+ */
+export const visibleSql = (role: string) => `WITH vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2', 'none')})
+  SELECT json_object('visible', json_group_array(p.id), 'titles', json_group_object(p.id, COALESCE(p.title, ''))) AS j
+  FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
+  WHERE ${exportableSql('p', role, '?3')}`;

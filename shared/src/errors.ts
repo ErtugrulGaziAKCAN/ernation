@@ -151,6 +151,7 @@ export const ERRORS = {
 
   // Page rooms (live editing)
   websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
+  client_update_required: 'ErNation güncellendi. Düzenlemeye devam etmek için sayfayı yenileyin.',
   database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
 
   // Page content (REST and MCP)
@@ -251,6 +252,9 @@ export const ERRORS = {
   import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
   import_open: 'Açık bir taşıma zaten var.',
   import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  maintenance: 'ErNation bakımda: değişiklikler kısa bir süre kaydedilemez; okumak serbest. Bakım bitince yeniden deneyin.',
+  maintenance_required: 'Bu işlem yalnız bakım kipi açıkken yapılır (Ayarlar › Notion\'dan taşıma › Bakım).',
+  import_discarded: 'Bu taşıma atıldı; yeniden açılamaz. Yeni bir taşıma başlatılabilir.',
   import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
   import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',
   import_file_pending: 'Bu dosyanın yüklemesi sürüyor; biraz sonra yeniden gönderin.',

@@ -1,4 +1,4 @@
-import { aclRankSql, levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
+import { aclRankSql, levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql, templateFreeSql } from '../acl/acl';
 import { importCapSql } from '../import/lock';
 
 // Read side of the page tree (spec §6 sidebar, §7). Responses are JSON text
@@ -114,8 +114,9 @@ export const WORKSPACE_JSON = `json_object('name', (SELECT value FROM meta WHERE
  * no set order (the sidebar sorts siblings by position; an ORDER BY would cost
  * a row read per page). Rows read grow with the pages the caller sees (about
  * two per page, measured in test/quota.test.ts), not with the workspace.
+ * `noTemplates` (a token caller): no template content among its pages or favorites (P7-R68, final review F2).
  */
-export async function treeBody(db: D1Database, userId: string, role: string): Promise<string> {
+export async function treeBody(db: D1Database, userId: string, role: string, noTemplates: boolean): Promise<string> {
   const notGuest = `(SELECT role FROM users WHERE id = ?1) <> 'guest'`;
   // Teamspace checks probe the teamspaces table itself (a probe into a CTE counts as a row read).
   const member = (ts: string) => `${ts} IN (SELECT teamspace_id FROM teamspace_members WHERE user_id = ?1)`;
@@ -155,7 +156,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
                   ELSE NULL END AS top_in_sidebar
          FROM acl_space a CROSS JOIN pages p ON p.acl_id = a.acl_id
          WHERE p.trashed_at IS NULL AND p.kind <> 'row'
-           AND p.under_row = 0),
+           AND p.under_row = 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}),
        lists AS (
          SELECT json_group_array(${treePageJson('v', 'v.r', '?1', () => '0', { parent: 'v.parent_known', space: 'v.space_known' })}) AS pages,
                 json_group_array(v.id ORDER BY v.rid) FILTER (WHERE NOT COALESCE(v.top_in_sidebar, v.parent_known)) AS shared
@@ -168,7 +169,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
        l.pages, COALESCE(l.shared, '[]') AS shared,
        (SELECT json_group_array(f.page_id ORDER BY f.position, f.page_id)
           FROM favorites f JOIN pages fp ON fp.id = f.page_id
-          WHERE f.user_id = ?1 AND fp.trashed_at IS NULL AND fp.kind <> 'row' AND fp.acl_id IN (SELECT acl_id FROM my_acl)) AS favorites,
+          WHERE f.user_id = ?1 AND fp.trashed_at IS NULL AND fp.kind <> 'row' AND fp.acl_id IN (SELECT acl_id FROM my_acl)${noTemplates ? ` AND ${templateFreeSql('fp')}` : ''}) AS favorites,
        e.value AS epoch, CAST(s.value AS INTEGER) AS seq,
        ${WORKSPACE_JSON} AS workspace
      FROM lists l, meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
@@ -183,7 +184,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
  * top page), newest first; pages of the open import run too (a read: the lock caps writes only,
  * P8-R74; restoring or deleting one answers 409 import_locked). One D1 call.
  */
-export async function trashBody(db: D1Database, userId: string): Promise<string> {
+export async function trashBody(db: D1Database, userId: string, noTemplates: boolean): Promise<string> {
   const parent = parentVisibleSql('p', '?1', visiblePageSql('?1'));
   const row = await db.prepare(
     `SELECT json_group_array(json_object(
@@ -193,7 +194,7 @@ export async function trashBody(db: D1Database, userId: string): Promise<string>
      FROM pages p
      WHERE p.trashed_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND pp.trashed_at IS NOT NULL)
-       AND ${aclRankSql('p', '?1')} = 5`,
+       AND ${aclRankSql('p', '?1')} = 5${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
   ).bind(userId).first<{ pages: string }>();
   return `{"pages":${row!.pages}}`;
 }

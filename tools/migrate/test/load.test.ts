@@ -9,7 +9,8 @@ import { deltaSince, extract } from '../src/extract/walk';
 import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
-import { delta } from '../src/load/delta';
+import { loadWaiting, ROLLOVER_MARGIN_MS } from '../src/load/wait';
+import { delta, recordFreeze } from '../src/load/delta';
 import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
 import { BatchSizer, ErnationClient, LoadStop, load, packRecords, recordCloseAnswer, sendRecords, type LoadResult } from '../src/load/send';
 import { ReportSink } from '../src/report-keys';
@@ -48,9 +49,9 @@ afterEach(async () => {
 const config = (over: Partial<MigrateConfig> = {}): MigrateConfig => ({ ...structuredClone(DEFAULT_CONFIG), ...over });
 
 /** The fixture extracted into `into` by Task 7's walk over the in-memory Notion, with its inventory. */
-async function extracted(o: { ws?: FakeWorkspace; inv?: Inventory; into?: string; now?: string } = {}): Promise<FakeNotion> {
+async function extracted(o: { ws?: FakeWorkspace; inv?: Inventory; into?: string; now?: string; viewsEndpoint?: boolean } = {}): Promise<FakeNotion> {
   const into = o.into ?? dir;
-  const fake = fakeNotion(o.ws ?? workspace());
+  const fake = fakeNotion(o.ws ?? workspace(), o.viewsEndpoint ? { viewsEndpoint: true } : {});
   const inv = o.inv ?? withFavorite(inventory());
   writeFileSync(join(into, INVENTORY_FILE), JSON.stringify(inv));
   const ledger = await Ledger.open(into);
@@ -313,6 +314,38 @@ describe('load', () => {
     for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
   });
 
+  it('P8-R106: at the day\'s budget `load` waits for 00:00 UTC (03:00 TSİ) and goes on in the same run, never exiting; --no-wait exits 75', async () => {
+    await extracted();
+    const ern = fake({ rowsWritten: () => 2 });
+    // The evening of a UTC day (21:00 TSİ): the load starts on that day's budget.
+    const clock = { t: Date.parse('2026-11-26T18:00:00.000Z') };
+    const budget = { d1WriteBudget: 40, batchWriteReserve: 26 };
+    const wakes: number[] = [];
+    const lines: string[] = [];
+    const wait = (on: boolean) =>
+      loadWaiting(() => runLoad(ern, { clock, config: budget }), {
+        wait: on,
+        now: () => clock.t,
+        sleep: async (ms) => {
+          wakes.push(clock.t + ms);
+          clock.t += ms;
+        },
+        log: (line) => lines.push(line),
+      });
+    // --no-wait: as before, one day's share and exit 75.
+    expect(await wait(false)).toMatchObject({ exitCode: 75, stoppedForBudget: true });
+    expect(wakes).toEqual([]);
+    // Waiting: it sleeps to each UTC rollover (plus a margin), then goes on, until everything is loaded.
+    const done = await wait(true);
+    expect(done.exitCode).toBe(0);
+    expect(wakes.length).toBeGreaterThan(0);
+    // Each wake is a UTC rollover plus the margin: the first at 03:05 TSİ the next morning.
+    expect(wakes[0]).toBe(Date.parse('2026-11-27T00:00:00.000Z') + ROLLOVER_MARGIN_MS);
+    for (const at of wakes) expect(at % 86_400_000).toBe(ROLLOVER_MARGIN_MS);
+    expect(lines.some((l) => l.includes('00:00 UTC'))).toBe(true);
+    for (const key of firstApplied(ern).keys()) expect(appliedCount(ern, key), key).toBe(key === IDS.private ? 2 : 1);
+  });
+
   it('the rehearsal\'s volume spreads over days under the 70,000 a day budget', async () => {
     // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, about
     // 100 comment threads (one comment each), 236 container blocks; every file on its own page (the
@@ -431,7 +464,7 @@ describe('load', () => {
     const night = await runLoad(ern, { clock: { t: NIGHT } });
     expect(night.settle).toBe('done');
     const calls = ern.requests.filter((r) => r.path === `/api/import/settle/${IDS.database}`);
-    expect(calls).toHaveLength(2); // three rows, two a call
+    expect(calls).toHaveLength(2); // three rows, two a call; a database related to no other settles in one pass (P8-R99)
     expect([...ern.settled.keys()].sort()).toEqual([IDS.row1, IDS.row2, IDS.row3].sort());
     // Settled for these rows: the next run does not settle again; --settle-now runs by day.
     await runLoad(ern, { clock: { t: NIGHT } });
@@ -504,6 +537,120 @@ describe('load', () => {
     expect(ern.threads.has(discussion)).toBe(false);
     await run(true, '2026-11-26T14:00:00.000Z');
     expect(ern.threads.get(discussion)).toMatchObject({ page: IDS.row1, anchor: { kind: 'page' } });
+  });
+
+  // P8-R99 (review 4): the cutover sweep reads every block's comments again too, a block without
+  // text included (review 11), resumable through the ledger by the sweep's start.
+  it('--comments-sweep reads block comments of unchanged pages and rows again, an image without a caption included', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const onRowBlock = id(0x2d1);
+    const onImage = id(0x2d3);
+    ws.comments.push(
+      {
+        object: 'comment', id: id(0x2d0), discussion_id: onRowBlock, parent: { type: 'block_id', block_id: IDS.row1Text },
+        created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:30:00.000Z', rich_text: text('Satır bloğuna yorum'),
+      },
+      {
+        object: 'comment', id: id(0x2d2), discussion_id: onImage, parent: { type: 'block_id', block_id: IDS.image },
+        created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:31:00.000Z', rich_text: text('Görsele yorum'),
+      },
+    );
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(ern.threads.has(onRowBlock)).toBe(false);
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(ern.threads.get(onRowBlock)).toMatchObject({ page: IDS.row1, anchor: { kind: 'block', block: IDS.row1Text } });
+    expect(ern.threads.has(onImage)).toBe(true);
+    // Each page's sweep is a ledger unit keyed by the sweep's start; a finished sweep is not resumed.
+    const ledger = await Ledger.open(dir);
+    expect(ledger.get(`sweep:comments:${IDS.row1}`)?.stage).toBe('extracted');
+    const calls = notion.log.filter((r) => r.path === '/v1/comments').length;
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    expect(notion.log.filter((r) => r.path === '/v1/comments').length).toBeGreaterThan(calls);
+  });
+
+  // P8-R103: a sweep resumes only a pass begun after the current freeze started; one failing read
+  // is a note (the page is read again next run), and the comments' attachments are downloaded.
+  it('--comments-sweep resumes an unfinished pass begun in this freeze, restarts one from before it, and a failing read is noted, not fatal', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const asked = (pageId: string) => notion.log.filter((r) => r.path === '/v1/comments' && r.search.get('block_id') === pageId).length;
+    // A read that keeps failing stops nothing: the delta loads, the sweep stays unfinished.
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    const first = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z', { commentsSweep: true });
+    expect(first.exitCode).not.toBe(1);
+    const notes = readJson('report', 'sweep-notes.json') as { key: string; id: string }[];
+    expect(notes).toEqual([{ key: 'comment:sweep_failed', id: IDS.child, detail: 'notion_unavailable' }]);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    // The resumed pass reads only what the first did not finish.
+    const rootBefore = asked(IDS.root);
+    const childBefore = asked(IDS.child);
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootBefore);
+    expect(asked(IDS.child)).toBe(childBefore + 1);
+    expect(readJson('report', 'sweep-notes.json')).toEqual([]);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: true });
+
+    // An unfinished pass from before a new freeze is not resumed: every page is read again.
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    await recordFreeze(dir, new Date('2026-11-26T16:00:00.000Z'));
+    const rootThen = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T17:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootThen + 1);
+  });
+
+  // P8-R103 round 3 (E): the pass carries the id of its freeze; a plain delta voids an unfinished pass.
+  it('--comments-sweep ties a pass to its freeze id and a plain delta voids an unfinished pass', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const asked = (pageId: string) => notion.log.filter((r) => r.path === '/v1/comments' && r.search.get('block_id') === pageId).length;
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z', { commentsSweep: true });
+    const freeze = readJson('map', 'freeze.json') as { id: string };
+    expect(freeze.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false, freeze: freeze.id });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    // Notion was in use between the two passes (a plain delta ran): the old pass is not resumed.
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', {});
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false, voided: true });
+    const rootThen = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootThen + 1);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: true, freeze: freeze.id });
+    // A pass of another freeze id (a hand-edited or older record) is not resumed either.
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: '2099-01-01T00:00:00.000Z', done: false, freeze: 'other' }));
+    const rootAgain = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T16:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootAgain + 1);
+  });
+
+  it('--comments-sweep downloads the attachments of the comments it finds', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const url = 'https://files.notion.test/space/c/ek-dosya.txt';
+    ws.files.set(url, { bytes: new TextEncoder().encode('yorum eki'), mime: 'text/plain' });
+    const discussion = id(0x2e1);
+    ws.comments.push({
+      object: 'comment', id: id(0x2e0), discussion_id: discussion, parent: { type: 'block_id', block_id: IDS.row1Text },
+      created_by: { object: 'user', id: IDS.bora }, created_time: '2026-11-26T10:30:00.000Z', rich_text: text('Ekli yorum'),
+      attachments: [{ category: 'file', file: { url: `${url}?sig=1`, expiry_time: '2026-11-27T10:00:00.000Z' } }],
+    });
+    const r = await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    expect(r.failures).toEqual([]);
+    expect(notion.fileLog.some((f) => f.url.startsWith(url) && f.status === 200)).toBe(true);
+    expect(ern.threads.has(discussion)).toBe(true);
+    expect(Object.values(ern.snapshot().files).some((f) => f.name === 'ek-dosya.txt')).toBe(true);
   });
 
   it('a favorite of a row is kept; a favorite of a placeholder is not sent', async () => {
@@ -590,6 +737,18 @@ function relatedInRow(ws: FakeWorkspace): { ALT_DB: string; ALT_ROW: string } {
     ws.pages.get(IDS.row2)!.properties['Alt'] = { id: 'Alt1', type: 'relation', relation: [{ id: ALT_ROW }], has_more: false };
   return { ALT_DB, ALT_ROW };
 }
+
+describe('unique-id prefixes the user picked (Plan 8 Task 12, F11)', () => {
+  it('migrate.config.json uidPrefixes is the prefix the database loads with', async () => {
+    const ws = workspace();
+    ws.dataSources.get(IDS.dataSource)!.properties.ID = { id: 'uid', name: 'ID', type: 'unique_id', unique_id: { prefix: 'ÇOK-UZUN-ÖNEK' } };
+    await extracted({ ws });
+    const ern = fake();
+    const result = await runLoad(ern, { config: { uidPrefixes: { [IDS.database]: 'GRV2' } } });
+    expect(result.failures).toEqual([]);
+    expect(ern.dbs.get(IDS.database)?.prefix).toBe('GRV2');
+  });
+});
 
 describe('review round 1', () => {
   it('I1: a file the files route cannot place is listed as pending, the run exits 2, and a later run loads it', async () => {
@@ -726,6 +885,17 @@ describe('review round 1', () => {
     expect(readJson('report', 'close-relations-dropped.json')).toEqual({ count: 0, items: [] });
   });
 
+  it('a close answer that is no closed run\'s, a malformed one, or another run\'s is refused (review round 1)', async () => {
+    const code = (a: unknown) => recordCloseAnswer(dir, a).then(() => 'ok', (e: { code?: string }) => e.code);
+    expect(await code({ run: { id: id(0xc10), state: 'open' } })).toBe('close_answer_invalid');
+    expect(await code({ relations_dropped: { count: 1, items: [] } })).toBe('close_answer_invalid');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 'iki', items: [] } })).toBe('close_answer_invalid');
+    // Preflight saw run c10 open on this run's target: staging's answer (c11) is not this run's.
+    writeFileSync(join(dir, 'map', 'import-run.json'), JSON.stringify({ target: FAKE_ORIGIN, run: id(0xc10) }));
+    expect(await code({ run: { id: id(0xc11), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('close_answer_other_run');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('ok');
+  });
+
   it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
     await extracted();
     const inv = withFavorite(inventory());
@@ -774,6 +944,158 @@ describe('review round 1', () => {
     for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
     expect((ern.nodes.get(ARSIV[0]!)!.record as { props: Record<string, unknown> }).props.Nt).toBeTruthy();
     expect([...ern.links.values()].map((l) => l.database)).toEqual([DS2]);
+  });
+
+  it('Task 11: a Notion linked database (another database object over the same data source) loads as a linked view of the data source\'s database', async () => {
+    // The rehearsal extract had 8 of these (27 database objects over 20 data sources): each loaded as
+    // its own database with the same data source id, the server refused it, and the rows filed under it
+    // failed with it.
+    const ws = workspace();
+    const LINKED = id(0x350);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(LINKED, { ...ws.databases.get(IDS.database)!, id: LINKED, title: text('Görevler (bağlı)'), data_sources: [{ id: IDS.dataSource, name: 'Görevler' }] });
+    ws.views.set(LINKED, [{ object: 'view', id: id(0x351), name: 'Bağlı tablo', type: 'table', data_source_id: IDS.dataSource }]);
+    const rootChildren = ws.children.get(IDS.root)!;
+    ws.blocks.set(LINKED, { object: 'block', id: LINKED, type: 'child_database', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, child_database: { title: 'Görevler (bağlı)' }, parent: { type: 'block_id', block_id: IDS.root } });
+    ws.children.set(IDS.root, [...rootChildren, LINKED]);
+    await extracted({ ws, viewsEndpoint: true });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.has(LINKED)).toBe(false);
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
+    const links = [...ern.links.values()].filter((l) => l.host === IDS.root) as { block: string; database: string; views: { name: string }[] }[];
+    expect(links.map((l) => l.database)).toEqual([IDS.database, IDS.database]);
+    expect(links.find((l) => l.block === LINKED)?.views.map((v) => v.name)).toEqual(['Bağlı tablo']);
+  });
+
+  // Task 11b (P8-R95 f): a linked database that is itself a root has no host page to sit on; it
+  // becomes a page (its title, icon and place) holding one linked view of the data source's database.
+  it('a linked database that is an inventory root loads as a page holding a linked view', async () => {
+    const ws = workspace();
+    const LINKED = id(0x360);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(LINKED, {
+      ...ws.databases.get(IDS.database)!,
+      id: LINKED,
+      parent: { type: 'workspace', workspace: true },
+      title: text('Görevler (kök bağlı)'),
+      icon: { type: 'emoji', emoji: '📌' },
+      data_sources: [{ id: IDS.dataSource, name: 'Görevler' }],
+    });
+    ws.views.set(LINKED, [{ object: 'view', id: id(0x361), name: 'Kök tablo', type: 'table', data_source_id: IDS.dataSource }]);
+    const inv = withFavorite(inventory());
+    inv.roots.push({ id: LINKED, kind: 'database', owner: IDS.ayse, space: { kind: 'private', owner: IDS.ayse } });
+    await extracted({ ws, inv, viewsEndpoint: true });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    const page = ern.nodes.get(LINKED)!.record as { kind: string; title: string; icon: unknown; parent: unknown; content: { id: string; type: string; props: { databaseId: string; linkId: string } }[] };
+    expect(page).toMatchObject({ kind: 'page', title: 'Görevler (kök bağlı)', icon: '📌', parent: { kind: 'private', owner: ERN.ayse } });
+    expect(page.content).toHaveLength(1);
+    expect(page.content[0]).toMatchObject({ type: 'database', props: { databaseId: IDS.database } });
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
+    const link = [...ern.links.values()].find((l) => l.host === LINKED) as { block: string; database: string; views: { name: string }[] };
+    expect(link).toMatchObject({ block: page.content[0]!.id, database: IDS.database });
+    expect(link.views.map((v) => v.name)).toEqual(['Kök tablo']);
+  });
+
+  // P8-R99 (review 9): the linked-copy gaps.
+  /** A child_database block for `db` on the fixture's root page. */
+  const blockOnRoot = (ws: FakeWorkspace, db: string, title: string) => {
+    ws.blocks.set(db, { object: 'block', id: db, type: 'child_database', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, child_database: { title }, parent: { type: 'block_id', block_id: IDS.root } });
+    ws.children.set(IDS.root, [...ws.children.get(IDS.root)!, db]);
+  };
+
+  it('two linked copies of a data source whose own database is outside the extract: the first is the database, the other a linked view of it', async () => {
+    const ws = workspace();
+    const [L1, L2, OUTSIDE] = [id(0x371), id(0x372), id(0x37f)];
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: OUTSIDE };
+    ws.databases.delete(IDS.database);
+    ws.children.set(IDS.root, ws.children.get(IDS.root)!.filter((b) => b !== IDS.database));
+    for (const r of [IDS.row1, IDS.row2, IDS.row3, IDS.trashedRow]) (ws.pages.get(r)!.parent as { database_id: string }).database_id = OUTSIDE;
+    const base = { object: 'database' as const, parent: { type: 'page_id' as const, page_id: IDS.root }, icon: null, cover: null, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', is_inline: true, in_trash: false, data_sources: [{ id: IDS.dataSource, name: 'Görevler' }] };
+    ws.databases.set(L1, { ...base, id: L1, title: text('Birinci kopya') });
+    ws.databases.set(L2, { ...base, id: L2, title: text('İkinci kopya') });
+    blockOnRoot(ws, L1, 'Birinci kopya');
+    blockOnRoot(ws, L2, 'İkinci kopya');
+    const inv = withFavorite(inventory());
+    inv.overrides = {};
+    await extracted({ ws, inv });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.get(L1)!.kind).toBe('database');
+    expect(ern.nodes.has(L2)).toBe(false);
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(L1);
+    expect([...ern.links.values()].filter((l) => l.host === IDS.root).map((l) => [l.block, l.database])).toEqual([[L2, L1]]);
+  });
+
+  it('a linked copy of a database with two data sources becomes one linked view per data source', async () => {
+    const ws = workspace();
+    multiSource(ws);
+    const COPY = id(0x373);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.dataSources.get(DS2)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(COPY, { ...structuredClone(ws.databases.get(IDS.database)!), id: COPY, parent: { type: 'page_id', page_id: IDS.root }, title: text('İki kaynaklı kopya'), is_inline: true });
+    blockOnRoot(ws, COPY, 'İki kaynaklı kopya');
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.has(COPY)).toBe(false);
+    const links = [...ern.links.values()].filter((l) => l.host === IDS.root && l.block !== IDS.linkedView);
+    expect(links.map((l) => l.database).sort()).toEqual([IDS.database, DS2].sort());
+    expect(links.map((l) => l.block)).toContain(COPY);
+    const body = (ern.nodes.get(IDS.root)!.record as { content: Block[] }).content;
+    expect(body.filter((b) => b.type === 'database' && links.some((l) => l.block === b.id))).toHaveLength(2);
+  });
+
+  // P8-R103: a linked database over several data sources where only some are held by an extracted
+  // original loads as a database over the others; the held ones are its rows' original's, reported.
+  it('a partial multi-source copy loads as a database over its unheld sources and is reported database:partial_copy', async () => {
+    const ws = workspace();
+    const [PART, DSX, OUTSIDE, XROW] = [id(0x377), id(0x378), id(0x37e), id(0x479)];
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.dataSources.set(DSX, {
+      object: 'data_source', id: DSX, title: text('Dış'), parent: { type: 'database_id', database_id: OUTSIDE },
+      properties: { Ad: { id: 'title', name: 'Ad', type: 'title', title: {} } },
+    } as never);
+    ws.pages.set(XROW, { ...structuredClone(ws.pages.get(IDS.row3)!), id: XROW, parent: { type: 'data_source_id', data_source_id: DSX, database_id: OUTSIDE }, properties: { Ad: { id: 'title', type: 'title', title: text('Dış satır') } } });
+    ws.databases.set(PART, { ...structuredClone(ws.databases.get(IDS.database)!), id: PART, parent: { type: 'page_id', page_id: IDS.root }, title: text('Karışık kopya'), data_sources: [{ id: IDS.dataSource, name: 'Görevler' }, { id: DSX, name: 'Dış' }] });
+    blockOnRoot(ws, PART, 'Karışık kopya');
+    await extracted({ ws });
+    const sink = new ReportSink();
+    const records = buildRecords(dir, withFavorite(inventory()), { people: new Map([[IDS.ayse, ERN.ayse], [IDS.bora, ERN.bora]]), origin: FAKE_ORIGIN, report: sink });
+    expect(sink.items().filter((i) => i.what === 'database:partial_copy')).toEqual([{ kind: 'dropped', object: PART, what: 'database:partial_copy', detail: IDS.dataSource }]);
+    const dbs = records.filter((r) => r.kind === 'database') as { id: string; data_source_id: string }[];
+    expect(dbs.find((d) => d.id === PART)?.data_source_id).toBe(DSX);
+    expect(dbs.filter((d) => d.data_source_id === IDS.dataSource).map((d) => d.id)).toEqual([IDS.database]);
+    expect((records.find((r) => r.kind === 'row' && r.id === XROW) as { db: string }).db).toBe(PART);
+    const ern = fake();
+    expect((await runLoad(ern)).failures).toEqual([]);
+  });
+
+  it('a mention of a linked copy and a link block to it point at the page that holds it', async () => {
+    const ws = workspace();
+    const COPY = id(0x374);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(COPY, { ...structuredClone(ws.databases.get(IDS.database)!), id: COPY, parent: { type: 'page_id', page_id: IDS.root }, title: text('Kopya'), is_inline: true });
+    blockOnRoot(ws, COPY, 'Kopya');
+    const MENTION = id(0x375);
+    const LINK = id(0x376);
+    const mention = { type: 'mention', mention: { type: 'database', database: { id: COPY } }, plain_text: 'Kopya', href: `https://www.notion.so/${COPY.replace(/-/g, '')}`, annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' } };
+    ws.blocks.set(MENTION, { object: 'block', id: MENTION, type: 'paragraph', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, paragraph: { rich_text: [mention], color: 'default' }, parent: { type: 'page_id', page_id: IDS.child } });
+    ws.blocks.set(LINK, { object: 'block', id: LINK, type: 'link_to_page', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, link_to_page: { type: 'database_id', database_id: COPY }, parent: { type: 'page_id', page_id: IDS.child } });
+    ws.children.set(IDS.child, [...(ws.children.get(IDS.child) ?? []), MENTION, LINK]);
+    await extracted({ ws });
+    const sink = new ReportSink();
+    const records = buildRecords(dir, withFavorite(inventory()), { people: new Map([[IDS.ayse, ERN.ayse], [IDS.bora, ERN.bora]]), origin: FAKE_ORIGIN, report: sink });
+    const child = records.find((x) => x.kind === 'page' && x.id === IDS.child) as { content: Block[] };
+    const para = child.content.find((b) => b.id === MENTION)!;
+    expect(para.content).toMatchObject([{ type: 'mention', props: { kind: 'page', id: IDS.root } }]);
+    expect(child.content.find((b) => b.id === LINK)).toMatchObject({ type: 'pageLink', props: { pageId: IDS.root } });
+    expect(sink.items().filter((i) => i.what === 'mention:unmigrated')).toEqual([]);
   });
 
   it('I5: rows keep Notion\'s query order, and a row added in the middle is the only row sent again', async () => {
@@ -863,6 +1185,67 @@ describe('review round 1', () => {
     expect((ern.nodes.get(ALT_ROW)!.record as { props: Record<string, unknown> }).props.Ust).toEqual([IDS.row2]);
     expect(ern.nodes.get(ALT_DB)!.record.parent).toEqual({ kind: 'page', id: IDS.row1 });
     expect(ern.log.filter((e) => e.status === 'refused')).toEqual([]);
+  });
+
+  it('Task 11: once every database of a relation component is settled, each is settled once more (a rollup reads the others\' settled values)', async () => {
+    // The rehearsal: 50 rollups over another database's formulas stayed stale after one pass and
+    // agreed with Notion after a second one.
+    const ws = workspace();
+    const { ALT_DB } = relatedInRow(ws);
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    const settles = ern.requests.filter((q) => q.path.startsWith('/api/import/settle/')).map((q, i) => ({ db: q.path.slice('/api/import/settle/'.length), cursor: ern.settleBodies[i] }));
+    const starts = settles.filter((s) => s.cursor === null).map((s) => s.db);
+    expect(starts).toHaveLength(4);
+    expect(starts.filter((d) => d === IDS.database)).toHaveLength(2);
+    expect(starts.filter((d) => d === ALT_DB)).toHaveLength(2);
+    // The second pass starts after the first finished for both.
+    const firstOfSecond = settles.findIndex((s, i) => s.cursor === null && settles.slice(0, i).some((x) => x.db === s.db));
+    expect(settles.slice(firstOfSecond).some((s) => s.cursor === null && !settles.slice(0, firstOfSecond).some((x) => x.db === s.db))).toBe(false);
+    // A load run again settles nothing (the component's digest is unchanged).
+    const before = settles.length;
+    await runLoad(ern, { clock: { t: NIGHT } });
+    expect(ern.requests.filter((q) => q.path.startsWith('/api/import/settle/')).length).toBe(before);
+  });
+
+  // P8-R99 (review 7): a component is settled pass after pass until a pass changes nothing, at most
+  // 10 passes; one that never settles is listed (settle_not_converged), never silent.
+  it('settle repeats a component\'s passes until one writes nothing, and lists a component that does not converge in 10', async () => {
+    const ws = workspace();
+    const { ALT_DB } = relatedInRow(ws);
+    await extracted({ ws });
+    // Values keep changing for 3 passes (a chain three databases deep), then hold.
+    const ern = fake({ settleWrites: (_db, pass, rows) => (pass <= 3 ? Math.max(rows, 1) : 0) });
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    const starts = (db: string) => ern.requests.filter((q, i) => q.path === `/api/import/settle/${db}` && ern.settleBodies[ern.requests.slice(0, i + 1).filter((x) => x.path.startsWith('/api/import/settle/')).length - 1] === null).length;
+    expect(starts(IDS.database)).toBe(4);
+    expect(starts(ALT_DB)).toBe(4);
+    expect(r.settleProblems).toEqual([]);
+
+    await rm(base, { recursive: true, force: true });
+    base = await mkdtemp(join(RUNS, 'load-'));
+    dir = runDir('r', base);
+    const again = workspace();
+    relatedInRow(again);
+    await extracted({ ws: again });
+    const never = fake({ settleWrites: (_db, _pass, rows) => Math.max(rows, 1) });
+    const r2 = await runLoad(never, { clock: { t: NIGHT } });
+    expect(r2.settle).toBe('done');
+    expect(never.requests.filter((q) => q.path === `/api/import/settle/${IDS.database}`).length).toBeGreaterThanOrEqual(10);
+    expect(r2.settleProblems.filter((p) => p.code === 'settle_not_converged').map((p) => p.db).sort()).toEqual([IDS.database, ALT_DB].sort());
+  });
+
+  it('a database related to no other is settled in one pass (its own rows are the server\'s passes)', async () => {
+    await extracted();
+    const ern = fake({ settleWrites: (_db, pass, rows) => (pass === 1 ? rows : 99) });
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.settle).toBe('done');
+    expect(r.settleProblems).toEqual([]);
+    const starts = ern.requests.filter((q, i) => q.path.startsWith('/api/import/settle/') && ern.settleBodies[ern.requests.slice(0, i + 1).filter((x) => x.path.startsWith('/api/import/settle/')).length - 1] === null);
+    expect(new Set(starts.map((q) => q.path)).size).toBe(starts.length);
   });
 
   it('M2: a change in one database settles every database of its relation component again', async () => {

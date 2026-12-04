@@ -53,6 +53,7 @@ import { acquireRoom, openFresh, releaseRoom, setRoomsOwner } from './live-rooms
 import { noteStaleReload, shouldReloadForStale } from './room-epoch';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
+import { LegacyCopyNotice } from './LegacyCopyView';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
@@ -138,6 +139,8 @@ export default function PageEditor({ page, detail, editable }: { page: TreePage;
     });
     // The device's copy was made before the room was rolled back: it was dropped, and the page says so.
     const offDropped = r.dropped.subscribe(() => setRoomView(page.id, { droppedOffline: r.dropped.get() }));
+    // The owner's maintenance (close 1013, P8-R105): the page says so until the room says hello again.
+    const offMaintenance = r.maintenance.subscribe(() => setRoomView(page.id, { maintenance: r.maintenance.get() }));
     if (r.dropped.get()) setRoomView(page.id, { droppedOffline: true });
     // The room refused this document's epoch (4410) or a hello disagreed with it: the copy is gone and
     // its edits with it, so the page starts over. The reload bypasses the leave guard, which would
@@ -176,6 +179,7 @@ export default function PageEditor({ page, detail, editable }: { page: TreePage;
       offEnded();
       offCustom();
       offDropped();
+      offMaintenance();
       r.ackDropped();
       offStale();
       releaseRoom(page.id);
@@ -348,6 +352,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
   return (
     <div ref={setFrame} className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
       <StatusBanner room={state.room} />
+      <LegacyCopyNotice pageId={pageId} />
       <EditorPageContext.Provider value={pageId}>
         <BlockNoteView
           editor={editor}

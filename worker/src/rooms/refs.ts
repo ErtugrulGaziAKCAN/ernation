@@ -18,20 +18,6 @@ const key = (u: { block: string; user: string }) => `${u.block}:${u.user}`;
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 /**
- * The statements one D1 copy of page `pageId` adds for `refs` (blockRefs of the body), given `prev`:
- * - links: when the set changed (or `prev` is null), the links the body no longer has are deleted and
- *   the new ones inserted (`INSERT OR IGNORE`: only the difference is written), while the page exists,
- *   and only to pages that exist (an id that names no page is never stored);
- * - mentions: a user whose `<block>:<user>` key is new and whose number of mentioning blocks grew
- *   (so a body rewritten with new block ids, as an AI's markdown write does, or a mention moved to
- *   another block, notifies nobody again) gets one `mention` (the first new block and its text),
- *   through `recipientsSql`. Its actor is the first of `actors` (the room's `flushActors`) other than
- *   that user: a person mentioned by someone else is notified even when they typed in the same window
- *   (F19); one who is the window's only editor is not. `prev` null (a baseline) or `quiet` (a version
- *   restore brings back old text) notifies nobody.
- * Nothing changed: no statement (the copy stays at its 3 rows written).
- */
-/**
  * A writer of the room as `flushActors` keeps it (P7-C1): the user id, and for an agent's write the
  * connection it came through (`t:…` / `o:…`), as `uid` or `uid\u0000via` (plain strings, so the
  * room's stored clock keeps its shape).
@@ -42,13 +28,28 @@ export function writerOf(key: string): { uid: string; via: string | null } {
   return at < 0 ? { uid: key, via: null } : { uid: key.slice(0, at), via: key.slice(at + 1) };
 }
 
+/**
+ * The statements one D1 copy of page `pageId` adds for `refs` (blockRefs of the body), given `prev`:
+ * - links: when the set changed (or `prev` is null), the links the body no longer has are deleted and
+ *   the new ones inserted (`INSERT OR IGNORE`: only the difference is written), while the page exists,
+ *   and only to pages that exist (an id that names no page is never stored);
+ * - mentions: a user whose `<block>:<user>` key is new and whose number of mentioning blocks grew
+ *   (so a body rewritten with new block ids, as an AI's markdown write does, or a mention moved to
+ *   another block, notifies nobody again) gets one `mention` (the first new block and its text),
+ *   through `recipientsSql`. Its actor is the author of the update that added that block's mention
+ *   (`authors`, the room's `mentionBy`, P6-R78), so a person mentioned by someone else is notified even
+ *   when they typed in the same window (F19), and one who mentions themself is not. Without an author
+ *   (a clock stored before P6-R78) it is the first of `actors` (the room's `flushActors`) other than that
+ *   user. `prev` null (a baseline) or `quiet` (a version restore brings back old text) notifies nobody.
+ * Nothing changed: no statement (the copy stays at its 3 rows written).
+ */
 export function refStatements(
   db: D1Database,
   pageId: string,
   refs: BlockRefs,
   prev: RefState,
   actors: string[],
-  opts: { now?: number; quiet?: boolean } = {},
+  opts: { now?: number; quiet?: boolean; authors?: Readonly<Record<string, string>> } = {},
 ): { statements: D1PreparedStatement[]; next: RefState } {
   const pages = [...refs.pages].sort();
   const next = { pages, users: refs.users.map(key) };
@@ -80,8 +81,10 @@ export function refStatements(
     for (const m of refs.users) {
       if (told.has(m.user) || before.has(key(m)) || (now.get(m.user) ?? 0) <= (was.get(m.user) ?? 0)) continue;
       told.add(m.user);
-      const actor = actors.map(writerOf).find((a) => a.uid !== m.user);
-      if (actor === undefined) continue;
+      // The update's author (`authors`, a writer key), else the first editor of the window who is not the mentioned user.
+      const author = opts.authors?.[key(m)];
+      const actor = author !== undefined ? writerOf(author) : actors.map(writerOf).find((a) => a.uid !== m.user);
+      if (actor === undefined || actor.uid === m.user) continue;
       // An agent's mention (written with its connection) uses that connection's budget (P7-R86, P7-C1).
       notices.push({ user: m.user, page: pageId, actor: actor.uid, snippet: snippetOf(m.text), block: m.block, via: actor.via });
     }

@@ -47,7 +47,7 @@ const SCHEMA: Schema = {
         default: 'bsl',
       },
     },
-    { id: 'ok', name: 'Bitti mi', type: 'checkbox', config: {} },
+    { id: 'ok', name: 'Onaylı mı', type: 'checkbox', config: {} },
     { id: 'num', name: 'Sayı', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } },
     { id: 'tags', name: 'Etiketler', type: 'multi_select', config: { options: [{ id: 'acil', name: 'Acil', color: 'red' }] } },
     { id: 'f', name: 'Formül', type: 'formula', config: { expression: '1' } },

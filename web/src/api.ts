@@ -113,14 +113,19 @@ export type After = string | null | undefined;
 
 /** The Notion import run (Plan 8): opened once, closed for good at cutover. */
 /** `closing`: a close started and did not finish; "Taşımayı bitir" again finishes it (P8-R73). */
-export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at?: number | null };
+/** `discarding`/`discarded`: the owner threw the open run away (Plan 8 Task 12); a discarded run never reopens, a new one may start. */
+export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed' | 'discarding' | 'discarded'; created_at: number; closed_at?: number | null };
 /** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
 export type ImportStatus = {
   run: ImportRun | null;
   counts: { users: number; teamspaces: number; pages: number; databases: number; rows: number; threads: number; files: number };
   files_bytes: number;
   locked_pages: number;
+  /** After close: the relation ids it dropped (their row never arrived), kept on the run; null before (Plan 8 Task 4). */
+  relations_dropped: ImportDropped | null;
 };
+/** What a close dropped: the count, and the first 200 as `{ row, property, id }`. */
+export type ImportDropped = { count: number; items: { row: string; property: string; id: string }[] };
 /** A new import key: shown once (the server keeps only its SHA-256). */
 export type ImportKey = { key: string; key_expires_at: number };
 
@@ -526,6 +531,20 @@ export const api = {
   openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
   newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
   closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
+  /** One step of throwing the open run away; call again until `done` (Plan 8 Task 12). */
+  /**
+   * One step of the discard (Plan 8 Task 12); call again until `done`. `paused`: the day's D1 budget
+   * for it is spent; the next call after `resume_at` (00:00 UTC) goes on where it stopped (P8-R105).
+   * `rooms_more`: more rooms are left than `rooms_left` counts.
+   */
+  discardImport: (run: string) =>
+    request<{ done: boolean; paused?: boolean; resume_at?: number; pages_left: number; rooms_left: number; rooms_more?: boolean; deleted: number; drained: number }>('POST', `/api/import/runs/${run}/discard`, {}),
+  /** One step of the room reset after a D1 restore (maintenance on); call again until `done`. The server keeps its place (P8-R101). */
+  resetRooms: () => request<{ done: boolean; cursor: string | null; reset: number }>('POST', '/api/workspace/rooms/reset', {}),
+  maintenance: () => request<{ on: boolean }>('GET', '/api/workspace/maintenance'),
+  setMaintenance: (on: boolean) => request<{ on: boolean }>('POST', '/api/workspace/maintenance', { on }),
+  /** One step of the chunk reconcile after a D1 restore (maintenance on); call again until `done`. */
+  reconcileFiles: () => request<{ done: boolean; scanned: number; deleted: number }>('POST', '/api/workspace/files/reconcile', {}),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),
@@ -686,11 +705,15 @@ export const api = {
     /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
     planRows: (roots: string[], signal?: AbortSignal) =>
       request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
-    /** Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
-    pages: (ids: string[], signal?: AbortSignal) =>
-      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
-    /** Which of ≤ 1,000 ids the caller can see. */
-    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', { ids }, signal),
+    /**
+     * Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller
+     * may not export are absent (a guest's without full access; template content unless `root`, the export's root, is one).
+     */
+    pages: (ids: string[], root: string, signal?: AbortSignal) =>
+      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids, root }, signal),
+    /** Which of ≤ 1,000 ids the caller may export (as `pages`), with their titles (a body names pages by id only, P5b-R45). */
+    visible: (ids: string[], root: string, signal?: AbortSignal) =>
+      request<{ visible: string[]; titles?: Record<string, string> }>('POST', '/api/export/visible', { ids, root }, signal),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
     csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),

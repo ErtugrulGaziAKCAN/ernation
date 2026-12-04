@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { hasFullSql, myAclsSql, pageSeenSql, UUID } from '../acl/acl';
+import { hasFullSql, myAclsSql, pageSeenSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { BOOTSTRAP } from '../auth/invites';
 import { hasCapability, isAgent, requireUser } from '../auth/session';
@@ -35,7 +35,7 @@ invites.get('/', async (c) => {
            WHERE used_at IS NULL AND expires_at > ?2 AND created_by <> '${BOOTSTRAP}'
              AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
            GROUP BY email, role, page_id) l
-     LEFT JOIN pages p ON p.id = l.page_id AND p.trashed_at IS NULL AND ${pageSeenSql('p', 'mine')}
+     LEFT JOIN pages p ON p.id = l.page_id AND p.trashed_at IS NULL AND ${pageSeenSql('p', 'mine')}${isAgent(me) ? ` AND ${templateFreeSql('p')}` : ''}
      LEFT JOIN users cu ON cu.id = l.created_by`,
   ).bind(me.id, Date.now()).first<{ invites: string }>();
   return c.body(`{"invites":${row?.invites ?? '[]'}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });

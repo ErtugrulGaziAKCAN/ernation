@@ -455,6 +455,17 @@ export function pageSeenProbeSql(p: string, set: string, uid: string): string {
 }
 
 /**
+ * SQL true when user `uid` holds at least `rank` (an SQL expression, 1 … 5) on page alias `p`, given
+ * `set`, a CTE of `(acl_id, r)` built from `myAclsSql(uid, 'none')`: its ACL's rank in the set, or
+ * else (a row only) the user's row grant on it at that rank (`rowGrantRankSql`: one primary-key probe,
+ * final review I1). Uncapped, as `pageRankInSql`: for reads gated on a level (an export: a guest
+ * needs `full`, P6-R78), never for write guards. With rank 1 it equals `pageSeenProbeSql`.
+ */
+export function pageRankAtLeastProbeSql(p: string, set: string, uid: string, rank: string): string {
+  return `(+${p}.acl_id IN (SELECT acl_id FROM ${set} WHERE r >= ${rank}) OR ${rowGrantRankSql(p, uid)} >= ${rank})`;
+}
+
+/**
  * The caller's rank on page alias `p` from `set` (a CTE of `(acl_id, r)` from `myAclsSql`): the
  * higher of its ACL's and, for a row only, its `r:<id>`'s; 0 when neither is in the set. The
  * uncapped rank (`rankOnPageSql` before the import cap).
@@ -590,26 +601,31 @@ export function teamspaceRankSql(ts: string, uid: string): string {
  * Which of `ids` (pages, databases, rows) user `uid` can see: the ones that exist and on which
  * they hold a level above none (trashed or not). A missing id is never returned, so a missing page
  * reads exactly as a hidden one (P7-R12/F5). Content reads mask, and content writes refuse, the
- * references outside this set (Plan 7 Task 4). `noTemplates` (a token or AI caller, `hidesTemplates`):
- * template content is left out too, as a missing page (P7-R68). With each one's title: a body names
- * pages by id only (P5b-R45), and a read fills in the titles of the pages its reader sees.
+ * references outside this set (Plan 7 Task 4). Template content is left out, as a missing page, unless
+ * the caller opts in with `templates: true` (P7-R113: fail closed; only the web session sees templates,
+ * `templatesFor`), so a token-reachable caller that forgets the option still hides it (P7-R68). With
+ * each one's title: a body names pages by id only (P5b-R45), and a read fills in the titles of the
+ * pages its reader sees.
  */
-export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, opts: { templates?: boolean } = {}): D1PreparedStatement {
   return db
-    .prepare(`SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .prepare(`SELECT p.id, p.title FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${opts.templates === true ? '' : ` AND ${templateFreeSql('p')}`}`)
     .bind(JSON.stringify(ids), uid);
 }
+
+/** The opt-in of `visibleIdsStmt` / `visibleTitlesStmt` for `user`: templates only for the web session (`hidesTemplates`). */
+export const templatesFor = (user: { via?: string }): { templates: boolean } => ({ templates: !hidesTemplates(user) });
 
 /**
  * `visibleIdsStmt` with each visible page's title, kind and whether it has a body (Plan 7 Task 5: a
  * sub-page, page link or inline database block shows its target's current title, a link names a page
- * or a database, and a sub-page shows children when its page has a body).
+ * or a database, and a sub-page shows children when its page has a body). Templates as `visibleIdsStmt`.
  */
-export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, opts: { templates?: boolean } = {}): D1PreparedStatement {
   return db
     .prepare(
       `SELECT p.id, p.title, p.kind, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
-       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
+       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${opts.templates === true ? '' : ` AND ${templateFreeSql('p')}`}`,
     )
     .bind(JSON.stringify(ids), uid);
 }

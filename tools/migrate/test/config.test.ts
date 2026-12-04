@@ -27,6 +27,18 @@ describe('writeBudget', () => {
   });
 });
 
+describe('readConfig: uidPrefixes (Plan 8 Task 12, F11)', () => {
+  const codeOf = async () => readConfig(dir).then(() => 'ok', (e: { code?: string }) => e.code ?? 'no code');
+  it('the prefixes the user picked are read by database id (normalised) and refused when ErNation would refuse them', async () => {
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ uidPrefixes: { 'D1000000000040008000000000000001': 'GRV-2' } }));
+    expect((await readConfig(dir)).uidPrefixes).toEqual({ 'd1000000-0000-4000-8000-000000000001': 'GRV-2' });
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ uidPrefixes: { 'd1000000-0000-4000-8000-000000000001': 'grv' } }));
+    expect(await codeOf()).toBe('config_invalid');
+    await writeFile(join(dir, 'migrate.config.json'), JSON.stringify({ uidPrefixes: { 'not-an-id': 'GRV' } }));
+    expect(await codeOf()).toBe('config_invalid');
+  });
+});
+
 describe('readConfig', () => {
   it('no config file gives the defaults', async () => {
     const c = await readConfig(dir);
@@ -38,7 +50,7 @@ describe('readConfig', () => {
       otherWritesPerDay: null,
       batchWriteReserve: 600,
       measuredRowsPerPage: null,
-      blockComments: 'auto',
+      blockComments: 'all',
       blockCommentCallCap: 30_000,
       settleWindow: { from: '00:00', to: '07:00', tz: 'Europe/Istanbul' },
       maxFileMb: 20,
