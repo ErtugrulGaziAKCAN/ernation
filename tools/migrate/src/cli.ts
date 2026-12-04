@@ -18,7 +18,7 @@ import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
 import { readSecret, type SecretService } from './secrets';
 import { TransformError } from './transform/context';
 import { compare, notionProbe, type Probe } from './verify/compare';
-import { ACCEPTED_FILE, readAccepted, writeReport } from './verify/report';
+import { ACCEPTED_FILE, openDiffs, readAccepted, writeReport } from './verify/report';
 
 export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'freeze', 'rehearse-sql', 'clean', 'close-report'] as const;
 export type Command = (typeof COMMANDS)[number];
@@ -255,7 +255,7 @@ async function runVerify(args: Args, dir: string, config: MigrateConfig, io: Io)
   const t0 = (io.now ?? Date.now)();
   const r = await compare(dir, target, key, { referenceTime: started, probe: probeOf, ...(io.fetch ? { fetch: io.fetch } : {}) });
   const v = await writeReport(dir, r, { accepted, ...(args.strict ? { strict: true } : {}), meta: { hedef: args.target, 'süre (ms)': (io.now ?? Date.now)() - t0 } });
-  io.out(`Fark: ${r.diffs.length}, zamana bağlı: ${r.timeDependent.length}, eşitlik kuralına duyarlı: ${r.paritySensitive.length}, Notion'da kesilmiş: ${r.notionTruncated.length} (report/report.md).`);
+  io.out(`Fark: ${openDiffs(r, accepted).length}${openDiffs(r, accepted).length !== r.diffs.length ? ` (kabul edilen ${r.diffs.length - openDiffs(r, accepted).length})` : ''}, zamana bağlı: ${r.timeDependent.length}, eşitlik kuralına duyarlı: ${r.paritySensitive.length}, Notion'da kesilmiş: ${r.notionTruncated.length} (report/report.md).`);
   for (const p of v.problems) io.err(p);
   return v.exitCode;
 }

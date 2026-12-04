@@ -14,7 +14,7 @@ import { buildRecords } from '../src/load/plan';
 import { REPORT_KEYS, ReportSink } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { FAKE_TOKEN, fakeNotion, type FakeNotion } from './fake-notion';
-import { IDS, inventory, RELATED, workspace } from './fixtures/workspace';
+import { IDS, inventory, PROP, RELATED, workspace } from './fixtures/workspace';
 
 // Plan 8 Task 11: the end-to-end rehearsal against a LOCAL Worker (`npm run test:e2e -w tools/migrate`):
 // `wrangler dev` with both configs on E2E_PORT (default 8799) and a fresh local D1 under E2E_STATE
@@ -99,6 +99,8 @@ describe.skipIf(!ENABLED)('end-to-end against a local Worker', () => {
     const notesFile = join(dir, 'report', 'extract-notes.json');
     const notes = (existsSync(notesFile) ? JSON.parse(readFileSync(notesFile, 'utf8')) : []) as { key: string; id: string; detail?: string }[];
     for (const n of notes) if (Object.hasOwn(REPORT_KEYS, n.key)) acceptable.push({ what: n.key as never, objects: [n.id], ...(n.detail ? { detail: n.detail } : {}), by: OWNER_EMAIL, at: '2026-12-04' });
+    // The relation into a data source outside the roots is not carried: accepted by its own id (P8-R103).
+    acceptable.push({ what: 'property:dropped' as never, objects: [`${IDS.database}:${PROP.related}`], by: OWNER_EMAIL, at: '2026-12-04' });
     writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: acceptable }));
   }, 400_000);
 
