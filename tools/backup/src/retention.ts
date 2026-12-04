@@ -3,10 +3,14 @@
 // that no kept night names is deleted after a 48 h grace (a running night's parts have no manifest yet);
 // an asset of a parca set that no kept night names (a part compaction replaced) is deleted the same way.
 //
-// Guards, so a bug or a bad listing cannot empty the store: none of the 7 newest `gece-*` sets is ever
-// deleted; more than 10 sets (or 50 assets) to delete in one run refuses the whole plan; a listing with
-// fewer sets than the previous night recorded refuses it; so does a night whose manifest could not be
-// read (its parts are unknown).
+// Pacing (P9-R81): one run deletes at most 10 sets and 50 assets, oldest gece sets first; the rest wait for
+// later runs, so a burst (a changes-chain restart freeing 40 parca sets) drains over a few nights and is
+// never refused for its size. A set or asset goes only once no night left in the store after tonight names
+// it, so a paced plan never leaves a remaining night without its parts.
+//
+// Refusals are kept for safety only, and delete nothing: a night whose manifest could not be read (its
+// parts are unknown), a planned set or asset that a remaining night still names, and a listing with fewer
+// sets than the previous night recorded (a bad listing). None of the 7 newest `gece-*` sets is ever deleted.
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -17,11 +21,12 @@ export const KEEP_NEWEST = 7;
 export const KEEP_WEEKS = 4;
 export const KEEP_MONTHS = 6;
 export const PARCA_GRACE_MS = 48 * 3_600_000;
+/** Per run: more wait for the next run. */
 export const MAX_SET_DELETES = 10;
 export const MAX_ASSET_DELETES = 50;
 export const MANIFEST = 'manifest.json.gz';
 
-export type PruneRefusal = 'prune_limit' | 'prune_store_shrank' | 'prune_manifest_unreadable';
+export type PruneRefusal = 'prune_store_shrank' | 'prune_manifest_unreadable' | 'prune_still_referenced';
 export type PrunePlan = { deleteSets: string[]; deleteAssets: { set: string; name: string }[]; refused: PruneRefusal | null };
 
 /** The ids of the manifests retention keeps. A manifest dated after `now` (a skewed clock) is kept too. */
@@ -43,8 +48,8 @@ export function keptManifests(ids: { id: string; created_at: number }[], now: nu
 }
 
 /**
- * The sets (gece first, oldest first, then parca) and the assets to delete, or a refusal with nothing to
- * delete. `manifests`: the readable manifests of the listed `gece-*` sets. `previous`: the newest night
+ * Tonight's share of the sets (gece first, oldest first, then parca) and assets to delete, or a refusal
+ * with nothing to delete. `manifests`: the readable manifests of the listed `gece-*` sets. `previous`: the newest night
  * (its `store_sets`), null when there is none to compare with (a local copy).
  */
 export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, previous: Manifest | null): PrunePlan {
@@ -62,9 +67,11 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   const deleteGece = nights
     .filter((n) => !kept.has(n.s.name) && !protectedNights.has(n.s.name))
     .map((n) => n.s.name)
-    .reverse();
+    .reverse()
+    .slice(0, MAX_SET_DELETES);
   const dropped = new Set(deleteGece);
-  // What the nights that stay name, set by set.
+  // What the nights still in the store after tonight name, set by set (a dropped night not deleted
+  // tonight still holds on to its parts).
   const named = new Map<string, Set<string>>();
   for (const m of listed) {
     if (dropped.has(m.id)) continue;
@@ -78,11 +85,16 @@ export function prunePlan(sets: SetInfo[], manifests: Manifest[], now: number, p
   for (const s of [...sets].sort((a, b) => compare(a.name, b.name))) {
     if (!s.name.startsWith('parca-') || now - s.created_at <= PARCA_GRACE_MS) continue;
     const names = named.get(s.name);
-    if (!names) deleteParca.push(s.name);
-    else for (const a of s.assets) if (!names.has(a.name)) deleteAssets.push({ set: s.name, name: a.name });
+    if (!names) {
+      if (deleteGece.length + deleteParca.length < MAX_SET_DELETES) deleteParca.push(s.name);
+    } else {
+      for (const a of s.assets) if (!names.has(a.name) && deleteAssets.length < MAX_ASSET_DELETES) deleteAssets.push({ set: s.name, name: a.name });
+    }
   }
   const deleteSets = [...deleteGece, ...deleteParca];
-  if (deleteSets.length > MAX_SET_DELETES || deleteAssets.length > MAX_ASSET_DELETES) return refuse('prune_limit');
+  // The last check before anything is deleted: no night left after tonight names a set or asset going.
+  const going = new Set(deleteSets);
+  if (deleteSets.some((set) => named.has(set)) || deleteAssets.some((a) => going.has(a.set) || named.get(a.set)?.has(a.name))) return refuse('prune_still_referenced');
   return { deleteSets, deleteAssets, refused: null };
 }
 

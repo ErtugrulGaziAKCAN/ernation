@@ -20,6 +20,12 @@ import { REPORT_CODE, type CatalogTable, type Target } from './target';
 
 /** A part stays under 1.9 GiB (a GitHub release asset holds at most 2 GiB). */
 export const PART_LIMIT_BYTES = Math.floor(1.9 * 1024 ** 3);
+/**
+ * An append chain with this many parts restarts (P9-R81): tonight's part is a fresh full base of the table
+ * and the old parts stop being named, so their parca sets can go once retention drops the nights that
+ * named them. Without it every night's parca set would stay for as long as the epoch lasts.
+ */
+export const CHAIN_MAX_PARTS = 30;
 
 export type NightlyContext = {
   target: Target;
@@ -157,19 +163,24 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
     const compact = new Set(previous && ctx.compact ? ctx.compact(previous, liveItems) : []);
     if (compact.size > 0) ctx.log(`sıkıştırılacak: ${[...compact].sort().join(', ')}`);
 
-    // 2. Append tables: the chain of the current epoch continues after `through`; a new epoch starts a new chain.
+    // 2. Append tables: the chain of the current epoch continues after `through`; a new epoch starts a new
+    // chain; a chain of CHAIN_MAX_PARTS parts restarts with a full base (its part numbers continue, so a
+    // name is never reused within the epoch).
     const appends: Manifest['appends'] = [];
     for (const table of catalog.tables.filter((t) => t.kind === 'append')) {
       if (!SAFE_NAME.test(table.name)) throw new BackupError('table_name_invalid');
-      const chain = previous?.epoch === catalog.epoch ? previous.appends.find((a) => a.table === table.name) : undefined;
+      const previousChain = previous?.epoch === catalog.epoch ? previous.appends.find((a) => a.table === table.name) : undefined;
+      const restart = previousChain !== undefined && previousChain.parts.length >= CHAIN_MAX_PARTS;
+      const chain = restart ? undefined : previousChain;
       const parts: AppendPart[] = chain ? [...chain.parts] : [];
+      const number = (previousChain ? partNumber(previousChain.parts.at(-1)?.name, previousChain.parts.length) : 0) + 1;
       const out = new NdjsonWriter(join(ctx.tmp, `${table.name}.ndjson`));
       const { first, last } = await dumpRows(target, table, out, chain ? { after: chain.through } : {});
       const written = await out.close();
       if ((last !== null && typeof last !== 'number') || (first !== null && typeof first !== 'number')) throw new BackupError('append_cursor_invalid');
       const through = last ?? chain?.through ?? 0;
       if (written.rows > 0) {
-        const name = `${table.name}-${catalog.epoch.slice(0, 8)}-${parts.length + 1}.ndjson.gz.age`;
+        const name = `${table.name}-${catalog.epoch.slice(0, 8)}-${number}.ndjson.gz.age`;
         const gz = `${out.path}.gz`;
         await gzipFile(out.path, gz);
         parts.push({ ...(await seal(gz, name)), rows: written.rows, first: first!, through, plain_sha256: written.sha256 });
@@ -184,7 +195,8 @@ export async function nightly(ctx: NightlyContext): Promise<Manifest> {
         plain_sha256: createHash('sha256').update(parts.map((p) => p.plain_sha256).join('')).digest('hex'),
       });
       rowsRead += written.rows;
-      ctx.log(`${table.name}: ${chain ? 'zincir sürüyor' : 'yeni zincir'}, ${written.rows} yeni satır`);
+      if (restart) ctx.log(`${table.name}: zincir yeniden başladı (${number}. parça), ${written.rows} satır`);
+      else ctx.log(`${table.name}: ${chain ? 'zincir sürüyor' : 'yeni zincir'}, ${written.rows} yeni satır`);
     }
 
     // 3. Segment tables: live items no kept previous part holds (same id, at and bytes), fetched by id.
@@ -412,6 +424,12 @@ function fileRowReader(table: CatalogTable, out: FileRows): (row: Cell[]) => voi
     if (typeof size !== 'number') throw new BackupError('file_size_mismatch');
     out.live.push({ id: String(row[at.id]), page_id: String(row[at.page]), size });
   };
+}
+
+/** The number at the end of an append part's name (`<table>-<epoch8>-<n>.ndjson.gz.age`), else `fallback`. */
+function partNumber(name: string | undefined, fallback: number): number {
+  const n = name ? /-(\d+)\.ndjson\.gz\.age$/.exec(name)?.[1] : undefined;
+  return n ? Number(n) : fallback;
 }
 
 function compare(a: string, b: string): number {

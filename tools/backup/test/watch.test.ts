@@ -137,10 +137,35 @@ describe('mirror', () => {
     const now2 = base + 5 * DAY;
     const plan = await pruneRemote(now2);
     expect(plan.deleteSets.length).toBeGreaterThan(0);
+    const remoteDeletes = gh.events.filter((e) => e.startsWith('delete-')).length;
     const r2 = await mirror({ from: remote, to: local, now: now2, tmp: join(dir, 'tmp') });
+    // The mirror never prunes the store: it only reads it.
+    expect(gh.events.filter((e) => e.startsWith('delete-')).length).toBe(remoteDeletes);
     expect(r2.refused).toBeNull();
     expect(r2.deleted.sort()).toEqual(plan.deleteSets.filter(notOrphan).sort());
     expect(await names(local)).toEqual((await names(remote)).filter(notOrphan));
+  });
+
+  it('the local copy is pruned with the same pacing: at most 10 sets a run, the rest on the next', async () => {
+    // The store holds 1–7 November; the local folder still has 1–15 January from older runs (nothing in them
+    // needs a parca set). Kept locally: the 7 newest, 15 and 11 January (newest of their weeks and month).
+    for (let d = 1; d <= 7; d++) {
+      const t = Date.UTC(2026, 10, d, 3, 47);
+      gh.clock = t;
+      await writeNight(remote, dir, `2026-11-0${d}`, t);
+    }
+    for (let d = 1; d <= 15; d++) await writeNight(local, dir, `2026-01-${String(d).padStart(2, '0')}`, Date.UTC(2026, 0, d, 3, 47), { own: [] });
+    const now = Date.UTC(2026, 10, 7, 9, 0);
+    gh.events.length = 0;
+    const r1 = await mirror({ from: remote, to: local, now, tmp: join(dir, 'tmp') });
+    expect(r1).toMatchObject({ refused: null });
+    expect(r1.deleted).toEqual(['01', '02', '03', '04', '05', '06', '07', '08', '09', '10'].map((d) => `gece-2026-01-${d}`));
+    const r2 = await mirror({ from: remote, to: local, now, tmp: join(dir, 'tmp') });
+    expect(r2.copied).toEqual([]);
+    expect(r2.deleted).toEqual(['12', '13', '14'].map((d) => `gece-2026-01-${d}`));
+    expect((await mirror({ from: remote, to: local, now, tmp: join(dir, 'tmp') })).deleted).toEqual([]);
+    expect((await local.listSets()).filter((x) => x.name.startsWith('gece-2026-01')).map((x) => x.name)).toEqual(['gece-2026-01-11', 'gece-2026-01-15']);
+    expect(gh.events.filter((e) => e.startsWith('delete-'))).toEqual([]);
   });
 
   it('a copied asset whose hash differs from its manifest fails the mirror and leaves no gece set behind', async () => {

@@ -1,7 +1,9 @@
 // The second copy (`ernation-backup mirror`, run by the owner on the Mac or an external disk): copies the
 // nights retention keeps from the store into a local folder, then applies the same retention to the local
-// copy. Each night's parts are copied first and checked against the SHA-256 its manifest recorded, then
-// its d1, then its manifest, so a local `gece` set is whole or absent. Nothing is decrypted.
+// copy, paced like the store's (at most 10 sets a run; the rest on the next run). It only reads the
+// store and never deletes anything there. Each night's parts are copied first and checked against the
+// SHA-256 its manifest recorded, then its d1, then its manifest, so a local `gece` set is whole or absent.
+// Nothing is decrypted.
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';

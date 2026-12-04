@@ -255,6 +255,39 @@ describeAge('nightly', () => {
     expect(m.tables.find((t) => t.name === 'changes')).toEqual(first.tables.find((t) => t.name === 'changes'));
   });
 
+  it('a changes chain past 30 parts restarts with a fresh full base in one part; at 29 it still appends', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    const e8 = fake.epoch.slice(0, 8);
+    const base = first.appends[0]!.parts[0]!;
+    /** The first night's manifest with a chain of `n` parts (the older ones stand-ins: a restart drops them). */
+    const withChain = (n: number): Manifest => ({
+      ...first,
+      appends: [{ ...first.appends[0]!, parts: Array.from({ length: n }, (_, i) => ({ ...base, name: `changes-${e8}-${i + 1}.ndjson.gz.age` })) }],
+    });
+    addPages(3);
+
+    const appended = await nightly(ctx(withChain(29), NIGHT_1 + DAY));
+    expect(appended.appends[0]!.parts).toHaveLength(30);
+    expect(appended.appends[0]!.parts.at(-1)).toMatchObject({ name: `changes-${e8}-30.ndjson.gz.age`, rows: 3, first: 6, through: 8 });
+
+    store.puts.length = 0;
+    const restarted = await nightly(ctx(withChain(30), NIGHT_1 + 2 * DAY));
+    const chain = restarted.appends[0]!;
+    // One part holding every row from the start; its number continues the old chain's, so names stay unique.
+    expect(chain.parts).toHaveLength(1);
+    expect(chain.parts[0]).toMatchObject({ set: 'parca-2026-12-04', name: `changes-${e8}-31.ndjson.gz.age`, rows: 8, first: 1, through: 8 });
+    expect(chain.through).toBe(8);
+    expect((await ndjson(chain.parts[0]!)).map((r) => r[0])).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(restarted.tables.find((t) => t.name === 'changes')).toEqual({ name: 'changes', kind: 'append', rows: 8, plain_sha256: sha(chain.parts[0]!.plain_sha256) });
+    expect(store.puts).toContain(`parca-2026-12-04/changes-${e8}-31.ndjson.gz.age`);
+    expect(log).toContain('changes: zincir yeniden başladı (31. parça), 8 satır');
+    // The night after appends to the new chain again.
+    addPages(1);
+    const next = await nightly(ctx(restarted, NIGHT_1 + 3 * DAY));
+    expect(next.appends[0]!.parts.map((p) => p.name)).toEqual([`changes-${e8}-31.ndjson.gz.age`, `changes-${e8}-32.ndjson.gz.age`]);
+    expect(next.appends[0]!.parts[1]).toMatchObject({ rows: 1, first: 9, through: 9 });
+  });
+
   it("the night's live history ids are in d1.tar.gz.age as d1/history.ids; an item deleted since an older part is not in them", async () => {
     const first = await nightly(ctx(null, NIGHT_1));
     const firstIds = (await readFile(join(await d1Files(first.d1), 'history.ids'), 'utf8')).split('\n').filter(Boolean);

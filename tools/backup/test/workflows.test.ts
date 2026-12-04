@@ -56,6 +56,21 @@ const repositories = (text: string) => {
   return found;
 };
 
+/** Actions are pinned by full commit SHA (P9-R81), the release tag in a comment on the same line. */
+const PINS = {
+  'actions/checkout': ['11d5960a326750d5838078e36cf38b85af677262', 'v4.4.0'],
+  'actions/setup-node': ['49933ea5288caeca8642d1e84afbd3f7d6820020', 'v4.4.0'],
+} as const;
+const expectPinnedActions = (text: string) => {
+  const uses = [...text.matchAll(/^\s*-?\s*uses:\s*(.+)$/gm)].map((m) => m[1]!.trim());
+  expect(uses.length).toBeGreaterThan(0);
+  for (const line of uses) {
+    const m = /^([\w.-]+\/[\w.-]+)@([0-9a-f]{40}) # (v\d+\.\d+\.\d+)$/.exec(line);
+    expect(m, line).not.toBeNull();
+    expect([m![2], m![3]]).toEqual([...PINS[m![1] as keyof typeof PINS]]);
+  }
+};
+
 describe('workflow templates', () => {
   it('are the only files there (the public repo never runs them)', async () => {
     expect((await readdir(DIR)).sort()).toEqual(['izle.yml', 'yedek.yml']);
@@ -96,6 +111,7 @@ describe('workflow templates', () => {
     expect([...repositories(text)].sort()).toEqual(['${{ github.repository }}', 'ErtugrulGaziAKCAN/ernation', 'actions/checkout', 'actions/setup-node', 'FiloSottile/age'].sort());
     expect(text.match(/github:/g)).toHaveLength(1);
     expect(text).toContain('github:${{ github.repository }}');
+    expectPinnedActions(text);
   });
 
   it('izle.yml checks out the same pinned ref', async () => {
@@ -115,5 +131,6 @@ describe('workflow templates', () => {
     expect(text).not.toMatch(/secrets\.|ERNATION_BACKUP_KEY|AGE_RECIPIENTS|upload-artifact|set -x/);
     expect([...repositories(text)].sort()).toEqual(['${{ github.repository }}', 'ErtugrulGaziAKCAN/ernation', 'actions/checkout', 'actions/setup-node'].sort());
     expect(text.match(/github:/g)).toHaveLength(1);
+    expectPinnedActions(text);
   });
 });

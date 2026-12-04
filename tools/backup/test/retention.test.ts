@@ -119,10 +119,35 @@ describe('prunePlan', () => {
     expect(plan2).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_manifest_unreadable' });
   });
 
-  it('more than 10 sets to delete → refused prune_limit and nothing is deleted', () => {
-    const { sets, manifests } = nights('2026-11-01', 25);
-    const plan = prunePlan(sets, manifests, at('2026-11-25', '05:00'), manifests.at(-1)!);
-    expect(plan).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_limit' });
+  it('more than 10 sets to delete are paced: at most 10 a night, oldest gece first, never refused', () => {
+    // 1–25 November, kept on the 25th: 19–25, 15 and 8 → 16 gece sets and their 16 parca sets to go.
+    let { sets } = nights('2026-11-01', 25);
+    const { manifests } = nights('2026-11-01', 25);
+    const keptNames = (ss: typeof sets) => sorted(ss.map((s) => s.name));
+    const nightsDeleted: string[][] = [];
+    for (let night = 0; night < 6; night++) {
+      const live = manifests.filter((m) => sets.some((s) => s.name === m.id));
+      const plan = prunePlan(sets, live, at('2026-11-25', '05:00') + night * DAY, { ...manifests.at(-1)!, store_sets: sets.length });
+      expect(plan.refused).toBeNull();
+      expect(plan.deleteSets.length).toBeLessThanOrEqual(10);
+      // A set is deleted only once no remaining night names it: never a part a gece set left tonight still needs.
+      const staying = live.filter((m) => !plan.deleteSets.includes(m.id));
+      for (const set of plan.deleteSets) for (const m of staying) expect(m.file_parts.map((p) => p.set)).not.toContain(set);
+      nightsDeleted.push(plan.deleteSets);
+      sets = sets.filter((s) => !plan.deleteSets.includes(s.name));
+    }
+    expect(nightsDeleted.map((d) => d.length)).toEqual([10, 10, 10, 2, 0, 0]);
+    expect(nightsDeleted[0]).toEqual(tags(1, 14).filter((t) => t !== '2026-11-08').slice(0, 10).map((t) => `gece-${t}`));
+    expect(keptNames(sets)).toEqual(sorted(['08', '15', '19', '20', '21', '22', '23', '24', '25'].flatMap((d) => [`gece-2026-11-${d}`, `parca-2026-11-${d}`])));
+  });
+
+  it('a set a remaining night still names is never deleted: the plan is refused prune_still_referenced', () => {
+    // A (malformed) night that names a part inside a dropped gece set.
+    const first = night('2026-11-16', at('2026-11-16'));
+    const rest = tags(17, 25).map((t, i) => night(t, at(t), { carried: i === 8 ? [part('gece-2026-11-16', 'd1.tar.gz.age')] : [] }));
+    const all = [first, ...rest];
+    const plan = prunePlan(all.flatMap((n) => n.sets), all.map((n) => n.manifest!), at('2026-11-25', '05:00'), null);
+    expect(plan).toEqual({ deleteSets: [], deleteAssets: [], refused: 'prune_still_referenced' });
   });
 
   it('a store listing fewer sets than the previous run recorded → refused prune_store_shrank', () => {
@@ -260,12 +285,38 @@ describeAge('retention in the nightly', () => {
   });
 
   it('a prune refusal is logged, the night is still stored, then the run fails and is reported ok false', async () => {
-    await seedNights('2026-11-01', 25);
-    await expect(nightly(ctx(null, at('2026-12-02')))).rejects.toMatchObject({ code: 'prune_limit', manifest: 'gece-2026-12-02' });
+    await seedNights('2026-11-01', 12);
+    // An unreadable manifest hides which parts its night needs: nothing is deleted.
+    gh.release('gece-2026-11-03')!.assets.find((a) => a.name === 'manifest.json.gz')!.bytes = new TextEncoder().encode('bozuk');
+    await expect(nightly(ctx(null, at('2026-12-02')))).rejects.toMatchObject({ code: 'prune_manifest_unreadable', manifest: 'gece-2026-12-02' });
     expect(gh.events.filter((e) => e.startsWith('delete-'))).toEqual([]);
     expect(gh.events.at(-1)).toBe('upload gece-2026-12-02/manifest.json.gz');
-    expect(log).toContain('budama reddedildi: prune_limit');
-    expect(fake.reports).toEqual([{ kind: 'nightly', ok: false, started_at: at('2026-12-02'), finished_at: expect.any(Number), code: 'prune_limit' }]);
+    expect(log).toContain('yedek listesi okunamadı: gece-2026-11-03');
+    expect(log).toContain('budama reddedildi: prune_manifest_unreadable');
+    expect(fake.reports).toEqual([{ kind: 'nightly', ok: false, started_at: at('2026-12-02'), finished_at: expect.any(Number), code: 'prune_manifest_unreadable' }]);
+  });
+
+  it('a chain restart that frees 40 sets drains over 4 nights with no refusal', async () => {
+    // The parca sets of 40 nights before a changes-chain restart: once the last night naming the old chain
+    // is gone, nothing names them.
+    for (let i = 0; i < 40; i++) {
+      const t = at('2026-09-01') + i * DAY;
+      gh.seed(`parca-${new Date(t).toISOString().slice(0, 10)}`, { [`changes-aaaaaaaa-${i + 1}.ndjson.gz.age`]: randomBytes(20) }, t);
+    }
+    let previous: Manifest | null = null;
+    const deletedPerNight: number[] = [];
+    for (let n = 0; n < 5; n++) {
+      gh.events.length = 0;
+      fake.reports.length = 0;
+      const m: Manifest = await nightly(ctx(previous, at('2026-12-02') + n * DAY));
+      deletedPerNight.push(gh.events.filter((e) => e.startsWith('delete-release parca-2026-')).length);
+      expect(fake.reports).toEqual([expect.objectContaining({ ok: true, manifest: m.id })]);
+      expect(log).not.toContainEqual(expect.stringContaining('budama reddedildi'));
+      previous = m;
+    }
+    expect(deletedPerNight).toEqual([10, 10, 10, 10, 0]);
+    // Only the five new nights are left.
+    expect((await store.listSets()).filter((s) => s.name < 'gece-2026-12' || (s.name.startsWith('parca-') && s.name < 'parca-2026-12'))).toEqual([]);
   });
 
   it('a files part 40 days old with 30 % live bytes is compacted: its live files go to tonight\'s part and the old part is pruned once unreferenced', async () => {
