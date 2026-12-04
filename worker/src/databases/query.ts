@@ -257,6 +257,23 @@ export class Visibility {
     return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) > 0;
   }
 
+  /**
+   * Everything this read knows of its reader, as text (MCP SQL mode's table key, P7-R96): the ranks
+   * of every ACL asked, which people they may list, the email and template rules. Two reads with
+   * the same fingerprint over the same database versions mask alike.
+   */
+  fingerprint(): string {
+    const sorted = <T,>(m: Iterable<T>) => [...m].sort();
+    return JSON.stringify([
+      sorted([...this.ranks].map(([a, r]) => `${a}=${r}`)),
+      sorted([...this.people].map(([id, ok]) => `${id}=${ok ? 1 : 0}`)),
+      this.everyone ? sorted(this.everyone) : null,
+      this.named ? sorted(this.named) : null,
+      this.noEmails,
+      this.noTemplates,
+    ]);
+  }
+
   /** A live row the reader cannot see: counted as hidden, never named (template content for an agent is neither). */
   hidden(id: string): boolean {
     const f = this.store.findRow(id);
@@ -1882,27 +1899,75 @@ export function notionPage(
   });
 }
 
+/** Page and row ids a computed value names (formula and rollup page results). */
+function computedPages(c: unknown, out: Set<string>): void {
+  if (!isObj(c)) return;
+  if (c.t === 'page' && typeof c.v === 'string') out.add(c.v);
+  else if (c.t === 'list' && Array.isArray(c.v)) for (const x of c.v) computedPages(x, out);
+}
+
+/** One data source of MCP `query` mode `sql`, as the Workspace DO's lock leaves it (see sqlSnapshot). */
+export type SqlSnapshot = {
+  /** The table's name: `collection://` + the data source id (`data_source_id`, else the database id). */
+  dsId: string;
+  /** What the built table depends on, as text: its key (hashed by sql.ts). */
+  material: string;
+  /** The rows the reader sees, masked, and the context to read their values with: frozen, so a build after the lock reads no live cache. */
+  schema: Schema;
+  rows: NotionRowInput[];
+  nctx: NotionCtx;
+};
+
 /**
- * One data source of MCP `query` mode `sql` (Plan 7 Task 8, sql.ts): exactly the rows a query of
- * `dbId` with no filter gives the reader (matchQuery in Notion's shapes: their visible rows,
- * masked; a database under a template is not found, P7-R57), with the reader's masked schema, the
- * data source id that names its table, and what Notion's value model needs to know of the reader
- * (relation targets, mentions and links they cannot see, people's names: notionCtxOf).
+ * One data source of MCP `query` mode `sql` (Plan 7 Task 8, sql.ts; review round 1, P7-R96): exactly
+ * the rows a query of `dbId` with no filter gives the reader (matchQuery in Notion's shapes: their
+ * visible rows, masked; a database under a template is not found, P7-R57), with the reader's
+ * masked schema and a NotionCtx whose answers are decided now, inside the lock: the visible ids among
+ * the relation targets, computed pages and references the rows name, the data source ids and masked
+ * schemas of the linked databases, the formula types and the account names. Building the table from
+ * it (sqlRows, JSON) happens after the lock. `material` keys the built table: the reader (id, email
+ * and template rules, origin), the versions and schema revisions of the database and every database
+ * linked to it, the reader's ranks and people (Visibility.fingerprint), the referenced pages they
+ * see, the account names' age, and the time when a formula depends on it (never reused then).
  * `access.level`: the reader's level on the database, from the Worker's access read.
  */
-export function sqlSource(
-  ctx: RowsCtx,
-  by: Caller,
-  dbId: string,
-  access: { level: Level },
-  origin: string,
-): Promise<DbResult<{ schema: Schema; dsId: string; rows: NotionRowInput[]; nctx: NotionCtx }>> {
+export function sqlSnapshot(ctx: RowsCtx, by: Caller, dbId: string, access: { level: Level }, origin: string): Promise<DbResult<SqlSnapshot>> {
   return catching(async () => {
     const m = await matchQuery(ctx, by, dbId, { format: 'notion', origin }, access);
     if (!m.ok) return m;
-    const { db, vis, result, shown, common, now } = m.value;
+    const { db, vis, result, shown, common, now, comp } = m.value;
+    const { store, computer } = ctx;
     const list = result.entries.map((e) => shown.get(e.row.id)!);
-    const nctx = await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, list.map((x) => x.row), common.origin), now);
-    return ok({ schema: schemaFor(ctx.store, vis, db.schema), dsId: db.data_source_id ?? db.id, rows: list.map((x) => notionRowOf(x)), nctx });
+    const refs = referencedPages(db.schema, list.map((x) => x.row), common.origin);
+    const visible = await referenceVisibility(ctx, by, vis, refs);
+    // Every id a value may ask about: relation targets (masked already), computed pages, references.
+    const asked = new Set(refs);
+    for (const x of list) {
+      for (const p of db.schema.properties) {
+        if (p.type === 'relation') for (const id of strings(x.row.values[p.id])) asked.add(id);
+        else if (p.type === 'formula' || p.type === 'rollup') computedPages(x.row.computed[p.id], asked);
+      }
+    }
+    const seen = new Set([...asked].filter((id) => visible(id)));
+    const linked = [...comp].map((id) => store.get(id)).filter((d): d is DbCache => d !== undefined);
+    const dataSources = new Map(linked.map((d) => [d.id, d.data_source_id ?? d.id] as const));
+    const schemas = new Map(linked.map((d) => [d.id, vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null] as const));
+    const users = computer.users;
+    const nctx: NotionCtx = {
+      origin: common.origin, now, tz: common.tz, lang: common.locale,
+      dataSourceOf: (id) => dataSources.get(id) ?? id,
+      visible: (id) => seen.has(id),
+      userName: (id) => (vis.listable(id) ? users.get(id)?.name ?? null : null),
+      formulaTypes: computer.formulaTypes(db.id),
+      schemaOf: (id) => schemas.get(id) ?? null,
+    };
+    const dsId = db.data_source_id ?? db.id;
+    const material = JSON.stringify([
+      'sql-table-1', by.id, by.emails === false, vis.noTemplates, common.origin, db.id, dsId,
+      linked.map((d) => [d.id, d.version, d.schemaRev, d.data_source_id]).sort(),
+      vis.fingerprint(), [...seen].sort(), ctx.usersAt.at,
+      computer.volatileProps(db.id).size > 0 ? now : 0,
+    ]);
+    return ok({ dsId, material, schema: schemaFor(store, vis, db.schema), rows: list.map((x) => notionRowOf(x)), nctx });
   });
 }

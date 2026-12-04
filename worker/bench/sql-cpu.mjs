@@ -129,8 +129,9 @@ const state = {
   },
   getWebSockets: () => [],
   acceptWebSocket: () => {},
+  waitUntil: () => {},
 };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM: { idFromName: (n) => n, get: () => ({}) }, WORKSPACE_TZ: 'Europe/Istanbul' };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM: { idFromName: (n) => n, get: () => ({}) }, WORKSPACE_TZ: 'Europe/Istanbul', BACKFILL_AUTOSTART: 'off' };
 const inst = new Workspace(state, env);
 env.WORKSPACE = { idFromName: (n) => n, get: () => inst };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
@@ -155,13 +156,13 @@ env.SQL_RUNNER = {
 };
 
 // sql.js's first load: compile the wasm, start sql.js, check the layout and the guard.
-const wasmBytes = readFileSync(join(worker, '../node_modules/sql.js/dist/sql-wasm-browser.wasm'));
+const wasmBytes = readFileSync(join(worker, 'src/databases/sql-metered.wasm'));
 let t = cpu();
 new WebAssembly.Module(wasmBytes);
 const compileMs = (cpu() - t) / 1000;
-const EMPTY = JSON.stringify({ tables: [] });
+
 t = cpu();
-const firstAnswer = JSON.parse(await runner.run(EMPTY, 'SELECT 1', []));
+const firstAnswer = JSON.parse(await runner.run([], [], 'SELECT 1', []));
 const loadMs = (cpu() - t) / 1000;
 if (firstAnswer.rows?.[0]?.[0] !== 1) throw new Error(`runner: ${JSON.stringify(firstAnswer)}`);
 
@@ -221,13 +222,21 @@ async function tasks(n) {
 }
 
 /** CPU (ms) of one Workspace.sql call without node:sqlite's D1 time, split into the runner's share. */
+// The Workspace DO's lock: its share of each call (review round 1, P7-R96: only the snapshots).
+let lockMs = 0;
+const lockFor = inst.lockFor.bind(inst);
+inst.lockFor = async (...a) => {
+  const t0 = cpu();
+  const s0 = sqliteCpu;
+  try { return await lockFor(...a); } finally { lockMs += (cpu() - t0 - (sqliteCpu - s0)) / 1000; }
+};
 async function measure(fn) {
-  sqliteCpu = 0; roundTrips = 0; runnerMs = 0;
+  sqliteCpu = 0; roundTrips = 0; runnerMs = 0; lockMs = 0;
   const t0 = cpu();
   const r = await fn();
   if (r && r.ok === false) throw new Error(`refused: ${r.code} ${JSON.stringify(r.params ?? {})}`);
   const total = (cpu() - t0 - sqliteCpu) / 1000;
-  return { total, runner: runnerMs, workspace: total - runnerMs, d1: roundTrips, r };
+  return { total, runner: runnerMs, workspace: total - runnerMs, lock: lockMs, d1: roundTrips, r };
 }
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
 const p90 = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length * 0.9)]; };
@@ -236,6 +245,7 @@ const report = (name, samples, note = '') =>
   rows.push({
     case: name,
     'Workspace DO median (ms)': median(samples.map((s) => s.workspace)).toFixed(1),
+    'of it in the lock (ms)': median(samples.map((s) => s.lock)).toFixed(1),
     'SqlRunner median (ms)': median(samples.map((s) => s.runner)).toFixed(1),
     'SqlRunner p90 (ms)': p90(samples.map((s) => s.runner)).toFixed(1),
     'both median (ms)': median(samples.map((s) => s.total)).toFixed(1),
@@ -255,33 +265,63 @@ for (const n of [1000, 3000]) {
     const [q, params] = make(db);
     const ids = sources(q);
     const run = () => inst.sql(caller, ids, q, params, { levels: ids.map(() => 'full'), origin: ORIGIN });
+    // First call: the tables are built and sent; then the runner holds them (keys only).
+    inst.sqlSent.forget([...SqlRunner.cachedKeys()]);
+    SqlRunner.clearTables();
     const check = await measure(run);
     const out = JSON.parse(check.r.value);
     if (!out.columns || out.rows.length === 0) throw new Error(`${name}: ${check.r.value.slice(0, 200)}`);
+    report(`${n.toLocaleString('en')} rows: ${name} (tables built)`, [check], `${out.rows.length} rows answered`);
     const samples = [];
     for (let i = 0; i < RUNS; i++) samples.push(await measure(run));
-    report(`${n.toLocaleString('en')} rows: ${name}`, samples, `${out.rows.length} rows answered`);
+    report(`${n.toLocaleString('en')} rows: ${name} (tables held)`, samples, `${out.rows.length} rows answered`);
   }
 }
 
-// The worst a statement may cost: the step budget (an endless recursive query, a huge cartesian
-// join) and the memory budget (a sort of big blobs).
+// The worst a statement may cost (P7-R95): each stopped by a budget, SqlRunner CPU, median of 5.
 const worst = {};
+const big = (k, c) => `printf('%.*c', ${k}, '${c}')`;
+const perRow = (expr) => `WITH o AS MATERIALIZED (SELECT ${big(999000, 'a')} j), n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(${expr}) FROM o, n`;
 for (const [name, q] of Object.entries({
   'endless recursive CTE': 'WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c',
   'cartesian join of 4 × 1,000': 'WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 1000) SELECT count(*) FROM n a, n b, n c, n d',
-  'sort of 200 × 800 KB': 'WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 200) SELECT hex(randomblob(400000)) FROM n ORDER BY 1',
+  'sort of 200 × 800 KB (memory)': 'WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 200) SELECT hex(randomblob(400000)) FROM n ORDER BY 1',
+  'trim(1 MB, set) per row': perRow("trim(j, 'ab')"),
+  'instr(1 MB) per row': perRow("instr(j, 'b')"),
+  'replace(1 MB) per row': perRow("replace(j, 'b', 'c')"),
+  'length(1 MB) per row': perRow('length(j)'),
+  'upper(1 MB) per row': perRow('upper(j)'),
+  'LIKE on 1 MB per row': perRow("j LIKE '%b'"),
+  'GLOB class of 1,990 on 1 MB': `SELECT ${big(999999, 'a')} GLOB '*[${'b'.repeat(1990)}]'`,
+  'json_patch of 40,000 keys': "WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n) SELECT length(json_patch(j, j)) FROM o",
 })) {
   const xs = [];
   for (let i = 0; i < 5; i++) {
     const t0 = cpu();
-    const a = JSON.parse(await runner.run(EMPTY, q, []));
+    const a = JSON.parse(await runner.run([], [], q, []));
     xs.push((cpu() - t0) / 1000);
-    if (a.error?.code !== 'sql_timeout') throw new Error(`${name}: ${JSON.stringify(a)}`);
+    if (a.error?.code !== 'sql_timeout') throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
   }
-  worst[name] = `${median(xs).toFixed(0)} ms (sql_timeout)`;
+  worst[name] = `${median(xs).toFixed(0)} ms (max ${Math.max(...xs).toFixed(0)})`;
+}
+// trim, instr and replace at the 1 MB cap answer (linear JS).
+const linear = {};
+for (const [name, q] of Object.entries({
+  "trim(1 MB, 1 MB set)": `SELECT length(trim(${big(999999, 'a')}, ${big(999990, 'b')} || 'a'))`,
+  'instr(1 MB, 500 KB)': `SELECT instr(${big(999999, 'a')}, ${big(500000, 'a')} || 'b')`,
+  'replace(1 MB, 500 KB)': `SELECT length(replace(${big(999999, 'a')}, ${big(500000, 'a')} || 'b', 'c'))`,
+})) {
+  const xs = [];
+  for (let i = 0; i < 5; i++) {
+    const t0 = cpu();
+    const a = JSON.parse(await runner.run([], [], q, []));
+    xs.push((cpu() - t0) / 1000);
+    if (!a.rows) throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
+  }
+  linear[name] = `${median(xs).toFixed(0)} ms`;
 }
 
-console.log(`sql.js first load in an isolate: ${loadMs.toFixed(1)} ms CPU (compiling the 688 KB wasm alone: ${compileMs.toFixed(1)} ms)`);
+console.log(`sql.js first load in an isolate: ${loadMs.toFixed(1)} ms CPU (compiling the 729 KB metered wasm alone: ${compileMs.toFixed(1)} ms)`);
 console.table(rows);
 console.log('SqlRunner CPU of statements stopped by a budget (median of 5):', worst);
+console.log('SqlRunner CPU of the linear overrides at the 1 MB cap (median of 5):', linear);

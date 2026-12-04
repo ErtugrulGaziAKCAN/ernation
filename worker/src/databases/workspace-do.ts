@@ -6,12 +6,12 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows, sqlSnapshot, type SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
-import { runSql, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES, sqlTables } from './sql';
+import { runSql, SentKeys, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
 import { SQL_MAX_PARAMS } from './sql-runner';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
@@ -895,13 +895,17 @@ export class Workspace extends DurableObject {
     });
   }
 
+  /** Keys of the SQL tables sent to the callers' runners (sql.ts: the next call sends the key only). */
+  readonly sqlSent = new SentKeys();
+
   /**
-   * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25): `query` with `params` over the
-   * tables of `dsIds` (database ids; at most SQL_MAX_SOURCES), each holding exactly the rows and
-   * values a query of it gives `by`. `access.levels[i]`: the caller's level on `dsIds[i]`, from the
-   * Worker's access read (as `query` takes it). The tables are built inside `lock`; the caller's
-   * SqlRunner runs the statement after it, so a slow query never holds the database writes up.
-   * Answers `{ columns, rows, has_more }` as text.
+   * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25; review round 1, P7-R96): `query` with
+   * `params` over the tables of `dsIds` (database ids; at most SQL_MAX_SOURCES), each holding
+   * exactly the rows and values a query of it gives `by`. `access.levels[i]`: the caller's level on
+   * `dsIds[i]`, from the Worker's access read (as `query` takes it). Inside `lock` (`lockFor`: a
+   * token caller finds no template content) only the snapshots are taken (query.ts `sqlSnapshot`);
+   * the tables are built, and the caller's SqlRunner runs the statement, after it, so neither a
+   * build nor a slow query holds the database writes up. Answers `{ columns, rows, has_more }` as text.
    */
   async sql(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
     if (!Array.isArray(dsIds) || dsIds.length === 0 || !Array.isArray(access?.levels) || access.levels.length !== dsIds.length) return refuse(400, 'invalid_request');
@@ -909,15 +913,20 @@ export class Workspace extends DurableObject {
     if (typeof query !== 'string' || query.length > SQL_MAX_QUERY_CHARS || !Array.isArray(params) || params.length > SQL_MAX_PARAMS) return refuse(400, 'invalid_request');
     const ids = [...new Set(dsIds)];
     const levels = ids.map((id) => access.levels[dsIds.indexOf(id)]!);
-    const built = await this.lock(async () => {
+    const snapped = await this.lockFor(by, ids, async () => {
       const ctx = this.rowsCtx();
-      const r = await sqlTables(ctx, by, ids, levels, access.origin);
+      const out: SqlSnapshot[] = [];
+      for (const [i, id] of ids.entries()) {
+        const r = await sqlSnapshot(ctx, by, id, { level: levels[i]! }, access.origin);
+        if (!r.ok) return r;
+        out.push(r.value);
+      }
       this.cache.trim(this.cache.component(ids));
       this.announce(ctx);
-      return r;
+      return ok(out);
     });
-    if (!built.ok) return built;
-    return runSql(this.env as unknown as Env, by, built.value, query, params);
+    if (!snapped.ok) return snapped;
+    return runSql(this.env as unknown as Env, by, snapped.value, this.sqlSent, query, params);
   }
 
   /**

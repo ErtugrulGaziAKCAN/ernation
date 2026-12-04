@@ -1,12 +1,13 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { runSql } from '../src/databases/sql';
-import { splitSql, SQL_MAX_ROWS } from '../src/databases/sql-runner';
+import { runSql, SentKeys } from '../src/databases/sql';
+import { splitSql, SQL_MAX_ROWS, SQL_MAX_TABLE_BYTES, type SqlRunner } from '../src/databases/sql-runner';
+import type { Workspace } from '../src/databases/workspace-do';
 import type { Caller } from '../src/databases/stub';
 import type { Env } from '../src/env';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, ORIGIN, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 
 // MCP `query` mode `sql` (Plan 7 Task 8): the Workspace DO builds a table per data source from the
 // rows the caller can see and runs one read-only statement in the caller's SqlRunner.
@@ -151,15 +152,34 @@ describe('SQL mode', () => {
     expect((await answer(ali, [fx.gorevler], `SELECT ';' AS "a;b"; -- son\n;`)).rows).toEqual([[';']]);
   });
 
-  it('a table not listed → sql_invalid (no such table)', async () => {
+  it('a table not listed → sql_invalid (no such table), naming the tables the call has (F6)', async () => {
     const r = await sql(ali, [fx.gorevler], `SELECT * FROM ${T(fx.projeler)}`);
     expect(r).toMatchObject({ status: 400, code: 'sql_invalid' });
     expect((r as Refusal).params?.message).toContain('no such table');
+    expect((r as Refusal).params?.message).toContain(`(tables: "collection://${fx.gorevler}")`);
   });
 
-  it("a syntax error → sql_invalid with SQLite's message", async () => {
+  it('a database whose data source id differs is the table of its data source id (F6)', async () => {
+    const ds = crypto.randomUUID();
+    await e.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, fx.projeler).run();
+    try {
+      // The DO reads the new column on its next catch-up of the database.
+      await runInDurableObject(ws(), (inst: Workspace) => inst.cache.evict(fx.projeler));
+      expect((await answer(ali, [fx.projeler], `SELECT count(*) FROM "collection://${ds}"`)).rows).toEqual([[2]]);
+      const by = await sql(ali, [fx.projeler], `SELECT count(*) FROM "collection://${fx.projeler}"`);
+      expect((by as Refusal).params?.message).toContain(`(tables: "collection://${ds}")`);
+    } finally {
+      await e.DB.prepare('UPDATE databases SET data_source_id = NULL WHERE page_id = ?').bind(fx.projeler).run();
+      await runInDurableObject(ws(), (inst: Workspace) => inst.cache.evict(fx.projeler));
+    }
+  });
+
+  it("a syntax error, a mistyped keyword included, → sql_invalid with SQLite's message (F7)", async () => {
     const r = await sql(ali, [fx.gorevler], 'SELEC 1');
-    expect(r).toMatchObject({ status: 400, code: 'sql_read_only' });
+    expect(r).toMatchObject({ status: 400, code: 'sql_invalid' });
+    expect((r as Refusal).params?.message).toContain('syntax error');
+    // EXPLAIN reads only: it is no write keyword.
+    expect(code(await sql(ali, [fx.gorevler], `EXPLAIN QUERY PLAN SELECT * FROM ${T(fx.gorevler)}`))).toBe('ok');
     const s = await sql(ali, [fx.gorevler], 'SELECT FROM WHERE');
     expect(s).toMatchObject({ status: 400, code: 'sql_invalid' });
     expect((s as Refusal).params?.message).toContain('syntax error');
@@ -181,8 +201,108 @@ describe('SQL mode', () => {
 
   it('a runner that throws → sql_timeout', async () => {
     const throwing = { SQL_RUNNER: { idFromName: (n: string) => n, get: () => ({ run: async () => { throw new Error('Durable Object reset because its code was updated.'); } }) } };
-    const r = await runSql(throwing as unknown as Env, callerOf(ali), '{"tables":[]}', 'SELECT 1', []);
+    const r = await runSql(throwing as unknown as Env, callerOf(ali), [], new SentKeys(), 'SELECT 1', []);
     expect(r).toMatchObject({ ok: false, status: 503, code: 'sql_timeout' });
+  });
+
+  it('a sql.js build whose layout differs runs nothing: every call sql_timeout, then a good layout loads again (F5)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const flip = (progress: number) =>
+      runInDurableObject(runner, (inst) => {
+        const cls = inst.constructor as unknown as typeof SqlRunner;
+        cls.layout.progress = progress;
+        cls.dropEngine();
+      });
+    await flip(384);
+    try {
+      expect(await sql(ali, [fx.gorevler], 'SELECT 1')).toMatchObject({ status: 503, code: 'sql_timeout' });
+      expect(await sql(ali, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)).toMatchObject({ status: 503, code: 'sql_timeout' });
+    } finally {
+      await flip(380);
+    }
+    expect((await answer(ali, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)).rows).toEqual([[3]]);
+    // A version the layout was not measured on is refused the same way.
+    await runInDurableObject(runner, (inst) => {
+      const cls = inst.constructor as unknown as typeof SqlRunner;
+      cls.layout.version = '3.99.0';
+      cls.dropEngine();
+    });
+    try {
+      expect(await sql(ali, [fx.gorevler], 'SELECT 1')).toMatchObject({ status: 503, code: 'sql_timeout' });
+    } finally {
+      await runInDurableObject(runner, (inst) => {
+        const cls = inst.constructor as unknown as typeof SqlRunner;
+        cls.layout.version = '3.54.1';
+        cls.dropEngine();
+      });
+    }
+    expect((await answer(ali, [fx.gorevler], 'SELECT 1')).rows).toEqual([[1]]);
+  });
+
+  it('a repeated query sends keys only; a write, a new grant or another caller gets new tables (P7-R96)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const held = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).cachedKeys());
+    const seen: (string | null)[][] = [];
+    const spy = () =>
+      runInDurableObject(ws(), (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env.SQL_RUNNER;
+        holder.env = {
+          ...holder.env,
+          SQL_RUNNER: {
+            idFromName: (n: string) => real.idFromName(n),
+            get: (id: DurableObjectId) => {
+              const stub = real.get(id);
+              return { run: (keys: string[], tables: (string | null)[], q: string, p: unknown[]) => (seen.push(tables.map((t) => (t === null ? null : 'table'))), stub.run(keys, tables, q, p)) };
+            },
+          } as never,
+        };
+        return () => {
+          holder.env = { ...holder.env, SQL_RUNNER: real };
+        };
+      });
+    const restore = await spy();
+    const q = `SELECT count(*) FROM ${T(fx.gorevler)}`;
+    try {
+      await answer(ali, [fx.gorevler], q);
+      await answer(ali, [fx.gorevler], q);
+      await answer(ali, [fx.gorevler], 'SELECT 2');
+      // First call: the table; then its key only.
+      expect(seen.slice(-2)).toEqual([[null], [null]]);
+      // The runner's isolate lost its tables: it answers `missing` and gets them again in the same call.
+      await runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).clearTables());
+      seen.length = 0;
+      expect((await answer(ali, [fx.gorevler], q)).rows).toEqual([[3]]);
+      expect(seen).toEqual([[null], ['table']]);
+      // A write moves the database's version: a new key, a new table.
+      const before = await held();
+      seen.length = 0;
+      const [row] = await rows(ali, fx.gorevler, [{ title: 'Yeni' }]);
+      expect((await answer(ali, [fx.gorevler], q)).rows).toEqual([[4]]);
+      expect(seen).toEqual([['table']]);
+      expect((await held()).filter((k) => !before.includes(k))).toHaveLength(1);
+      await send('DELETE', `/api/pages/${row.id}`, ali);
+      // A grant the version does not see (bea gets the hidden task): bea's key differs, the row shows.
+      const bq = await answer(bea, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`);
+      expect(bq.rows).toEqual([[2]]);
+      await e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${fx.gorevGizli}`, `u:${bea.id}`, 'view').run();
+      try {
+        expect((await answer(bea, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)).rows).toEqual([[3]]);
+      } finally {
+        await e.DB.prepare('DELETE FROM acl_grants WHERE acl_id = ? AND principal = ?').bind(`c:${fx.gorevGizli}`, `u:${bea.id}`).run();
+      }
+      expect((await answer(bea, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)).rows).toEqual([[2]]);
+    } finally {
+      await restore();
+    }
+  });
+
+  it('tables over 4 MB in one call → sql_invalid (P7-R96)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const big = JSON.stringify({ name: 'collection://x', create: 'CREATE TABLE "collection://x" (a)', columns: 1, rows: [['x'.repeat(SQL_MAX_TABLE_BYTES)]] });
+    const out = JSON.parse(await runner.run([`big-${crypto.randomUUID()}`], [big], 'SELECT 1', []));
+    expect(out.error).toMatchObject({ code: 'sql_invalid' });
+    expect(out.error.message).toContain('4000000');
   });
 
   it('hostile queries stop on their budgets: recursive CTE bombs, huge cartesian joins, randomblob, big sorts', async () => {
@@ -210,11 +330,73 @@ describe('SQL mode', () => {
     expect((await answer(ali, [fx.gorevler], `SELECT count(*) FROM ${g}`)).rows).toEqual([[3]]);
   });
 
-  it('a result larger than 1 MB stops early with has_more', async () => {
+  it('work inside one opcode at the 1 MB cap is budgeted: each hostile query stops with sql_timeout in under 1 s (P7-R95)', async () => {
+    const big = (k: number, c: string) => `printf('%.*c', ${k}, '${c}')`;
+    // A 1 MB value read once per row: every opcode works on the whole value.
+    const perRow = (expr: string) => `WITH o AS MATERIALIZED (SELECT ${big(999000, 'a')} j), n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(${expr}) FROM o, n`;
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const loads = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).loads());
+    for (const q of [
+      perRow('trim(j, \'ab\')'),
+      perRow('ltrim(j, \'a\')'),
+      perRow('rtrim(j)'),
+      perRow('instr(j, \'b\')'),
+      perRow('replace(j, \'b\', \'c\')'),
+      perRow('length(j)'),
+      perRow('upper(j)'),
+      perRow('j LIKE \'%b\''),
+      perRow('hex(substr(j, 1, 400000))'),
+      perRow('quote(j)'),
+      perRow('json_valid(j)'),
+      // Quadratic inside SQLite, stopped by the fuel: a GLOB class, json_patch.
+      `SELECT ${big(999999, 'a')} GLOB '*[${'b'.repeat(1990)}]'`,
+      `WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n) SELECT length(json_patch(j, j)) FROM o`,
+      `WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(json_extract(j, ${Array.from({ length: 900 }, () => "'$.k39999'").join(', ')})) FROM o, p`,
+    ]) {
+      const t0 = Date.now();
+      expect(await sql(ali, [fx.gorevler], q), q.slice(0, 160)).toMatchObject({ status: 503, code: 'sql_timeout' });
+      // Wall time with other test files running alongside (alone: 0.2–0.7 s; CPU in sql-cpu.mjs).
+      expect(Date.now() - t0, q.slice(0, 160)).toBeLessThan(2000);
+    }
+    // A fuel trap drops the instance: the next call loads a fresh one and answers.
+    await answer(ali, [fx.gorevler], 'SELECT 1');
+    const before = await loads();
+    expect(await sql(ali, [fx.gorevler], `SELECT ${big(999999, 'a')} GLOB '*[${'b'.repeat(1990)}]'`)).toMatchObject({ code: 'sql_timeout' });
+    expect((await answer(ali, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)).rows).toEqual([[3]]);
+    expect(await loads()).toBe(before + 1);
+  });
+
+  it('trim, instr and replace at the 1 MB cap answer in linear time, as SQLite would (P7-R95)', async () => {
+    const big = (k: number, c: string) => `printf('%.*c', ${k}, '${c}')`;
+    for (const [q, want] of [
+      [`SELECT length(trim(${big(999999, 'a')}, ${big(999990, 'b')} || 'a'))`, 0],
+      [`SELECT instr(${big(999999, 'a')}, ${big(500000, 'a')} || 'b')`, 0],
+      [`SELECT length(replace(${big(999999, 'a')}, ${big(500000, 'a')} || 'b', 'c'))`, 999999],
+      [`SELECT instr(${big(999998, 'a')} || 'b', 'ab')`, 999998],
+    ] as const) {
+      const t0 = Date.now();
+      expect((await answer(ali, [fx.gorevler], q)).rows, q.slice(0, 120)).toEqual([[want]]);
+      expect(Date.now() - t0, q.slice(0, 120)).toBeLessThan(2000);
+    }
+    const same = await answer(
+      ali,
+      [fx.gorevler],
+      "SELECT trim('xyxaxyx','xy'), ltrim('ééa','é'), rtrim('aé é',' é'), trim(NULL), trim('a', NULL), instr('ağğb','b'), instr(x'0102', x'02'), instr(NULL,'a'), instr('abc',''), replace('aaa','a','bb'), replace(5,'','x'), replace('abc','','x'), replace(NULL,'a','b'), trim(12300, '0'), typeof(replace(5,'','x')), instr(12345, 34), replace(x'616263', 'b', 'z')",
+    );
+    // Measured against sql.js's own SQLite 3.54.1 functions.
+    expect(same.rows).toEqual([['a', 'a', 'a', null, null, 4, 2, null, 1, 'bbbbbb', '5', 'abc', null, '123', 'text', 3, 'azc']]);
+  });
+
+  it('a result larger than 1 MB stops early with has_more; the cap counts UTF-8 bytes (F8)', async () => {
     const r = await answer(ali, [fx.gorevler], "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100) SELECT x, printf('%.*c', 20000, 'x') FROM c");
     expect(r.rows.length).toBeLessThan(100);
     expect(r.has_more).toBe(true);
     expect(JSON.stringify(r.rows).length).toBeLessThanOrEqual(1_000_000);
+    // 30,000 'ğ' a row: 60 KB of UTF-8, 30,000 characters.
+    const tr = await answer(ali, [fx.gorevler], "WITH c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c LIMIT 100) SELECT printf('%.*c', 30000, 'ğ') FROM c");
+    expect(tr.has_more).toBe(true);
+    expect(new TextEncoder().encode(JSON.stringify(tr.rows)).length).toBeLessThanOrEqual(1_000_000);
+    expect(tr.rows.length).toBe(16);
   });
 
   it('a query longer than 20,000 characters or with more than 100 params → invalid_request', async () => {
