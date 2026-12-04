@@ -439,8 +439,9 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     ).bind(all, stamp, rowId, by.id),
     d1.prepare(`UPDATE pages SET trashed_at = NULL WHERE id IN (SELECT value FROM json_each(?1)) AND id <> ?3 AND kind = 'row' AND trashed_at = ?4 AND ${rowRightSql('pages')}
       AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?3 AND r.trashed_at = ?4 AND ${rowRightSql('r')})`).bind(all, by.id, rowId, stamp),
-    d1.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND kind = 'row' AND trashed_at = ?3 AND ${rowRightSql('pages')}
-      AND EXISTS (SELECT 1 FROM pages d WHERE d.id = pages.parent_id AND d.trashed_at IS NULL)`).bind(rowId, by.id, stamp),
+    // A restore moves the row's edit time, as an edit does (Notion parity, P7-R107).
+    d1.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?4, edited_by = ?2 WHERE id = ?1 AND kind = 'row' AND trashed_at = ?3 AND ${rowRightSql('pages')}
+      AND EXISTS (SELECT 1 FROM pages d WHERE d.id = pages.parent_id AND d.trashed_at IS NULL)`).bind(rowId, by.id, stamp, now),
     // The rows that came back (the pages under them are not in the tree: no rows of their own).
     d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL`, by))
       .bind(all, by.id, now),

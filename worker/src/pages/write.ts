@@ -629,7 +629,8 @@ export async function restorePage(
     db.prepare(`${trashedWith} ${bumpDatabasesSql('SELECT id FROM sub', guard)}`).bind(id, me.id),
     db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
       .bind(id, me.id),
-    db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
+    // A restore moves the page's edit time, as an edit does (Notion parity, P7-R107).
+    db.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?3, edited_by = ?2 WHERE id = ?1 AND ${guard}`).bind(id, me.id, now),
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
