@@ -210,6 +210,17 @@ export class Files extends DurableObject {
       .map((r) => r.file_id);
   }
 
+  /**
+   * Which of these files have their first chunk here (Plan 9 Task 2: the backup's `files/missing`: a `files`
+   * row whose chunks are gone has none). One indexed read per id, at most 1,000 ids.
+   */
+  async has(fileIds: string[]): Promise<string[]> {
+    return this.ctx.storage.sql
+      .exec<{ file_id: string }>('SELECT file_id FROM chunks WHERE i = 0 AND file_id IN (SELECT value FROM json_each(?))', JSON.stringify(fileIds.slice(0, 1000)))
+      .toArray()
+      .map((r) => r.file_id);
+  }
+
   /** Deletes the chunks of these files (expired staged uploads: the daily cron); the number of chunks deleted. */
   async deleteFiles(fileIds: string[]): Promise<number> {
     if (fileIds.length === 0) return 0;

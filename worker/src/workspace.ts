@@ -7,7 +7,7 @@ import { WORKSPACE_JSON } from './pages/tree';
 import { FILES_MAX_SHARDS, FILES_TOTAL_BYTES } from './files/routes';
 import { D1_DATABASE_LIMIT_BYTES, THIN_AT } from './history/thin';
 import { workspace as workspaceDo } from './databases/stub';
-import { ROOM_RESET } from './rooms/page-room';
+import { resetRoomsStep, ROOM_RESET_BATCH } from './rooms/reset';
 import { filesStub } from './files/files-do';
 import { MAINTENANCE_SQL, maintenanceIn, maintenanceOn } from './maintenance';
 
@@ -76,7 +76,7 @@ workspace.get('/usage', async (c) => {
 });
 
 /** Rooms one reset call empties at most (≤ 50 subrequests: the session, the page read, the cache drop, 40 rooms, the cursor and the end). */
-export const ROOM_RESET_BATCH = 40;
+export { ROOM_RESET_BATCH };
 /** Where the reset keeps its place between calls (Settings' retries resume there, P8-R101). */
 const RESET_CURSOR_KEY = 'room_reset_cursor';
 /** Where the chunk reconcile keeps its place: `{ shard, after }`. */
@@ -122,7 +122,7 @@ workspace.post('/maintenance', async (c) => {
  * room keeps its own Yjs copy and seeds from D1 only while that copy is empty, so a restored D1 body
  * never reaches a room used since; nor does the Workspace DO's cache, which trusts
  * `databases.version` to only grow. The first call (no saved place, or `restart`) has the Workspace
- * DO forget its cache; every call empties the stored state of the next ROOM_RESET_BATCH pages' rooms
+ * DO forget its cache and what it learned after the rewound moment (`resetAfterRewind`, P9-R63); every call empties the stored state of the next ROOM_RESET_BATCH pages' rooms
  * in id order (`purge` with `reset`: a room in memory ends itself and seeds from D1 when next opened;
  * its sockets close with 4410 `stale`, so devices drop their copy and reload) and keeps its place in
  * `meta.room_reset_cursor`, so a retry resumes there. The last call moves the rooms epoch to a fresh
@@ -138,35 +138,18 @@ workspace.post('/rooms/reset', async (c) => {
   if (b.restart !== undefined && typeof b.restart !== 'boolean') fail(400, 'invalid_request');
   const db = c.env.DB;
   const restart = b.restart === true;
-  const from = restart ? `''` : `COALESCE((SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'), '')`;
-  const [flag, saved, picked] = await db.batch([
-    db.prepare(MAINTENANCE_SQL),
-    db.prepare(`SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'`),
-    db.prepare(`SELECT id FROM pages WHERE id > ${from} ORDER BY id LIMIT ?1`).bind(ROOM_RESET_BATCH),
-  ]);
+  const [flag, saved] = await db.batch([db.prepare(MAINTENANCE_SQL), db.prepare(`SELECT value FROM meta WHERE key = '${RESET_CURSOR_KEY}'`)]);
   if (!maintenanceIn(flag)) fail(409, 'maintenance_required');
   const cursor = restart ? null : ((saved?.results[0] as { value: string } | undefined)?.value ?? null);
-  if (cursor === null) await workspaceDo(c.env).dropCache();
-  const ids = ((picked?.results ?? []) as { id: string }[]).map((r) => r.id);
-  const settled = await Promise.allSettled(
-    ids.map((id) =>
-      c.env.PAGE_ROOM.get(c.env.PAGE_ROOM.idFromName(id)).purge({ reset: true, stale: true }).catch((e: unknown) => {
-        // A room in memory ends itself after emptying its storage: that answer means done.
-        if (!String(e).includes(ROOM_RESET)) throw e;
-      }),
-    ),
-  );
-  const failed = settled.findIndex((r) => r.status === 'rejected');
-  // The place after the last room emptied (before the first that failed: the next call tries it again).
-  const reached = failed >= 0 ? (failed === 0 ? cursor : ids[failed - 1]!) : (ids.at(-1) ?? cursor);
-  const done = failed < 0 && ids.length < ROOM_RESET_BATCH;
-  if (done) {
+  // The first call: the Workspace DO forgets what it learned after the rewound moment (P9-R63).
+  if (cursor === null) await workspaceDo(c.env).resetAfterRewind();
+  const out = await resetRoomsStep(c.env, cursor);
+  if (out.done) {
     await db.batch([db.prepare(`DELETE FROM meta WHERE key = '${RESET_CURSOR_KEY}'`), bumpRoomsEpoch(db)]);
   } else {
-    if (failed >= 0) console.error('ROOM_RESET_FAILED', ids[failed]);
-    await db.prepare(`INSERT INTO meta (key, value) VALUES ('${RESET_CURSOR_KEY}', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(reached ?? '').run();
+    await db.prepare(`INSERT INTO meta (key, value) VALUES ('${RESET_CURSOR_KEY}', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(out.cursor ?? '').run();
   }
-  return c.json({ done, reset: failed >= 0 ? failed : ids.length, cursor: done ? null : reached });
+  return c.json(out);
 });
 
 /**

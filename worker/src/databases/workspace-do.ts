@@ -31,7 +31,7 @@ import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
-import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Holder } from './purged';
+import { backAgain, dropFromHolders, dropFromRelations, relationHolders, stillReferenced, type Holder } from './purged';
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
 import {
@@ -649,7 +649,7 @@ export class Workspace extends DurableObject {
     expireLive(this.ctx, now, this.liveMax);
     // The owner's maintenance (P8-R105): due versions, the relation cleanup, the backfill and the
     // recomputes all write D1 from this cache, which a restore made stale; they wait (one meta read),
-    // the alarm looking again in MAINTENANCE_RETRY_MS. The reset's dropCache clears the cache first.
+    // the alarm looking again in MAINTENANCE_RETRY_MS. The reset's resetAfterRewind clears the cache first.
     if (await maintenanceOn(this.d1)) {
       await this.ctx.storage.setAlarm(now + MAINTENANCE_RETRY_MS);
       return;
@@ -695,15 +695,18 @@ export class Workspace extends DurableObject {
    * is due now and its failed tries start from zero (a job that gave up resumes). One D1 read.
    */
   startBackfill(): Promise<{ started: boolean }> {
-    return this.lock(async () => {
-      // The two passes' watermarks, and whether a database waits for its place (the parent_block pass, Task 9c): one D1 read.
-      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill') UNION ALL SELECT CASE WHEN ${UNPLACED_SQL} THEN 'due' ELSE 'done' END`).all<{ value: string }>();
-      if (states.results.every((r) => r.value === 'done')) return { started: false };
-      await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
-      await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
-      await this.schedule();
-      return { started: true };
-    });
+    return this.lock(() => this.startBackfillLocked());
+  }
+
+  /** `startBackfill`'s body, for callers already inside the lock. */
+  private async startBackfillLocked(): Promise<{ started: boolean }> {
+    // The two passes' watermarks, and whether a database waits for its place (the parent_block pass, Task 9c): one D1 read.
+    const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill') UNION ALL SELECT CASE WHEN ${UNPLACED_SQL} THEN 'due' ELSE 'done' END`).all<{ value: string }>();
+    if (states.results.every((r) => r.value === 'done')) return { started: false };
+    await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
+    await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
+    await this.schedule();
+    return { started: true };
   }
 
   /**
@@ -1272,15 +1275,46 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * Forgets every cached database (Plan 8 Task 12, P8-R97: the room reset after a D1 Time Travel). The
-   * cache trusts `databases.version` to only grow; a restore moves D1 back below the cached versions,
-   * so the next use must read each database afresh. Under the lock, so no call sees half a cache.
+   * After a D1 rewind or restore (Plan 9 Task 2, P9-R63; replaces Plan 8's `dropCache`, which only evicted
+   * the cache): forgets everything this DO learned from the moment the rewind threw away, under the lock.
+   * - clears `snapshot_due`, `snapshot_last`, `duplicate_log`, `import_log`, `form_log`, `move_cleanup` (a
+   *   move made after the rewind point is undone by it: `moves_dropped` = their count, logged) and the
+   *   storage keys `pending_recompute`, `pending_recompute_tries`, `pending_recompute_at`,
+   *   `purge_cleanup_tries`, `purge_cleanup_at`;
+   * - rebuilds `purge_cleanup` from D1 `purged_rows` that a relation still names (`cleanup` = their count; the
+   *   alarm runs it once maintenance is off);
+   * - evicts the whole database cache (the cache trusts `databases.version` to only grow) and forgets the SQL
+   *   `SentKeys`, so every table goes to the runner whole once and replaces it by key (P9-R74);
+   * - keeps `backfill_kick` and restarts the backfill, so the restored `meta.backfill` and
+   *   `block_index_backfill` resume;
+   * - queues the full reconcile of every database (`pending_recompute`, due now; the alarm runs
+   *   `reconcile(…, { all: true })`, which writes only changed values): `databases` = their count.
    */
-  dropCache(): Promise<{ databases: number }> {
+  resetAfterRewind(): Promise<{ cleanup: number; moves_dropped: number; databases: number }> {
     return this.lock(async () => {
-      const ids = [...this.cache.all()].map((d) => d.id);
-      for (const id of ids) this.cache.evict(id);
-      return { databases: ids.length };
+      const sql = this.ctx.storage.sql;
+      const moves = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM move_cleanup').one().n;
+      for (const t of ['snapshot_due', 'snapshot_last', 'duplicate_log', 'import_log', 'form_log', 'move_cleanup', 'purge_cleanup']) {
+        sql.exec(`DELETE FROM ${t}`);
+      }
+      await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY, PENDING_AT_KEY, CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+      if (moves > 0) console.warn(JSON.stringify({ event: 'MOVES_DROPPED_BY_REWIND', moves }));
+      for (const d of [...this.cache.all()]) this.cache.evict(d.id);
+      this.sqlSent.clear();
+      // The purges the rewound D1 still shows unfinished: the tombstones whose id a relation still names.
+      const purged = (await this.d1.prepare('SELECT row_id AS id, database_id AS db FROM purged_rows').all<{ id: string; db: string }>()).results;
+      const referenced = await stillReferenced(this.rowsCtx(), purged);
+      for (const r of referenced) sql.exec('INSERT OR IGNORE INTO purge_cleanup (row_id, db) VALUES (?, ?)', r.id, r.db);
+      if (referenced.length > 0) await this.ctx.storage.put(CLEANUP_AT_KEY, Date.now());
+      const dbIds = (await this.d1.prepare('SELECT page_id FROM databases ORDER BY page_id').all<{ page_id: string }>()).results.map((r) => r.page_id);
+      if (dbIds.length > 0) {
+        await this.ctx.storage.put(PENDING_KEY, dbIds);
+        await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
+        await this.ctx.storage.put(PENDING_AT_KEY, Date.now());
+      }
+      await this.startBackfillLocked();
+      await this.schedule();
+      return { cleanup: referenced.length, moves_dropped: moves, databases: dbIds.length };
     });
   }
 

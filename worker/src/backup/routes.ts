@@ -6,6 +6,8 @@ import type { AppEnv } from '../env';
 import { readCatalog, readTable } from './catalog';
 import { requireBackupKey } from './door';
 import { parseCursor, readCell, readIds, readRows } from './read';
+import { backupFiles } from './files';
+import { backupRooms, backupWorkspace } from './rooms';
 import { backupStatus, parseReport, recordReport, REPORT_BODY_BYTES } from './report';
 
 /** A by-id body: a JSON array of ≤ 500 ids (UUIDs and the like) fits in 40,000 bytes. */
@@ -91,3 +93,7 @@ backup.get('/status', async (c) => {
   if (me.role !== 'owner') fail(403, 'forbidden');
   return jsonText(c, await backupStatus(c.env.DB));
 });
+
+backup.route('/files', backupFiles);
+backup.route('/rooms', backupRooms);
+backup.route('/workspace', backupWorkspace);

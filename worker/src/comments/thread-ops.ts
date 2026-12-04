@@ -855,6 +855,71 @@ export function reconcileMarks(doc: Y.Doc): void {
   }
 }
 
+// ---- The reseed (Plan 9 Task 2, P9-R62) ------------------------------------------------------------
+
+/**
+ * Puts the quote of a text thread back as its comment mark: the first place in block `blockId`'s own text
+ * (nested blocks left out; a table's cells each count) where `quote` stands, in as many segments as it
+ * spans. False when the block or the quote is gone.
+ */
+function markQuote(doc: Y.Doc, blockId: string, quote: string, threadId: string, orphan: boolean): boolean {
+  const container = blockElement(doc, blockId);
+  if (!container) return false;
+  const contents: Y.XmlText[][] = [];
+  const walk = (el: Y.XmlElement) => {
+    const texts = el.toArray().filter((c): c is Y.XmlText => c instanceof Y.XmlText);
+    if (texts.length > 0) contents.push(texts);
+    for (const c of el.toArray()) if (c instanceof Y.XmlElement && c.nodeName !== 'blockGroup') walk(c);
+  };
+  walk(container);
+  for (const texts of contents) {
+    const at = texts.map(plain).join('').indexOf(quote);
+    if (at === -1) continue;
+    let offset = 0;
+    for (const t of texts) {
+      const from = Math.max(at - offset, 0);
+      const to = Math.min(at + quote.length - offset, t.length);
+      if (to > from) t.format(from, to - from, { [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) });
+      offset += t.length;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A room that seeds from D1 holds no `threads` map and no comment marks (the body's JSON carries neither):
+ * one D1 read gives every thread of the page (threadJsonSql, with each text thread's block), the map gets
+ * them (`threadToY`, reactions included), and each placed text thread's quote is marked again in its
+ * block. A thread whose block or quote is gone keeps its map entry and gets no mark (nothing is drawn: an
+ * orphan; D1 still holds it). Both steps run as transactions of `origin` (the seed's: no edit). Returns the
+ * number of text threads that could not be marked.
+ */
+export async function reseedThreads(room: { doc: Y.Doc; db: D1Database; pageId: string }, origin: unknown): Promise<number> {
+  const row = await room.db
+    .prepare(`SELECT json_group_array(json_object('block', ct.block_id, 'thread', json((${threadJsonSql('ct.id', '?1')})))) AS j FROM comment_threads ct WHERE ct.page_id = ?1`)
+    .bind(room.pageId)
+    .first<{ j: string | null }>();
+  const found = (JSON.parse(row?.j ?? '[]') as { block: string | null; thread: unknown }[])
+    .map(({ block, thread }) => ({ block, st: threadFromJson(JSON.stringify(thread)) }))
+    .filter((x): x is { block: string | null; st: Stored } => x.st !== null);
+  const map = room.doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  room.doc.transact(() => {
+    for (const { st } of found) {
+      const { quote: _quote, ...data } = st;
+      map.set(st.id, threadToY(data));
+    }
+  }, origin);
+  let orphans = 0;
+  room.doc.transact(() => {
+    for (const { block, st } of found) {
+      if (st.metadata.anchor !== 'text' || st.quote === '' || block === null) continue;
+      if (!markQuote(room.doc, block, st.quote, st.id, st.resolved || !!st.deletedAt)) orphans++;
+    }
+  }, origin);
+  return orphans;
+}
+
 // ---- The Notion import (Plan 8 Task 4) -------------------------------------------------------------
 
 /** One imported thread, checked against the room's document, with its comments' stored forms. */
