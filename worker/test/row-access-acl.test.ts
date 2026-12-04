@@ -10,6 +10,7 @@ import {
   myAclsSql,
   pageAccess,
   pageRankInSql,
+  pageSeenProbeSql,
   pageSeenSql,
   rankOnPageSql,
   rankSql,
@@ -370,14 +371,16 @@ describe('row grants in the permission engine (Plan 5b Task 2)', () => {
     expect(pages).toBeGreaterThan(10);
     for (const who of [owner, m, g, n, x]) {
       const list = (await e.DB.prepare(
-        `WITH s AS MATERIALIZED (${myAclsSql('?1')})
+        `WITH s AS MATERIALIZED (${myAclsSql('?1')}), n AS MATERIALIZED (${myAclsSql('?1', 'none')})
          SELECT p.id, p.kind, ${rankOnPageSql('p', '?1')} AS rank, ${pageSeenSql('p', 's')} AS seen, ${pageRankInSql('p', 's')} AS rin,
-                MAX(${aclRankSql('p', '?1')}, ${rowGrantRankSql('p', '?1')}) AS uncapped
+                ${pageSeenProbeSql('p', 'n', '?1')} AS probed, MAX(${aclRankSql('p', '?1')}, ${rowGrantRankSql('p', '?1')}) AS uncapped
          FROM pages p`,
-      ).bind(who.id).all<{ id: string; kind: string; rank: number; seen: number; rin: number; uncapped: number }>()).results;
+      ).bind(who.id).all<{ id: string; kind: string; rank: number; seen: number; rin: number; probed: number; uncapped: number }>()).results;
       expect(list).toHaveLength(pages);
       for (const p of list) {
         expect([p.id, p.seen ? 1 : 0], who.id).toEqual([p.id, p.rank > 0 ? 1 : 0]);
+        // The probe form (final review I1) agrees with the set form.
+        expect([p.id, p.probed ? 1 : 0], who.id).toEqual([p.id, p.seen ? 1 : 0]);
         expect([p.id, p.rin], who.id).toEqual([p.id, p.uncapped]);
         expect([p.id, p.rank], who.id).toEqual([p.id, p.uncapped]);
       }

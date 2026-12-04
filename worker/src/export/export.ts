@@ -1,5 +1,5 @@
 import { atLeast, type Level } from '@ernation/shared';
-import { myAclsSql, pageRankInSql, pageSeenSql, templateFreeSql, UUID } from '../acl/acl';
+import { myAclsSql, pageRankInSql, pageSeenProbeSql, pageSeenSql, templateFreeSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 
@@ -141,11 +141,12 @@ export const PAGES_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')}),
 /**
  * The ids of ?1 (a JSON array) user ?2 can see, live; an unknown id and a hidden one are both left
  * out. Both id lookups are driven from the list (`CROSS JOIN`, `+`): driven by the ACL index,
- * SQLite read every page of the caller's ACLs.
+ * SQLite read every page of the caller's ACLs. A row the ACLs do not show is seen through the
+ * caller's grant on it (one primary-key probe), not through every grant they hold (final review I1).
  */
-export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2')})
+export const VISIBLE_SQL = `WITH vis AS MATERIALIZED (${myAclsSql('?2', 'none')})
   SELECT json_object('visible', json_group_array(p.id)) AS j FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value
-  WHERE +p.trashed_at IS NULL AND ${pageSeenSql('p', 'vis')}`;
+  WHERE +p.trashed_at IS NULL AND ${pageSeenProbeSql('p', 'vis', '?2')}`;
 
 /**
  * VISIBLE_SQL for a token caller (/v1, MCP; P7-R68): a template and every page under one are not

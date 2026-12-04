@@ -9,6 +9,7 @@ import { ROW_ACCESS_MAX_GRANTS } from '../src/databases/row-access';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
+import { VISIBLE_SQL } from '../src/export/export';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
@@ -1663,5 +1664,60 @@ describe('D1 rows of row access (Plan 5b Task 9, spec §12)', () => {
   it('ends with the database back at no grants', async () => {
     await ops(database, [{ op: 'update', id: sorumlu, config: { row_access: null } }]);
     expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(database).first('n')).toBe(0);
+  });
+});
+
+// At the end: its fixture (a 500-row database, pages in the open teamspace) would move the recorded
+// bounds of the subtree writers above.
+describe('row grants on the hot reads (final review I1, spec §12)', () => {
+  // Final review I1: the moved poll, its rows=1 form, a page open with a backlink and VISIBLE_SQL
+  // read the caller's grants only for the entries they show (a primary-key probe), never every
+  // grant: at 300 grants each stays within its no-grant read + 60 rows (≤ 0.2 a grant).
+  it('the moved poll, rows=1, a page open with a backlink and VISIBLE_SQL cost ≤ 0.2 rows a grant (final review I1)', async () => {
+    const db = await insertPage({ title: 'Satır erişimi maliyeti', createdBy: owner.id, teamspace: arsiv });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?1, 'database', 'row', 'teamspace', ?2, ?3, 'Satır ' || i, 'satir ' || i, '', ?4, ?5, ?4, ?5 FROM n`,
+      ).bind(db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+    ]);
+    const s = await ops(db, [{ op: 'add', property: { name: 'Sorumlu', type: 'people' } }]);
+    const sorumlu = pid(s, 'Sorumlu');
+    await env.DB.prepare(
+      `UPDATE pages SET props = json_object(?1, json_array(?2)) WHERE parent_id = ?3 AND kind = 'row' AND CAST(substr(title, 7) AS INTEGER) <= 300`,
+    ).bind(sorumlu, member.id, db).run();
+    // A page the member sees with one backlink from another page they see; and five ids to ask VISIBLE_SQL about.
+    const target = await insertPage({ title: 'Hedef', createdBy: owner.id, teamspace: genel });
+    const from = await insertPage({ title: 'Bağlayan', createdBy: owner.id, teamspace: genel });
+    await env.DB.prepare('INSERT INTO page_links (from_id, to_id) VALUES (?1, ?2)').bind(from, target).run();
+    const granted = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' ORDER BY CAST(substr(title, 7) AS INTEGER) LIMIT 2`).bind(db).all<{ id: string }>()).results.map((r) => r.id);
+    const ask = JSON.stringify([target, from, ...granted, db]);
+    const measure = async () => {
+      // The log's own top: an earlier test may have logged rows past meta.seq.
+      const since = Math.max(await top(), Number(await env.DB.prepare('SELECT MAX(seq) AS s FROM changes').first('s')));
+      expect((await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: genel }, title: 'Yoklanan' })).status).toBe(201);
+      const moved = await rowsOf(`/api/changes?since=${since}`, member);
+      expect(moved.body.changes.map((c: { kind: string }) => c.kind)).toEqual(['create']);
+      const rows1 = await rowsOf(`/api/changes?since=${since}&rows=1`, member);
+      expect(rows1.body.changes.map((c: { kind: string }) => c.kind)).toEqual(['create']);
+      const open = await rowsOf(`/api/pages/${target}`, member);
+      expect(open.body.page.backlinks).toMatchObject({ count: 1 });
+      const vis = countingDb(env.DB);
+      const visible = JSON.parse((await vis.db.prepare(VISIBLE_SQL).bind(ask, member.id).first<{ j: string }>())!.j).visible as string[];
+      return { moved: moved.rows, rows1: rows1.rows, open: open.rows, visible: vis.rowsRead(), seen: visible.sort() };
+    };
+    const before = await measure();
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: 'view' } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(300);
+    const after = await measure();
+    console.log(`I1 (no grants → 300 grants): moved poll ${before.moved} → ${after.moved}, rows=1 ${before.rows1} → ${after.rows1}, page open with a backlink ${before.open} → ${after.open}, VISIBLE_SQL ${before.visible} → ${after.visible}`);
+    // The grants show where they apply: the two granted rows join what VISIBLE_SQL answers.
+    expect(after.seen).toEqual([...before.seen, ...granted].sort());
+    for (const k of ['moved', 'rows1', 'open', 'visible'] as const) expect(after[k], k).toBeLessThanOrEqual(before[k] + 60);
+    await ops(db, [{ op: 'update', id: sorumlu, config: { row_access: null } }]);
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM row_access WHERE database_id = ?`).bind(db).first('n')).toBe(0);
   });
 });

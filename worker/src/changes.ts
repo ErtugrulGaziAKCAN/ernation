@@ -1,4 +1,4 @@
-import { myAclsSql, myPrincipalsSql, pageSeenSql, templateFreeSql } from './acl/acl';
+import { myAclsSql, myPrincipalsSql, pageSeenProbeSql, rowGrantRankSql, templateFreeSql } from './acl/acl';
 
 // The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
 // server/sync.js). Every write appends its rows in the batch that makes the
@@ -153,7 +153,9 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
   const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
   const moved = `${top} > ?2`;
-  const shown = pageSeenSql('p', 'my_acl');
+  // The reader's ACLs without their row grants: a row's grant is probed by its primary key for the
+  // entries the poll reads (final review I1), so a poll costs no row per grant held.
+  const shown = pageSeenProbeSql('p', 'my_acl', '?1');
   // A row that left its database is logged as `left:<that database's id>` (pages/write.ts movePage,
   // P7-R97): every poll answers the kind `left`, never the id in it.
   const left = `substr(c.kind, 1, 5) = 'left:'`;
@@ -186,11 +188,11 @@ export async function changesBody(db: D1Database, userId: string, since: number,
          CASE WHEN ds IS NULL THEN '$.ds' ELSE '$.none' END, CASE WHEN isdb THEN '$.none' ELSE '$.db' END, CASE WHEN to_ds IS NULL THEN '$.to_ds' ELSE '$.none' END)`
     : `json_object('seq', seq, 'page_id', page_id, 'kind', kind)`;
   const row = await db.prepare(
-    `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
+    `WITH my_acl AS MATERIALIZED (${myAclsSql('?1', 'none')}),
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
        picked AS MATERIALIZED (
          ${picked}
-         WHERE c.seq > ?2 AND (c.acl_id IN (SELECT k FROM mine) OR 'r:' || c.page_id IN (SELECT acl_id FROM my_acl))${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
+         WHERE c.seq > ?2 AND (c.acl_id IN (SELECT k FROM mine) OR ${rowGrantRankSql('p', '?1')} > 0)${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
          ORDER BY c.seq LIMIT ?3)
      SELECT e.value AS epoch, ${top} AS top,
             CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,

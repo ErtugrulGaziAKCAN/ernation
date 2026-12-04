@@ -443,6 +443,18 @@ export function pageSeenSql(p: string, set: string): string {
 }
 
 /**
+ * SQL true when user `uid` sees page alias `p` (a `pages` row), given `set`, a CTE of `(acl_id, r)`
+ * built from `myAclsSql(uid, 'none')`: its ACL is in the set, or else (a row only) the user's row
+ * grant on it applies (`rowGrantRankSql`: a primary-key probe of `row_access`). For readers that
+ * test a few pages (a poll's new entries, a page's backlinks, a list of ids): they read the grants
+ * of the pages they test, never every grant the caller holds (final review I1), and a page the
+ * ACL shows never probes `row_access`. Equal to `pageSeenSql` over `myAclsSql(uid)`.
+ */
+export function pageSeenProbeSql(p: string, set: string, uid: string): string {
+  return `(+${p}.acl_id IN (SELECT acl_id FROM ${set}) OR ${rowGrantRankSql(p, uid)} > 0)`;
+}
+
+/**
  * The caller's rank on page alias `p` from `set` (a CTE of `(acl_id, r)` from `myAclsSql`): the
  * higher of its ACL's and, for a row only, its `r:<id>`'s; 0 when neither is in the set. The
  * uncapped rank (`rankOnPageSql` before the import cap).

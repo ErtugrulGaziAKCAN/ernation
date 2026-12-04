@@ -1,4 +1,4 @@
-import { checkLevel, myAclsSql, pageAccess, pageSeenSql, rankOnPageSql } from '../acl/acl';
+import { checkLevel, myAclsSql, pageAccess, pageSeenProbeSql, rankOnPageSql } from '../acl/acl';
 import type { AuthUser } from '../auth/session';
 import { pageDetailJson } from './tree';
 
@@ -13,11 +13,15 @@ export const BACKLINKS_MAX = 200;
 /** Backlinks GET /api/pages/:id carries (the expanded list's first part, F35). */
 export const BACKLINKS_FIRST = 20;
 
-/** The reader's ACLs (?2) and the visible linking pages of ?1, as the CTEs `my_acl` and `bl` (both materialized only when read). */
-const VISIBLE_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2')}),
+/**
+ * The reader's ACLs (?2) and the visible linking pages of ?1, as the CTEs `my_acl` and `bl` (both
+ * materialized only when read). A linking row the ACLs do not show is seen through the reader's
+ * grant on it (one primary-key probe), not through every grant they hold (final review I1).
+ */
+const VISIBLE_LINKS = `my_acl AS MATERIALIZED (${myAclsSql('?2', 'none')}),
   bl AS MATERIALIZED (
     SELECT f.id, f.title, f.icon, f.kind, f.edited_at FROM page_links l JOIN pages f ON f.id = l.from_id
-    WHERE l.to_id = ?1 AND f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND ${pageSeenSql('f', 'my_acl')})`;
+    WHERE l.to_id = ?1 AND f.trashed_at IS NULL AND f.template = 0 AND f.under_template = 0 AND ${pageSeenProbeSql('f', 'my_acl', '?2')})`;
 
 /** JSON array of the newest `limit` rows of `bl` (edited_at, then id). */
 const listJson = (limit: number) =>
