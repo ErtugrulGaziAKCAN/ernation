@@ -180,9 +180,9 @@ function serve(m: Mirror): typeof fetch {
   }) as typeof fetch;
 }
 
-/** Notion's answer for targets outside the extract: the fixture's other data source and related pages are gone. */
-const gone: Probe = async () => 'gone';
-const run = (m: Mirror, probe: Probe = gone) => compare(dir, ORIGIN, KEY, { referenceTime: Date.parse(READ), fetch: serve(m), probe });
+/** Notion's answer for targets outside the extract: the fixture's other data source and related pages are in Notion's trash. */
+const trashed: Probe = async () => 'trashed';
+const run = (m: Mirror, probe: Probe = trashed) => compare(dir, ORIGIN, KEY, { referenceTime: Date.parse(READ), fetch: serve(m), probe });
 const rowOf = (m: Mirror, rid: string) => m.rows.get(IDS.database)!.find((r) => r.id === rid)!;
 const kinds = (r: CompareResult) => r.diffs.map((d) => d.kind).sort();
 
@@ -202,9 +202,10 @@ describe('verify', () => {
     expect(r.counts.files).toEqual({ notion: 1, ernation: 1 });
     expect(r.counts.comments).toEqual({ notion: 1, ernation: 1 });
     expect(r.people).toEqual({ mapped: 1, placeholders: 1 });
-    // The relation to a data source outside the extract and its targets are dropped, and gone in Notion.
+    // The relation to a data source outside the extract and its targets are dropped, and in Notion's trash.
     expect(r.dropped.length).toBeGreaterThan(0);
-    expect(r.dropped.every((d) => d.excused === 'gone')).toBe(true);
+    expect(r.dropped.every((d) => d.excused === 'trashed')).toBe(true);
+    expect(r.toShare).toEqual([]);
   });
 
   it('a missing row, a changed number, a formula off by 1, a 3-character body loss, a changed unique number and a wrong author each produce one diff of the right kind', async () => {
@@ -317,7 +318,9 @@ describe('verify', () => {
     expect(r.diffs).toMatchObject([{ kind: 'computed', row: IDS.row2, property: PROPS.round }]);
   });
 
-  it('a value read over a 30-item relation without a property item is notion_truncated, not a diff', async () => {
+  // P8-R99 (review 2): a list Notion cut at 25 is read whole through its property item before it is
+  // compared; one without its item is cut, whether or not the two sides agree, and verify fails on it.
+  it('a value read over a 30-item relation without a property item is notion_truncated even when both sides agree, and verify fails', async () => {
     const { ws } = extended();
     // 30 more rows: row 1 relates to all of them; Notion's page object lists 25 and counts 25.
     const more = Array.from({ length: 30 }, (_, i) => id(0x700 + i));
@@ -342,9 +345,25 @@ describe('verify', () => {
     const r = await run(m);
     expect(r.diffs).toEqual([]);
     expect(r.notionTruncated).toEqual(expect.arrayContaining([{ row: IDS.row1, property: PROPS.linkCount }, { row: IDS.row1, property: PROPS.link }]));
-    const all = { accepted: [...new Set(r.unsupported.map((i) => i.what))].map((what) => ({ what, objects: 'all' as const, by: 'test', at: READ })) };
-    expect(verdict(r, all).exitCode).toBe(0);
-    expect(verdict(r, all, true)).toMatchObject({ exitCode: 3, problems: [`Notion'da kesilmiş değer: ${r.notionTruncated.length} (--strict)`] });
+    const all = { accepted: r.unsupported.map((i) => ({ what: i.what, objects: [i.object], by: 'test', at: READ })) };
+    expect(verdict(r, all)).toMatchObject({ exitCode: 3, problems: [`Notion'da kesilmiş değer: ${r.notionTruncated.length}`] });
+    // Both sides holding the same 25: still cut.
+    rowOf(m, IDS.row1).computed[PROPS.linkCount] = { t: 'number', v: 25 };
+    rowOf(m, IDS.row1).values[PROPS.link] = more.slice(0, 25);
+    const agree = await run(m);
+    expect(agree.diffs).toEqual([]);
+    expect(agree.notionTruncated).toEqual(expect.arrayContaining([{ row: IDS.row1, property: PROPS.linkCount }, { row: IDS.row1, property: PROPS.link }]));
+  });
+
+  it('an extract note with a key that has no class fails verify; the extract\'s own warnings are dropped-class items', async () => {
+    await extracted(extended().ws);
+    const notes = join(dir, 'report', 'extract-notes.json');
+    const before = existsSync(notes) ? (JSON.parse(readFileSync(notes, 'utf8')) as object[]) : [];
+    writeFileSync(notes, JSON.stringify([...before, { key: 'row:bad_id', id: IDS.database }, { key: 'something:new', id: IDS.database }]));
+    const r = await run(mirror());
+    expect(r.unknownNotes).toEqual([{ key: 'something:new', id: IDS.database }]);
+    expect(r.diffs).toMatchObject([{ kind: 'missing', page: IDS.database, report: 'row:bad_id' }]);
+    expect(verdict(r, { accepted: [] }).problems).toContain('sınıfı olmayan okuma notu: something:new ×1');
   });
 
   it('multi-select order differences are not diffs', async () => {
@@ -376,15 +395,33 @@ describe('verify', () => {
     expect(r.diffs).toEqual([]);
   });
 
+  // P8-R99 (review 1): Notion answers 404 for a deleted object and for one the connection cannot see
+  // alike, so a 404 never excuses; the targets are listed to share with the connection.
+  it('a dropped target Notion answers 404 for is a diff and is listed to share; only Notion\'s trash excuses', async () => {
+    await extracted(extended().ws);
+    const m = mirror();
+    const r = await run(m, async () => 'gone');
+    expect(r.dropped.length).toBeGreaterThan(0);
+    expect(r.dropped.every((d) => d.excused === null)).toBe(true);
+    expect(r.diffs.filter((d) => d.report !== undefined).length).toBe(r.dropped.length);
+    expect(r.toShare).toEqual(expect.arrayContaining([IDS.otherDataSource]));
+    expect(r.toShare).toEqual([...new Set(r.toShare)].sort());
+    await writeReport(dir, r, { accepted: { accepted: [] } });
+    const md = readFileSync(join(dir, 'report', 'report.md'), 'utf8');
+    expect(md).toContain('## Bağlantıyla paylaşılacak sayfalar');
+    expect(md).toContain(IDS.otherDataSource);
+  });
+
   it('a dropped relation to a page the integration reads but the extract missed is a diff; one to a page in Notion\'s trash is not', async () => {
     const { ws } = extended();
     const outside = { live: id(0x7a0), trashed: id(0x7a1) };
     Object.assign(ws.pages.get(IDS.row2)!.properties, { Bağlı: { id: PROPS.link, type: 'relation', relation: [{ id: outside.live }, { id: outside.trashed }], has_more: false } });
     await extracted(ws);
     const m = mirror();
-    const probe: Probe = async (t) => (t === outside.live ? 'live' : t === outside.trashed ? 'trashed' : 'gone');
+    const probe: Probe = async (t) => (t === outside.live ? 'live' : t === outside.trashed ? 'trashed' : 'trashed');
     const r = await run(m, probe);
     expect(r.diffs).toMatchObject([{ kind: 'value', page: IDS.row2, report: 'relation:target_missing', notion: outside.live }]);
+    expect(r.toShare).toEqual([outside.live]);
     expect(r.dropped.find((d) => d.detail?.endsWith(outside.trashed))?.excused).toBe('trashed');
     // Without Notion's answer a lost target stays a difference.
     const unasked = await compare(dir, ORIGIN, KEY, { referenceTime: Date.parse(READ), fetch: serve(m) });
@@ -418,25 +455,48 @@ describe('accepted.json', () => {
   const result = (unsupported: ReportItem[]): CompareResult => ({
     diffs: [], timeDependent: [], paritySensitive: [], notionTruncated: [], unsupported, dropped: [], mapped: [], people: { mapped: 0, placeholders: 0 }, counts: {},
     listed: { settle: [], closeDropped: 0, skippedFavorites: [], pending: [] }, uncompared: 0, compared: { rows: 0, values: 0, computed: 0, bodies: 0 },
+    toShare: [], unknownNotes: [],
   });
 
-  it('an unaccepted api_unavailable item fails with exit 3 and passes once accepted.json lists it', async () => {
+  it('an unaccepted api_unavailable item fails with exit 3 and passes once accepted.json lists each item by id', async () => {
     const r = result([item('block:button'), item('block:button', IDS.child), item('view:timeline')]);
     const before = verdict(r, readAccepted(join(dir, 'accepted.json')));
     expect(before.exitCode).toBe(3);
     expect(before.problems).toEqual(['kabul edilmemiş desteklenmeyen öğe: block:button ×2', 'kabul edilmemiş desteklenmeyen öğe: view:timeline ×1']);
     writeFileSync(
       join(dir, 'accepted.json'),
-      JSON.stringify({ accepted: [{ what: 'block:button', objects: 'all', by: 'sahip', at: '2026-12-04' }, { what: 'view:timeline', objects: [IDS.root], by: 'sahip', at: '2026-12-04' }] }),
+      JSON.stringify({ accepted: [{ what: 'block:button', objects: [IDS.root, IDS.child], by: 'sahip', at: '2026-12-04' }, { what: 'view:timeline', objects: [IDS.root], by: 'sahip', at: '2026-12-04' }] }),
     );
     expect(verdict(r, readAccepted(join(dir, 'accepted.json')))).toMatchObject({ exitCode: 0, problems: [] });
   });
 
+  // P8-R99 (review 8): acceptance is per item, never per key, and never covers what was not seen.
+  it('acceptance names items: "all" is refused, a new item of an accepted key fails, and a detail must match when given', () => {
+    writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what: 'block:button', objects: 'all', by: 'sahip', at: '2026-12-04' }] }));
+    expect(() => readAccepted(join(dir, 'accepted.json'))).toThrow(/kimlik listesi/);
+    writeFileSync(
+      join(dir, 'accepted.json'),
+      JSON.stringify({ accepted: [{ what: 'block:unsupported', objects: [IDS.root], detail: 'drive', by: 'sahip', at: '2026-12-04' }] }),
+    );
+    const acc = readAccepted(join(dir, 'accepted.json'));
+    const drive = { ...item('block:unsupported'), detail: 'drive' };
+    expect(verdict(result([drive]), acc).exitCode).toBe(0);
+    expect(verdict(result([drive, { ...item('block:unsupported', IDS.child), detail: 'drive' }]), acc).problems).toEqual(['kabul edilmemiş desteklenmeyen öğe: block:unsupported ×1']);
+    expect(verdict(result([{ ...drive, detail: 'ai_block' }]), acc).exitCode).toBe(3);
+  });
+
   it('an accepted.json entry naming a dropped or mapped key is refused', () => {
-    for (const what of ['relation:target_missing', 'option:id_mapped', 'no:such_key']) {
-      writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what, objects: 'all', by: 'sahip', at: '2026-12-04' }] }));
+    for (const what of ['relation:target_missing', 'formula:reads_dropped', 'option:id_mapped', 'no:such_key']) {
+      writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: [{ what, objects: [IDS.root], by: 'sahip', at: '2026-12-04' }] }));
       expect(() => readAccepted(join(dir, 'accepted.json')), what).toThrow(/kabul edilemez|bilinmeyen anahtar/);
     }
+  });
+
+  // Review 14: a formula or rollup Notion gave no comparable value for is a gap --strict names.
+  it('--strict fails on uncompared formulas', () => {
+    const r = { ...result([]), uncompared: 2 };
+    expect(verdict(r, { accepted: [] }).exitCode).toBe(0);
+    expect(verdict(r, { accepted: [] }, true).problems).toEqual(['karşılaştırılamayan formül/toplama: 2 (--strict)']);
   });
 });
 

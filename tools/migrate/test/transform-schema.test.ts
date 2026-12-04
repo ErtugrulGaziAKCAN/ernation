@@ -111,10 +111,10 @@ describe('transformSchema', () => {
     const ctx = ctxFor([TASKS, PROJECTS]);
     const { full } = transformSchema(PROJECTS, ctx);
     expect(full.properties.map((p) => p.id)).toEqual(['title', 'pcb', 'back1', 'outf']);
-    expect(items(ctx, 'relation:target_missing')).toEqual([
+    expect(ctx.report.items().filter((i) => i.what === 'relation:target_missing' || i.what === 'formula:reads_dropped')).toEqual([
       { kind: 'dropped', object: DB_PROJ, what: 'relation:target_missing', detail: `out1→${DS_OUT}` },
       { kind: 'dropped', object: DB_PROJ, what: 'relation:target_missing', detail: 'outr:out1' },
-      { kind: 'dropped', object: DB_PROJ, what: 'relation:target_missing', detail: 'outf:out1' },
+      { kind: 'dropped', object: DB_PROJ, what: 'formula:reads_dropped', detail: 'outf:out1' },
     ]);
     // The formula that read it stays, without its expression.
     expect(prop(full, 'outf')!.config).toEqual({ expression: '' });
@@ -178,7 +178,7 @@ describe('why a property goes (review minors 1, 4, 9)', () => {
       { kind: 'unsupported', object: DB, what: 'rollup:unknown_function', detail: 'm1:mode' },
       { kind: 'unsupported', object: DB, what: 'property:button', detail: 'b1' },
       { kind: 'unsupported', object: DB, what: 'property:button', detail: 'r2:b1' },
-      { kind: 'unsupported', object: DB, what: 'rollup:unknown_function', detail: 'f1:m1' },
+      { kind: 'dropped', object: DB, what: 'formula:reads_dropped', detail: 'f1:m1' },
     ]);
   });
 
@@ -211,9 +211,9 @@ describe('why a property goes (review minors 1, 4, 9)', () => {
     const { full } = transformSchema(src, ctx);
     expect(prop(full, 'f1')!.config).toEqual({ expression: '' });
     expect(prop(full, 'f2')!.config).toEqual({ expression: 'prop("Puan") * 2' });
-    expect(ctx.report.items().filter((i) => i.what === 'property:button')).toEqual([
+    expect(ctx.report.items().filter((i) => i.what === 'property:button' || i.what === 'formula:reads_dropped')).toEqual([
       { kind: 'unsupported', object: DB, what: 'property:button', detail: 'b1' },
-      { kind: 'unsupported', object: DB, what: 'property:button', detail: 'f1:b1' },
+      { kind: 'dropped', object: DB, what: 'formula:reads_dropped', detail: 'f1:b1' },
     ]);
   });
 

@@ -1,4 +1,4 @@
-import { cpSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,10 +10,11 @@ import { extract } from '../src/extract/walk';
 import { INVENTORY_FILE } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { load } from '../src/load/send';
-import { REPORT_KEYS } from '../src/report-keys';
+import { buildRecords } from '../src/load/plan';
+import { REPORT_KEYS, ReportSink } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { FAKE_TOKEN, fakeNotion, type FakeNotion } from './fake-notion';
-import { IDS, inventory, workspace } from './fixtures/workspace';
+import { IDS, inventory, RELATED, workspace } from './fixtures/workspace';
 
 // Plan 8 Task 11: the end-to-end rehearsal against a LOCAL Worker (`npm run test:e2e -w tools/migrate`):
 // `wrangler dev` with both configs on E2E_PORT (default 8799) and a fresh local D1 under E2E_STATE
@@ -76,7 +77,10 @@ describe.skipIf(!ENABLED)('end-to-end against a local Worker', () => {
     await mkdir(RUNS, { recursive: true });
     base = await mkdtemp(join(RUNS, 'e2e-'));
     dir = runDir('yerel', base);
-    fake = fakeNotion(workspace());
+    const ws = workspace();
+    // The relation targets outside the roots are in Notion's trash (a 404 would be a difference: P8-R99).
+    ws.outsideTrashed = new Set([IDS.otherDataSource, ...RELATED]);
+    fake = fakeNotion(ws);
     const inv = inventory();
     writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(inv));
     writeFileSync(join(dir, 'migrate.config.json'), JSON.stringify({ targets: { local: worker.url } }));
@@ -84,8 +88,17 @@ describe.skipIf(!ENABLED)('end-to-end against a local Worker', () => {
     writeFileSync(join(dir, 'people.json'), JSON.stringify({ map: {}, placeholders: [IDS.bora] }));
     const ledger = await Ledger.open(dir);
     await fake.drive(extract({ client: fake.client(), ledger, dir, inventory: inv, config: structuredClone(DEFAULT_CONFIG), fetchFile: fake.fetchFile, fileHosts: ['notion.test'] }));
-    // The fixture's accepted.json: every key of the kinds the owner may accept, for all objects.
-    const acceptable = Object.entries(REPORT_KEYS).filter(([, c]) => c === 'api_unavailable' || c === 'phase2').map(([what]) => ({ what, objects: 'all', by: OWNER_EMAIL, at: '2026-12-04' }));
+    // The fixture's accepted.json: every api_unavailable / phase2 item the transform reports, by id (P8-R99).
+    const sink = new ReportSink();
+    const people = new Map([[IDS.ayse, 'placeholder-ayse'], [IDS.bora, 'placeholder-bora']]);
+    buildRecords(dir, inv, { people, origin: 'http://localhost', report: sink });
+    const acceptable = sink
+      .items()
+      .filter((i) => REPORT_KEYS[i.what] === 'api_unavailable' || REPORT_KEYS[i.what] === 'phase2')
+      .map((i) => ({ what: i.what, objects: [i.object], ...(i.detail ? { detail: i.detail } : {}), by: OWNER_EMAIL, at: '2026-12-04' }));
+    const notesFile = join(dir, 'report', 'extract-notes.json');
+    const notes = (existsSync(notesFile) ? JSON.parse(readFileSync(notesFile, 'utf8')) : []) as { key: string; id: string; detail?: string }[];
+    for (const n of notes) if (Object.hasOwn(REPORT_KEYS, n.key)) acceptable.push({ what: n.key as never, objects: [n.id], ...(n.detail ? { detail: n.detail } : {}), by: OWNER_EMAIL, at: '2026-12-04' });
     writeFileSync(join(dir, 'accepted.json'), JSON.stringify({ accepted: acceptable }));
   }, 400_000);
 

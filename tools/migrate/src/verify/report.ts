@@ -11,7 +11,12 @@ import { writePrivate } from '../extract/walk';
 import { REPORT_KEYS, type ReportItem, type ReportKey } from '../report-keys';
 import type { CompareResult, Diff, ParityRule } from './compare';
 
-export type Accepted = { accepted: { what: string; objects: string[] | 'all'; by: string; at: string }[] };
+/**
+ * Each entry names the items it accepts (P8-R99): a key, the ids of the objects, and optionally the
+ * detail they carry (an unsupported block's type). Never "all": an item verify has not seen yet is
+ * never accepted ahead.
+ */
+export type Accepted = { accepted: { what: string; objects: string[]; detail?: string; by: string; at: string }[] };
 
 export const ACCEPTED_FILE = 'accepted.json';
 /** verify's exit when a difference, a parity-sensitive formula or an unaccepted item is left. */
@@ -38,26 +43,29 @@ export function readAccepted(path: string): Accepted {
     if (!isObj(e) || typeof e.what !== 'string' || typeof e.by !== 'string' || typeof e.at !== 'string') {
       throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${i}. kayıtta what, by ve at gerekir.`);
     }
-    const objects = e.objects === 'all' ? 'all' : Array.isArray(e.objects) && e.objects.every((o) => typeof o === 'string') ? (e.objects as string[]) : null;
-    if (objects === null) throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${i}. kaydın objects alanı "all" ya da kimlik listesi olmalı.`);
+    const objects = Array.isArray(e.objects) && e.objects.length > 0 && e.objects.every((o) => typeof o === 'string') ? (e.objects as string[]) : null;
+    if (objects === null) throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${i}. kaydın objects alanı boş olmayan bir kimlik listesi olmalı ("all" kabul edilmez).`);
+    if (e.detail !== undefined && typeof e.detail !== 'string') throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${i}. kaydın detail alanı metin olmalı.`);
     const cls = Object.hasOwn(REPORT_KEYS, e.what) ? REPORT_KEYS[e.what as ReportKey] : undefined;
     if (cls === undefined) throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: bilinmeyen anahtar ${e.what}.`);
     if (cls !== 'api_unavailable' && cls !== 'phase2') {
       throw new MigrateError('accepted_invalid', `${ACCEPTED_FILE}: ${e.what} (${cls}) kabul edilemez; yalnız api_unavailable ve phase2 anahtarları kabul edilir.`);
     }
-    out.accepted.push({ what: e.what, objects, by: e.by, at: e.at });
+    out.accepted.push({ what: e.what, objects, ...(typeof e.detail === 'string' ? { detail: e.detail } : {}), by: e.by, at: e.at });
   }
   return out;
 }
 
-/** Whether `accepted` covers the item: an entry of its key naming it, or all. */
-export const covers = (accepted: Accepted, i: ReportItem) => accepted.accepted.some((a) => a.what === i.what && (a.objects === 'all' || a.objects.includes(i.object)));
+/** Whether `accepted` covers the item: an entry of its key naming its object (and its detail, when the entry gives one). */
+export const covers = (accepted: Accepted, i: ReportItem) =>
+  accepted.accepted.some((a) => a.what === i.what && a.objects.includes(i.object) && (a.detail === undefined || a.detail === i.detail));
 
 export type Verdict = { exitCode: number; problems: string[]; unaccepted: Map<string, number> };
 
 /**
- * 0 only when no difference and no parity-sensitive formula is left and every `api_unavailable` /
- * `phase2` item is accepted; `strict` also fails on time-dependent formulas and values Notion cut.
+ * 0 only when no difference, no parity-sensitive formula, no value Notion cut and no unclassed
+ * extract note is left and every `api_unavailable` / `phase2` item is accepted by id; `strict` also
+ * fails on time-dependent formulas and formulas Notion gave no comparable value for.
  */
 export function verdict(r: CompareResult, accepted: Accepted, strict = false): Verdict {
   const problems: string[] = [];
@@ -67,7 +75,10 @@ export function verdict(r: CompareResult, accepted: Accepted, strict = false): V
   if (r.paritySensitive.length > 0) problems.push(`eşitlik kuralına duyarlı formül farkı: ${r.paritySensitive.length}`);
   for (const [what, n] of [...unaccepted].sort()) problems.push(`kabul edilmemiş desteklenmeyen öğe: ${what} ×${n}`);
   if (strict && r.timeDependent.length > 0) problems.push(`zamana bağlı formül farkı: ${r.timeDependent.length} (--strict)`);
-  if (strict && r.notionTruncated.length > 0) problems.push(`Notion'da kesilmiş değer: ${r.notionTruncated.length} (--strict)`);
+  // A list Notion cut at 25 is read whole before it is compared (P8-R99): one left cut always fails.
+  if (r.notionTruncated.length > 0) problems.push(`Notion'da kesilmiş değer: ${r.notionTruncated.length}`);
+  for (const [key, n] of countBy(r.unknownNotes, (x) => x.key)) problems.push(`sınıfı olmayan okuma notu: ${key} ×${n}`);
+  if (strict && r.uncompared > 0) problems.push(`karşılaştırılamayan formül/toplama: ${r.uncompared} (--strict)`);
   return { exitCode: problems.length > 0 ? EXIT_VERIFY_FAILED : 0, problems, unaccepted };
 }
 
@@ -144,7 +155,7 @@ export async function writeReport(dir: string, r: CompareResult, o: { accepted: 
     md.push('| Anahtar | Sınıf | Öğe | Kabul edildi | Bekliyor |', '|---|---|---:|---:|---:|');
     for (const [what, n] of countBy(r.unsupported, (i) => i.what)) {
       const list = r.unsupported.filter((i) => i.what === what);
-      const ok = list.filter((i) => o.accepted.accepted.some((a) => a.what === i.what && (a.objects === 'all' || a.objects.includes(i.object)))).length;
+      const ok = list.filter((i) => covers(o.accepted, i)).length;
       md.push(`| ${what} | ${REPORT_KEYS[what as ReportKey]} | ${n} | ${ok} | ${n - ok} |`);
     }
   }
@@ -154,7 +165,7 @@ export async function writeReport(dir: string, r: CompareResult, o: { accepted: 
 
   md.push('', '## Düşürülen bağlantılar', '');
   const lost = r.dropped;
-  md.push(`- Düşürülen öğe: ${lost.length} (Notion'da çöpte: ${lost.filter((d) => d.excused === 'trashed').length}, Notion'da yok: ${lost.filter((d) => d.excused === 'gone').length}, fark sayılan: ${lost.filter((d) => d.excused === null).length})`);
+  md.push(`- Düşürülen öğe: ${lost.length} (Notion'da çöpte: ${lost.filter((d) => d.excused === 'trashed').length}, fark sayılan: ${lost.filter((d) => d.excused === null).length})`);
   for (const [k, n] of countBy(lost, (i) => i.what)) md.push(`  - ${k}: ${n}`);
   md.push(`- Hesaplamanın bildirdiği ilişki sorunları (settle): ${r.listed.settle.length}`);
   for (const [k, n] of countBy(r.listed.settle, (s) => s.code)) md.push(`  - ${k}: ${n}`);
@@ -162,6 +173,19 @@ export async function writeReport(dir: string, r: CompareResult, o: { accepted: 
   md.push(`- Atlanan favori: ${r.listed.skippedFavorites.length}`);
   md.push(`- Yüklenmemiş kayıt (report/load-pending.json): ${r.listed.pending.length}`);
   for (const [k, n] of countBy(r.listed.pending, (p) => p.code)) md.push(`  - ${k}: ${n}`);
+
+  md.push('', '## Bağlantıyla paylaşılacak sayfalar', '');
+  if (r.toShare.length === 0) md.push('Yok.');
+  else {
+    md.push(
+      `Okumanın dışında kalan ve Notion'un çöpünde görünmeyen ${r.toShare.length} hedef. Notion silinmiş bir sayfayla bağlantıyla paylaşılmamış bir sayfayı aynı yanıtla (404) verir: her biri "ErNation taşıma" bağlantısıyla paylaşılıp okuma yeniden yapılmalı.`,
+    );
+    md.push(...lines(r.toShare, (id) => id));
+  }
+  if (r.unknownNotes.length > 0) {
+    md.push('', '## Sınıfı olmayan okuma notları', '');
+    md.push(...countBy(r.unknownNotes, (n) => n.key).map(([k, n]) => `- ${k}: ${n}`));
+  }
 
   md.push('', '## Kişiler', '');
   md.push(`- Hesaba eşlenen: ${r.people.mapped}`, `- Yer tutucu: ${r.people.placeholders}`);
@@ -183,7 +207,9 @@ export async function writeReport(dir: string, r: CompareResult, o: { accepted: 
     time_dependent: r.timeDependent.map(safeDiff),
     parity_sensitive: r.paritySensitive.map(safeDiff),
     notion_truncated: r.notionTruncated,
-    unsupported: r.unsupported.map((i) => ({ what: i.what, object: i.object, accepted: covers(o.accepted, i) })),
+    unsupported: r.unsupported.map((i) => ({ what: i.what, object: i.object, ...(i.detail && /^[a-z_]+$/.test(i.detail) ? { detail: i.detail } : {}), accepted: covers(o.accepted, i) })),
+    to_share: r.toShare,
+    unknown_notes: r.unknownNotes,
     dropped: r.dropped.map((i) => ({ what: i.what, object: i.object, excused: i.excused })),
     mapped: countBy(r.mapped, (i) => i.what),
     listed: { settle: r.listed.settle, close_dropped: r.listed.closeDropped, skipped_favorites: r.listed.skippedFavorites, pending: r.listed.pending },

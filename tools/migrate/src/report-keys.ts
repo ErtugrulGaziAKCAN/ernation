@@ -78,6 +78,16 @@ export const REPORT_KEYS = {
   'item:restored': 'dropped',
   /** A comment thread Notion no longer lists (deleted or resolved) stays open in ErNation. */
   'thread:gone': 'dropped',
+  // Task 11 review round 1 (P8-R99): every extract warning has a class, and a formula blanked because
+  // it reads a property that goes has its own key (never accepted under that property's key).
+  /** A formula kept without its expression: it reads a property the import does not keep. */
+  'formula:reads_dropped': 'dropped',
+  /** A row the extract skipped (Notion gave it an id that is no id). */
+  'row:bad_id': 'dropped',
+  /** A `child_database` block Notion would not serve (not shared, or a linked view with no override). */
+  'database:linked_without_override': 'dropped',
+  /** A property item the client refused to ask for (an id that decodes to a separator). */
+  path_refused: 'dropped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

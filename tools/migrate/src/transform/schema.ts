@@ -201,7 +201,8 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
           // Kept without its expression, so the column and its Notion values stay for verify.
           def.config = { expression: '' };
           // The reason of the first property it reads that goes, else a name nothing has.
-          if (read) report(kindFor(read.why!.what), read.why!.what, `${p.id}:${read.t.propId}`);
+          // Its own key (P8-R99): never accepted under the key of the property it reads.
+          if (read) report('dropped', 'formula:reads_dropped', `${p.id}:${read.t.propId}`);
           else report('dropped', 'formula:unsupported', `${p.id}:unknown_property`);
         }
         break;

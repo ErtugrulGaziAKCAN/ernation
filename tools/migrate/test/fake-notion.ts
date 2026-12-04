@@ -44,6 +44,9 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
   function route(method: string, path: string, q: URLSearchParams, body: Record<string, unknown> | undefined): Response {
     let m: RegExpMatchArray | null;
     if (method === 'GET' && path === '/v1/users') return json(200, list(ws.users, q.get('start_cursor'), q.get('page_size')));
+    if (method === 'GET' && (m = path.match(/^\/v1\/(pages|databases|data_sources|blocks)\/([^/]+)$/)) && ws.outsideTrashed?.has(m[2]!)) {
+      return json(200, { object: m[1] === 'data_sources' ? 'data_source' : m[1]!.slice(0, -1), id: m[2], in_trash: true });
+    }
     if (method === 'GET' && (m = path.match(/^\/v1\/pages\/([^/]+)$/))) {
       const p = ws.pages.get(m[1]!);
       return p ? json(200, fresh(p)) : notFound();

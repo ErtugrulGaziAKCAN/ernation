@@ -146,6 +146,8 @@ export type FakeWorkspace = {
   files: Map<string, { bytes: Uint8Array; mime: string }>;
   /** Views through the REST endpoint, when the fake serves one. */
   views: Map<string, object[]>;
+  /** Ids outside the extract that Notion answers as objects in its trash (verify's probe). */
+  outsideTrashed?: Set<string>;
 };
 
 /** A fresh copy of the invented workspace (tests may change it). */

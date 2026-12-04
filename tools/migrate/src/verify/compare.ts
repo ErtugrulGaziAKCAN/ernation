@@ -60,6 +60,14 @@ export type CompareResult = {
   uncompared: number;
   /** Rows, properties and formulas compared. */
   compared: { rows: number; values: number; computed: number; bodies: number };
+  /**
+   * Targets of lost items Notion did not show in its trash (P8-R99): a 404 is a deleted object or one
+   * the connection cannot see, which look alike, so each is to be shared with the connection (or the
+   * loss ruled on). Sorted ids.
+   */
+  toShare: string[];
+  /** Extract notes whose key this build has no class for: verify fails on them (P8-R99). */
+  unknownNotes: { key: string; id: string }[];
 };
 
 export type CompareOptions = {
@@ -164,7 +172,7 @@ async function readBack(client: ErnationClient) {
 }
 
 /** Every report item of the run: what the transforms give again, the load's and the extract's notes. */
-function allItems(dir: string, rebuilt: ReportSink): ReportItem[] {
+function allItems(dir: string, rebuilt: ReportSink, unknownNotes: { key: string; id: string }[] = []): ReportItem[] {
   const sink = new ReportSink();
   const add = (i: ReportItem) => {
     try {
@@ -176,7 +184,10 @@ function allItems(dir: string, rebuilt: ReportSink): ReportItem[] {
   for (const i of rebuilt.items()) add(i);
   for (const i of readLines<ReportItem>(join(dir, 'report', 'load-items.jsonl'))) add(i);
   for (const n of readJson<{ key: string; id: string; detail?: string }[]>(join(dir, 'report', 'extract-notes.json'), [])) {
-    if (!Object.hasOwn(REPORT_KEYS, n.key)) continue;
+    if (!Object.hasOwn(REPORT_KEYS, n.key)) {
+      unknownNotes.push({ key: n.key, id: n.id });
+      continue;
+    }
     const what = n.key as ReportKey;
     // An extract note's detail is the extract's own wording (an estimate), never content: kept as is.
     add({ kind: kindFor(what), object: n.id, what, ...(n.detail ? { detail: n.detail } : {}) });
@@ -246,7 +257,8 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const files = FileResolver.open(dir);
   // The records as they were sent: their files swapped (a file that did not move is its warning callout).
   const sent = records.map((r) => (fileKeys(r).length > 0 ? swapFiles(r, (k) => files.known(k, filePage(r)), rebuilt) : r));
-  const items = allItems(dir, rebuilt);
+  const unknownNotes: { key: string; id: string }[] = [];
+  const items = allItems(dir, rebuilt, unknownNotes);
 
   const client = new ErnationClient({ origin: target, key, ...(opts.fetch ? { fetch: opts.fetch } : {}) });
   const back = await readBack(client);
@@ -500,7 +512,11 @@ export async function compare(dir: string, target: string, key: string, opts: Co
           const item = itemsOf(prop.id);
           // A fetched property item (a formula's, or a rollup list's summary) is Notion's whole value.
           const source: Record<string, unknown> | undefined = item?.object === 'property_item' ? item : item?.property_item ? item.property_item : v;
-          if (!source) continue;
+          if (!source) {
+            // No value from Notion at all: a gap --strict names (review 14).
+            uncompared++;
+            continue;
+          }
           const n = notionComputed(source, nctx);
           const e = ernationComputed(g.computed?.[prop.id]);
           if (!n.comparable || !e.comparable) {
@@ -508,12 +524,14 @@ export async function compare(dir: string, target: string, key: string, opts: Co
             continue;
           }
           compared.computed++;
-          if (sameCanon(n.value, e.value) || sameAsText(n.value, e.value)) continue;
-          const t = traits(ds, prop.id);
-          if (relationsRead(ds, prop.id).some(cutList)) {
+          // A value over a list Notion cut at 25 with no property item read is not whole on either
+          // side, equal or not (P8-R99): listed, and verify fails on it.
+          if (!item && relationsRead(ds, prop.id).some(cutList)) {
             notionTruncated.push({ row: want.id, property: prop.id });
             continue;
           }
+          if (sameCanon(n.value, e.value) || sameAsText(n.value, e.value)) continue;
+          const t = traits(ds, prop.id);
           if (t.volatile) {
             const read = ledger.get(`extract:page:${want.id}`)?.read;
             later.push({ db, row: want.id, prop, notion: n.value, at: read ? Date.parse(read) : opts.referenceTime, rule: t.rule });
@@ -539,11 +557,11 @@ export async function compare(dir: string, target: string, key: string, opts: Co
           n = kept.length > 0 ? kept : null;
         }
         const e = ernationValue(prop.type, prop.type === 'title' ? g.title : g.values?.[prop.id]);
-        if (sameCanon(n, e)) continue;
         if (cutList(prop.id)) {
           notionTruncated.push({ row: want.id, property: prop.id });
           continue;
         }
+        if (sameCanon(n, e)) continue;
         diffs.push({ database: db, row: want.id, property: prop.id, kind: 'value', notion: n, ernation: e });
       }
     }
@@ -571,6 +589,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const dropped: (ReportItem & { excused: NotionState | null })[] = [];
   const mapped: ReportItem[] = [];
   const asked = new Map<string, NotionState>();
+  const toShare = new Set<string>();
   const lost: ReportItem[] = [];
   for (const i of items) {
     const cls: ReportClass = REPORT_KEYS[i.what];
@@ -587,9 +606,10 @@ export async function compare(dir: string, target: string, key: string, opts: Co
       if (extracted?.in_trash) excused = 'trashed';
       else if (!extracted && opts.probe) {
         if (!asked.has(t)) asked.set(t, await opts.probe(t));
-        const s = asked.get(t)!;
-        excused = s === 'live' ? null : s;
+        // Only Notion's trash excuses: a 404 is a deleted object or one not shared, alike (P8-R99).
+        excused = asked.get(t) === 'trashed' ? 'trashed' : null;
       }
+      if (excused === null && !extracted) toShare.add(t);
     }
     excuseOf.set(i, excused);
   }
@@ -597,7 +617,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   for (const i of lost) {
     if (excuseOf.get(i) !== null || targetOf(i) !== null || !i.detail?.includes(':')) continue;
     const read = i.detail.slice(i.detail.indexOf(':') + 1);
-    const cause = lost.find((c) => c !== i && c.object === i.object && c.what === i.what && (c.detail?.startsWith(`${read}→`) || c.detail?.startsWith(`${read}:`)));
+    const cause = lost.find((c) => c !== i && c.object === i.object && (c.what === i.what || i.what === 'formula:reads_dropped') && (c.detail?.startsWith(`${read}→`) || c.detail?.startsWith(`${read}:`)));
     if (cause) excuseOf.set(i, excuseOf.get(cause) ?? null);
   }
   for (const i of lost) {
@@ -624,12 +644,14 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     listed: { settle, closeDropped: close.count ?? 0, skippedFavorites: pending.filter((p) => p.code === 'skipped').map((p) => p.id), pending: pending.filter((p) => p.code !== 'skipped') },
     uncompared,
     compared,
+    toShare: [...toShare].sort(),
+    unknownNotes,
   };
 }
 
 /** The difference kind a lost item is counted as. */
 function dropKind(what: ReportKey): DiffKind {
-  if (what === 'relation:target_missing' || what === 'mention:unmigrated' || what === 'link:unsafe' || what === 'formula:unsupported') return 'value';
+  if (what === 'relation:target_missing' || what === 'mention:unmigrated' || what === 'link:unsafe' || what === 'formula:unsupported' || what === 'formula:reads_dropped' || what === 'path_refused') return 'value';
   if (what === 'file:failed' || what === 'file:too_large' || what === 'icon:insecure_url') return 'file';
   if (what === 'comment:cut' || what === 'comment:anchor_page' || what === 'thread:gone') return 'comment';
   if (what === 'content:cut' || what === 'text:too_long' || what === 'linked_view:cut' || what === 'block:synced_missing') return 'text_length';
