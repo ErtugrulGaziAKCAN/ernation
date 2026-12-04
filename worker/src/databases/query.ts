@@ -44,7 +44,7 @@ import {
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
 import { VISIBLE_SQL } from '../export/export';
-import { aclsOf, emailReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { aclsOf, emailReadOf, linkedPage, refReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
@@ -207,9 +207,33 @@ export class Visibility {
 
   /** A touched-set entry the reader may not see: a hidden row, or the email of a person they may not list. */
   masks(entry: string): boolean {
+    // A page a rich text value named (backport of P7-R103): shown only when the reader sees it; a
+    // page this response did not look up is masked (fail-closed).
+    const ref = refReadOf(entry);
+    if (ref !== null) return !this.refVisible(ref);
     const person = emailReadOf(entry);
     if (person === null) return this.hidden(entry);
     return !(this.everyone ? this.everyone.has(person) : this.people.get(person) === true);
+  }
+
+  /** Pages outside the DO's rows this response looked up (VISIBLE_SQL): asked, and of them the ones the reader sees. */
+  private readonly refsAsked = new Set<string>();
+  private readonly refsSeen = new Set<string>();
+
+  /** Records a page lookup's answer. */
+  knowRefs(asked: Iterable<string>, seen: Iterable<string>): void {
+    for (const id of asked) this.refsAsked.add(id);
+    for (const id of seen) this.refsSeen.add(id);
+  }
+
+  /** Whether page `id` was looked up already in this response. */
+  refKnown(id: string): boolean {
+    return this.refsAsked.has(id);
+  }
+
+  /** Whether the reader sees page `id`: a row the DO holds, or a page this response looked up. */
+  refVisible(id: string): boolean {
+    return this.visible(id) || this.refsSeen.has(id);
   }
 
   /** A live row of a cached database the reader can see (a template is no row: neither seen nor counted, F10). */
@@ -267,9 +291,6 @@ export function mask(vis: Visibility, store: DbCacheStore, schema: Schema, row: 
  */
 type TextMask = { visible: (id: string) => boolean; label: string };
 
-/** A relative link to a page of this workspace (`/p/<id>`): its id; null for any other address. */
-const OWN_PAGE_LINK = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
-const linkedPage = (href: unknown): string | null => (typeof href === 'string' ? OWN_PAGE_LINK.exec(href.trim())?.[1]?.toLowerCase() ?? null : null);
 
 /**
  * A rich text value as `mask` may show it: a mention of a page the reader cannot see (hidden, in
@@ -297,23 +318,55 @@ function maskText(v: unknown, mask: TextMask): unknown {
  * names a page). Undefined when the schema has no rich text.
  */
 async function textMaskOf(ctx: RowsCtx, by: Caller, vis: Visibility, schema: Schema, rows: Iterable<CachedRow>, locale: 'tr' | 'en'): Promise<TextMask | undefined> {
+  if (!schema.properties.some((p) => p.type === 'rich_text')) return undefined;
+  await lookUpRefs(ctx, by, vis, cellRefs(schema, rows));
+  return { visible: (id) => vis.refVisible(id), label: INACCESSIBLE[locale] };
+}
+
+/** The pages the rich text values of `rows` name (mentions, relative `/p/<id>` links). */
+function cellRefs(schema: Schema, rows: Iterable<CachedRow>): Set<string> {
+  const out = new Set<string>();
   const props = schema.properties.filter((p) => p.type === 'rich_text');
-  if (props.length === 0) return undefined;
-  const named = new Set<string>();
+  if (props.length === 0) return out;
   for (const r of rows) {
     for (const p of props) {
       const v = r.values[p.id];
-      for (const id of pageMentions(v)) named.add(id);
-      if (Array.isArray(v)) for (const i of v) if (isObj(i) && i.type === 'link') { const id = linkedPage(i.href); if (id) named.add(id); }
+      for (const id of pageMentions(v)) out.add(id);
+      if (Array.isArray(v)) for (const i of v) if (isObj(i) && i.type === 'link') { const id = linkedPage(i.href); if (id) out.add(id); }
     }
   }
-  const ask = [...named].filter((id) => UUID.test(id) && !vis.visible(id));
-  const seen = new Set<string>();
-  if (ask.length > 0) {
-    const r = await ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
-    for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
+  return out;
+}
+
+/** One VISIBLE_SQL lookup of the pages of `refs` this response does not know yet (none: no call). */
+async function lookUpRefs(ctx: RowsCtx, by: Caller, vis: Visibility, refs: Iterable<string>): Promise<void> {
+  const ask = [...new Set(refs)].filter((id) => UUID.test(id) && !vis.visible(id) && !vis.refKnown(id));
+  if (ask.length === 0) return;
+  const r = await ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
+  vis.knowRefs(ask, (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
+}
+
+/**
+ * Looks up, once for the response, the pages `rows`' computed values read by reference (touched
+ * `#` entries) and `extra` (the answer's own rich text), so `mask` restricts a computed value that
+ * read a page the reader cannot see (backport of P7-R103). No call when none is named.
+ */
+async function primeRefs(ctx: RowsCtx, by: Caller, vis: Visibility, schema: Schema, rows: Iterable<CachedRow>, overrides?: ReadonlyMap<string, Override>, extra: Iterable<string> = []): Promise<void> {
+  const refs = new Set<string>(extra);
+  const props = schema.properties.filter((p) => p.type === 'formula' || p.type === 'rollup');
+  if (props.length > 0) {
+    for (const r of rows) {
+      const o = overrides?.get(r.id);
+      for (const p of props) {
+        const read = o && Object.hasOwn(o.computed, p.id) ? o.touched.get(p.id) : ctx.store.touched.get(r.id)?.get(p.id);
+        if (read) for (const e of read) {
+          const id = refReadOf(e);
+          if (id !== null) refs.add(id);
+        }
+      }
+    }
   }
-  return { visible: (id) => vis.visible(id) || seen.has(id), label: INACCESSIBLE[locale] };
+  await lookUpRefs(ctx, by, vis, refs);
 }
 
 /**
@@ -499,6 +552,8 @@ export async function presentRows(
   // answer's values read, up (P4-R62 M5, P4-R67); only a row, an ACL or an email read new to the
   // DO can still need this lookup (a cold write, already a third D1 call).
   await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows), emailsReadOf(ctx.store, rows));
+  // One lookup for the pages the answer's rich text and computed values name (P7-R103).
+  await primeRefs(ctx, by, vis, schema, rows, undefined, cellRefs(schema, rows));
   const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
   const textMask = await textMaskOf(ctx, by, vis, schema, shown.map((x) => x.row), 'tr');
   return shown.map((x, i) => idsRow(db, x, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, textMask));
@@ -542,6 +597,7 @@ export async function presentAgentRows(
   vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
   const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: people ?? new Set() };
+  await primeRefs(ctx, by, vis, schema, rows);
   return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
 }
 
@@ -678,6 +734,7 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
         reach.set(p, { seesAll, emails: r.emails });
       }
       for (const row of picked) {
+        await primeRefs(ctx, by, vis, db.schema, [row], overrides);
         const { computed } = mask(vis, store, db.schema, row, overrides.get(row.id)).row;
         const mine: Record<string, unknown> = {};
         for (const p of props) {
@@ -1103,6 +1160,8 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
 
   const shown = new Map<string, Shown>();
   const rows: QueryRow[] = [];
+  // The pages the rows' computed values read by reference, looked up once (P7-R103; none: no call).
+  await primeRefs(ctx, by, vis, db.schema, candidates.filter((r) => vis.rank(r.acl_id) > 0), overrides);
   for (const r of candidates) {
     if (vis.rank(r.acl_id) <= 0) continue;
     const s = mask(vis, store, db.schema, r, overrides.get(r.id));
@@ -1469,7 +1528,9 @@ export function readRows(
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
     const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
-    const shownRows = visible.filter((p) => p.db.id === db.id).map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
+    const own = visible.filter((p) => p.db.id === db.id);
+    await primeRefs(ctx, by, vis, db.schema, own.map((p) => p.row), new Map(own.flatMap((p) => (p.override ? [[p.row.id, p.override] as const] : []))), cellRefs(db.schema, own.map((p) => p.row)));
+    const shownRows = own.map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
     const textMask = common.format === 'ids' ? await textMaskOf(ctx, by, vis, db.schema, shownRows.map((x) => x.s.row), common.locale) : undefined;
     const out = shownRows.map(({ p, s }) => {
       const level = levelOf(vis.rank(p.row.acl_id));

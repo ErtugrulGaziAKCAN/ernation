@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
-import { dbHelpers, json } from './db-helpers';
+import { dbHelpers, json, ops } from './db-helpers';
 import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
 
 // Rich text cells on /api (backport of Plan 7 Task 9b, P7-R92 F5 / P7-R101): a page mention of a
@@ -70,3 +70,46 @@ describe('hidden page mentions in rich text cells on /api', () => {
     expect(stored[note]).toEqual(value);
   });
 });
+
+describe('computed values over hidden page mentions (backport of P7-R103)', () => {
+  it('a formula over a rich text cell that mentions a hidden page is restricted for an outsider and shown to whom sees the page', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db, schema } = await newDb(ali, 'Formüllü', [{ name: 'Not', type: 'rich_text' }], [[bea, 'edit']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    const s2 = await ops(ali, db, [
+      { op: 'add', property: { name: 'Metin', type: 'formula', config: { expression: 'prop("Not") + "!"' } } },
+      { op: 'add', property: { name: 'Uzunluk', type: 'formula', config: { expression: 'prop("Not").length()' } } },
+    ]);
+    const f = s2.properties.find((p) => p.name === 'Metin')!.id;
+    const g = s2.properties.find((p) => p.name === 'Uzunluk')!.id;
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, {
+      rows: [
+        { title: 'Gizli', values: { [note]: [text('Bkz. '), mention(secret, 'Gizli plan')] } },
+        { title: 'Göreli', values: { [note]: [text('Bkz. '), { type: 'link', href: `/p/${secret}`, content: [text('plan')] }] } },
+        { title: 'Düz', values: { [note]: [text('düz metin')] } },
+      ],
+    });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const [hidden, linked, plain] = (await json(made)).rows as { id: string }[];
+    // The writer sees the page: the value is shown.
+    expect((await json(await send('GET', `/api/pages/${hidden!.id}/properties`, ali))).row.values[f]).toEqual({ t: 'text', v: 'Bkz. Gizli plan!' });
+    // The outsider: restricted on a query and a row read, neither the title nor the id anywhere.
+    const restricted = { t: 'error', code: 'restricted' };
+    const q = await send('POST', `/api/databases/${db}/query`, bea, {});
+    const qText = await q.text();
+    expect(q.status, qText).toBe(200);
+    expect(qText).not.toContain('Gizli plan');
+    expect(qText).not.toContain(secret);
+    const byId = new Map((JSON.parse(qText) as { rows: { id: string; values: Record<string, unknown> }[] }).rows.map((r) => [r.id, r.values]));
+    expect(byId.get(hidden!.id)![f]).toEqual(restricted);
+    expect(byId.get(hidden!.id)![g]).toEqual(restricted);
+    expect(byId.get(linked!.id)![f]).toEqual(restricted);
+    // A value naming no hidden page is shown as it is.
+    expect(byId.get(plain!.id)![f]).toEqual({ t: 'text', v: 'düz metin!' });
+    const r = await send('GET', `/api/pages/${hidden!.id}/properties`, bea);
+    const rText = await r.text();
+    expect(rText).not.toContain('Gizli plan');
+    expect((JSON.parse(rText) as { row: { values: Record<string, unknown> } }).row.values[f]).toEqual(restricted);
+  });
+});
+

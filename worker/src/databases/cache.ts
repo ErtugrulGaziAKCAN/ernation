@@ -107,6 +107,22 @@ export function emailEntry(userId: string): string {
   return e;
 }
 
+/**
+ * A touched-set entry for a page a rich text value names (backport of P7-R103): a page mention or
+ * a relative `/p/<id>` link. A computed value that read one is restricted for a reader who cannot
+ * see that page (its label would show through).
+ */
+export const REF_MARK = '#';
+export const refEntry = (pageId: string) => REF_MARK + pageId;
+/** The page a touched-set entry names by reference, else null. */
+export function refReadOf(entry: string): string | null {
+  return entry.startsWith(REF_MARK) ? entry.slice(REF_MARK.length) : null;
+}
+
+/** A relative link to a page of this workspace (`/p/<id>`): its id; null for any other address. */
+const OWN_PAGE_LINK = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+export const linkedPage = (href: unknown): string | null => (typeof href === 'string' ? OWN_PAGE_LINK.exec(href.trim())?.[1]?.toLowerCase() ?? null : null);
+
 /** The person a touched-set entry names when it is an email read, else null (a row id). */
 export function emailReadOf(entry: string): string | null {
   return entry.startsWith(EMAIL_MARK) ? entry.slice(EMAIL_MARK.length) : null;
