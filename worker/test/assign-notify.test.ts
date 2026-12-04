@@ -218,7 +218,7 @@ describe('the people notify config (F44)', () => {
     expect(res.status, await res.clone().text()).toBe(200);
     const out = await json(res);
     expect(out.schema_version).toBe(sv0 + 1);
-    expect(out.schema.properties.find((p: { id: string }) => p.id === s).config).toEqual({ limit: null, notify: 'users' });
+    expect(out.schema.properties.find((p: { id: string }) => p.id === s).config).toEqual({ limit: null, notify: 'users', row_access: null });
     res = await update('none', sv0);
     expect(res.status).toBe(409);
     expect((await json(res)).code).toBe('schema_conflict');

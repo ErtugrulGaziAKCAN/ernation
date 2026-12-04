@@ -623,7 +623,10 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(one.calls).toBe(2);
     expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
     expect(one.written).toBeLessThanOrEqual(9);
-    expect(inside.read).toBeLessThanOrEqual(1150);
+    // Plan 5b Task 1 (0036): +1 read per moved row whose props text changes (row_access_au's WHEN reads
+    // the database's row_access_spec). This fixture's rows were inserted with props NULL and the move
+    // writes '{}', so all 50 pay it (measured 1,112–1,115 → 1,160–1,166); a row with props pays 0.
+    expect(inside.read).toBeLessThanOrEqual(1200);
     expect(one.read).toBeLessThanOrEqual(90);
   });
 
@@ -1123,7 +1126,9 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
     // column CHECK reads one row per inserted page (measured: the same column without its CHECK
     // reads 2,687, as before).
-    expect(warm.read).toBeLessThanOrEqual(2_950);
+    // Plan 5b Task 1 (0036): +1 read per inserted row (row_access_ai's gate reads the database's
+    // row_access_spec): measured cells 2,885–2,887 → 3,085–3,087, rows form 2,858–2,860 → 3,058–3,060.
+    expect(warm.read).toBeLessThanOrEqual(3_150);
     // The difference is the people the importer may list: one row per account here.
     const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
     expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);

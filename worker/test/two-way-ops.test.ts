@@ -643,7 +643,9 @@ describe('D1 cost (spec §12)', () => {
     for (const m of [on, off]) {
       expect(m.calls).toBe(2);
       expect(m.written).toBeLessThanOrEqual(2 * 500 + 10);
-      expect(m.read).toBeLessThanOrEqual(3 * 1000);
+      // Plan 5b Task 1 (0036): +1 read per partner row whose props change (row_access_au's WHEN reads
+      // the database's row_access_spec): measured on 2,623 → 3,127, off 2,314 → 2,817.
+      expect(m.read).toBeLessThanOrEqual(3 * 1000 + 500);
     }
   });
 });
