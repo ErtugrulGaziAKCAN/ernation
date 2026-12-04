@@ -56,3 +56,12 @@ export function favoriteAfter(favorites: string[], dragged: string, targetId: st
   const i = rest.indexOf(targetId);
   return i > 0 ? rest[i - 1]! : null;
 }
+
+/**
+ * The notice after a move (Plan 7 Task 4b): a page became a row, a row became a page, or a row went
+ * into another database (its values are dropped there too, review round 1); null for a plain move.
+ */
+export function moveNotice(kind: string, wasRow: boolean): 'intoDatabase' | 'outOfDatabase' | 'rowToDatabase' | null {
+  if (kind === 'row') return wasRow ? 'rowToDatabase' : 'intoDatabase';
+  return wasRow ? 'outOfDatabase' : null;
+}

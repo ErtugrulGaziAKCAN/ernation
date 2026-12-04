@@ -5,7 +5,7 @@ import type { Env } from '../src/env';
 import type { Workspace } from '../src/databases/workspace-do';
 import { connectLive, dbHelpers, json, ops, pid, query, refusal, rows } from './db-helpers';
 import { aclInvariantViolations, bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
-import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
+import { ok as mcpOk, refused as mcpRefused, rpc } from './mcp-helpers';
 import { until } from './room-client';
 
 // Pages into rows and rows into pages (Plan 7 Task 4b, as Notion): POST /api/pages/:id/move under a
@@ -64,7 +64,8 @@ const workspaceStub = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'))
 describe('a page moved into a database becomes its row', () => {
   it('keeps its id, title, body, comments, sub-pages and own shares; starts with the defaults and the next unique id', async () => {
     const parent = await pageFor([[ali, 'full'], [bea, 'edit']], 'Kaynaklar');
-    const { id: db, schema } = await newDb(ali, 'Görevler', [{ name: 'Durum', type: 'status' }, { name: 'No', type: 'unique_id', config: { prefix: 'GRV' } }, { name: 'Not', type: 'rich_text' }]);
+    // Can sees the database, Bea does not.
+    const { id: db, schema } = await newDb(ali, 'Görevler', [{ name: 'Durum', type: 'status' }, { name: 'No', type: 'unique_id', config: { prefix: 'GRV' } }, { name: 'Not', type: 'rich_text' }], [[can, 'view']]);
     const [first] = await rows(ali, db, [{ title: 'Var olan' }]);
     const page = await newPage(ali, parent, 'Bir sayfa');
     const sub = await newPage(ali, page, 'Alt sayfa');
@@ -73,7 +74,7 @@ describe('a page moved into a database becomes its row', () => {
     ).bind(crypto.randomUUID(), page, ali.id).run();
     // Its own share: kept as a row's own permissions.
     const shared = await newPage(ali, parent, 'Paylaşılmış sayfa');
-    await ownAcl(shared, [[ali, 'full'], [can, 'view']]);
+    await ownAcl(shared, [[ali, 'full'], [bea, 'view']]);
     expect(await treeIds(ali)).toContain(page);
     // The body as the room copied it (the sub-page's block): the move leaves it as it is.
     await until(async () => ((await stored(page))!.content_md ?? '').includes(sub));
@@ -109,8 +110,11 @@ describe('a page moved into a database becomes its row', () => {
     // A page with its own permissions keeps them as a row.
     await moved(ali, shared, under(db));
     expect(await stored(shared)).toMatchObject({ kind: 'row', acl_id: `c:${shared}`, perm_custom: 1 });
-    expect(await titles(can, db).catch(() => [])).toEqual([]);
-    expect((await send('GET', `/api/pages/${shared}`, can)).status).toBe(200);
+    // Its own share stays its only one: Can, who reads the database, does not get the row; Bea, granted on it, reads it.
+    expect(await titles(can, db)).toEqual(['Var olan', 'Bir sayfa']);
+    expect(await titles(ali, db)).toEqual(['Var olan', 'Bir sayfa', 'Paylaşılmış sayfa']);
+    expect((await send('GET', `/api/pages/${shared}`, can)).status).toBe(404);
+    expect((await send('GET', `/api/pages/${shared}`, bea)).status).toBe(200);
     expect(await aclInvariantViolations()).toEqual([]);
   });
 
@@ -317,9 +321,266 @@ describe('/v1 and MCP', () => {
     expect(await titles(ali, db)).toEqual(['MCP b']);
     expect((await stored(a))!.kind).toBe('page');
     expect(await mcpRefused(token, 'move-pages', { ids: [a], parent: { type: 'database', id: crypto.randomUUID() } })).toBe('page_not_found');
+    // The parent's type is the contract: a database named as a page, or a page named as a database, is refused (review 6).
+    expect(await mcpRefused(token, 'move-pages', { ids: [a], parent: { type: 'page', id: db } })).toBe('invalid_parent');
+    expect(await mcpRefused(token, 'move-pages', { ids: [b], parent: { type: 'database', id: parent } })).toBe('invalid_parent');
+    expect((await stored(a))!.kind).toBe('page');
+    expect((await stored(b))!).toMatchObject({ kind: 'row', parent_id: db });
+    // Moving a row out drops its values: the tool says it is destructive (review 5).
+    const listed = await rpc(token, 'tools/list');
+    expect(listed.body.result.tools.find((t: { name: string }) => t.name === 'move-pages').annotations.destructiveHint).toBe(true);
     // Templates do not exist for an agent (P7-R68): neither moved out nor named.
     const tpl = (await json(await send('POST', `/api/databases/${db}/templates`, ali, { title: 'MCP şablonu' }))).template.id as string;
     expect(await mcpRefused(token, 'move-pages', { ids: [tpl], parent: { type: 'page', id: parent } })).toBe('page_not_found');
     expect((await stored(tpl))!.kind).toBe('row');
+  });
+});
+
+// ---- review round 1 (P7-R97) ----
+
+const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+/** Makes every due database version due now and runs the DO's alarm work. */
+const snapshotNow = () =>
+  runInDurableObject(ws(), async (inst: Workspace, state) => {
+    state.storage.sql.exec('UPDATE snapshot_due SET first_at = 0, last_at = 0');
+    await inst.alarm();
+  });
+async function lastVersion(db: string): Promise<string> {
+  const res = await send('GET', `/api/pages/${db}/history`, ali);
+  expect(res.status).toBe(200);
+  return ((await json(res)).versions as { id: string }[])[0]!.id;
+}
+async function upload(page: string): Promise<string> {
+  const up = await SELF.fetch(`${ORIGIN}/api/files?page=${page}&name=a.bin`, {
+    method: 'POST', headers: { cookie: ali.cookie, 'content-type': 'application/octet-stream' }, body: new Uint8Array([7, 8, 9]),
+  });
+  expect(up.status).toBe(201);
+  return ((await up.json()) as { file: { url: string } }).file.url;
+}
+const fileBytes = async (url: string) => {
+  const got = await SELF.fetch(ORIGIN + url, { headers: { cookie: ali.cookie } });
+  return got.status === 200 ? [...new Uint8Array(await got.arrayBuffer())] : got.status;
+};
+
+describe('a database version restore after a row left (P7-R97)', () => {
+  for (const where of ['a page', 'another database'] as const) {
+    it(`never touches a row that became ${where}: no room reset, no file delete, no 500`, async () => {
+      const parent = await pageFor([[ali, 'full']], `Sürüm ${where}`);
+      const { id: db, schema } = await newDb(ali, 'Sürümlü', [{ name: 'Sayı', type: 'number' }], [], { parent });
+      const { id: other } = await newDb(ali, 'Öteki', [], [], { parent });
+      const [x, y] = await rows(ali, db, [{ title: 'Giden', values: { [pid(schema, 'Sayı')]: 1 } }, { title: 'Kalan' }]);
+      expect((await send('PUT', `/api/pages/${x.id}/content`, ali, { mode: 'replace', markdown: 'Gidenin gövdesi' })).status).toBe(200);
+      const url = await upload(x.id);
+      await snapshotNow();
+      const v = await lastVersion(db);
+      await moved(ali, x.id, under(where === 'a page' ? parent : other));
+      const before = await stored(x.id);
+
+      const res = await send('POST', `/api/pages/${db}/history/${v}/restore`, ali, {});
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await json(res)).toMatchObject({ left: 1, recreated: 0 });
+      expect(await stored(x.id)).toEqual(before);
+      expect(before!.content_md).toContain('Gidenin gövdesi');
+      expect(await fileBytes(url)).toEqual([7, 8, 9]);
+      expect(await titles(ali, db)).toEqual(['Kalan']);
+      // The version's preview leaves it out too.
+      const preview = await json(await send('GET', `/api/pages/${db}/history/${v}`, ali));
+      expect(preview.rows.map((r: { id: string }) => r.id)).toEqual([y.id]);
+    });
+  }
+
+  it('a related database’s restore never puts the left row back in a relation (P7-R97 3)', async () => {
+    const parent = await pageFor([[ali, 'full']], 'İlişki sürümü');
+    const { id: a } = await newDb(ali, 'A sürüm', [], [], { parent });
+    const { id: b } = await newDb(ali, 'B sürüm', [], [], { parent });
+    const sa = await ops(ali, a, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Geri' } }]);
+    const [r] = await rows(ali, a, [{ title: 'r' }]);
+    const [x, keep] = await rows(ali, b, [{ title: 'x' }, { title: 'kalan' }]);
+    expect((await send('PATCH', `/api/pages/${r.id}/properties`, ali, { values: { [pid(sa, 'Bağ')]: [x.id, keep.id] } })).status).toBe(200);
+    await snapshotNow();
+    const v = await lastVersion(a);
+    await moved(ali, x.id, under(parent));
+    await until(async () => JSON.stringify((await propsOf(r.id))[pid(sa, 'Bağ')]) === JSON.stringify([keep.id]));
+    expect((await send('PATCH', `/api/pages/${r.id}/properties`, ali, { values: { [pid(sa, 'Bağ')]: [] } })).status).toBe(200);
+    const res = await send('POST', `/api/pages/${a}/history/${v}/restore`, ali, {});
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect((await propsOf(r.id))[pid(sa, 'Bağ')]).toEqual([keep.id]);
+    expect(await stored(x.id)).toMatchObject({ kind: 'page', props: null });
+  });
+});
+
+describe('the move-out cleanup (P7-R97 4)', () => {
+  it('a retried cleanup removes only the relations that named the row when it left', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Yeniden deneme');
+    const { id: a } = await newDb(ali, 'Bağlayan', [], [], { parent });
+    const { id: b } = await newDb(ali, 'Bağlanan', [], [], { parent });
+    const sa = await ops(ali, a, [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target: b } } }]);
+    const bag = pid(sa, 'Hedef');
+    const [r1, r2] = await rows(ali, a, [{ title: 'r1' }, { title: 'r2' }]);
+    const [x] = await rows(ali, b, [{ title: 'x' }]);
+    expect((await send('PATCH', `/api/pages/${r1.id}/properties`, ali, { values: { [bag]: [x.id] } })).status).toBe(200);
+    // The cleanup's write fails once: it stays pending for the alarm.
+    const real = await runInDurableObject(ws(), (inst: Workspace) => (inst as unknown as { env: Env }).env);
+    const failing = new Proxy(real.DB, {
+      get(t, k) {
+        if (k === 'prepare') return (sql: string) => {
+          if (sql.includes('UPDATE pages SET props = (SELECT u.value FROM json_each(?1) u')) throw new Error('D1_ERROR: simulated outage');
+          return t.prepare(sql);
+        };
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+    await runInDurableObject(ws(), (inst: Workspace) => void ((inst as unknown as { env: Env }).env = { ...real, DB: failing as D1Database }));
+    try {
+      await moved(ali, x.id, under(parent));
+    } finally {
+      await runInDurableObject(ws(), (inst: Workspace) => void ((inst as unknown as { env: Env }).env = real));
+    }
+    expect((await propsOf(r1.id))[bag]).toEqual([x.id]);
+    // It comes back and r2 links it; then the retry runs.
+    await moved(ali, x.id, under(b));
+    expect((await send('PATCH', `/api/pages/${r2.id}/properties`, ali, { values: { [bag]: [x.id] } })).status).toBe(200);
+    await runInDurableObject(ws(), async (inst: Workspace, state) => {
+      await state.storage.put('purge_cleanup_at', 0);
+      await inst.alarm();
+    });
+    expect((await propsOf(r2.id))[bag]).toEqual([x.id]);
+  });
+});
+
+describe('the change log names a row that left (P7-R97 9)', () => {
+  it('rows=1 gets a `left` entry for the row: with its id for a reader who sees it, as "" for one who does not', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'view']], 'Ayrılan');
+    const { id: db } = await newDb(ali, 'Kaynak tablo', [], [], { parent });
+    const [x, z] = await rows(ali, db, [{ title: 'görünen' }, { title: 'gizlenen' }]);
+    const since = await top();
+    await moved(ali, x.id, under(parent));
+    await moved(ali, z.id, { kind: 'private', id: ali.id });
+    const poll = async (who: Who) => (await json(await send('GET', `/api/changes?since=${since}&rows=1`, who))).changes as { page_id: string; kind: string }[];
+    const forBea = (await poll(bea)).filter((c) => c.kind === 'left');
+    expect(forBea).toEqual([expect.objectContaining({ page_id: x.id, kind: 'left' }), expect.objectContaining({ page_id: '', kind: 'left' })]);
+    expect((await poll(ali)).filter((c) => c.kind === 'left').map((c) => c.page_id)).toEqual([x.id, z.id]);
+  });
+});
+
+describe('PATCH /v1/pages with parent and properties (P7-R91)', () => {
+  const v1 = (method: string, path: string, token: string, body?: unknown) =>
+    SELF.fetch(ORIGIN + path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  const rich = (content: string) => [{ type: 'text', text: { content } }];
+
+  it('moves the page into the data source, then writes the values under its schema; a bad value is refused before the move', async () => {
+    const token = await mintToken(ali);
+    const parent = await pageFor([[ali, 'full']], 'Birlikte');
+    const { id: db } = await newDb(ali, 'Birlikte tablo', [{ name: 'Puan', type: 'number' }, { name: 'Not', type: 'rich_text' }], [], { parent });
+    const page = await newPage(ali, parent, 'Birlikte sayfa');
+    // A property the database does not have: refused before anything moves (P7-R64).
+    const bad = await v1('PATCH', `/v1/pages/${page}`, token, { parent: { data_source_id: db }, properties: { Yok: { number: 1 } } });
+    expect(bad.status).toBe(400);
+    expect((await stored(page))!.kind).toBe('page');
+    const res = await v1('PATCH', `/v1/pages/${page}`, token, { parent: { data_source_id: db }, properties: { Puan: { number: 4 }, Not: { rich_text: rich('not') } } });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const out = await json(res);
+    expect(out.properties.Puan.number).toBe(4);
+    expect(out.properties.Not.rich_text[0].plain_text).toBe('not');
+    // And out again, renamed in the same request (a page takes only its title).
+    const back = await v1('PATCH', `/v1/pages/${page}`, token, { parent: { page_id: parent }, properties: { title: { title: rich('Geri geldi') } } });
+    expect(back.status, await back.clone().text()).toBe(200);
+    expect(await stored(page)).toMatchObject({ kind: 'page', title: 'Geri geldi', props: null });
+    // properties_if_unchanged_since has no row to hold against before the move.
+    expect((await v1('PATCH', `/v1/pages/${page}`, token, { parent: { data_source_id: db }, properties: { Puan: { number: 1 } }, properties_if_unchanged_since: Date.now() })).status).toBe(400);
+  });
+
+  it('a value write refused after the move reports the move: the page is the row, the error says so', async () => {
+    const token = await mintToken(ali);
+    const parent = await pageFor([[ali, 'full']], 'Yarım');
+    const { id: other } = await newDb(ali, 'İlişki hedefi', [], [], { parent });
+    const { id: db } = await newDb(ali, 'Yarım tablo', [], [], { parent });
+    await ops(ali, db, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: other } } }]);
+    const page = await newPage(ali, parent, 'Yarım sayfa');
+    // A visible page that is no row of the relation's target: the DO refuses the value after the move.
+    const res = await v1('PATCH', `/v1/pages/${page}`, token, { parent: { data_source_id: db }, properties: { Bağ: { relation: [{ id: parent }] } } });
+    const body = await json(res);
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(body).toMatchObject({ object: 'error', ernation_partial: { moved: true, page_id: page } });
+    expect(await stored(page)).toMatchObject({ kind: 'row', parent_id: db });
+  });
+});
+
+describe('review round 1 coverage (finding 8)', () => {
+  it('a row moved in gets its formulas computed', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Formüllü');
+    const { id: db } = await newDb(ali, 'Formül tablosu', [], [], { parent });
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Ünlem', type: 'formula', config: { expression: 'prop("Ad") + "!"' } } }]);
+    const page = await newPage(ali, parent, 'Merhaba');
+    await moved(ali, page, under(db));
+    expect((await query(ali, db)).rows[0].values[pid(s, 'Ünlem')]).toEqual({ t: 'text', v: 'Merhaba!' });
+  });
+
+  it('moving out cleans one-way relations from another database, a self relation and sub-items', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Temizlik türleri');
+    const { id: a } = await newDb(ali, 'Ağaç', [], [], { parent });
+    const { id: c } = await newDb(ali, 'Tek yönlü', [], [], { parent });
+    await ops(ali, a, [{ op: 'sub_items', on: true, parent_name: 'Üst', children_name: 'Alt' }]);
+    const sa = await ops(ali, a, [{ op: 'add', property: { name: 'Kendi', type: 'relation', config: { target: a } } }]);
+    const sc = await ops(ali, c, [{ op: 'add', property: { name: 'Tek', type: 'relation', config: { target: a } } }]);
+    const [p, child, q] = await rows(ali, a, [{ title: 'p' }, { title: 'çocuk' }, { title: 'q' }]);
+    const [t] = await rows(ali, c, [{ title: 't' }]);
+    const w = async (row: string, values: Record<string, unknown>) => expect((await send('PATCH', `/api/pages/${row}/properties`, ali, { values })).status).toBe(200);
+    await w(child.id, { [pid(sa, 'Üst')]: [p.id] });
+    await w(q.id, { [pid(sa, 'Kendi')]: [p.id] });
+    await w(t.id, { [pid(sc, 'Tek')]: [p.id] });
+    await moved(ali, p.id, under(parent));
+    expect(await propsOf(child.id)).toEqual({});
+    expect(await propsOf(q.id)).toEqual({});
+    expect(await propsOf(t.id)).toEqual({});
+  });
+
+  it('a database into itself, or into a database inside its own row, is a cycle', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Döngü');
+    const { id: a } = await newDb(ali, 'Dış', [], [], { parent });
+    const [r] = await rows(ali, a, [{ title: 'satır' }]);
+    const { id: inner } = await newDb(ali, 'Satırdaki', [], [], { parent: r.id });
+    expect(await refusal(await move(ali, a, under(a)))).toEqual({ status: 409, code: 'move_cycle' });
+    expect(await refusal(await move(ali, a, under(inner)))).toEqual({ status: 409, code: 'move_cycle' });
+    expect(await titles(ali, inner)).toEqual([]);
+  });
+
+  it('a token cannot move into a database that is template content (404)', async () => {
+    const token = await mintToken(ali);
+    const parent = await pageFor([[ali, 'full']], 'Şablon hedefi');
+    const { id: db } = await newDb(ali, 'Şablonlu tablo', [], [], { parent });
+    const tpl = (await json(await send('POST', `/api/databases/${db}/templates`, ali, { title: 'Şablon' }))).template.id as string;
+    const { id: inTemplate } = await newDb(ali, 'Şablondaki tablo', [], [], { parent: tpl });
+    const page = await newPage(ali, parent, 'Ajanın sayfası');
+    expect(await mcpRefused(token, 'move-pages', { ids: [page], parent: { type: 'database', id: inTemplate } })).toBe('page_not_found');
+    expect((await stored(page))!.kind).toBe('page');
+  });
+
+  it('the subpage block leaves the old parent’s body and comes to the new one', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Bloklar');
+    const { id: db } = await newDb(ali, 'Blok tablosu', [], [], { parent });
+    const page = await newPage(ali, parent, 'Bloklu');
+    const body = async (id: string) => (await stored(id))!.content_md ?? '';
+    await until(async () => (await body(parent)).includes(page));
+    await moved(ali, page, under(db));
+    await until(async () => !(await body(parent)).includes(page));
+    await moved(ali, page, under(parent));
+    await until(async () => (await body(parent)).includes(page));
+  });
+
+  it('the DO refuses a move whose databases changed since the Worker read them (409)', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Yarış');
+    const { id: db } = await newDb(ali, 'Yarış tablosu', [], [], { parent });
+    const { id: other } = await newDb(ali, 'Başka tablo', [], [], { parent });
+    const page = await newPage(ali, parent, 'Yarışan');
+    const r = await runInDurableObject(ws(), (inst: Workspace) =>
+      inst.movePage({ id: ali.id, role: 'member', via: 'session' }, page, { parent: { kind: 'page', id: db } }, { into: other, out: null }));
+    expect(r).toMatchObject({ ok: false, status: 409, code: 'page_conflict' });
+    expect((await stored(page))!.kind).toBe('page');
   });
 });

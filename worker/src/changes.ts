@@ -7,7 +7,9 @@ import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
 // have no gaps and no two writers get the same one.
 //
 // Kinds: create, update, move, trash, restore, gone (the page left this ACL),
-// favorite, acl (access changed: refetch the tree). acl_id says who may read a
+// favorite, acl (access changed: refetch the tree), left (a database row moved
+// out of its database, Plan 7 Task 4b: logged under the row's old ACL, so a
+// rows=1 reader drops it from that data source; P7-R97). acl_id says who may read a
 // row: an ACL id (t:, p:, c:) is read by everyone who can see that ACL's pages;
 // a principal (u:, w, tm:, to:) by everyone who holds it, so a person who just
 // lost access to a page still learns to refetch. A reader never gets the id of

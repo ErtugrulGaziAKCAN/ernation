@@ -5,6 +5,7 @@ import { updateMe } from '../me';
 import { resolvedTheme, setTheme } from '../theme';
 import { toast } from '../ui/toast';
 import { startTypeAhead } from '../ui/type-ahead';
+import { moveNotice } from './dnd';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
 import { expandRow } from './sidebar-prefs';
@@ -111,8 +112,8 @@ export async function setIcon(id: string, icon: string | null) {
 export async function movePage(id: string, parent: ParentRef, after?: After, opts: { wasRow?: boolean } = {}) {
   try {
     const page = await api.movePage(id, parent, after);
-    if (page.kind === 'row') toast(messages().move.intoDatabase);
-    else if (opts.wasRow) toast(messages().move.outOfDatabase);
+    const notice = moveNotice(page.kind, opts.wasRow === true);
+    if (notice) toast(messages().move[notice]);
   } catch (e) {
     fail(e);
   }

@@ -1221,7 +1221,7 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
     parent: ROW_PARENT,
     after: AFTER,
   }),
-  annotations: { readOnlyHint: false, destructiveHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true },
   async run(ctx, { ids: ids_, parent, after }) {
     // Every row address of the call in one D1 call: 3 moves are 8 round trips with one (MAX_MOVE).
     const ids = await resolveIds(ctx, [...ids_, parent.type === 'teamspace' ? undefined : parent.id, after]);
@@ -1232,7 +1232,10 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
       const id = ids(raw);
       try {
         const { page } = JSON.parse(
-          await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id)), { env: ctx.env }),
+          await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id)), {
+            env: ctx.env,
+            ...(parent.type === 'database' || parent.type === 'page' ? { expect: parent.type } : {}),
+          }),
         ) as { page: PageJson };
         moved.push(pageOut(ctx.origin, page));
         prev = id;

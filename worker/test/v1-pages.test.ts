@@ -291,9 +291,11 @@ describe('POST /v1/pages/:id/move', () => {
     // Back under a page through PATCH's `parent` (Notion's shape): a page again.
     const back = await ok(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { page_id: target } }));
     expect(back.parent).toEqual({ type: 'page_id', page_id: target });
-    // A parent comes alone or with page fields, never with properties.
-    expect(await notionError(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { database_id: db }, properties: { Not: { rich_text: [] } } }))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'invalid_request' });
-    expect((await ok(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { database_id: db } }))).parent).toMatchObject({ type: 'data_source_id', data_source_id: db });
+    // A parent with properties (P7-R91): moved first, then the values written under the database's schema.
+    const filled = await ok(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { database_id: db }, properties: { Not: { rich_text: rich('taşındı') }, Ad: { title: rich('Yeni ad') } } }));
+    expect(filled.parent).toMatchObject({ type: 'data_source_id', data_source_id: db });
+    expect(filled.properties.Not.rich_text[0].plain_text).toBe('taşındı');
+    expect(filled.properties.Ad.title[0].plain_text).toBe('Yeni ad');
   });
 });
 

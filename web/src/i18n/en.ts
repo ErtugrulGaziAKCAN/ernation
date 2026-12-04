@@ -388,6 +388,7 @@ export const en: Messages = {
     none: 'No results',
     intoDatabase: 'Moved into the database as a row.',
     outOfDatabase: 'The row is a page now; its property values were removed.',
+    rowToDatabase: 'The row moved to the other database; its property values were removed.',
   },
   workspaceMenu: {
     settings: 'Settings',

@@ -213,6 +213,8 @@ const DO_ROUTES: Record<string, string[] | string> = {
   submitForm: ['POST /api/databases/:id/forms/:viewId/responses'],
   writeValues: ['PATCH /api/pages/:id/properties'],
   moveRows: ['POST /api/databases/:id/rows/move'],
+  // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.
+  movePage: ['POST /api/pages/:id/move'],
 };
 /** The DO's private helpers (TypeScript `private`, still on the prototype at run time): no caller outside the DO. */
 const DO_PRIVATE = new Set([
@@ -232,6 +234,7 @@ const MCP: Record<string, Case[]> = {
   'move-pages': [
     { byId: (id) => tool('move-pages', { ids: [id], parent: { type: 'teamspace', id: ts } }) },
     { byId: (id) => tool('move-pages', { ids: [plain], parent: { type: 'page', id } }) },
+    { byId: (id) => tool('move-pages', { ids: [plain], parent: { type: 'database', id } }) },
   ],
   'trash-page': [{ byId: (id) => tool('trash-page', { id }) }],
   'restore-page': [{ byId: (id) => tool('restore-page', { id }) }],

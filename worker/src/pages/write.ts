@@ -714,7 +714,7 @@ export async function movePage(
   id: string,
   body: Record<string, unknown>,
   onMoved?: (moved: Moved) => void,
-  opts: { env?: Env; rows?: RowMove } = {},
+  opts: { env?: Env; rows?: RowMove; expect?: 'page' | 'database' } = {},
 ): Promise<string> {
   const parent = parseParent(body.parent);
   const after = parseAfter(body.after);
@@ -760,6 +760,9 @@ export async function movePage(
     if (t.r < EDIT) fail(403, 'forbidden');
   }
   const into = parent.kind === 'page' && t!.kind === 'database';
+  // A caller that named the parent's kind (MCP move-pages' `type`): a page parent that is a
+  // database, or a database parent that is not one, is refused rather than taken as the other.
+  if (parent.kind === 'page' && opts.expect !== undefined && into !== (opts.expect === 'database')) fail(400, 'invalid_parent');
   const out = page.kind === 'row';
   // A row moved into its own database stays where it is.
   if (into && out && page.parent_id === parent.id) return pageBody((await db.batch([pageSelect(db, id, me.id)]))[0]);
@@ -886,8 +889,15 @@ export async function movePage(
   }
   // A new row (or the wrapping one) took the database's next unique id.
   if (into) stmts.push(prep(db, `UPDATE databases SET next_unique_id = next_unique_id + 1 WHERE page_id = ?19 AND ?18 = 1 AND ${MARK}`, p));
-  // The database a row left: its version moves (0018's trigger stays off for a page), so the DO and open views read it again.
-  if (out) stmts.push(prep(db, bumpDatabasesSql('?15', MARK), p));
+  // The database a row left: its version moves (0018's trigger stays off for a page), so the DO and
+  // open views read it again; and a `left` entry under the row's old ACL tells a rows=1 reader that
+  // the row is no row of that data source any more (P7-R97: page_id "" when they cannot see it now).
+  if (out) {
+    stmts.push(
+      prep(db, bumpDatabasesSql('?15', MARK), p),
+      prep(db, changed(`SELECT ?1 AS page_id, 'left' AS kind, ?7 AS acl_id, ?2 AS actor_id, ?3 AS at WHERE ${MARK}`), p),
+    );
+  }
   if (newAcl !== oldAcl) {
     // Rows move with their database's version once (databases/bypass.ts, P4-R83 I2); the sidebar
     // has no rows, so they get no `gone` or `move` rows of their own (one `row` row per database below).

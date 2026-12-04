@@ -152,6 +152,7 @@ export const tr = {
     none: 'Sonuç yok',
     intoDatabase: 'Sayfa veritabanına satır olarak taşındı.',
     outOfDatabase: 'Satır sayfaya dönüştü; alan değerleri kaldırıldı.',
+    rowToDatabase: 'Satır öteki veritabanına taşındı; alan değerleri kaldırıldı.',
   },
   workspaceMenu: {
     settings: 'Ayarlar',

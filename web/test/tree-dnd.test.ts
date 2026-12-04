@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Tree, TreePage } from '../src/api';
-import { dropOnPage, dropOnSpace, favoriteAfter, zoneAt } from '../src/shell/dnd';
+import { dropOnPage, dropOnSpace, favoriteAfter, moveNotice, zoneAt } from '../src/shell/dnd';
 import { ancestors, buildModel, childrenOf, rootOf, teamspaceKey } from '../src/shell/tree-model';
 
 const TS = 'ts1';
@@ -102,6 +102,15 @@ describe('sidebar drag and drop', () => {
     expect(dropOnPage(withDb, 'r1', 'db1', 'inside', 'db1')).toBeNull();
     expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME })).toBeNull();
     expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME }, 'db1')).toEqual({ parent: { kind: 'private', id: ME }, after: undefined });
+  });
+
+  it('says when a move turned a page into a row or dropped a row’s values (review 7)', () => {
+    expect(moveNotice('row', false)).toBe('intoDatabase');
+    expect(moveNotice('page', true)).toBe('outOfDatabase');
+    // A row moved into another database loses its values too.
+    expect(moveNotice('row', true)).toBe('rowToDatabase');
+    expect(moveNotice('page', false)).toBeNull();
+    expect(moveNotice('database', false)).toBeNull();
   });
 
   it('reorders favorites', () => {

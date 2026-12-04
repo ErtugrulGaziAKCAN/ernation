@@ -550,7 +550,7 @@ export const api = {
   dbVersion: (id: string, vid: string) => request<DbVersion>('GET', `/api/pages/${id}/history/${vid}`),
   /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
   restoreDbVersion: (id: string, vid: string) =>
-    request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
+    request<{ restored: number; trashed: number; recreated: number; skipped: number; left: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
   /** View operations (PATCH /api/databases/:id/views, `edit`): the new set and its views_version. */
   updateViews: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; views_version: number }>('PATCH', `/api/databases/${id}/views`, { ops }),
   /** Moves rows (a board card, a dragged table row): new positions and group values; refused whole (POST /api/databases/:id/rows/move). */
