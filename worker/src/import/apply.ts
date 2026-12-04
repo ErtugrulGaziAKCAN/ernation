@@ -1732,6 +1732,32 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       plan.blockIndex,
     );
   }
+  // Plan 7 Task 9c's `databases.parent_block` (Task 11b): each new database, and each database under a
+  // body this batch writes, is placed from its parent page's stored body (the block ids as remapped at
+  // import, P8-R93), so none waits for the daily parent_block pass (databases/backfill.ts). As
+  // `nestedOwnBlocks` reads it: the block holding the database's own block (an inline `database`
+  // block without a link, or a `subpage` block), the first in document order; '' at the top of the
+  // body, not in it, or under a parent that is no page. Rows already placed are left alone.
+  const placeDbs = plan.dbsNew.map((d) => d.id);
+  const placeUnder = plan.pagesNew.filter((p) => p.cj !== null && (p.cj.includes('"database"') || p.cj.includes('"subpage"'))).map((p) => p.id);
+  if (placeDbs.length || placeUnder.length) {
+    const own = `t.type = 'object' AND (t.path = '$' OR t.path LIKE '%.children')
+      AND ((t.value ->> '$.type' = 'database' AND COALESCE(t.value ->> '$.props.linkId', '') = '' AND t.value ->> '$.props.databaseId' = p.id)
+        OR (t.value ->> '$.type' = 'subpage' AND t.value ->> '$.props.pageId' = p.id))`;
+    add(
+      `UPDATE databases SET parent_block = (
+         SELECT CASE WHEN p.parent_kind <> 'page' THEN '' ELSE COALESCE((
+           SELECT CASE WHEN t.path = '$' THEN '' ELSE json_extract(q.content_json, substr(t.path, 1, length(t.path) - length('.children')) || '.id') END
+           FROM pages q, json_tree(q.content_json) t
+           WHERE q.id = p.parent_id AND json_valid(q.content_json) AND ${own}
+           ORDER BY t.id LIMIT 1), '') END
+         FROM pages p WHERE p.id = databases.page_id)
+       WHERE databases.parent_block IS NULL AND ${open}
+         AND databases.page_id IN (SELECT id FROM pages WHERE import_run = ?2
+           AND (id IN (SELECT value FROM json_each(?1, '$.d')) OR parent_id IN (SELECT value FROM json_each(?1, '$.p'))))`,
+      JSON.stringify({ d: placeDbs, p: placeUnder }),
+    );
+  }
   // Moves (F10): one page a batch, `movePage`'s statements.
   for (const m of plan.moves) out.push(...moveStatements(d1, run, by, now, m));
   // A moved row's `dbv` is its new database's version (the update above read the old parent's).
