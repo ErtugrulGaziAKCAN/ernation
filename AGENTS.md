@@ -75,7 +75,13 @@ Work test-first: write the failing test, run it and see it fail for the right re
 
 Rooms refuse editors older than the page schema (P6-R77). y-prosemirror deletes every node or mark the editor's schema does not know from the shared document, and that deletion syncs to everyone, so a browser tab or desktop window still running an older bundle would erase new blocks and marks for the whole team. The web editor sends `EDITOR_SCHEMA_VERSION` (`shared/src/blocks/spec.ts`) in the room URL (`?schema=`). The route refuses an upgrade without one (`426 client_update_required`), and the room closes a connection below the version with `4426 'update'` before it reads any message. On 4426 the client reloads for the new bundle, at most once a minute (`web/src/editor/update-reload.ts`), and shows the update notice. The desktop app loads the same bundle from the server, so a reload updates it too.
 
-**Raise `EDITOR_SCHEMA_VERSION` whenever the editor schema gains or changes a node or mark** (a block type, an inline content type, a style, a mark from an extension such as comments), in the same change. Then update the pin in `web/test/editor-schema.test.ts`, which fails when the editor's nodes or marks change without a new version.
+**Raise `EDITOR_SCHEMA_VERSION` whenever the editor schema gains or changes a node or mark** (a block type, an inline content type, a style, a mark from an extension such as comments), in the same change. In that change:
+- add the new version's entry to `EDITOR_SCHEMA_ADDED` (the node and mark names it adds);
+- update the pin in `web/test/editor-schema.test.ts`, which fails when the editor's nodes or marks change without a new version.
+
+Device copies (IndexedDB, `page/unsynced.ts` `localCopyName`) carry the version in their name (`ern-v<N>-page-…`), so a newer editor never shares a copy with an older one (P6-R79). A copy an older version wrote is merged once by `live-rooms.ts` when the page's unsynced mark names it (`editor/legacy-copy.ts`: its inserts, and no deletion that touches a node or mark from `EDITOR_SCHEMA_ADDED`), and deleted otherwise. Rooms never broadcast to a connection without the current version. The 4400 backoff (`shared/src/rooms/refusals.ts`) ends only after the room accepted a write or a socket stayed open 10 s, never on a sync reply.
+
+**Roll forward, never roll back the Worker** once content of a newer schema exists (comments, buttons): the older bundle it serves would strip that content.
 
 ## Reading the tree
 
