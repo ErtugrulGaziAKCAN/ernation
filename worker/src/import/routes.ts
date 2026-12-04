@@ -11,6 +11,9 @@ import { filePart } from '../files/multipart';
 import { claimImported, cleanMime, fileName, IMPORTED_FILE_SQL, MB, storeImportFile, typeOfName, type ImportedFile } from '../files/routes';
 import type { AppEnv } from '../env';
 import { importUsers, parseImportUsers } from './users';
+import { CRON_SUBREQUESTS } from '../cron-budget';
+import { PURGE_MAX_PAGES, purgeStatements, type PurgedRow } from '../pages/write';
+import { drainRoomPurges } from '../rooms/purge';
 import { IMPORT_KEY_MS, IMPORT_KEY_PREFIX, importBearer, requireImportKey, requireOwnerSession, requireRunItems, type ImportCaller } from './door';
 
 // /api/import (Plan 8 Task 1, spec §11): one import run, resumable over days and closed for good
@@ -27,8 +30,11 @@ importRoutes.use('*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
 });
 
-/** `closing`: the close started and a retry finishes it (P8-R73). */
-type RunRow = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at: number | null };
+/**
+ * `closing`: the close started and a retry finishes it (P8-R73). `discarding`/`discarded`: the owner
+ * threw the open run away (Plan 8 Task 12, P8-R97); a discarded run never reopens, a new run may start.
+ */
+type RunRow = { id: string; state: 'open' | 'closing' | 'closed' | 'discarding' | 'discarded'; created_at: number; closed_at: number | null };
 
 /** The import counts by item kind (import_items.kind → the key status answers). */
 /** `teamspace_existing`: an ErNation teamspace the run maps (Task 3, P8-R81), counted with the teamspaces it made. */
@@ -85,16 +91,16 @@ importRoutes.post('/runs', async (c) => {
   const [ins, , existing] = await db.batch([
     db.prepare(
       `INSERT INTO import_runs (id, source, state, created_by, created_at)
-       SELECT ?1, 'notion', 'open', ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM import_runs)
+       SELECT ?1, 'notion', 'open', ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM import_runs WHERE state <> 'discarded')
          AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`,
     ).bind(id, me.id, now),
     stmt,
-    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id <> ?1 ORDER BY created_at DESC LIMIT 1`).bind(id),
+    db.prepare(`SELECT id, state, created_at, closed_at FROM import_runs WHERE id <> ?1 AND state <> 'discarded' ORDER BY created_at DESC LIMIT 1`).bind(id),
   ]);
   if (!ins?.meta.changes) {
     const run = existing?.results[0] as RunRow | undefined;
-    // A closing run is still the one run: its close is finished, never a new run opened.
-    if (run?.state === 'open' || run?.state === 'closing') openRunConflict(run);
+    // A closing run is still the one run: its close is finished, never a new run opened; so is one being discarded.
+    if (run?.state === 'open' || run?.state === 'closing' || run?.state === 'discarding') openRunConflict(run);
     if (run?.state === 'closed') fail(409, 'import_closed');
     fail(403, 'forbidden');
   }
@@ -115,6 +121,7 @@ function runId(c: Context<AppEnv>): string {
 async function refuseRun(db: D1Database, id: string): Promise<never> {
   const run = await db.prepare('SELECT state FROM import_runs WHERE id = ?').bind(id).first<{ state: string }>();
   if (run?.state === 'closed' || run?.state === 'closing') fail(409, 'import_closed');
+  if (run?.state === 'discarded' || run?.state === 'discarding') fail(409, 'import_discarded');
   if (run) fail(403, 'forbidden');
   fail(404, 'not_found');
 }
@@ -209,6 +216,91 @@ importRoutes.post('/runs/:id/close', async (c) => {
     db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?2 WHERE id = ?1 AND state = 'closing'`).bind(id, now),
   ]);
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
+});
+
+/** Pages one discard call deletes at most (as one "Kalıcı olarak sil"). */
+export const DISCARD_BATCH = PURGE_MAX_PAGES;
+/** A discard call's own subrequests before it drains rooms: the session, the run batch, the page pick, the purge batch, the Workspace DO. */
+const DISCARD_CALLS_BEFORE_DRAIN = 5;
+
+/**
+ * POST /api/import/runs/:id/discard (the owner's web session; Plan 8 Task 12, P8-R97): the open run
+ * thrown away before close, for good. The first call marks the run 'discarding' (its keys revoked,
+ * the start kept in `closed_at`, the stamp every page of the run is queued under). Each call then
+ * deletes up to DISCARD_BATCH of the run's pages (rows first) through the trash purge's own
+ * statements (`purgeStatements`, as "Kalıcı olarak sil": tombstones in `purged_rows`, files, threads,
+ * links, history; the Workspace DO drops the deleted rows from other rows' relations) and drains their
+ * rooms and file chunks with the subrequests left; once no page is left, the rest of the queue.
+ * When both are empty, one batch deletes the run's import items and file records, moves the change-log
+ * epoch and the rooms epoch and marks the run 'discarded': it never reopens, a new run may start (the
+ * Notion objects are new to it). Resumable: the owner's next call continues; Settings calls until
+ * `done`. Answers `{ done, pages_left, rooms_left }` (`run` when done). 409 import_closed for a closed
+ * or closing run, import_discarded for a discarded one.
+ */
+importRoutes.post('/runs/:id/discard', async (c) => {
+  const me = await requireOwnerSession(c);
+  await body(c);
+  const id = runId(c);
+  const db = c.env.DB;
+  const now = Date.now();
+  const owner = `EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`;
+  const going = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state IN ('open', 'discarding')) AND ${owner}`;
+  const size = Math.min(DISCARD_BATCH, Number(c.env.IMPORT_DISCARD_BATCH) || DISCARD_BATCH);
+  const [, marked, runRes, rowsRes, othersRes] = await db.batch([
+    db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${going}`).bind(id, me.id, now),
+    db.prepare(
+      `UPDATE import_runs SET state = 'discarding', closed_at = CASE WHEN state = 'discarding' THEN closed_at ELSE ?3 END
+       WHERE id = ?1 AND state IN ('open', 'discarding') AND ${owner}`,
+    ).bind(id, me.id, now),
+    db.prepare('SELECT closed_at FROM import_runs WHERE id = ?1').bind(id),
+    // Rows first: a database goes after its rows, so their relation cleanup still finds it.
+    db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind = 'row' LIMIT ?2`).bind(id, size),
+    db.prepare(`SELECT id FROM pages WHERE import_run = ?1 AND kind <> 'row' LIMIT ?2`).bind(id, size),
+  ]);
+  if (!marked?.meta.changes) await refuseRun(db, id);
+  const stamp = (runRes?.results[0] as { closed_at: number }).closed_at;
+  const rowIds = ((rowsRes?.results ?? []) as { id: string }[]).map((r) => r.id);
+  const ids = rowIds.length > 0 ? rowIds : ((othersRes?.results ?? []) as { id: string }[]).map((r) => r.id);
+  let budget = CRON_SUBREQUESTS - DISCARD_CALLS_BEFORE_DRAIN;
+  if (ids.length > 0) {
+    const set = `SELECT p.id AS id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.import_run = ?2`;
+    const results = await db.batch([
+      // Tombstones, as "Kalıcı olarak sil" writes them: a database version restore never re-creates these rows.
+      db.prepare(
+        `INSERT OR IGNORE INTO purged_rows (row_id, database_id, purged_at)
+         SELECT p.id, p.parent_id, ?3 FROM pages p WHERE p.id IN (${set}) AND p.kind = 'row' AND p.parent_id NOT IN (${set})`,
+      ).bind(JSON.stringify(ids), id, stamp),
+      ...purgeStatements(db, set, [JSON.stringify(ids), id], stamp),
+    ]);
+    const rows = (results[1]?.results ?? []) as PurgedRow[];
+    if (rows.length) {
+      try {
+        await workspace(c.env).purgedRows(rows);
+      } catch (e) {
+        console.error('DISCARD_RELATIONS_FAILED', e);
+      }
+    }
+  } else budget += 1;
+  try {
+    await drainRoomPurges(c.env, now, budget, stamp);
+  } catch (e) {
+    console.error('DISCARD_DRAIN_FAILED', e);
+  }
+  const [pagesLeft, roomsLeft] = await db.batch([
+    db.prepare('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1').bind(id),
+    db.prepare('SELECT COUNT(*) AS n FROM room_purge_queue WHERE queued_at = ?1').bind(stamp),
+  ]);
+  const left = { pages_left: (pagesLeft?.results[0] as { n: number }).n, rooms_left: (roomsLeft?.results[0] as { n: number }).n };
+  if (left.pages_left > 0 || left.rooms_left > 0) return c.json({ done: false, ...left });
+  const discarding = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'discarding')`;
+  await db.batch([
+    db.prepare(`DELETE FROM import_files WHERE page_id IN (SELECT target_id FROM import_items WHERE run_id = ?1) AND NOT EXISTS (SELECT 1 FROM pages WHERE id = import_files.page_id)`).bind(id),
+    db.prepare(`DELETE FROM import_items WHERE run_id = ?1 AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),
+    bumpEpoch(db, discarding, [id]),
+    db.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch' AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'discarding')`).bind(id),
+    db.prepare(`UPDATE import_runs SET state = 'discarded' WHERE id = ?1 AND state = 'discarding'`).bind(id),
+  ]);
+  return c.json({ done: true, ...left, run: { id, state: 'discarded' } });
 });
 
 // --- the import key's reads (F7: run items only) ------------------------------------------------

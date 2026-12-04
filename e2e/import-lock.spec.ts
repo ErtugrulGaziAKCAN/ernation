@@ -107,6 +107,13 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   await expect(panel.getByTestId('import-counts')).toContainText('Salt okunur sayfa');
   await panel.getByRole('button', { name: 'Yeni anahtar' }).click();
   await expect(panel.getByTestId('import-key').getByRole('textbox')).toHaveValue(/^eri_[A-Za-z0-9_-]{43}$/);
+  // Throwing the run away asks first and says how many items go for good (Plan 8 Task 12); cancelled here.
+  await panel.getByRole('button', { name: 'Taşımayı at' }).click();
+  const discard = owner.getByRole('dialog', { name: 'Taşımayı at' });
+  await expect(discard).toContainText('Taşımanın getirdiği 3 öğe');
+  await expect(discard).toContainText('Geri alınamaz');
+  await discard.getByRole('button', { name: 'Vazgeç' }).click();
+  await expect(discard).toHaveCount(0);
   await panel.getByRole('button', { name: 'Taşımayı bitir' }).click();
   const confirm = owner.getByRole('dialog', { name: 'Taşımayı bitir' });
   await expect(confirm).toContainText('Bitirince Notion\'dan gelen sayfalar düzenlenebilir olur');
@@ -140,5 +147,20 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await expect(editorBody(owner)).toHaveAttribute('contenteditable', 'true');
   await expect(row(owner, 'Notion sayfası').getByTestId('import-badge')).toHaveCount(0);
+
+  // The room reset after a D1 restore (Plan 8 Task 12), last: it closes every open room. Confirmed, it
+  // runs to the end, and the page then loads from D1 and edits.
+  await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
+  await win.getByRole('tab', { name: 'Notion\'dan taşıma' }).click();
+  await panel.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
+  const reset = owner.getByRole('dialog', { name: "Odaları D1'den yeniden yükle" });
+  await expect(reset).toContainText('Yalnız D1 geri yüklemesinden sonra yapın.');
+  await reset.getByRole('button', { name: "Odaları D1'den yeniden yükle" }).click();
+  await expect(owner.getByText(/^Odalar sıfırlandı: \d+\.$/)).toBeVisible({ timeout: 15_000 });
+  await owner.keyboard.press('Escape');
+  await open(owner, P);
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(editorBody(owner)).toContainText('Notion’dan gelen metin');
+  await expect(editorBody(owner)).toHaveAttribute('contenteditable', 'true');
   expect(unexpected(), errors.join('\n')).toEqual([]);
 });

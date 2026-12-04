@@ -34,7 +34,10 @@ describe('wrangler env.staging (F38)', () => {
   it('env.staging restates vars.WORKSPACE_TZ, d1_databases, kv_namespaces (or OAUTH_DISABLED), the three durable_objects and assets, and has no triggers', () => {
     const s = main.env.staging;
     expect(s.name).toBe('ernation-staging');
-    expect(s.vars).toEqual({ WORKSPACE_TZ: main.vars.WORKSPACE_TZ, ENVIRONMENT: 'staging' });
+    // OAUTH_DISABLED only with no KV namespace (the owner declined one, F38).
+    const { OAUTH_DISABLED, ...vars } = s.vars as Record<string, string>;
+    expect(vars).toEqual({ WORKSPACE_TZ: main.vars.WORKSPACE_TZ, ENVIRONMENT: 'staging' });
+    expect(OAUTH_DISABLED === undefined || (OAUTH_DISABLED === '1' && s.kv_namespaces === undefined)).toBe(true);
     // Its own D1, never production's.
     expect(s.d1_databases).toHaveLength(1);
     expect(s.d1_databases[0]).toMatchObject({ binding: 'DB', database_name: 'ernation-staging', migrations_dir: 'migrations' });
@@ -56,6 +59,19 @@ describe('wrangler env.staging (F38)', () => {
     expect(s.ratelimits[0].namespace_id).not.toBe(main.ratelimits[0].namespace_id);
     // An environment inherits the top-level cron: staging must say it has none.
     expect(s.triggers).toEqual({ crons: [] });
+  });
+
+  it('the production top level is untouched by staging: its Worker, D1, KV, SqlRunner script, cron and limit', () => {
+    expect(main.name).toBe('ernation');
+    expect(main.vars).toEqual({ WORKSPACE_TZ: 'Europe/Istanbul' });
+    expect(main.triggers).toEqual({ crons: ['17 3 * * *'] });
+    expect(main.d1_databases).toEqual([{ binding: 'DB', database_name: 'ernation', database_id: 'e1ec1371-b7c6-4c1b-bf27-9a2dfa21f6c0', migrations_dir: 'migrations' }]);
+    expect(main.kv_namespaces).toEqual([{ binding: 'OAUTH_KV', id: '7faed6d8061c4806948c0b780ab6629d' }]);
+    expect(main.durable_objects.bindings.find((b: { name: string }) => b.name === 'SQL_RUNNER')).toEqual({ name: 'SQL_RUNNER', class_name: 'SqlRunner', script_name: 'ernation-sql' });
+    expect(main.ratelimits).toEqual([{ name: 'API_LIMIT', namespace_id: '1001', simple: { limit: 180, period: 60 } }]);
+    expect(main.migrations.map((m: { tag: string }) => m.tag)).toEqual(['v1', 'v2']);
+    expect(sql.name).toBe('ernation-sql');
+    expect(sql.workers_dev).toBe(false);
   });
 
   it('the staging SqlRunner Worker is its own script with the same class', () => {

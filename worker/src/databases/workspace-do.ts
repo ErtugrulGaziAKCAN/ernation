@@ -1250,6 +1250,19 @@ export class Workspace extends DurableObject {
    * alarm with the pending recompute's backoff (30 s doubling up to 15 min, at most RETRY_MAX_TRIES
    * times, then logged and left pending; P4-R61 N4), and every later purge retries what is pending.
    */
+  /**
+   * Forgets every cached database (Plan 8 Task 12, P8-R97: the room reset after a D1 Time Travel). The
+   * cache trusts `databases.version` to only grow; a restore moves D1 back below the cached versions,
+   * so the next use must read each database afresh. Under the lock, so no call sees half a cache.
+   */
+  dropCache(): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      const ids = [...this.cache.all()].map((d) => d.id);
+      for (const id of ids) this.cache.evict(id);
+      return { databases: ids.length };
+    });
+  }
+
   purgedRows(rows: { id: string; db: string }[]): Promise<{ databases: number; pending: boolean }> {
     return this.lock(async () => {
       const sql = this.ctx.storage.sql;

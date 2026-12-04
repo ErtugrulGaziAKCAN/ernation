@@ -41,11 +41,19 @@ import { createTransformCtx, type NotionDataSource } from './transform/context';
 import { checkExtractFormulas } from './transform/formula';
 import { buildPeople, readPeopleOverrides, referencedUsers } from './transform/people';
 import { validateExtractSchemas } from './transform/schema';
+import { evaluateFormulas, type FormulaFailure } from './formula-run';
+import { liveDatabases } from './load/databases';
+import { transformRows } from './transform/values';
+import type { Schema } from '@ernation/shared';
 
 export const PREFLIGHT_FILE = 'preflight.json';
 export const INVENTORY_DRAFT = 'inventory.draft.json';
 /** Names, kinds and titles that help the owner fill the draft (the run folder only). */
 export const INVENTORY_DRAFT_NOTES = 'inventory.draft-notes.json';
+/** Notion user id → name, for reading the ids preflight prints (the run folder only). */
+export const PEOPLE_NOTES = 'preflight-people.json';
+/** The import run of the target preflight saw open (close-report checks the close answer against it). */
+export const IMPORT_RUN_FILE = 'import-run.json';
 export const CONNECT_HINT = 'Bu sayfayı entegrasyona bağlayın: ••• › Bağlantılar › ErNation taşıma';
 /** The largest file a run may copy (config `maxFileMb`, and ErNation's `max_file_mb`). */
 const MAX_FILE_MB = 100;
@@ -194,18 +202,20 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
     people = { ok: false, detail: `people.json okunamadı: ${e instanceof Error ? e.message : 'geçersiz'}`, map: null };
   }
   if (ernation && users.length > 0 && people.detail === ernationMissing) people = await checkPeople(ctx.dir, ernation, users, overrides, extracted);
+  // The names behind the ids the checks print, for the owner (the run folder only; never printed).
+  if (users.length > 0) await writePrivate(join(ctx.dir, 'report', PEOPLE_NOTES), `${JSON.stringify(Object.fromEntries(users.map((u) => [u.id, u.name ?? null])), null, 2)}\n`);
   else if (ernation && users.length === 0 && people.detail === ernationMissing) people = { ok: false, detail: 'Notion kişileri okunamadı (2. denetim).', map: null };
 
   // 4. Owners (F27).
   if (!inventory) add('owners', false, 'Envanter yok (3. denetim).');
   else if (!people.map) add('owners', false, `Kişi eşlemesi yok (5. denetim): ${people.detail}`);
   else {
-    const names = new Map(users.map((u) => [u.id, u.name?.trim() || 'Adsız']));
     const accepted = new Set(overrides.placeholders.map((x) => uuidOf(x) ?? x));
     const lines: string[] = [];
     const problems: string[] = [];
     for (const root of inventory.roots) {
-      const who = `${root.id}: ${names.get(root.owner) ?? 'listede olmayan kişi'} (${root.owner})`;
+      // Ids only: names stay in report/preflight-people.json (the run folder), never in a transcript.
+      const who = `${root.id}: sahibi ${root.owner}`;
       const st = people.map[root.owner]?.status;
       if (st === 'active') lines.push(`${who}, ErNation hesabı var`);
       else if (st === 'placeholder' && accepted.has(root.owner)) lines.push(`${who}, yer tutucu (people.json'da kabul edildi): sahibinin özel bölümüne gider, size erişimi verilir`);
@@ -216,12 +226,12 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
   add('people', people.ok, people.detail);
 
   // 6–7. Schemas and long values, from the extract.
-  const dbList = extracted ? liveDatabases(ctx.dir) : null;
+  const dbList = extracted ? liveDatabasesOf(ctx.dir, inventory) : null;
   if (!dbList) {
     add('schemas', false, NO_EXTRACT);
     add('values', false, NO_EXTRACT);
   } else {
-    checks.push(checkSchemas(dbList, ctx.config, inventory));
+    checks.push(checkSchemas(ctx.dir, dbList, ctx.config, inventory, users));
     checks.push(checkValues(ctx.dir));
   }
 
@@ -235,7 +245,8 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
     const over = Object.values(fileIndex).filter((f): f is Extract<FileEntry, { too_large: true }> => 'too_large' in f);
     const fixable = over.filter((f) => f.size <= MAX_FILE_MB * MB);
     const lost = over.filter((f) => f.size > MAX_FILE_MB * MB);
-    const line = (f: { size: number; name: string }) => `${f.name}: ${Math.ceil(f.size / MB)} MB`;
+    // Sizes only: file names are Notion content (they stay in files/index.json, the run folder).
+    const line = (f: { size: number }) => `${Math.ceil(f.size / MB)} MB`;
     add(
       'files',
       fixable.length === 0,
@@ -255,14 +266,17 @@ export async function preflight(ctx: PreflightCtx): Promise<PreflightResult> {
       if (res.status !== 200) add('ernation', false, `ErNation ${res.status} yanıtı verdi (${String(res.body.code ?? '')}).`);
       else if (!run) add('ernation', false, "ErNation'da açık bir taşıma yok: Ayarlar › Notion'dan taşıma › Taşımayı başlat.");
       else if (run.state !== 'open') add('ernation', false, `Taşıma ${run.state === 'closed' ? 'kapatılmış' : 'kapanıyor'}; içe aktarma artık açılamaz.`);
-      else add('ernation', true, `Taşıma açık (${run.id}).`);
+      else {
+        await writePrivate(join(ctx.dir, 'map', IMPORT_RUN_FILE), `${JSON.stringify({ target: ctx.target, run: run.id })}\n`);
+        add('ernation', true, `Taşıma açık (${run.id}).`);
+      }
     } catch (e) {
       add('ernation', false, e instanceof LoadStop ? e.message : `ErNation'a ulaşılamadı: ${errorText(e)}`);
     }
   }
 
   // 11. Estimate and disk (F21, F30).
-  const size = extracted ? extractSize(ctx.dir, ctx.config) : searchSize(searched ?? []);
+  const size = extracted ? extractSize(ctx.dir, ctx.config, inventory) : searchSize(searched ?? []);
   const estimate = estimateRun(size, ctx.config);
   const free = await (ctx.freeBytes ?? freeBytesOf)(ctx.dir).catch(() => null);
   const diskOk = free === null || free >= 2 * estimate.fileBytes;
@@ -300,7 +314,7 @@ async function checkPeople(dir: string, client: ErnationClient, users: NotionUse
     return { ok: false, detail: e instanceof LoadStop ? e.message : `ErNation'a ulaşılamadı: ${errorText(e)}`, map: null };
   }
   const byId = new Map(list.map((p) => [p.notion_id, p]));
-  const who = (id: string) => `${byId.get(id)?.name ?? 'Adsız'} (${id})`;
+  const who = (id: string) => id;
   const problems: string[] = [];
   const notExact: string[] = [];
   for (const [id, v] of Object.entries(map)) {
@@ -318,25 +332,15 @@ async function checkPeople(dir: string, client: ErnationClient, users: NotionUse
 // --- schemas and values -----------------------------------------------------------------------------
 
 type LiveDb = { ds: NotionDataSource };
+type LiveSet = ReturnType<typeof liveDatabases>;
 
-/** ErNation database id → its data source: every database of the extract not in Notion's trash, one per data source (P8-R88). */
-function liveDatabases(dir: string): Map<string, LiveDb> {
-  const databases = readAll<NotionDatabase>(dir, 'databases');
-  const dataSources = readAll<NotionDataSource>(dir, 'data_sources');
-  const out = new Map<string, LiveDb>();
-  for (const db of databases.values()) {
-    if (db.in_trash) continue;
-    (db.data_sources ?? []).forEach((ref, i) => {
-      const ds = dataSources.get(ref.id) ?? dataSources.get(uuidOf(ref.id) ?? '');
-      if (!ds) return;
-      const ern = i === 0 ? db.id : (uuidOf(ref.id) ?? ref.id);
-      out.set(ern, { ds: { ...ds, parent: { type: 'database_id', database_id: ern } } });
-    });
-  }
-  return out;
+/** The extract's databases as the load sees them (load/databases.ts: linked databases are views, P8-R97 F5). */
+function liveDatabasesOf(dir: string, inventory: Inventory | null): LiveSet {
+  return liveDatabases(readAll<NotionDatabase>(dir, 'databases'), readAll<NotionDataSource>(dir, 'data_sources'), new Set((inventory?.roots ?? []).map((r) => r.id)));
 }
 
-function checkSchemas(dbs: Map<string, LiveDb>, config: MigrateConfig, inventory: Inventory | null): PreflightCheck {
+function checkSchemas(dir: string, live: LiveSet, config: MigrateConfig, inventory: Inventory | null, users: NotionUser[]): PreflightCheck {
+  const dbs: Map<string, LiveDb> = live.dbs;
   const report = new ReportSink();
   const tctx = createTransformCtx({
     origin: 'https://ernation.invalid',
@@ -351,9 +355,13 @@ function checkSchemas(dbs: Map<string, LiveDb>, config: MigrateConfig, inventory
   checkExtractFormulas(full, tctx);
   for (const item of report.items()) {
     if (item.what !== 'formula:unsupported') continue;
-    const [property, construct] = (item.detail ?? '').split(':');
-    problems.push(`${item.object} ${property} formula:unsupported ${construct ?? ''}`.trim());
+    // `<property>:<construct>`: the construct is the last part (a property id may hold a colon).
+    const detail = item.detail ?? '';
+    const at = detail.lastIndexOf(':');
+    problems.push(`${item.object} ${at < 0 ? detail : detail.slice(0, at)} formula:unsupported ${at < 0 ? '' : detail.slice(at + 1)}`.trim());
   }
+  // Formulas that run and fail on the extract's own values (P8-R97 F4): the shared engine over the rows.
+  for (const f of runFormulas(dir, live, full, tctx, users)) problems.push(`${f.db} ${f.property} formula:runtime ${f.code} ×${f.cells}`);
   for (const [db, list] of warnings) {
     for (const w of list) {
       const [code, ...rest] = w.split(':');
@@ -372,6 +380,42 @@ function checkSchemas(dbs: Map<string, LiveDb>, config: MigrateConfig, inventory
     detail: ok ? `${full.size} veritabanının şeması ve formülleri geçiyor.` : listed([`${problems.length} sorun. ${hint}`, ...problems]),
     ...(outside.length > 0 ? { warnings: outside } : {}),
   };
+}
+
+/**
+ * The extract's rows through the load's own value transform (people as themselves: only names matter
+ * here), then every formula run on them (formula-run.ts). Rows that do not transform are left out
+ * (the load reports them).
+ */
+function runFormulas(dir: string, live: LiveSet, full: Map<string, Schema>, tctx: ReturnType<typeof createTransformCtx>, users: NotionUser[]): FormulaFailure[] {
+  const pages = [...readAll<NotionPage>(dir, 'pages').values()];
+  const items = readAll<Record<string, { results?: object[] }>>(dir, 'property_items');
+  const seen = referencedUsers(pages);
+  for (const u of users) seen.set(u.id, u.name ?? null);
+  for (const id of seen.keys()) tctx.people.set(id, id);
+  const byDb = new Map<string, NotionPage[]>();
+  for (const p of pages) {
+    const parent = p.parent as { type: string; data_source_id?: string };
+    if (parent.type !== 'data_source_id' || p.in_trash) continue;
+    const db = live.dbOfDs.get(uuidOf(parent.data_source_id ?? '') ?? parent.data_source_id ?? '');
+    if (db === undefined) continue;
+    const list = byDb.get(db) ?? [];
+    list.push(p);
+    byDb.set(db, list);
+  }
+  const rowsByDb = new Map<string, ReturnType<typeof transformRows>['rows']>();
+  for (const [db, list] of byDb) {
+    const schema = full.get(db);
+    if (!schema) continue;
+    const its: Record<string, Record<string, object[]>> = {};
+    for (const p of list) {
+      const f = items.get(p.id);
+      if (f) its[p.id] = Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.results ?? []]));
+    }
+    rowsByDb.set(db, transformRows(list as never, schema, tctx, its).rows);
+  }
+  const people = new Map(users.map((u) => [u.id, { name: u.name ?? '', email: u.person?.email ?? '' }]));
+  return evaluateFormulas(full, rowsByDb, { tz: 'Europe/Istanbul', now: Date.now(), users: people });
 }
 
 const plainLength = (v: unknown): number => (Array.isArray(v) ? v.reduce((n: number, t) => n + (typeof (t as { plain_text?: unknown })?.plain_text === 'string' ? (t as { plain_text: string }).plain_text.length : 0), 0) : 0);
@@ -408,7 +452,10 @@ function checkValues(dir: string): PreflightCheck {
 // --- views ----------------------------------------------------------------------------------------
 
 async function checkViews(dir: string, notion: NotionClient | null, inventory: Inventory | null, searched: SearchObject[] | null, extracted: boolean): Promise<PreflightCheck> {
-  const databases = extracted ? [...readAll<NotionDatabase>(dir, 'databases').values()].filter((d) => !d.in_trash).map((d) => d.id) : (searched ?? []).filter((o) => o.kind === 'database').map((o) => o.id);
+  // Linked databases are views of their data source's database (load/databases.ts): listed as such.
+  const live = extracted ? liveDatabasesOf(dir, inventory) : null;
+  const databases = live ? [...live.dbs.keys()] : (searched ?? []).filter((o) => o.kind === 'database').map((o) => o.id);
+  const linkedDbs = live ? [...live.linked.keys()] : [];
   const first = databases[0] ?? inventory?.roots.find((r) => r.kind === 'database')?.id;
   if (!notion) return { name: 'views', ok: false, detail: 'Notion anahtarı yok: görünüm uç noktası denenemedi.' };
   if (first === undefined) return { name: 'views', ok: true, detail: 'Veritabanı yok.' };
@@ -427,6 +474,7 @@ async function checkViews(dir: string, notion: NotionClient | null, inventory: I
   const missing = [
     ...databases.filter((d) => !views[d]).map((d) => `${d}: veritabanı`),
     ...linked.filter(([block, o]) => o.view === undefined && !views[block]).map(([block]) => `${block}: bağlı görünüm`),
+    ...linkedDbs.filter((d) => !views[d]).map((d) => `${d}: bağlı veritabanı (bağlı görünüm olarak taşınır)`),
   ];
   return {
     name: 'views',
@@ -484,11 +532,10 @@ export function estimateRun(size: RunSize, config: MigrateConfig): PreflightEsti
   return { rowsWritten: total, days: planDays(total, config).days, notionCalls, commentCalls, fileBytes: size.fileBytes };
 }
 
-function extractSize(dir: string, config: MigrateConfig): RunSize & { rowBlockCalls: number; rowBlocksScanned: boolean } {
+function extractSize(dir: string, config: MigrateConfig, inventory: Inventory | null): RunSize & { rowBlockCalls: number; rowBlocksScanned: boolean } {
   const pages = [...readAll<NotionPage>(dir, 'pages').values()].filter((p) => !p.in_trash);
   const rowIds = new Set(pages.filter((p) => (p.parent as { type: string }).type === 'data_source_id').map((p) => p.id));
-  const databases = [...readAll<NotionDatabase>(dir, 'databases').values()].filter((d) => !d.in_trash);
-  const dbCount = databases.reduce((n, d) => n + Math.max(1, d.data_sources?.length ?? 1), 0);
+  const dbCount = liveDatabasesOf(dir, inventory).dbs.size;
   const trees = readAll<NotionBlockTree[]>(dir, 'blocks');
   let containers = 0;
   let childCalls = 0;

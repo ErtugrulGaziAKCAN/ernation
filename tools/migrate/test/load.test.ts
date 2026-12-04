@@ -738,6 +738,17 @@ describe('review round 1', () => {
     expect(readJson('report', 'close-relations-dropped.json')).toEqual({ count: 0, items: [] });
   });
 
+  it('a close answer that is no closed run\'s, a malformed one, or another run\'s is refused (review round 1)', async () => {
+    const code = (a: unknown) => recordCloseAnswer(dir, a).then(() => 'ok', (e: { code?: string }) => e.code);
+    expect(await code({ run: { id: id(0xc10), state: 'open' } })).toBe('close_answer_invalid');
+    expect(await code({ relations_dropped: { count: 1, items: [] } })).toBe('close_answer_invalid');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 'iki', items: [] } })).toBe('close_answer_invalid');
+    // Preflight saw run c10 open on this run's target: staging's answer (c11) is not this run's.
+    writeFileSync(join(dir, 'map', 'import-run.json'), JSON.stringify({ target: FAKE_ORIGIN, run: id(0xc10) }));
+    expect(await code({ run: { id: id(0xc11), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('close_answer_other_run');
+    expect(await code({ run: { id: id(0xc10), state: 'closed' }, relations_dropped: { count: 0, items: [] } })).toBe('ok');
+  });
+
   it('O3: a root of the inventory the read never reached stops the load with root_missing', async () => {
     await extracted();
     const inv = withFavorite(inventory());

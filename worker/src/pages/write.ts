@@ -1122,7 +1122,7 @@ export type PurgedRow = { id: string; db: string };
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
  */
-function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
+export function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
   const s = (sql: string) => db.prepare(sql).bind(...binds);
   return [
     s(`SELECT id, parent_id AS db FROM pages WHERE kind = 'row' AND id IN (${set})`),
@@ -1171,7 +1171,8 @@ export async function purgeTrash(db: D1Database, now: number): Promise<{ rows: P
  * refused (413 purge_too_large) and stays for the cron, which deletes it 30 days after it was
  * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write ~5,050 rows (the
  * page, its index entries and FTS row, its queue row and its index entry; its history, files and
- * favorites add theirs) and read ~60,000 (each statement walks the set again).
+ * favorites add theirs) and read ~69,300 (each statement walks the set again; the "nothing below is live" check reads the subtree's own
+ * pages, Plan 8 Task 12).
  */
 export const PURGE_MAX_PAGES = 1000;
 /** Rows a subtree walk yields at most: one past the cap, so an oversize subtree shows as such and nothing walks further. */

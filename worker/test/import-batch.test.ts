@@ -236,6 +236,10 @@ describe('Notion ids, authors, times and numbers (F11)', () => {
     const r = await pageRow(ROWS[4]!);
     expect(r).toMatchObject({ id: ROWS[4], kind: 'row', parent_id: GOREVLER, title: 'Görev 5', created_at: T0 + 4, edited_by: ayse.id, edited_at: T0 + 1004, acl_id: `t:${TS}` });
     expect(r?.computed).toBeNull();
+    // Every imported row's properties clock is set, to Notion's last edit (/chairman-memory's lock passes
+    // it back as properties_if_unchanged_since; Task 12 round 1): never NULL on a row.
+    expect(r?.props_edited_at).toBe(T0 + 1004);
+    expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1 AND kind = 'row' AND props_edited_at IS NULL`, run)).toBe(0);
     // The Notion data source id is kept (F19/P7): in import_items (its key, F8) and Plan 7's databases.data_source_id (Task 3b).
     const ds = await e.DB.prepare(`SELECT source_id FROM import_items WHERE kind = 'data_source' AND target_id = ?`).bind(GOREVLER).first<{ source_id: string }>();
     expect(ds?.source_id).toBe(fixture.gorevler.data_source_id);
@@ -340,7 +344,7 @@ describe('idempotency (Review Focus 1, F25)', () => {
     const a = await batch([edited]);
     expect(statusOf(a, ROWS[1]!)?.status).toBe('applied');
     const after = await pageRow(ROWS[1]!);
-    expect(after).toMatchObject({ rid: before!.rid, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, unique_num: 2, import_run: run });
+    expect(after).toMatchObject({ rid: before!.rid, title: 'Görev 2 (düzeltildi)', edited_at: T0 + 99_000, props_edited_at: T0 + 99_000, unique_num: 2, import_run: run });
     expect(after!.dbv).toBeGreaterThan(before!.dbv);
     // The DO's warm cache has it too (no reconcile, no stale title).
     const read = await query(owner, GOREVLER, {});

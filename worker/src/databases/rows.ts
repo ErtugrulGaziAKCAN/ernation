@@ -672,7 +672,7 @@ export async function prefetchMirrors(ctx: RowsCtx, txn: Txn, ids: Iterable<stri
 async function trashedRows(ctx: RowsCtx, ids: string[]): Promise<{ id: string; db: string; row: CachedRow }[]> {
   const res = await ctx.d1
     .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
-              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
+              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND +trashed_at IS NOT NULL`)
     .bind(JSON.stringify(ids))
     .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
   const out: { id: string; db: string; row: CachedRow }[] = [];

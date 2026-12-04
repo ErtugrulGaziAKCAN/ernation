@@ -1,0 +1,122 @@
+import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import worker from '../src/index';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { Env } from '../src/env';
+import type { PageRoom } from '../src/rooms/page-room';
+import { json } from './db-helpers';
+import { bootstrapOwner, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import { codeOf, importFixture, stampImported, uploadText, type ImportFixture } from './import-helpers';
+
+// Throwing an open import run away before close (Plan 8 Task 12, P8-R97): the owner's web session
+// only; every page, database and row the run made goes for good through the trash purge's own
+// statements (rooms and file chunks drained), in calls the owner repeats until `done`; then the run's
+// items go, both epochs move and the run is 'discarded': never reopened, a new run may start.
+
+const e = env as unknown as Env;
+let owner: Who;
+let member: Who;
+let fx: ImportFixture;
+let key = '';
+/** Pages one call deletes here (IMPORT_DISCARD_BATCH below), and rows the run made besides R: several calls delete. */
+const BATCH = 10;
+const EXTRA = 25;
+
+const meta = async (k: string) => e.DB.prepare('SELECT value FROM meta WHERE key = ?').bind(k).first<string>('value');
+const count = async (sql: string, ...binds: unknown[]) => (await e.DB.prepare(sql).bind(...binds).first<number>('n'))!;
+/** The discard through the real Worker with a small batch (IMPORT_DISCARD_BATCH). */
+async function discard(who: Who | null, run: string, headers: Record<string, string> = {}): Promise<Response> {
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(`${ORIGIN}/api/import/runs/${run}/discard`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: ORIGIN, ...(who ? { cookie: who.cookie } : {}), ...headers },
+      body: '{}',
+    }),
+    { ...e, IMPORT_DISCARD_BATCH: String(BATCH) } as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@atma.test');
+  member = await newUser(owner, 'uye@atma.test', 'member');
+  const opened = await json(await send('POST', '/api/import/runs', owner, {}));
+  key = opened.key;
+  fx = await importFixture(owner, 'Atılacak', { run: opened.run.id, stamp: false });
+  // A file on the imported page (uploaded before the run stamped it), and stored state in its room.
+  await uploadText(owner, fx.P, 'notion.txt', 'notion dosyası');
+  await stampImported(fx);
+  await e.DB.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+     INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, import_run)
+     SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+            d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Satır ' || i, 'satir ' || i, '', 'a0', ?3, 1, ?3, 2, ?4
+     FROM n, pages d WHERE d.id = ?2`,
+  ).bind(EXTRA, fx.D, owner.id, fx.run).run();
+  await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(fx.P)), async (_i: PageRoom, state) => {
+    await state.storage.put('discard-probe', 1);
+  });
+});
+
+describe('POST /api/import/runs/:id/discard', () => {
+  it('needs the owner’s web session: a member, an access token and the import key are refused, nothing is deleted', async () => {
+    expect(await codeOf(await discard(member, fx.run))).toEqual({ status: 403, code: 'forbidden' });
+    const token = await mintToken(owner);
+    expect(await codeOf(await discard(null, fx.run, { authorization: `Bearer ${token}` }))).toEqual({ status: 403, code: 'import_session_required' });
+    expect((await discard(null, fx.run, { authorization: `Bearer ${key}` })).status).toBe(401);
+    expect(await count('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1', fx.run)).toBe(EXTRA + 3);
+    expect(await meta('rooms_epoch')).toBe('0');
+  });
+
+  it('deletes every page of the run in resumable calls, drains their rooms, keeps ordinary content, then moves both epochs and marks the run discarded', async () => {
+    const epoch = await meta('epoch');
+    const calls: { done: boolean; pages_left: number; rooms_left: number }[] = [];
+    for (let i = 0; i < 30; i++) {
+      const res = await discard(owner, fx.run);
+      expect(res.status, await res.clone().text()).toBe(200);
+      const out = (await res.json()) as { done: boolean; pages_left: number; rooms_left: number; run?: { state: string } };
+      calls.push(out);
+      if (out.done) {
+        expect(out.run).toEqual({ id: fx.run, state: 'discarded' });
+        break;
+      }
+    }
+    expect(calls.length).toBeGreaterThan(1);
+    expect(calls[0]!.pages_left).toBeGreaterThan(0);
+    expect(calls.at(-1)).toMatchObject({ done: true, pages_left: 0, rooms_left: 0 });
+    // The run's pages, files, items and queue entries are gone; the ordinary ones stay.
+    for (const id of [fx.P, fx.D, fx.R]) expect(await count('SELECT COUNT(*) AS n FROM pages WHERE id = ?1', id)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM pages WHERE import_run = ?1', fx.run)).toBe(0);
+    for (const id of [fx.Q, fx.E, fx.S]) expect(await count('SELECT COUNT(*) AS n FROM pages WHERE id = ?1 AND trashed_at IS NULL', id)).toBe(1);
+    expect(await count('SELECT COUNT(*) AS n FROM files WHERE page_id = ?1', fx.P)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM files WHERE page_id = ?1', fx.Q)).toBe(1);
+    expect(await count('SELECT COUNT(*) AS n FROM import_items WHERE run_id = ?1', fx.run)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM room_purge_queue')).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM databases WHERE page_id = ?1', fx.D)).toBe(0);
+    const left = await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(fx.P)), async (_i: PageRoom, state) => [...(await state.storage.list()).keys()]);
+    expect(left).toEqual([]);
+    // Every client reads its tree again; device copies of the run's pages are refused.
+    expect(await meta('epoch')).not.toBe(epoch);
+    expect(await meta('rooms_epoch')).toBe('1');
+    expect((await json(await send('GET', '/api/import/status', owner))).run).toMatchObject({ id: fx.run, state: 'discarded' });
+    // An ordinary row's relation into the run's rows is cleaned (the Workspace DO's purge cleanup).
+    expect((await send('GET', `/api/pages/${fx.S}/properties`, owner)).status).toBe(200);
+  }, 120_000);
+
+  it('a discarded run never reopens: its key is dead, close and discard answer import_discarded; a new run may start', async () => {
+    expect((await SELF.fetch(`${ORIGIN}/api/import/status`, { headers: { authorization: `Bearer ${key}` } })).status).toBe(401);
+    expect(await codeOf(await discard(owner, fx.run))).toEqual({ status: 409, code: 'import_discarded' });
+    expect(await codeOf(await send('POST', `/api/import/runs/${fx.run}/close`, owner, {}))).toEqual({ status: 409, code: 'import_discarded' });
+    expect(await codeOf(await send('POST', `/api/import/runs/${fx.run}/keys`, owner, {}))).toEqual({ status: 409, code: 'import_discarded' });
+    const next = await send('POST', '/api/import/runs', owner, {});
+    expect(next.status).toBe(201);
+    const run = (await json(next)).run.id as string;
+    // The new run is the one run: a second one is refused while it is open.
+    expect((await send('POST', '/api/import/runs', owner, {})).status).toBe(409);
+    // A closed run cannot be discarded.
+    expect((await send('POST', `/api/import/runs/${run}/close`, owner, {})).status).toBe(200);
+    expect(await codeOf(await discard(owner, run))).toEqual({ status: 409, code: 'import_closed' });
+  });
+});

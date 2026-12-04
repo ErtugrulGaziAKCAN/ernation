@@ -113,7 +113,8 @@ export type After = string | null | undefined;
 
 /** The Notion import run (Plan 8): opened once, closed for good at cutover. */
 /** `closing`: a close started and did not finish; "Taşımayı bitir" again finishes it (P8-R73). */
-export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at?: number | null };
+/** `discarding`/`discarded`: the owner threw the open run away (Plan 8 Task 12); a discarded run never reopens, a new one may start. */
+export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed' | 'discarding' | 'discarded'; created_at: number; closed_at?: number | null };
 /** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
 export type ImportStatus = {
   run: ImportRun | null;
@@ -524,6 +525,10 @@ export const api = {
   openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
   newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
   closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
+  /** One step of throwing the open run away; call again until `done` (Plan 8 Task 12). */
+  discardImport: (run: string) => request<{ done: boolean; pages_left: number; rooms_left: number }>('POST', `/api/import/runs/${run}/discard`, {}),
+  /** One step of the room reset after a D1 restore; call again with `cursor` until `done` (Plan 8 Task 12). */
+  resetRooms: (cursor: string | null) => request<{ done: boolean; cursor: string | null; reset: number }>('POST', '/api/workspace/rooms/reset', { cursor }),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),

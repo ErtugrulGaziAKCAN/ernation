@@ -57,7 +57,7 @@ REST API bir sayfanın hangi teamspace'te olduğunu, teamspace üyelerini, payla
 
    `inventory.draft.json`: entegrasyonun okuduğu her üst düzey sayfa ve veritabanı (`roots`, sahibi Notion'daki oluşturanı), `space` alanı "DOLDURUN" metniyle; `teamspaces`, `favorites`, `templates`, `overrides`, `full_width` boş. `inventory.draft-notes.json`: köklerin başlıkları ve kişilerin adları (yalnız çalışma klasöründe).
 2. **Doldurma (denetleyici, Notion MCP, salt okuma):** `get-teams` (teamspace'ler ve üyeleri), `search` `teamspace_id` ile (hangi kök hangi teamspace'te), `list-private-pages`, `list-shared-pages` (paylaşılan sayfalar ve sahipleri), `list-favorite-pages`, bağlı görünüm ya da `unknown` blok taşıyan sayfaların `fetch`'i (`overrides`), şablonlu veritabanları (`templates`), tarih biçimleri (`date_formats`) ve — preflight'ın görünüm denetimi REST görünüm ucu bulamazsa — her veritabanının ve bağlı görünümün `fetch`'i (`views`).
-3. **(kullanıcı) MCP'nin gösteremediği kararlar:** her Notion teamspace'inin hedefi (var olan bir ErNation teamspace'i ya da yeni, F26); başkasına ait kökün yeri ve sizin erişim seviyeniz (F27; "Noyan Fixes&Features"); GDD kataloğunun yeri (`space_override` ile teamspace'e taşımak ya da özel bırakmak, F28); paylaşım seviyeleri MCP'de görünmüyorsa her paylaşımın seviyesi; tam genişlik sayfalar.
+3. **(kullanıcı) MCP'nin gösteremediği kararlar:** her Notion teamspace'inin hedefi (var olan bir ErNation teamspace'i ya da yeni, F26); başkasına ait kökün yeri ve sizin erişim seviyeniz (F27; "Noyan Fixes&Features"); GDD kataloğunun yeri (`space_override` ile teamspace'e taşımak ya da özel bırakmak, F28); paylaşım seviyeleri MCP'de görünmüyorsa her paylaşımın seviyesi; tam genişlik sayfalar. **66 `drive` bloğu** (P8-R98): API adreslerini vermez, rapor `block:unsupported` (`api_unavailable`) yazar; boş şablon yer tutucularına benziyorlar. Ya `accepted.json`'da adıyla kabul edilir, ya da gerçek bağlantılar ErNation'da elle yer imi olarak yeniden eklenir.
 4. Taslak doldurulup `inventory.json` olarak kaydedilir; preflight onu doğrular (`inventory_invalid` hangi alanın eksik olduğunu söyler).
 5. **(kullanıcı) Bağlantılar:** her kökte ••• › Bağlantılar › "ErNation taşıma". Preflight okuyamadığı kökü "Bu sayfayı entegrasyona bağlayın: ••• › Bağlantılar › ErNation taşıma" diye listeler; bağlı ama envanterde olmayan bir üst düzey sayfa yalnız uyarıdır ("bağlı ama envanterde yok"): ya envantere eklenir ya bilerek dışarıda kalır.
 6. **Kişiler (`people.json`, isteğe bağlı):** ErNation e-postası Notion'unkinden farklı bir ekip arkadaşı `map` ile eşlenir; bot, ayrılmış kişi ve kabul ettiğiniz kişi `placeholders`'ta yer tutucu olur:
@@ -85,13 +85,13 @@ Bütün çalışma alanı bu makinedeki bir Worker'a taşınır; spec §11.6'nı
    npx wrangler dev --config worker/wrangler.jsonc --config worker/wrangler.sql.jsonc --persist-to "$RUN/prova/local-state" --env-file "$RUN/prova/.dev.vars" --port 8787
    ```
 
-2. Yerel sahip: docs/KURULUM.md §4'teki davet, `http://localhost:8787` ile ve kurulum anahtarı bu dosyadan (`set -a; . "$RUN/prova/.dev.vars"; set +a`); Ayarlar › Notion'dan taşıma › Taşımayı başlat; anahtar anahtar zincirine (`-U` var olanın üstüne yazar):
+2. **(kullanıcı)** Yerel sahip: docs/KURULUM.md §4'teki davet, `http://localhost:8787` ile ve kurulum anahtarı bu dosyadan (`set -a; . "$RUN/prova/.dev.vars"; set +a`); Ayarlar › Notion'dan taşıma › Taşımayı başlat; anahtar anahtar zincirine (`-U` var olanın üstüne yazar):
 
    ```sh
    security add-generic-password -U -s ernation-migrate-import -a ernation -w
    ```
 
-   Ekip arkadaşları yerelde yoktur: provada `people.json` `placeholders` her kişiyi listeler (yalnız `prova` klasöründe).
+   Sahibin web oturumu ve anahtarın anahtar zincirine yazılması sahibindir (denetleyici anahtarı görmez). Ekip arkadaşları yerelde yoktur: provada `people.json` `placeholders` her kişiyi listeler (yalnız `prova` klasöründe).
 3. Okuma (gece boyu; ~25.000 Notion çağrısı ve blok yorumu tahmini), denetim, yükleme, karşılaştırma:
 
    ```sh
@@ -113,7 +113,9 @@ Bütün çalışma alanı bu makinedeki bir Worker'a taşınır; spec §11.6'nı
    $M rehearse-sql --run prova
    ```
 
-   Her ifadenin okuduğu satır, alt ağacı ve sınırı (12 × max(alt ağaç, 200)) yazılır; sınırı aşan ifade adıyla listelenir ve komut 1 ile çıkar. Her tuzak canlı yüklemeden önce yeni bir görevde `+` ipucuyla düzeltilir, birleştirilir ve dağıtılır.
+   Her ifadenin okuduğu satır, alt ağacı ve sınırı (16 × max(alt ağaç, 200); her yolun toplamı 80 × max(alt ağaç, 200)) yazılır; sınırı aşan ifade adıyla listelenir ve komut 1 ile çıkar. Her tuzak canlı yüklemeden önce yeni bir görevde `+` ipucuyla düzeltilir, birleştirilir ve dağıtılır; doğru bir yol sınırı aşarsa ipucundan önce sayfa başına maliyeti incelenir.
+
+   **Canlıya almadan önce zorunlu:** `rehearse-sql` gerçek yerel provanın D1'iyle (yukarıdaki `--persist-to "$RUN/prova/local-state"`) en az bir kez çalışmış ve 0 ile bitmiş olmalı. Bugüne dek yalnız uydurma fikstürle ve bir e2e D1'iyle çalıştı; `prova-1` yerel durum tutmadan yüklendi. Bu çalışma ayrıca tam D1'in test bağlamasına sığdığını gösterir (sığmazsa gövde sütunları dışarıda bırakılır: okunan satırları değiştirmezler).
 
 ## 3. Staging kontrolü
 
@@ -156,7 +158,17 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
    Özel satır düzenli ya da şablonlu veritabanları Notion'la gözle karşılaştırılır ve elle denetlenecekler olarak not edilir.
 5. **Ölçümler:**
    - Worker işlemcisi, yükleme sürerken: `npx wrangler tail ernation-staging --format json --config worker/wrangler.jsonc --env staging`; her `/api/import/*` çağrısında `cpuTime` < 10 ms (Worker yalnız anahtarı denetler, gövdeyi DO'ya geçirir). DO'nun işlemcisi kaydedilir.
-   - Eşzamanlı yazma gecikmesi (F29): bir parça yüklenirken taşınmamış bir veritabanında aynı hücreye ~50 yazma (staging'de oluşturulan bir erişim anahtarıyla `PATCH /api/pages/<satır>/properties`, `curl -w '%{time_total}'`); p95 < 300 ms.
+   - **(kullanıcı)** Eşzamanlı yazma gecikmesi (F29): bir parça yüklenirken taşınmamış bir veritabanında aynı hücreye ~50 yazma. Sahip staging'de bir erişim anahtarı oluşturup anahtar zincirine kaydeder (`security add-generic-password -U -s ernation-staging-token -a ernation -w`) ve ölçümü kendi terminalinde çalıştırır; anahtar komut satırına ya da sohbete yazılmaz:
+
+     ```sh
+     ROW=<taşınmamış bir satırın kimliği>; PROP=<bir sayı alanının kimliği>
+     for i in $(seq 1 50); do
+       curl -s -o /dev/null -w '%{time_total}\n' -X PATCH "https://ernation-staging.chairman-atlas.workers.dev/api/pages/$ROW/properties" \
+         -H "authorization: Bearer $(security find-generic-password -s ernation-staging-token -w)" -H 'content-type: application/json' \
+         -d "{\"values\":{\"$PROP\":$i}}"
+     done | sort -n | sed -n '48p'   # 50 ölçümün p95'i (saniye) < 0,3
+     ```
+
    - Sayfa başına yazılan satır: yüklemenin son satırındaki "yazılan satır" ÷ yüklenen sayfa ve satır → `migrate.config.json` `measuredRowsPerPage`. En büyük parça × 1,5 → `batchWriteReserve`:
 
      ```sh
@@ -184,29 +196,53 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
    $M preflight --run canli --target production
    ```
 
-5. **Her yükleme gününden önce (kullanıcı):** Cloudflare paneli › Storage & databases › D1 › her veritabanının Metrics sekmesi: son 3 günün "Rows written" değerleri (ErNation ve Atlas'ın D1'i, staging duruyorsa o da). Denetleyici en yüksek günün, içe aktarmanın kendi yazmaları çıkarılmış toplamını `otherWritesPerDay`'e yazar (F30); bütçe `min(70.000, 100.000 − otherWritesPerDay − 10.000)` olur.
-6. Her gün, bitene dek (bütçe dolunca 75 koduyla durur; 03:00 TSİ'den sonra aynı komut kaldığı yerden sürer; hesaplama 00:00–07:00 penceresinde kendiliğinden):
+5. **(kullanıcı) Her yükleme gününden ve kapatmadan önce Time Travel yer imi:** geri dönüşün (§7) hangi ana döneceği hafızaya bırakılmaz. Çıktıdaki yer imini (bookmark) ve saati `$RUN/canli/bookmarks.txt`'e ekleyin:
+
+   ```sh
+   npx wrangler d1 time-travel info ernation --config worker/wrangler.jsonc | tee -a "$RUN/canli/bookmarks.txt"
+   ```
+
+   İlk yer imi taşımayı başlatmadan hemen önce (§4.3'ten önce) alınır.
+6. **Her yükleme gününden önce (kullanıcı):** Cloudflare paneli › Storage & databases › D1 › her veritabanının Metrics sekmesi: son 3 günün "Rows written" değerleri (ErNation ve Atlas'ın D1'i, staging duruyorsa o da). Denetleyici en yüksek günün, içe aktarmanın kendi yazmaları çıkarılmış toplamını `otherWritesPerDay`'e yazar (F30); bütçe `min(70.000, 100.000 − otherWritesPerDay − 10.000)` olur.
+7. Her gün, bitene dek (bütçe dolunca 75 koduyla durur; 03:00 TSİ'den sonra aynı komut kaldığı yerden sürer; hesaplama 00:00–07:00 penceresinde kendiliğinden):
 
    ```sh
    $M load --run canli --target production
    ```
 
    Sonra `$M verify --run canli --accept "$RUN/canli/accepted.json"`.
-7. Her sabah: `GET /api/import/status` (Ayarlar'daki sayılar) "Salt okunur sayfa"nın büyüdüğünü, Worker günlüklerinde `import_locked`'ın yalnız taşınan kimliklerde olduğunu gösterir (`npx wrangler tail ernation --format json --config worker/wrangler.jsonc`); sıradan bir yazma reddedilmez.
+8. Her sabah: `GET /api/import/status` (Ayarlar'daki sayılar) "Salt okunur sayfa"nın büyüdüğünü, Worker günlüklerinde `import_locked`'ın yalnız taşınan kimliklerde olduğunu gösterir (`npx wrangler tail ernation --format json --config worker/wrangler.jsonc`); sıradan bir yazma reddedilmez.
 
-## 5. Geçiş günü
+## 5. Geçiş (bir gece)
 
-1. **(kullanıcı)** saati seçer ve ekibe duyurur; ekip o saatten kapatmanın sonuna dek Notion'da da ErNation'da da düzenleme yapmaz (düzenleme dondurması: kapatma oda dönemini değiştirir, dönemin üstünden açık kalan sekmenin gönderilmemiş düzenlemesi kaybolur, P8-R84). Açık bütün sekmeler ve masaüstü pencereleri kapatılır ya da yenilenir.
-2. **(kullanıcı)** Notion'u dondurur: her üst düzey sayfa ve veritabanında ••• › Kilitle; teamspace'in varsayılan erişimi "Görüntüleyebilir".
-3. Son fark (her sayfanın yorumları yeniden okunur) ve sıfır farkla doğrulama:
+`blockComments: all` (Task 11b, P8-R98) satırlardaki her blok yorumunu okur: son farkın yorum taraması ~63.000 Notion çağrısıdır, 2,5 istek/sn ile **~7 saat**. Geçiş bu yüzden bir gece sürer: akşam dondurulur, gece okunur ve yüklenir, sabah doğrulanıp kapatılır. Beklenen süreler:
+
+| Adım | Ne zaman | Süre |
+|---|---|---|
+| Duyuru | bir gün önce | — |
+| Notion ve ErNation dondurma | akşam ~19:00 | 15 dk |
+| Son fark: okuma (her sayfa ve her satır bloğunun yorumları) | 19:15 → ~02:30 | ~7 sa |
+| Son fark: yükleme ve hesaplama (gece penceresi) | ~02:30 → ~03:30 | ≤ 1 sa |
+| Doğrulama | sabah ~08:00 | 15–30 dk |
+| Kapatma ve kapatma yanıtı | ~08:30 | 5–10 dk |
+| ErNation'ı açma | ~09:00 | — |
+
+1. **(kullanıcı)** geçiş gecesini seçer ve ekibe bir gün önce duyurur: akşam 19:00'dan sabah ErNation açılana dek Notion'da da ErNation'da da düzenleme yapılmaz (kapatma oda dönemini değiştirir, dönemin üstünden açık kalan sekmenin gönderilmemiş düzenlemesi kaybolur, P8-R84).
+2. **(kullanıcı)** akşam dondurma: Notion'da her üst düzey sayfa ve veritabanında ••• › Kilitle, teamspace'in varsayılan erişimi "Görüntüleyebilir"; ErNation'ın açık bütün sekmeleri ve masaüstü pencereleri kapatılır. Kapatmadan önceki son yer imi alınır (§4.5).
+3. Gece: son fark, her sayfanın ve satır bloğunun yorumlarıyla (Mac uyumaz: `caffeinate -i` ile):
 
    ```sh
-   $M delta --run canli --target production --comments-sweep
+   caffeinate -i npm run migrate -w tools/migrate -- delta --run canli --target production --comments-sweep --settle-now
+   ```
+
+   Durursa aynı komut kaldığı yerden sürer.
+4. Sabah: sıfır farkla doğrulama; **(kullanıcı)** desteklenmeyenler listesini (`api_unavailable`, `phase2`; `drive` blokları dahil, §1.3) adıyla `accepted.json`'da kabul eder (P8-R4, F32):
+
+   ```sh
    $M verify --run canli --accept "$RUN/canli/accepted.json"
    ```
 
-   **(kullanıcı)** desteklenmeyenler listesini (`api_unavailable`, `phase2`) adıyla `accepted.json`'da kabul eder (P8-R4, F32).
-4. Bütçe denetimi: günün kalan bütçesi kapatmayı (taşınan sayfa başına ~2 satır), taşınan her veritabanının taban sürümünü ve Atlas'ın baştan dolumunu karşılamalı; karşılamıyorsa kapatma ertesi güne kalır.
+   Bütçe denetimi: günün kalan bütçesi kapatmayı (taşınan sayfa başına ~2 satır), taşınan her veritabanının taban sürümünü ve Atlas'ın baştan dolumunu karşılamalı; karşılamıyorsa kapatma ertesi sabaha kalır (dondurma sürer).
 5. **(kullanıcı)** Ayarlar › Notion'dan taşıma › Taşımayı bitir. Kapatma işareti D1'den, DO önbelleğinden ve odalardan kaldırır, taban sürümleri yazar, değişiklik günlüğünün dönemini ve oda dönemini değiştirir (bunlar kapatmanın kendi adımlarıdır; elle komut gerekmez). Yarıda kalırsa "Taşımayı bitir" yeniden basılır, kalan adımlar tamamlanır.
 6. **Kapatma yanıtı:** Ayarlar'da "Kapatma yanıtı" bölümü düşürülen ilişkileri gösterir; **(kullanıcı)** "JSON'u kopyala" ile kopyalayıp `$RUN/canli/close-answer.json` olarak kaydeder, sonra:
 
@@ -214,8 +250,13 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
    $M close-report --run canli --answer "$RUN/canli/close-answer.json"
    ```
 
-7. Denetim: taşınan bir veritabanında hücre yazması ve taşınan bir sayfanın açık odasında düzenleme bir `ROOM_RECHECK_MS` içinde olur (F8).
-8. **"/chairman-memory komutu" sayfası** (artık ErNation'da) ErNation'ı anlatacak biçimde güncellenir: becerinin ErNation MCP'sini kullandığı, satır kimliklerinin (`PREFIX-n`) ve kilit adımlarının aynı kaldığı.
+   Yanıt başka bir taşımanınsa (örneğin staging'in) komut onu reddeder.
+7. **(kullanıcı)** ErNation'ı açar: ekibe duyurur. Denetim: taşınan bir veritabanında hücre yazması ve taşınan bir sayfanın açık odasında düzenleme bir `ROOM_RECHECK_MS` içinde olur (F8).
+8. **Notion döneminin talimatları (denetleyici, kapatmadan sonra, ErNation MCP ile):** taşınan dört sayfa artık Notion'u anlatmamalı. Kimlikleri yalnız denetleyicinin özel günlüğünde durur, repoya yazılmaz:
+   - `/chairman-memory` komutunu anlatan sayfa: kod bloğu `ernation-skill` dalındaki beceri metniyle değiştirilir (becerinin ErNation MCP'sini kullandığı; satır kimlikleri `PREFIX-n` ve kilit adımları aynı);
+   - iki protokol sayfası (AI mekaniği ve UI geliştirici protokolleri): `formulaResult` notları çıkarılır (ErNation formül sonucunu değer olarak verir);
+   - Notion çalışma kurallarını anlatan sayfa: adı "Çalışma Kuralları" olur, Notion'a özgü anlatımı ErNation'a göre güncellenir.
+   Taşınan satırların alan saati (`properties_edited_at`) Notion'un son düzenleme zamanıdır, hiçbiri boş değildir: becerinin kilidi (`properties_if_unchanged_since`) taşınan satırlarda da çalışır (`worker/test/import-batch.test.ts`).
 9. **Atlas ve beceri** (Plan 7'nin günlük adımları, P7-R5): **(kullanıcı)** ErNation'da Atlas için yalnız `read_content` yetenekli bir erişim anahtarı oluşturur (GDD kararının gösterdiği hesaptan, F28) ve chairman-atlas'ta `npx wrangler secret put NOTION_TOKEN` ile kaydeder; Atlas ayarında `SYNC_SOURCE: "ernation"` ve `NOTION_API: "https://ernation.chairman-atlas.workers.dev/v1"`. Uyumluluk takımı ve CI yeşilken `ernation-sync` ve `ernation-skill` dalları Atlas `main`'e birleştirilir (kullanıcı kararı 2026-12-02: yeşilken birleştirilir, sonra raporlanır; Kutay'a haber verilir). Dolum (~20 çalışma) ve bir günün istek sayıları izlenir (ErNation + Atlas < 100.000'in %30'u). `/chairman-memory` uçtan uca bir Chairman satırında denetlenir (kilit, güncelleme, günlük satırı, kilidi açma) ve bir "PREFIX-n" araması (F11).
 10. **İlk canlı gün ölçümleri:**
     - D1 okumaları yeniden ölçülür (P7-R107): panelde günün "Rows read" toplamı ve soğuk Workspace DO'nun `since` sorgusu; 5 M'nin %60'ını geçerse izleme işi açılır.
@@ -230,21 +271,38 @@ Yalnız **(kullanıcı)** staging D1'ini ve KV'sini oluşturmayı onayladıktan 
 
 ## 7. Geri dönüş
 
-**Kural: yorumlar (ya da ErNation'da yazılan başka içerik) oluştuktan sonra geri alınmaz, ileri düzeltilir.** D1 Time Travel o andan sonraki bütün yazmaları siler; ekip ErNation'da çalışmaya başladıysa sorun bir düzeltme dağıtımıyla giderilir.
+**Kural: yorumlar (ya da ErNation'da yazılan başka içerik) oluştuktan sonra geri alınmaz, ileri düzeltilir.** D1 Time Travel o andan sonraki bütün yazmaları siler; ekip ErNation'da çalışmaya başladıysa sorun bir düzeltme dağıtımıyla giderilir. Her adım Cloudflare'de ya da ErNation'da durum değiştirir: **(kullanıcı)** onaylar.
 
-Her geri dönüş yolu iki dönem değişikliğiyle biter. **Değişiklik günlüğünün dönemi** — her D1 Time Travel geri yüklemesinden hemen sonra (istemciler ve Web Atlas ağacı baştan okur, P7-R108):
+### 7.1 Kapatmadan önce: taşımayı atma (tercih edilen)
 
-```sh
-npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
-```
+Notion hâlâ kaynaktır; sıradan ErNation düzenlemeleri korunur.
 
-**Oda dönemi** (cihazlardaki eski kopyalar ve açık sayfalar odaya yazamaz, F24; kapatma bunu kendisi yapar, elle komut yalnız geri dönüşte):
+1. **(kullanıcı)** Ayarlar › Notion'dan taşıma › **Taşımayı at**. Onay penceresi silinecek öğe sayısını söyler. Taşımanın getirdiği her sayfa, veritabanı ve satır, dosyaları, yorumları ve odalarıyla kalıcı olarak silinir ("Kalıcı olarak sil"in yoluyla, `POST /api/import/runs/:id/discard`; sahibin web oturumu ister, içe aktarma anahtarı ve erişim anahtarları reddedilir). Pencere çağrıları bitene dek sürdürür; yarıda kalırsa "Taşımayı at" yeniden basılır. Bitince değişiklik günlüğünün ve oda döneminin ikisi de değişir, taşıma "atıldı" olur ve bir daha açılmaz.
+2. Notion kaynak olarak kalır; istenirse sonra yeni bir taşıma başlatılır (§4.3): Notion kimlikleri yeni taşıma için yenidir.
+3. Taşımanın oluşturduğu teamspace'ler boşalır ama kalır; **(kullanıcı)** Ayarlar'dan arşivler. Yer tutucu kişiler kalır (listelenmez).
 
-```sh
-npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'"
-```
+### 7.2 Kapatmadan sonra: D1 Time Travel (yalnız 7 gün içinde, kurala göre)
 
-1. **Kapatmadan önce** (Notion hâlâ kaynak):
-   - Tercih edilen: taşınan içerik çöpe gönderilir (`pages.import_run` = çalıştırma; kökler çöpe gidince altları da gider) ve oda dönemi değiştirilir. Sıradan ErNation düzenlemeleri korunur. Çöpten kalıcı silinen bir öğe yeniden içe aktarılamaz: kimliği başına `import_target_purged` ile reddedilir.
-   - Son çare: D1 Time Travel ile çalıştırmanın açılışından öncesine (`npx wrangler d1 time-travel restore ernation --timestamp <ISO zaman> --config worker/wrangler.jsonc`), sonra iki dönem değişikliği. O andan sonraki sıradan ErNation düzenlemeleri de kaybolur.
-2. **Kapatmadan sonra** (yalnız 7 gün içinde ve yukarıdaki kurala göre içerik oluşmadan): D1 Time Travel ile kapatmanın öncesine, iki dönem değişikliği, **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner.
+1. **(kullanıcı)** geri dönülecek yer imini `$RUN/canli/bookmarks.txt`'ten seçer (kapatmadan önceki son yer imi, §5.2) ve geri yükler:
+
+   ```sh
+   npx wrangler d1 time-travel restore ernation --bookmark=<yer imi> --config worker/wrangler.jsonc
+   ```
+
+2. **(kullanıcı)** Değişiklik günlüğünün dönemi (istemciler ve Web Atlas ağacı baştan okur, P7-R108):
+
+   ```sh
+   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = lower(hex(randomblob(16))) WHERE key = 'epoch'"
+   ```
+
+3. **(kullanıcı)** Oda dönemi (cihazlardaki eski kopyalar ve açık sayfalar odaya yazamaz, F24):
+
+   ```sh
+   npx wrangler d1 execute ernation --remote --config worker/wrangler.jsonc --command "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'"
+   ```
+
+4. **(kullanıcı) Odaları D1'den yeniden yükleme:** önce herkes ErNation sekmelerini kapatır; sonra Ayarlar › Notion'dan taşıma › Bakım › **Odaları D1'den yeniden yükle** (`POST /api/workspace/rooms/reset`, sahibin web oturumu; içe aktarma anahtarı ve erişim anahtarları reddedilir). Bir oda D1'den yalnız kendi kopyası boşken yüklenir: D1 geri yüklemesi odalara ulaşmaz, bu adım olmadan geri alınmış bir sayfayı açan ilk düzenleme odanın eski gövdesini D1'e geri yazar. İlk çağrı Workspace DO'sunun önbelleğini de bırakır (önbellek sürümlerin hep büyüdüğüne güvenir); sonra her sayfanın odası sırayla boşalır (çağrı başına 40, pencere bitene dek sürdürür, yarıda kalırsa yeniden basılır).
+5. **Dosyalar:** yer iminden sonra yüklenen dosyaların parçaları Files DO'larında kalır, D1'deki `files` satırları ve shard sayaçları geri döner. Bu parçalar sahipsiz kalır: hiçbir sayfa onları göstermez, kotaya sayılmazlar; bir sonraki temizliğe (çöpten kalıcı silme ve günlük cron) kadar yer tutarlar. Elle bir şey yapılmaz.
+6. Geri yüklenen D1'de taşıma yeniden açıktır (taşınan sayfalar "Taşınıyor"). **(kullanıcı)** Notion'daki kilitleri ve teamspace erişimini geri açar; Atlas ve beceri `SYNC_SOURCE: "notion"`'a döner. Taşınan içerik istenmiyorsa §7.1 ile atılır; istenirse sonra yeniden kapatılır.
+
+D1 Time Travel'ı taşımanın açılışından öncesine götürmek kullanılmaz: taşınan sayfaların kimlikleri D1'den çıkar ama odaları kalır, oda sıfırlama onları bulamaz ve aynı kimliklerle yapılacak bir yeniden taşıma eski oda kopyalarına düşer. Kapatmadan önce geri dönüş §7.1'dir.

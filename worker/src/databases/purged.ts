@@ -179,8 +179,8 @@ export async function backAgain(ctx: RowsCtx, rows: { id: string; db: string }[]
     chunksOf(rows, Math.floor(PARAM_MAX_CHARS / 100)).map((part) =>
       ctx.d1
         .prepare(
-          `SELECT p.id FROM json_each(?1) j JOIN pages p ON p.id = j.value ->> '$.id'
-           WHERE p.kind = 'row' AND p.parent_id = j.value ->> '$.db' AND p.trashed_at IS NULL`,
+          `SELECT p.id FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value ->> '$.id'
+           WHERE p.kind = 'row' AND p.parent_id = j.value ->> '$.db' AND +p.trashed_at IS NULL`,
         )
         .bind(JSON.stringify(part)),
     ),

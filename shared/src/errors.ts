@@ -251,6 +251,7 @@ export const ERRORS = {
   import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
   import_open: 'Açık bir taşıma zaten var.',
   import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  import_discarded: 'Bu taşıma atıldı; yeniden açılamaz. Yeni bir taşıma başlatılabilir.',
   import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
   import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',
   import_file_pending: 'Bu dosyanın yüklemesi sürüyor; biraz sonra yeniden gönderin.',

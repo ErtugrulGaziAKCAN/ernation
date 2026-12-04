@@ -7,7 +7,7 @@ import { extract } from '../src/extract/walk';
 import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import type { NotionDatabase, NotionDataSource, NotionPage } from '../src/notion/types';
-import { CONNECT_HINT, estimateRun, INVENTORY_DRAFT, preflight, PREFLIGHT_FILE, type PreflightResult } from '../src/preflight';
+import { CONNECT_HINT, estimateRun, IMPORT_RUN_FILE, INVENTORY_DRAFT, PEOPLE_NOTES, preflight, PREFLIGHT_FILE, type PreflightResult } from '../src/preflight';
 import { runDir } from '../src/run-dir';
 import type { SecretService } from '../src/secrets';
 import { FAKE_IMPORT_KEY, FAKE_ORIGIN, fakeErnation, type FakeErnationOptions } from './fake-ernation';
@@ -197,7 +197,10 @@ describe('preflight', () => {
     writeInventory(inv);
     let r = await run({ notion });
     expect(check(r, 'owners').ok).toBe(true);
-    expect(check(r, 'owners').detail).toContain(`${IDS.private}: Bora Test (${IDS.bora})`);
+    expect(check(r, 'owners').detail).toContain(`${IDS.private}: sahibi ${IDS.bora}`);
+    // Ids only in what is printed (review round 1): the names stay in the run folder's notes.
+    expect(JSON.stringify(r.checks)).not.toContain('Bora Test');
+    expect(JSON.parse(readFileSync(join(dir, 'report', PEOPLE_NOTES), 'utf8'))[IDS.bora]).toBe('Bora Test');
     // The same owner without an ErNation account: the root has nowhere to go.
     r = await run({ notion, ern: { accounts: [ACCOUNTS[0]!] } });
     expect(check(r, 'owners').ok).toBe(false);
@@ -285,6 +288,71 @@ describe('preflight', () => {
     expect(JSON.stringify(r.checks)).not.toContain('gizli');
   });
 
+  it('a formula that passes the strict check but fails on a row is listed with its cell count, never its text (P8-R97 F4)', async () => {
+    const notion = await extracted();
+    const db = id(0xd31);
+    const ds = id(0xe31);
+    const zero = '00000000-0000-0000-0000-000000000000';
+    addDatabases([
+      {
+        db,
+        ds: dataSource(ds, {
+          Not: { id: 'nt', name: 'Not', type: 'rich_text', rich_text: {} },
+          Desen: { id: 'ds', name: 'Desen', type: 'rich_text', rich_text: {} },
+          Eş: { id: 'fx', name: 'Eş', type: 'formula', formula: { expression: `test({{notion:block_property:nt:${zero}:x}}, {{notion:block_property:ds:${zero}:x}})` } },
+        }),
+      },
+    ]);
+    const row = (n: number, pattern: string): NotionPage => ({
+      object: 'page',
+      id: id(0xf00 + n),
+      parent: { type: 'data_source_id', data_source_id: ds, database_id: db },
+      icon: null,
+      cover: null,
+      created_time: '2026-11-20T10:00:00.000Z',
+      created_by: { object: 'user', id: IDS.ayse },
+      last_edited_time: '2026-11-20T10:00:00.000Z',
+      last_edited_by: { object: 'user', id: IDS.ayse },
+      in_trash: false,
+      properties: {
+        Ad: { id: 'title', type: 'title', title: text(`Satır ${n}`) },
+        Not: { id: 'nt', type: 'rich_text', rich_text: text('aa gizli-deger') },
+        Desen: { id: 'ds', type: 'rich_text', rich_text: text(pattern) },
+      },
+    });
+    // Two rows whose pattern is a back-reference (refused at run time), one plain.
+    for (const [n, pat] of [[1, '(a)\\1'], [2, '(a)\\1'], [3, 'a+']] as const) writeFileSync(join(dir, 'extract', 'pages', `${id(0xf00 + n)}.json`), JSON.stringify(row(n, pat)));
+    const r = await run({ notion });
+    const c = check(r, 'schemas');
+    expect(c.ok).toBe(false);
+    expect(c.detail).toContain(`${db} fx formula:runtime regex_unsupported ×2`);
+    expect(c.detail).not.toContain('formula:unsupported');
+    expect(JSON.stringify(r.checks)).not.toContain('gizli-deger');
+  });
+
+  it('a linked database (another object over the same data source) is a view: no duplicate prefix, one refusal line (P8-R97 F5)', async () => {
+    const notion = await extracted();
+    const zero = '00000000-0000-0000-0000-000000000000';
+    const db = id(0xd41);
+    const ds = dataSource(id(0xe41), {
+      ID: { id: 'uid', name: 'ID', type: 'unique_id', unique_id: { prefix: 'GRV' } },
+      Not: { id: 'nt', name: 'Not', type: 'rich_text', rich_text: {} },
+      Eş: { id: 'fx', name: 'Eş', type: 'formula', formula: { expression: `test({{notion:block_property:nt:${zero}:x}}, "(a)\\\\1")` } },
+    });
+    addDatabases([{ db, ds }]);
+    // The linked copy: its own database object over A's data source (whose parent stays A).
+    const copy = id(0xd42);
+    writeFileSync(
+      join(dir, 'extract', 'databases', `${copy}.json`),
+      JSON.stringify({ object: 'database', id: copy, parent: { type: 'page_id', page_id: IDS.child }, title: text('Bağlı'), icon: null, cover: null, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, is_inline: true, data_sources: [{ id: ds.id, name: 'Ek' }] }),
+    );
+    const r = await run({ notion });
+    const c = check(r, 'schemas');
+    expect(c.detail).not.toContain('önek iki kez');
+    expect(c.detail.split('\n').filter((l) => l.includes('formula:unsupported'))).toEqual([`${db} fx formula:unsupported regex_unsupported`]);
+    expect(c.detail).not.toContain(copy);
+  });
+
   it('a 25,000-character text value is counted', async () => {
     const notion = await extracted();
     const path = join(dir, 'extract', 'pages', `${IDS.row1}.json`);
@@ -324,6 +392,8 @@ describe('preflight', () => {
     expect(c.ok).toBe(false);
     expect(c.detail).toContain('30 MB');
     expect(c.detail).toContain('maxFileMb');
+    // Sizes only: a file name is Notion content.
+    expect(JSON.stringify(r.checks)).not.toContain('büyük.mov');
   });
 
   it('no email capability fails the email check', async () => {
@@ -344,7 +414,10 @@ describe('preflight', () => {
 
   it('no open import run fails the ErNation check', async () => {
     const notion = await extracted();
-    let r = await run({ notion, ern: { run: null } });
+    let r = await run({ notion });
+    // The run preflight saw open is kept for close-report (the answer must be this run's).
+    expect(JSON.parse(readFileSync(join(dir, 'map', IMPORT_RUN_FILE), 'utf8'))).toEqual({ target: FAKE_ORIGIN, run: 'fa000000-0000-4000-8000-00000000f001' });
+    r = await run({ notion, ern: { run: null } });
     expect(check(r, 'ernation').ok).toBe(false);
     r = await run({ notion, ern: { run: { id: id(0xf1), state: 'closed' } } });
     expect(check(r, 'ernation').ok).toBe(false);

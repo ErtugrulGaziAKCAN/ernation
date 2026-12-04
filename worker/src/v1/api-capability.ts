@@ -48,6 +48,8 @@ const ROWS: readonly Row[] = [
   // Workspace and teamspaces (a teamspace's members carry emails only with read_user_email).
   ['GET', '/api/workspace/usage', READ],
   ['PATCH', '/api/workspace', WRITE],
+  // Plan 8 Task 12: the room reset after a D1 restore (the owner's web session only; a token then gets 403).
+  ['POST', '/api/workspace/rooms/reset', WRITE],
   ['GET', '/api/teamspaces', READ],
   ['GET', '/api/teamspaces/:id', READ],
   ['POST', '/api/teamspaces', WRITE],
@@ -145,6 +147,7 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/import/runs', WRITE],
   ['POST', '/api/import/runs/:id/keys', WRITE],
   ['POST', '/api/import/runs/:id/close', WRITE],
+  ['POST', '/api/import/runs/:id/discard', WRITE],
   ['GET', '/api/import/status', READ],
   ['GET', '/api/import/manifest', READ],
   ['GET', '/api/import/values/:dbId', READ],

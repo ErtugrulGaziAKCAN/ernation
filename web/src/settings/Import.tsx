@@ -26,7 +26,8 @@ export function ImportPanel() {
   const [status, setStatus] = useState<ImportStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fresh, setFresh] = useState<ImportKey | null>(null);
-  const [confirm, setConfirm] = useState<'start' | 'finish' | null>(null);
+  const [confirm, setConfirm] = useState<'start' | 'finish' | 'discard' | 'reset' | null>(null);
+  const [progress, setProgress] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [manualCopy, setManualCopy] = useState(false);
 
@@ -53,6 +54,17 @@ export function ImportPanel() {
       toast(errorText(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // The items the run brought (what a discard deletes for good).
+  const items = status ? status.counts.pages + status.counts.databases + status.counts.rows : 0;
+  /** Calls `step` until it says done, showing its progress. */
+  const loop = async <T extends { done: boolean }>(step: () => Promise<T>, label: (r: T) => string): Promise<T> => {
+    for (;;) {
+      const r = await step();
+      setProgress(label(r));
+      if (r.done) return r;
     }
   };
 
@@ -84,10 +96,25 @@ export function ImportPanel() {
       )}
       {status && (
         <p className="settings-import-state" data-testid="import-state">
-          {run === null ? t.none : run.state === 'open' ? t.open : run.state === 'closing' ? t.closing : t.closed}
+          {run === null
+            ? t.none
+            : run.state === 'open'
+              ? t.open
+              : run.state === 'closing'
+                ? t.closing
+                : run.state === 'discarding'
+                  ? t.discarding
+                  : run.state === 'discarded'
+                    ? t.discarded
+                    : t.closed}
         </p>
       )}
-      {status && run === null && (
+      {progress && (
+        <p className="settings-row-hint" role="status" data-testid="import-progress">
+          {progress}
+        </p>
+      )}
+      {status && (run === null || run.state === 'discarded') && (
         <div className="settings-import-actions">
           <button type="button" className="primary-button small" onClick={() => setConfirm('start')}>
             {t.start}
@@ -144,17 +171,87 @@ export function ImportPanel() {
           {manualCopy && <textarea className="text-input settings-import-json" readOnly value={answer} aria-label={t.closeAnswer} onFocus={(e) => e.currentTarget.select()} />}
         </div>
       )}
-      {(run?.state === 'open' || run?.state === 'closing') && (
+      {(run?.state === 'open' || run?.state === 'closing' || run?.state === 'discarding') && (
         <div className="settings-import-actions">
           {run.state === 'open' && (
             <button type="button" className="secondary-button small" disabled={busy} onClick={() => void newKey()}>
               {t.newKey}
             </button>
           )}
-          <button type="button" className="primary-button small" disabled={busy} onClick={() => setConfirm('finish')}>
-            {t.finish}
-          </button>
+          {run.state !== 'discarding' && (
+            <button type="button" className="primary-button small" disabled={busy} onClick={() => setConfirm('finish')}>
+              {t.finish}
+            </button>
+          )}
+          {run.state !== 'closing' && (
+            <button type="button" className="secondary-button small danger" disabled={busy} onClick={() => setConfirm('discard')}>
+              {t.discard}
+            </button>
+          )}
         </div>
+      )}
+      {status && run !== null && (
+        <div className="settings-import-answer" data-testid="import-maintenance">
+          <SettingsHeading>{t.maintenance}</SettingsHeading>
+          <p className="settings-row-hint">{t.resetRoomsHint}</p>
+          <div className="settings-import-actions">
+            <button type="button" className="secondary-button small" disabled={busy} onClick={() => setConfirm('reset')}>
+              {t.resetRooms}
+            </button>
+          </div>
+        </div>
+      )}
+      {confirm === 'discard' && run && (
+        <ConfirmDialog
+          label={t.discard}
+          text={fillParams(t.discardConfirm, { count: items.toLocaleString() })}
+          action={t.discard}
+          danger
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => {
+            setBusy(true);
+            try {
+              await loop(() => api.discardImport(run.id), (r) => fillParams(t.discardProgress, { pages: r.pages_left.toLocaleString(), rooms: r.rooms_left.toLocaleString() }));
+              setFresh(null);
+              setConfirm(null);
+              setProgress(null);
+              toast(t.discardDone);
+            } finally {
+              setBusy(false);
+              await load();
+            }
+          }}
+        />
+      )}
+      {confirm === 'reset' && (
+        <ConfirmDialog
+          label={t.resetRooms}
+          text={t.resetRoomsConfirm}
+          action={t.resetRooms}
+          danger
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => {
+            setBusy(true);
+            let cursor: string | null = null;
+            let count = 0;
+            try {
+              await loop(
+                async () => {
+                  const r = await api.resetRooms(cursor);
+                  cursor = r.cursor;
+                  count += r.reset;
+                  return r;
+                },
+                () => fillParams(t.resetRoomsProgress, { count: count.toLocaleString() }),
+              );
+              setConfirm(null);
+              setProgress(null);
+              toast(fillParams(t.resetRoomsDone, { count: count.toLocaleString() }));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        />
       )}
       {confirm === 'start' && (
         <ConfirmDialog
