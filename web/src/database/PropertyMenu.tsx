@@ -1,4 +1,4 @@
-import type { DateConfig, NumberConfig, PropertyDef, PropertyType, Schema } from '@ernation/shared';
+import { PEOPLE_NOTIFY, peopleNotify, type DateConfig, type NumberConfig, type PeopleNotify, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
@@ -11,13 +11,14 @@ import { DateSettings } from './DateSettings';
 import { FormulaEditor } from './FormulaEditor';
 import { NumberSettings } from './NumberSettings';
 import { applyOptionEdit, configOf, modelOf, OptionsEditor, type OptionEdit, type OptionProp } from './OptionsEditor';
-import { RelationSettings, type RelationDraft } from './RelationSettings';
+import { relationSides, RelationSettings, type RelationDraft } from './RelationSettings';
 import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettings';
 
 // The property menu (Plan 4 Task 11, parity §2.10), opened from a column header by people with
 // `edit` on an unlocked database: the name ("Alan adı", saved on Enter, on leaving the field and
 // when the menu closes), the type ("Tür": the 22 types; the title's is fixed), the type's settings
-// (options, number format, date format, relation limit, rollup, formula, ID prefix) and "Alanı
+// (options, number format, date format, relation limit, rollup, formula, ID prefix, a people
+// property's "Bildirim") and "Alanı
 // sil". A type change and a delete ask first; a type change says how values convert, and a
 // relation or rollup asks for its settings in the same window. Every change is one
 // PATCH /api/databases/:id/schema with the worker's ops (schema-ops.ts); a refusal is shown in the
@@ -271,6 +272,8 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
       return <RollupMenu prop={prop} db={db} update={update} />;
     case 'unique_id':
       return <PrefixSetting prefix={prop.config.prefix} onSave={(prefix) => update({ prefix })} />;
+    case 'people':
+      return <NotifySetting value={peopleNotify(prop.config)} onChange={(notify) => update({ notify })} />;
     case 'formula':
       return (
         <button type="button" className="menu-item db-formula-open" aria-label={m.database.formula.edit} onClick={props.onFormula} data-testid="formula-open">
@@ -285,6 +288,29 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
   }
 }
 
+/**
+ * A people property's "Bildirim" (Plan 6 Task 6, F44): who a person added to it is told by.
+ * Saved as a schema `update` op with the schema version (if_schema_version), like every setting.
+ */
+function NotifySetting({ value, onChange }: { value: PeopleNotify; onChange(next: PeopleNotify): void }) {
+  const mm = useT().database.menu;
+  const id = useId();
+  return (
+    <div className="db-settings" data-testid="people-notify">
+      <label className="db-setting" htmlFor={`${id}-notify`}>
+        <span className="field-label">{mm.notify}</span>
+        <select id={`${id}-notify`} className="text-input" value={value} onChange={(e) => onChange(e.currentTarget.value as PeopleNotify)}>
+          {PEOPLE_NOTIFY.map((v) => (
+            <option key={v} value={v}>
+              {mm.notifyChoices[v]}
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
+  );
+}
+
 function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type: 'relation' }>; db: DbEdit; update(config: object): void }) {
   const value: RelationDraft = { target: prop.config.target, limit: prop.config.limit, two_way: prop.config.partner !== null };
   const partner = prop.config.partner;
@@ -296,9 +322,10 @@ function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type:
       existing={{ id: prop.id, partner }}
       schema={db.schema}
       onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })}
-      onTwoWay={async (on) => {
-        // Task 9b: on makes the other side (named by the server) and fills it; off deletes it.
-        await db.enqueue(() => db.apply([{ op: 'update', id: prop.id, two_way: on }]));
+      onTwoWay={async (on, partnerName) => {
+        // Task 9b: on makes the other side (named by the server, or for a self relation as typed:
+        // a second property, P7-R92 F7) and fills it; off deletes it.
+        await db.enqueue(() => db.apply([{ op: 'update', id: prop.id, two_way: on, ...(partnerName ? { partner_name: partnerName } : {}) }]));
       }}
       onRenamePartner={async (name, version) => {
         // The other side lives in the related database: renamed there (`edit` on it), built on the
@@ -377,12 +404,8 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
   const ready = !NEEDS_SETTINGS.has(to) || (to === 'relation' ? !!relation.target : rollupComplete(rollup));
   const config = to === 'relation' ? { target: relation.target, limit: relation.limit } : to === 'rollup' ? rollup : startConfig(to, m);
   // Into a two-way relation (Task 9b): the other side is made as "+" makes it; an empty name lets
-  // the server name it (P4-R79), a self relation is its own other side.
-  const partnerName = relation.partner_name?.trim();
-  const sides =
-    to === 'relation' && relation.two_way
-      ? { two_way: true, ...(partnerName && relation.target !== db.id ? { partner_name: partnerName } : {}) }
-      : {};
+  // the server name it (P4-R79), a self relation is its own other side or a second property (P7-R78).
+  const sides = to === 'relation' ? relationSides(relation) : {};
   return (
     <ConfirmDialog
       label={mm.confirmType}

@@ -5,7 +5,7 @@ import {
 } from '@ernation/shared';
 import * as Y from 'yjs';
 import { UUID } from '../auth/http';
-import { mentionsListableSql, notifyCommentSql } from './notify';
+import { mentionsListableSql, notifyCommentSql, notifyEditSql } from './notify';
 
 // The page room's thread writes (PageRoom.threadOp, spec §3, F2, F23). A REST call becomes one op,
 // run in the room's write queue:
@@ -29,8 +29,23 @@ export type ThreadOp =
   | { op: 'resolve' | 'unresolve'; thread_id: string }
   | { op: 'react' | 'unreact'; thread_id: string; comment_id: string; emoji: string };
 
-/** Who writes: the Worker read their level on the page (`pageAccess`) just before the call. */
-export type ThreadActor = { id: string; name: string; level: Level };
+/**
+ * Who writes: the Worker read their level on the page (`pageAccess`) just before the call.
+ * `connection`: the agent connection the write came through (`'t:<token id>'` or `'o:<grant id>'`,
+ * AuthUser.connection.id; P7-R19/F12), stored as `comments.via` with its label (`connectionLabel`,
+ * `comments.via_label`, review F6); absent for the web session.
+ */
+export type ThreadActor = { id: string; name: string; level: Level; connection?: string; connectionLabel?: string };
+
+/** A connection id as comments.via stores it (the shape changes.via takes, changes.ts). */
+const VIA = /^[to]:[A-Za-z0-9_-]{1,64}$/;
+
+/** comments.via as an SQL literal: the strict connection id shape only, else a refusal (never SQL). */
+function viaSql(by: ThreadActor): string {
+  if (by.connection === undefined) return 'NULL';
+  if (!VIA.test(by.connection)) refuse(400, 'invalid_request');
+  return `'${by.connection}'`;
+}
 
 export type ThreadOpResult = { ok: true; thread: ThreadData } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
 
@@ -118,13 +133,38 @@ type Range = { segments: { text: Y.XmlText; from: number; to: number }[]; quote:
 /** Plain text of a run of Y.XmlText (formatting and embeds dropped). */
 const plain = (t: Y.XmlText) => (t.toDelta() as { insert: unknown }[]).map((d) => (typeof d.insert === 'string' ? d.insert : ' ')).join('');
 
+const isElement = (v: unknown, ...names: string[]): v is Y.XmlElement => v instanceof Y.XmlElement && names.includes(v.nodeName);
+
+/**
+ * The `blockContainer` whose text `content` is: its own inline content (the content element's
+ * parent), or one cell of a table (F42: tables anchor as text; Plan 6 Task 4 I2): a `tableParagraph`
+ * whose parents are exactly cell (`tableCell` | `tableHeader`) → `tableRow` → `table` →
+ * `blockContainer`. Anything else: null.
+ */
+function blockOfContent(content: Y.XmlElement): Y.XmlElement | null {
+  if (content.nodeName !== 'tableParagraph') return isElement(content.parent, 'blockContainer') ? content.parent : null;
+  const cell = content.parent;
+  if (!isElement(cell, 'tableCell', 'tableHeader')) return null;
+  const row = cell.parent;
+  if (!isElement(row, 'tableRow')) return null;
+  const table = row.parent;
+  if (!isElement(table, 'table')) return null;
+  return isElement(table.parent, 'blockContainer') ? table.parent : null;
+}
+
 /**
  * The text between two Y.RelativePosition JSONs, when both lie in the inline content of one block
- * (the same content element, whose parent is a `blockContainer` of the body) and the range is not
- * empty: its Y.XmlText segments, the quote (≤ MAX_QUOTE_CHARS) and the block's id. Else null.
+ * (the same content element, whose parent is a `blockContainer` of the body, or one table cell's
+ * paragraph: blockOfContent) and the range is not empty: its Y.XmlText segments, the quote
+ * (≤ MAX_QUOTE_CHARS) and the block's id (a cell's: its table's). Else null.
  */
-function textRange(doc: Y.Doc, selection: unknown): Range | null {
+export function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!isObj(selection)) return null;
+  // The body's root type first: a room just loaded from storage holds it as a plain shared type
+  // until it is asked for as a fragment, and that first ask makes a new XmlFragment (Yjs re-parents
+  // the old one's children to it). Asked only after the walk below, the root the walk reaches
+  // would be the old instance and every first comment after a load would be refused.
+  const fragment = doc.getXmlFragment(FRAGMENT);
   const abs = (json: unknown) => {
     if (!isObj(json)) return null;
     try {
@@ -139,11 +179,11 @@ function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!a || !h) return null;
   const content = a.text.parent;
   if (!(content instanceof Y.XmlElement) || h.text.parent !== content) return null;
-  const container = content.parent;
-  if (!(container instanceof Y.XmlElement) || container.nodeName !== 'blockContainer') return null;
+  const container = blockOfContent(content);
+  if (!container) return null;
   let root: unknown = container;
   while (root instanceof Y.AbstractType && root._item) root = root._item.parent;
-  if (root !== doc.getXmlFragment(FRAGMENT)) return null;
+  if (root !== fragment) return null;
   const children = content.toArray();
   const pos = (p: { text: Y.XmlText; index: number }) => ({ ...p, child: children.indexOf(p.text) });
   let [start, end] = [pos(a), pos(h)];
@@ -292,6 +332,11 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
   const yComments = () => (yThread?.get('comments') as Y.Array<Y.Map<unknown>> | undefined)?.toArray() ?? [];
   const yComment = (id: string) => yComments().find((c) => c.get('id') === id);
   const editor = atLeast(by.level, 'edit_content');
+  const via = viaSql(by);
+  /** The connection's label, kept on an agent's comment row (review F6). */
+  const label = by.connection === undefined ? null : (by.connectionLabel ?? '').slice(0, 200) || null;
+  /** The connection id as the comment notifications carry it (review I1). */
+  const notifyVia = by.connection ?? null;
   const stored = () => ({ ok: true as const, thread: yToThread(map.get(threadId)!) });
 
   // ?1 … ?9; the op adds its own from ?10.
@@ -323,7 +368,7 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       params[4] = JSON.stringify(body.mentions);
       params[6] = body.json;
       params[7] = body.text;
-      params.push(anchorValue, meta.anchor, meta.reaction_only ? 1 : 0, reaction === undefined ? '[]' : JSON.stringify([{ emoji: reaction, users: [by.id] }]));
+      params.push(anchorValue, meta.anchor, meta.reaction_only ? 1 : 0, reaction === undefined ? '[]' : JSON.stringify([{ emoji: reaction, users: [by.id] }]), label);
       if (meta.anchor === 'property') anchorOk = PROPERTY_OK;
       const fresh = `NOT EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2) AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3)`;
       plan = {
@@ -333,12 +378,12 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
                     CASE WHEN ?11 = 'text' THEN '' END, ?12, ?4, ?6, ?6
              WHERE ${fresh} AND ${LIVE} AND ${mentionsOk()} AND ${anchorOk}`),
           // Only into the thread this batch created (a reused thread id gets nothing).
-          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at)
-             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6 FROM comment_threads t
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at, via, via_label)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6, ${via}, ?14 FROM comment_threads t
              WHERE t.id = ?2 AND t.page_id = ?1 AND t.created_by = ?4 AND t.created_at = ?6
                AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?2 OR id = ?3)`),
           // After the comment: only when this batch wrote it.
-          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: true, snippet: body.text, now }),
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: true, snippet: body.text, now, via: notifyVia }),
         ],
         held: (st) => st?.comments[0]?.id === commentId,
         refusal: (_st, checks) => {
@@ -366,17 +411,18 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       params[4] = JSON.stringify(body.mentions);
       params[6] = body.json;
       params[7] = body.text;
+      params.push(label); // ?10: the comment's connection label
       const space = `(SELECT COUNT(*) FROM comments WHERE thread_id = ?2) < ${MAX_COMMENTS_PER_THREAD}`;
       const ok = `EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2 AND page_id = ?1 AND deleted_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3) AND ${space} AND ${LIVE} AND ${mentionsOk()}`;
       plan = {
         writes: [
-          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at)
-             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6 FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at, via, via_label)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6, ${via}, ?10 FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
           // After the comment, only when this batch wrote it (a retry's comment has an older time).
           s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2
              AND EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND author_id = ?4 AND created_at = ?6)`),
-          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: false, snippet: body.text, now }),
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, newThread: false, snippet: body.text, now, via: notifyVia }),
         ],
         held: (st) => st?.comments.some((c) => c.id === commentId) === true,
         refusal: (st, checks) => {
@@ -395,10 +441,14 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
       const body = bodyOf(op.body, false);
       const yc = yComment(commentId);
+      // Who the body mentioned before the edit (P6-R74: only new mentions notify), when the map holds it.
+      let before: string[] | null = null;
       if (yc) {
         if (yc.get('userId') !== by.id) refuse(403, 'forbidden');
         if (yc.get('deletedAt') !== undefined) refuse(404, 'comment_not_found');
         checkBudget(doc, body.json.length - JSON.stringify(yc.get('body') ?? null).length);
+        const prev = validateCommentBody(yc.get('body'), { allowEmpty: true });
+        before = prev.ok ? (prev as Extract<typeof prev, { ok: true }>).mentions : null;
       }
       params[2] = commentId;
       params[4] = JSON.stringify(body.mentions);
@@ -411,6 +461,8 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
           // The Inbox shows what the comment says now, not what an edit took out.
           s(`UPDATE notifications SET snippet = substr(?8, 1, 200) WHERE page_id = ?1 AND comment_id = ?3 AND ${ok}`),
           s(`UPDATE comments SET body = ?7, body_text = ?8, edited_at = ?6 WHERE id = ?3 AND ${ok}`),
+          // People the edit newly mentions are told (P6-R74), only when this batch wrote it.
+          ...notifyEditSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, before, snippet: body.text, now, via: notifyVia }, body.json),
         ],
         held: (st, wrote) => {
           const c = st?.comments.find((x) => x.id === commentId);
@@ -592,7 +644,9 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
         yjs: (st) => {
           reconcile(map, threadId, st, now);
           // The map did not show the thread placed (else the stored thread was answered above): the mark.
-          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId)]: COMMENT_MARK_ATTRS(threadId) });
+          // The mark says what the thread is now (resolved or deleted between create and place: orphaned; N5).
+          const orphan = !!st && (st.resolved || !!st.deletedAt);
+          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) });
         },
       };
       break;
@@ -642,15 +696,22 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  * marked, reactions and the resolve state copied; `edited`'s body is copied when it differs.
  */
 function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string } = {}): void {
+  // The body's marks change first: an editor applies this transaction's body change before it reads
+  // the threads (Yjs calls the deep observers in the order the types changed), so it finds every
+  // mark already as BlockNote would set it and writes nothing to the body itself (I4).
   if (!st) {
     if (map.has(threadId)) {
-      map.delete(threadId);
       if (map.doc) unmark(map.doc, threadId);
+      map.delete(threadId);
     }
     return;
   }
   const { quote: _quote, ...data } = st;
   const y = map.get(threadId);
+  const orphan = st.resolved || !!st.deletedAt;
+  // A thread back in the map from D1 (a retry's repair) may have marks a restore kept orphaned
+  // meanwhile (reconcileMarks): they follow its state like any other (R2-M1).
+  if (map.doc && (y ? (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan : !orphan)) markOrphan(map.doc, threadId, orphan);
   if (!y) {
     map.set(threadId, threadToY(data));
     return;
@@ -697,9 +758,9 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
   });
 }
 
-/** Removes thread `threadId`'s comment mark from every text of the body (the thread is gone). */
-function unmark(doc: Y.Doc, threadId: string): void {
-  const key = commentMarkKey(threadId);
+/** Calls `fn` with every run of the body's text that carries thread `threadId`'s comment mark (open or orphaned). */
+function eachMarkRun(doc: Y.Doc, threadId: string, fn: (text: Y.XmlText, from: number, len: number) => void): void {
+  const keys = [commentMarkKey(threadId, false), commentMarkKey(threadId, true)];
   const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
   while (stack.length > 0) {
     for (const c of stack.pop()!.toArray()) {
@@ -709,10 +770,62 @@ function unmark(doc: Y.Doc, threadId: string): void {
         let at = 0;
         for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
           const len = typeof d.insert === 'string' ? d.insert.length : 1;
-          if (d.attributes && key in d.attributes) runs.push([at, len]);
+          if (d.attributes && keys.some((k) => k in d.attributes!)) runs.push([at, len]);
           at += len;
         }
-        for (const [from, len] of runs) c.format(from, len, { [key]: null });
+        for (const [from, len] of runs) fn(c, from, len);
+      }
+    }
+  }
+}
+
+/** Removes thread `threadId`'s comment mark from every text of the body (the thread is gone). */
+function unmark(doc: Y.Doc, threadId: string): void {
+  const off = { [commentMarkKey(threadId, false)]: null, [commentMarkKey(threadId, true)]: null };
+  eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, off));
+}
+
+/**
+ * Sets the `orphan` attribute of thread `threadId`'s comment mark (resolved or deleted: true), as
+ * BlockNote's CommentsExtension would in every editor (Plan 6 Task 4, I4): the room does it in the
+ * thread's own transaction, so no editor writes the body for a thread change.
+ */
+function markOrphan(doc: Y.Doc, threadId: string, orphan: boolean): void {
+  const attrs = { [commentMarkKey(threadId, !orphan)]: null, [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) };
+  eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, attrs));
+}
+
+/**
+ * Makes every comment mark of the body match the threads map (a version restore brings back marks
+ * as they were then; round 2 N5): a mark whose `orphan` is stale is set again, and a mark of a
+ * thread the map does not hold is kept orphaned (never removed: D1 may still hold the thread). Run inside the restore's own transaction, so no editor's
+ * BlockNote rewrites the body for it later. Marks are found by their `comment--` key and their
+ * `{ orphan, threadId }` value.
+ */
+export function reconcileMarks(doc: Y.Doc): void {
+  const threads = doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
+  while (stack.length > 0) {
+    for (const c of stack.pop()!.toArray()) {
+      if (c instanceof Y.XmlElement) stack.push(c);
+      else if (c instanceof Y.XmlText) {
+        const fixes: [number, number, Record<string, unknown>][] = [];
+        let at = 0;
+        for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
+          const len = typeof d.insert === 'string' ? d.insert.length : 1;
+          for (const [key, value] of Object.entries(d.attributes ?? {})) {
+            if (!key.startsWith('comment--') || !isObj(value) || typeof value.threadId !== 'string') continue;
+            const id = value.threadId;
+            const t = threads.get(id);
+            // A thread the map does not hold may still be in D1 (its Yjs half not applied yet, F23):
+            // its mark stays, orphaned (drawn as nothing); the map's repair opens it again (R2-M1).
+            const orphan = !(t instanceof Y.Map) || t.get('resolved') === true || t.get('deletedAt') !== undefined;
+            const want = commentMarkKey(id, orphan);
+            if (key !== want) fixes.push([at, len, { [key]: null, [want]: COMMENT_MARK_ATTRS(id, orphan) }]);
+          }
+          at += len;
+        }
+        for (const [from, len, attrs] of fixes) c.format(from, len, attrs);
       }
     }
   }

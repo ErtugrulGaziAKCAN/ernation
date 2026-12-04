@@ -346,6 +346,30 @@ body.resizing {
 .icon-button.open {
   background: var(--button-hover);
 }
+/* "Yorumlar" (Plan 6 Task 5): the speech bubble and, with open comments, their count beside it. */
+.icon-button.comments-button {
+  gap: 4px;
+  width: auto;
+  min-width: 28px;
+  padding: 0 6px;
+}
+.comments-count {
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-secondary);
+}
+
+/* The comments panel (Plan 6 Task 5, comments/CommentsPanel.tsx) beside the page, as the history panel. */
+.main:has(> .comments-panel) .page-scroll {
+  margin-right: var(--comments-panel-width);
+}
+.main > .comments-panel {
+  position: absolute;
+  top: var(--topbar-height);
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+}
 
 .row {
   position: relative;

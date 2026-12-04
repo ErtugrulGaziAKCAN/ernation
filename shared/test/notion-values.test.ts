@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeValue, type PropertyDef } from '../src/database';
+import { normalizeValue, type PropertyDef, type Schema } from '../src/database';
 import type { InlineContent } from '../src/blocks/types';
 import { fromNotionPropertyInput, fromNotionValue, rowValue, toNotionPage, toNotionProperty, toNotionValue, type NotionCtx, type NotionRowInput } from '../src/notion';
 import { CTX, DB, DS, EXPECTED, EXPECTED_SCHEMA, HIDDEN_DB, HIDDEN_PAGE, META, ORIGIN, P, PARENT_PAGE, PEOPLE, ROW, ROWS, SCHEMA } from './fixtures/notion-objects';
@@ -245,6 +245,27 @@ describe('toNotionProperty and fromNotionPropertyInput', () => {
     expect(JSON.stringify(toNotionProperty(P.hidden_rollup!, PCTX))).not.toMatch(/rollup_property/);
   });
 
+  it('a self relation pair names its partner (P7-R78: Bağımlı Olduğu ↔ Bunu Bekleyen); a self relation that is its own partner names itself', () => {
+    const SELF = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const schema = {
+      properties: [
+        { id: 'title', name: 'Ad', type: 'title', config: {} },
+        { id: 'deps0001', name: 'Bağımlı Olduğu', type: 'relation', config: { target: SELF, partner: 'wait0001', limit: null } },
+        { id: 'wait0001', name: 'Bunu Bekleyen', type: 'relation', config: { target: SELF, partner: 'deps0001', limit: null } },
+        { id: 'ilgi0001', name: 'İlgili', type: 'relation', config: { target: SELF, partner: 'ilgi0001', limit: null } },
+      ],
+      sub_items: null,
+    } as unknown as Schema;
+    const ctx = { dataSourceOf: (db: string) => db, schema, schemaOf: (db: string) => (db === SELF ? schema : null) };
+    const out = (id: string) => toNotionProperty(schema.properties.find((p) => p.id === id)!, ctx).relation;
+    expect(out('deps0001')).toEqual({ data_source_id: SELF, database_id: SELF, type: 'dual_property', dual_property: { synced_property_id: 'wait0001', synced_property_name: 'Bunu Bekleyen' } });
+    expect(out('wait0001')).toEqual({ data_source_id: SELF, database_id: SELF, type: 'dual_property', dual_property: { synced_property_id: 'deps0001', synced_property_name: 'Bağımlı Olduğu' } });
+    expect(out('ilgi0001')).toMatchObject({ dual_property: { synced_property_id: 'ilgi0001', synced_property_name: 'İlgili' } });
+    // Written back, the pair's input names the partner to make.
+    const r = fromNotionPropertyInput('Bağımlı Olduğu', toNotionProperty(schema.properties[1]!, ctx), ctx);
+    expect(r).toEqual({ ok: true, input: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: SELF }, two_way: true, partner_name: 'Bunu Bekleyen' } });
+  });
+
   it('an ISO currency maps to its Notion name, one without a Notion name to number', () => {
     const num = (format: string) => toNotionProperty({ ...P.number!, config: { ...(P.number!.config as object), format } } as PropertyDef, PCTX);
     expect(num('TRY')).toMatchObject({ number: { format: 'lira' } });
@@ -433,11 +454,14 @@ describe('rich text values keep hidden references (P7-R52)', () => {
 describe('url and files values name only pages the writer sees', () => {
   const W = { stored: null, visible: CTX.visible, origin: ORIGIN };
   const FILE = 'f0000000-0000-4000-8000-000000000001';
+  // A malformed value, or one without the writer's view (fail closed).
   const refused = { ok: false, code: 'invalid_property_value' };
+  // A well-formed address of a page the writer cannot see: one code for hidden references (P7-R87).
+  const hidden = { ok: false, code: 'hidden_reference_changed', params: { property: 'Adres' } };
 
   it('a url to an unseen page, however spelled, is refused; others are kept as written', () => {
     for (const url of [`/p/${HIDDEN_PAGE}`, `//ernation.example/p/${HIDDEN_PAGE}`, `http://ernation.example/./p/${HIDDEN_PAGE}`, `/api/files/${HIDDEN_PAGE}/${FILE}`]) {
-      expect(fromNotionValue(P.url!, { url }, W), url).toMatchObject(refused);
+      expect(fromNotionValue(P.url!, { url }, W), url).toEqual(hidden);
     }
     expect(fromNotionValue(P.url!, { url: `/p/${ROWS.other}` }, W)).toEqual({ ok: true, value: `/p/${ROWS.other}` });
     expect(fromNotionValue(P.url!, { url: `https://github.com/p/${HIDDEN_PAGE}` }, W)).toEqual({ ok: true, value: `https://github.com/p/${HIDDEN_PAGE}` });
@@ -451,7 +475,7 @@ describe('url and files values name only pages the writer sees', () => {
     const dashless = HIDDEN_PAGE.replace(/-/g, '');
     for (const url of [`/p/${HIDDEN_PAGE}`, `https://ernation.example./p/${dashless}`, `/api/files/${HIDDEN_PAGE}/${FILE}`, `/p/${ROWS.other}?peek=${HIDDEN_PAGE}`]) {
       expect(toNotionValue(P.url!, url, CTX), url).toEqual({ id: 'adres001', type: 'url', url: null });
-      expect(fromNotionValue(P.url!, { url }, W), url).toMatchObject(refused);
+      expect(fromNotionValue(P.url!, { url }, W), url).toEqual(hidden);
       expect(JSON.stringify(toNotionValue(P.files!, [{ name: 'gizli', url }, { name: 'açık', url: 'https://ornek.test/a.png' }], CTX))).not.toMatch(new RegExp(`${HIDDEN_PAGE}|${dashless}|gizli`));
     }
     expect(toNotionValue(P.files!, [{ name: 'gizli', url: `/api/files/${HIDDEN_PAGE}/${FILE}` }, { name: 'kendi', url: `/api/files/${ROWS.self}/${FILE}` }], CTX)).toEqual({
@@ -463,12 +487,21 @@ describe('url and files values name only pages the writer sees', () => {
     expect(fromNotionValue(P.url!, { url: `/p/${ROWS.other}?peek=${ROWS.third}` }, W)).toEqual({ ok: true, value: `/p/${ROWS.other}?peek=${ROWS.third}` });
   });
 
+  it('a file is given by its signed address when the context has one (P7-R76)', () => {
+    const path = `/api/files/${ROWS.self}/${FILE}`;
+    const signed = { url: `${ORIGIN}${path}?exp=1&sig=abc`, expiry_time: '2026-12-02T10:00:00.000Z' };
+    const ctx = { ...CTX, signedFile: (p: string) => (p === path ? signed : undefined) };
+    expect(toNotionValue(P.files!, [{ name: 'kendi', url: path }], ctx)).toMatchObject({ files: [{ name: 'kendi', type: 'file', file: signed }] });
+  });
+
   it('a file of an unseen page, or an external address of one, is refused', () => {
     const files = (f: unknown) => fromNotionValue(P.files!, { files: [f] }, W);
-    expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);
+    const hiddenFile = { ok: false, code: 'hidden_reference_changed', params: { property: P.files!.name } };
+    expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toEqual(hiddenFile);
+    // Not an uploaded file of this workspace: malformed, not hidden.
     expect(files({ name: 'a', type: 'file', file: { url: `https://elsewhere.example/api/files/${ROWS.self}/${FILE}` } })).toMatchObject(refused);
-    expect(files({ name: 'a', type: 'external', external: { url: `/p/${HIDDEN_PAGE}` } })).toMatchObject(refused);
-    expect(files({ name: 'a', type: 'external', external: { url: `//ernation.example/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);
+    expect(files({ name: 'a', type: 'external', external: { url: `/p/${HIDDEN_PAGE}` } })).toEqual(hiddenFile);
+    expect(files({ name: 'a', type: 'external', external: { url: `//ernation.example/api/files/${HIDDEN_PAGE}/${FILE}` } })).toEqual(hiddenFile);
     expect(files({ name: 'a', type: 'file', file: { url: `http://ernation.example/api/files/${ROWS.self}/${FILE}` } })).toEqual({ ok: true, value: [{ name: 'a', url: `/api/files/${ROWS.self}/${FILE}` }] });
     expect(files({ name: 'a', type: 'external', external: { url: `${ORIGIN}/api/files/${ROWS.self}/${FILE}` } })).toEqual({ ok: true, value: [{ name: 'a', url: `/api/files/${ROWS.self}/${FILE}` }] });
     expect(fromNotionValue(P.files!, { files: [{ name: 'a', type: 'external', external: { url: 'https://ornek.test/a.png' } }] })).toMatchObject(refused);

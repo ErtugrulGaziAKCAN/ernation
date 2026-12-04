@@ -42,8 +42,10 @@ export function notionUser(id: string, ctx: NotionCtx): NotionUser {
   return name === null ? { object: 'user', id } : { object: 'user', id, name };
 }
 
-/** An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object). */
+/** An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object): the signed one when the context has it (P7-R76). */
 export function notionFile(url: string, ctx: NotionCtx): { url: string; expiry_time: string } {
+  const signed = ctx.signedFile?.(url);
+  if (signed) return signed;
   return { url: ctx.origin.replace(/\/+$/, '') + url, expiry_time: new Date(ctx.now + HOUR).toISOString() };
 }
 
@@ -327,12 +329,13 @@ function writerView(ctx: Partial<NotionWriteCtx>): { visible(id: string): boolea
 
 /**
  * An address a url or files value stores: one of a page or file of this workspace (however
- * spelled) must name a page the writer sees, as rich text must (P7-R52); refused without the
- * writer's view. Unseen and unknown pages are refused alike.
+ * spelled) must name a page the writer sees, as rich text must (P7-R52). Unseen and unknown pages
+ * are refused alike, with rich text's code, `hidden_reference_changed` (P7-R87: one code for hidden
+ * references on /v1); without the writer's view the value is refused as malformed (fail closed).
  */
 function seenAddress(href: string, ctx: Partial<NotionWriteCtx>): void {
   const view = writerView(ctx) ?? bad();
-  if (unseenHref(href, view.origin, view.visible)) bad();
+  if (unseenHref(href, view.origin, view.visible)) throw new HiddenChanged();
 }
 
 /** A title's rich text as text: placeholders and references read as their text. */

@@ -127,7 +127,9 @@ export async function codeOf(res: Response): Promise<{ status: number; code: str
   const text = await res.text();
   let code: string | undefined;
   try {
-    code = (JSON.parse(text) as { code?: string }).code;
+    // A /v1 error is Notion's object: ErNation's own code rides in `ernation_code` (Plan 7).
+    const body = JSON.parse(text) as { code?: string; ernation_code?: string };
+    code = body.ernation_code ?? body.code;
   } catch {
     code = undefined;
   }

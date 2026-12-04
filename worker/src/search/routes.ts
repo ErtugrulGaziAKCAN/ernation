@@ -6,6 +6,7 @@ import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { SEARCH_MAX_LIMIT, searchPages } from './search';
+import { maskSnippets } from './snippets';
 
 /** Bytes of a search request body. */
 const MAX_BODY = 4096;
@@ -48,6 +49,8 @@ search.post('/', async (c) => {
   const parsed = INPUT.safeParse(body);
   if (!parsed.success) fail(400, 'invalid_request');
   const input: SearchInput = parsed.data;
-  const text = await searchPages(c.env.DB, me, input, 'rest', new URL(c.req.url).origin);
+  const found = await searchPages(c.env.DB, me, input, 'rest', new URL(c.req.url).origin);
+  // An access token reads snippets as MCP does: no address or id of a page it cannot see (P7-R65).
+  const text = me.via === 'session' ? found : await maskSnippets(c.env.DB, me, found);
   return c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });

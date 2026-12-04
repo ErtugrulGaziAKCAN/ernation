@@ -24,6 +24,12 @@ export function StatusBanner({ room }: { room: RoomView }) {
           <span>{m.editor.reconnecting}</span>
         </div>
       )}
+      {room.droppedOffline && (
+        <div className="editor-banner" role="status" data-testid="room-offline-dropped">
+          <TriangleAlert size={16} aria-hidden />
+          <span>{m.editor.offlineDropped}</span>
+        </div>
+      )}
       {room.tooLarge && (
         <div className="editor-banner" role="status" data-testid="room-too-large">
           <TriangleAlert size={16} aria-hidden />

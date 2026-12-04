@@ -37,9 +37,10 @@ describe('the error table', () => {
     for (const text of Object.values(sources)) {
       for (const m of text.matchAll(call)) for (const c of m[1]!.matchAll(/'([a-z][a-z0-9_]*)'/g)) used.add(c[1]!);
     }
-    // The shared database, view and Notion models (shared/src/database, shared/src/views, shared/src/notion) return codes
-    // that the Worker passes on as a value (`fail(status, r.code)`), so they never appear there as literals: count its refusals.
-    const model = import.meta.glob<string>(['../src/database/**/*.ts', '../src/views/**/*.ts', '../src/notion/**/*.ts'], { query: '?raw', import: 'default', eager: true });
+    // The shared database, view and Notion models (shared/src/database, shared/src/views, shared/src/notion) and the body
+    // edit planner (shared/src/blocks/markdown-edit.ts, Plan 7 Task 4) return codes that the Worker passes on as a value
+    // (`fail(status, r.code)`), so they never appear there as literals: count its refusals.
+    const model = import.meta.glob<string>(['../src/database/**/*.ts', '../src/views/**/*.ts', '../src/notion/**/*.ts', '../src/blocks/markdown-edit.ts'], { query: '?raw', import: 'default', eager: true });
     expect(Object.keys(model).length).toBeGreaterThan(3);
     for (const text of Object.values(model)) {
       for (const m of text.matchAll(/\brefuse\(\s*'([a-z][a-z0-9_]*)'|\bcode: '([a-z][a-z0-9_]*)'/g)) used.add((m[1] ?? m[2])!);

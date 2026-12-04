@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRef } from '../src/notion';
+import { parseRef, refsOfHref } from '../src/notion';
 
 // Plan 7 Task 2: ids and links as Notion clients and the skill write them. parseRef only parses
 // (P7-R14/F7); the Worker's resolveIds resolves.
@@ -39,11 +39,33 @@ describe('parseRef', () => {
     expect(parseRef('grv-012')).toEqual({ kind: 'unique', ref: 'GRV-12' });
   });
 
+  it('a prefix with hyphens (TCH-TST-12, P7-R78): the number is after the last hyphen', () => {
+    expect(parseRef('TCH-TST-12')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
+    expect(parseRef(' tch-tst-012 ')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
+    expect(parseRef('A1-2-3')).toEqual({ kind: 'unique', ref: 'A1-2-3' });
+    expect(parseRef('A-B-C-D-E-1')).toEqual({ kind: 'unique', ref: 'A-B-C-D-E-1' });
+    for (const s of ['-AB-1', 'AB--1', 'AB-', 'TCH-TST', 'ABCDEFGHIJK-1', 'A_B-1']) expect(parseRef(s), s).toBeNull();
+    // A prefix starts with a letter (P7-R92): dates and numbers are never row addresses.
+    for (const s of ['2026-11-19', '2024-12', '1AB-3', '12-5', '2026-11-19T10:00']) expect(parseRef(s), s).toBeNull();
+  });
+
   it('anything else → null', () => {
     expect(parseRef('hello')).toBeNull();
     expect(parseRef('')).toBeNull();
     expect(parseRef('41d12a4d760b818cb21ef9ac452e877')).toBeNull();
     expect(parseRef('https://evil.example/Merkez-41d12a4d760b818cb21ef9ac452e877e')).toBeNull();
     expect(parseRef('collection://nope')).toBeNull();
+  });
+});
+
+describe('refsOfHref (P7-R71)', () => {
+  const O = 'https://ernation.test';
+  const A = '11111111-1111-4111-8111-111111111111';
+  const B = '22222222-2222-4222-8222-222222222222';
+  it('every id a link carries counts: its page, a peeked row and any other query id; a view (?v=) names no page', () => {
+    expect(refsOfHref(`/p/${A}?peek=${B}`, O).sort()).toEqual([A, B]);
+    expect(refsOfHref(`${O}/p/${A}?satir=${B.replace(/-/g, '')}`, O).sort()).toEqual([A, B]);
+    expect(refsOfHref(`/p/${A}?v=${B}`, O)).toEqual([A]);
+    expect(refsOfHref(`https://baska.test/p/${A}?peek=${B}`, O)).toEqual([]);
   });
 });

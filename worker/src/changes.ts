@@ -1,4 +1,4 @@
-import { myAclsSql, myPrincipalsSql } from './acl/acl';
+import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
 
 // The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
 // server/sync.js). Every write appends its rows in the batch that makes the
@@ -7,7 +7,9 @@ import { myAclsSql, myPrincipalsSql } from './acl/acl';
 // have no gaps and no two writers get the same one.
 //
 // Kinds: create, update, move, trash, restore, gone (the page left this ACL),
-// favorite, acl (access changed: refetch the tree). acl_id says who may read a
+// favorite, acl (access changed: refetch the tree), left (a database row moved
+// out of its database, Plan 7 Task 4b: logged under the row's old ACL, so a
+// rows=1 reader drops it from that data source; P7-R97). acl_id says who may read a
 // row: an ACL id (t:, p:, c:) is read by everyone who can see that ACL's pages;
 // a principal (u:, w, tm:, to:) by everyone who holds it, so a person who just
 // lost access to a page still learns to refetch. A reader never gets the id of
@@ -47,6 +49,13 @@ export function insertChangesSql(select: string, by: Writer): string {
 }
 
 export type ChangeRow = [pageId: string, kind: string, aclId: string];
+
+/**
+ * Every kind the change log holds (the contract of spec §8, P7-R108; Atlas's mock is made from this
+ * list): when each is written is in the spec. `left` is stored as `left:<database id>` and answered
+ * as `left`.
+ */
+export const CHANGE_KINDS = ['create', 'update', 'move', 'gone', 'trash', 'restore', 'acl', 'favorite', 'workspace', 'row', 'computed', 'schema', 'left'] as const;
 
 /**
  * A statement appending `rows` by writer `by` (actor and connection) while
@@ -93,39 +102,107 @@ export const CHANGES_PAGE = 1000;
 
 /**
  * GET /api/changes?since=N as JSON text built by D1 (no re-encoding here):
- * {epoch, seq, more, changes:[{seq, page_id, kind}]}, at most CHANGES_PAGE
+ * {epoch, seq, more, inbox, changes:[{seq, page_id, kind}]}, at most CHANGES_PAGE
  * rows after `since`, only rows under an ACL the caller sees or a principal
  * they hold. `seq` is the last row's when there are more, else the latest
- * overall, so a client that sees few rows still advances. One D1 call.
+ * overall, so a client that sees few rows still advances. `inbox` is the caller's
+ * `users.inbox_seq` as the session lookup read it (`AuthUser.inbox_seq`, Plan 6 Task 7): it is in
+ * every answer, also when `seq` has not moved (notification writes do not move meta.seq), and a
+ * rise tells the client to refetch its Inbox. One D1 call.
  *
  * Read cost (R23): meta's epoch and seq are read first; the visibility query
  * runs only when the log has moved past `since`. An idle poll, the common
  * case, reads the two meta rows and nothing else (a client whose epoch
  * differs refetches its tree from the epoch it gets back).
+ *
+ * `rows` (GET /api/changes?since=N&rows=1, Plan 7 Task 3, P7-R8/F1, P7-R9/F2;
+ * Atlas's sync): database writes leave meta.seq alone (P4-R83 I5), so this
+ * mode moves with the log's top (`MAX(seq)`, one primary-key row) instead and
+ * returns it as `seq`; an idle poll still reads two rows. Each entry the
+ * caller can read names its data source when they can see its database: a row
+ * page's entry gains `"ds"` (its database's `COALESCE(data_source_id,
+ * page_id)`), an entry whose page is a database (the aggregated `row`,
+ * `computed`, `schema` with view writes, `acl` of a share) `"ds"` and
+ * `"db": true`. An entry whose page or database the caller cannot see carries
+ * neither (its `page_id` is "" when the page is hidden); template content is
+ * not listed at all (below). The join to
+ * `databases` runs only when the log has moved. The default mode (the web's
+ * tree sync) is unchanged.
+ *
+ * A row that left its database (Plan 7 Task 4b, P7-R97; Atlas Task 10's contract): a `left` entry,
+ * logged under the row's old ACL. In `rows=1` mode it carries `ds`, the data source the row left
+ * (when the reader can see that database), and `to_ds`, the data source the row is in now (when it
+ * is another database's row and the reader can see both). A consumer removes the id from `ds` and,
+ * with `to_ds`, mirrors it there; `page_id` is "" when the reader cannot see the row now (a sweep).
+ * The default poll answers `{ seq, page_id, kind: 'left' }` only.
+ *
+ * `top` (P7-R108): the raw top this mode follows, in every answer beside `seq`: `rows=1` the log's
+ * `MAX(seq)`, the default poll meta.seq (both already read: no extra row). `seq` never goes below
+ * the client's `since`; `top` does when the log was rolled back (a D1 restore, Time Travel), so a
+ * client that sees `top < since` refetches from scratch (the runbook bumps the epoch with every
+ * restore too, docs/KURULUM.md).
+ *
+ * Template content (P7-R68): the `rows=1` mode, and any poll by a token caller
+ * (`noTemplates`), leaves out every entry of a template page or a page under
+ * one, as of a page that does not exist. A web session's default poll keeps them.
  */
-export async function changesBody(db: D1Database, userId: string, since: number): Promise<string> {
+export async function changesBody(db: D1Database, userId: string, since: number, opts: { rows?: boolean; noTemplates?: boolean; inbox?: number } = {}): Promise<string> {
+  const rows = opts.rows === true;
+  const noTemplates = rows || opts.noTemplates === true;
+  const inbox = opts.inbox ?? 0;
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
-  const moved = 'CAST(s.value AS INTEGER) > ?2';
+  const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
+  const moved = `${top} > ?2`;
+  const shown = `p.acl_id IN (SELECT acl_id FROM my_acl)`;
+  // A row that left its database is logged as `left:<that database's id>` (pages/write.ts movePage,
+  // P7-R97): every poll answers the kind `left`, never the id in it.
+  const left = `substr(c.kind, 1, 5) = 'left:'`;
+  const kind = `CASE WHEN ${left} THEN 'left' ELSE c.kind END`;
+  // The data source of the entry's page as it is now, when the reader sees the page and its database.
+  const dsNow = `CASE WHEN NOT ${shown} THEN NULL
+                   WHEN p.kind = 'database' THEN COALESCE(d.data_source_id, p.id)
+                   WHEN p.kind = 'row' AND dp.under_template = 0 AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END`;
+  // rows=1: a row page's database (dp), the database row of the entry's database (d), and for a
+  // `left` entry the database the row left (lp, ld): `ds` names that one (when the reader sees it),
+  // `to_ds` the one the row is in now (when they see the row and it).
+  const picked = rows
+    ? `SELECT c.seq, ${kind} AS kind,
+              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
+              CASE WHEN ${left} THEN (CASE WHEN lp.acl_id IN (SELECT acl_id FROM my_acl) AND ${templateFreeSql('lp')} THEN COALESCE(ld.data_source_id, lp.id) END)
+                   ELSE ${dsNow} END AS ds,
+              CASE WHEN ${left} THEN ${dsNow} END AS to_ds,
+              ${shown} AND p.kind = 'database' AS isdb
+       FROM changes c LEFT JOIN pages p ON p.id = c.page_id
+         LEFT JOIN pages dp ON p.kind = 'row' AND dp.id = p.parent_id
+         LEFT JOIN databases d ON d.page_id = (CASE WHEN p.kind = 'database' THEN p.id ELSE dp.id END)
+         LEFT JOIN pages lp ON ${left} AND lp.id = substr(c.kind, 6) AND lp.kind = 'database'
+         LEFT JOIN databases ld ON ld.page_id = lp.id`
+    : `SELECT c.seq, ${kind} AS kind,
+              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id
+       FROM changes c LEFT JOIN pages p ON p.id = c.page_id`;
+  // Members with no value are left out (`json_remove` of a path that is not there does nothing).
+  const entry = rows
+    ? `json_remove(json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds, 'db', json('true'), 'to_ds', to_ds),
+         CASE WHEN ds IS NULL THEN '$.ds' ELSE '$.none' END, CASE WHEN isdb THEN '$.none' ELSE '$.db' END, CASE WHEN to_ds IS NULL THEN '$.to_ds' ELSE '$.none' END)`
+    : `json_object('seq', seq, 'page_id', page_id, 'kind', kind)`;
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
        picked AS MATERIALIZED (
-         SELECT c.seq, c.kind,
-                CASE WHEN p.acl_id IN (SELECT acl_id FROM my_acl) THEN c.page_id ELSE '' END AS page_id
-         FROM changes c LEFT JOIN pages p ON p.id = c.page_id
-         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)
+         ${picked}
+         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
          ORDER BY c.seq LIMIT ?3)
-     SELECT e.value AS epoch, CAST(s.value AS INTEGER) AS top,
+     SELECT e.value AS epoch, ${top} AS top,
             CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,
             CASE WHEN ${moved} THEN (SELECT MAX(seq) FROM picked) END AS last,
-            CASE WHEN ${moved} THEN (SELECT json_group_array(json_object('seq', seq, 'page_id', page_id, 'kind', kind) ORDER BY seq) FROM picked)
+            CASE WHEN ${moved} THEN (SELECT json_group_array(${entry} ORDER BY seq) FROM picked)
                  ELSE '[]' END AS rows
-     FROM meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
+     FROM meta e, ${rows ? '(SELECT COALESCE(MAX(seq), 0) AS v FROM changes) t' : 'meta s'} WHERE e.key = 'epoch'${rows ? '' : ` AND s.key = 'seq'`}`,
   ).bind(userId, since, CHANGES_PAGE).first<{ epoch: string; top: number; n: number; last: number | null; rows: string }>();
   const r = row!;
   const more = r.n === CHANGES_PAGE;
   const seq = more ? r.last! : Math.max(r.top, since);
-  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"changes":${r.rows}}`;
+  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"top":${r.top},"more":${more},"inbox":${inbox},"changes":${r.rows}}`;
 }
 
 /**

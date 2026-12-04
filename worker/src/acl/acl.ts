@@ -23,7 +23,21 @@ import { importCapSql, requireNotImported } from '../import/lock';
 //     `view` on it with 409 import_locked: it is read-only for everyone until the run closes.
 // An invisible page is a 404 on every route, never a 403.
 
-export type Caller = { id: string; role: Role };
+/** `via` (an AuthUser's): which credential proved the caller; absent or 'session' for the web session. */
+export type Caller = { id: string; role: Role; via?: 'session' | 'token' | 'oauth' };
+
+/**
+ * Template content and token callers (P7-R68): a template page and everything under it
+ * (`template`, `under_template`, P6-R68) do not exist for an access token or an AI connection
+ * (`/v1`, MCP, `/api` with a bearer token): every lookup by id answers as for a missing page (404,
+ * or left out), never 403. The web session keeps Plan 6's rules (owners and editors work on
+ * templates in the app). `pageAccess` applies it to every route and tool that names a page by
+ * id; SQL that lists or checks pages for such a caller adds `templateFreeSql`.
+ */
+export const hidesTemplates = (user: { via?: string }): boolean => user.via !== undefined && user.via !== 'session';
+
+/** SQL true when page alias `p` is no template content (`+`: never drives an index walk). */
+export const templateFreeSql = (p: string) => `(+${p}.template = 0 AND +${p}.under_template = 0)`;
 
 export { UUID };
 
@@ -229,26 +243,40 @@ export async function pageAccess(
   ]);
   const page = pageRes?.results[0] as PageInfo | undefined;
   if (!page) return { access: null, extra: rest };
+  // A token caller finds no template content (P7-R68): as a missing page. Writes riding in `extra`
+  // keep their own SQL guard (agentTemplateRule and the like), so none lands on one.
+  if (hidesTemplates(user) && (page.template || page.under_template)) return { access: null, extra: rest };
   const principals = principalsFrom(user, (memberRes?.results ?? []) as Membership[]);
-  let grants = (grantRes?.results ?? []) as Grant[];
-  let level: Level;
-  if (page.space_kind === 'private') {
-    if (page.acl_id.startsWith('c:')) {
-      // Shared by its owner (R13): the owner stays full; anyone else only through a u: grant.
-      level = page.space_id === user.id ? 'full' : effectiveLevel(grants, [`u:${user.id}`]);
-    } else {
-      // Implicit p: ACL: only the section's owner, always full; stored rows are ignored.
-      grants = [{ principal: `u:${page.space_id}`, level: 'full', name: null }];
-      level = page.space_id === user.id ? 'full' : 'none';
-    }
-  } else if (!page.ts_exists || page.ts_archived_at !== null) {
-    level = 'none';
-  } else {
-    level = effectiveLevel(grants, principals);
-  }
+  const { level, grants } = levelFrom(page, user, (grantRes?.results ?? []) as Grant[], principals);
+  // A page of the open import run is at most `view` (Plan 8 F6); `readLevel` keeps the reader's own.
   const capped = page.import_run !== null && rankOf(level) > rankOf('view') ? 'view' : level;
   return { access: { page, level: capped, readLevel: level, grants, principals }, extra: rest };
 }
+
+/**
+ * `pageAccess`'s rule: the caller's level on a page from its space, ACL, teamspace state, the ACL's
+ * grants and the caller's principals; and the grants that apply (an implicit `p:` ACL has its
+ * owner's only). Also for a route that reads these in its own statement (Plan 7 Task 5's blocks).
+ */
+export function levelFrom<G extends { principal: string; level: Level; name?: string | null }>(
+  page: { space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null },
+  user: { id: string },
+  stored: G[],
+  principals: string[],
+): { level: Level; grants: (G | Grant)[] } {
+  if (page.space_kind === 'private') {
+    // Shared by its owner (R13): the owner stays full; anyone else only through a u: grant.
+    if (page.acl_id.startsWith('c:')) return { level: page.space_id === user.id ? 'full' : effectiveLevel(stored, [`u:${user.id}`]), grants: stored };
+    // Implicit p: ACL: only the section's owner, always full; stored rows are ignored.
+    return { level: page.space_id === user.id ? 'full' : 'none', grants: [{ principal: `u:${page.space_id}`, level: 'full', name: null }] };
+  }
+  if (!page.ts_exists || page.ts_archived_at !== null) return { level: 'none', grants: stored };
+  return { level: effectiveLevel(stored, principals), grants: stored };
+}
+
+/** The caller's principals from their teamspace memberships (`teamspace_id`, `role`), as pageAccess reads them. */
+export const principalsOfMemberships = (user: Caller, memberships: { teamspace_id: string; role: string }[]): string[] =>
+  principalsFrom(user, memberships as Membership[]);
 
 /** The caller's level on a page; `none` for a missing page. One batched D1 call. */
 export async function levelOn(db: D1Database, user: Caller, pageId: string): Promise<Level> {
@@ -363,6 +391,33 @@ export function teamspaceRankSql(ts: string, uid: string): string {
 export async function visibleAclIds(db: D1Database, user: Caller): Promise<string[]> {
   const r = await db.prepare(`SELECT acl_id FROM (${myAclsSql('?1')})`).bind(user.id).all<{ acl_id: string }>();
   return r.results.map((x) => x.acl_id);
+}
+
+/**
+ * Which of `ids` (pages, databases, rows) user `uid` can see: the ones that exist and on which
+ * they hold a level above none (trashed or not). A missing id is never returned, so a missing page
+ * reads exactly as a hidden one (P7-R12/F5). Content reads mask, and content writes refuse, the
+ * references outside this set (Plan 7 Task 4). `noTemplates` (a token or AI caller, `hidesTemplates`):
+ * template content is left out too, as a missing page (P7-R68).
+ */
+export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+  return db
+    .prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .bind(JSON.stringify(ids), uid);
+}
+
+/**
+ * `visibleIdsStmt` with each visible page's title, kind and whether it has a body (Plan 7 Task 5: a
+ * sub-page, page link or inline database block shows its target's current title, a link names a page
+ * or a database, and a sub-page shows children when its page has a body).
+ */
+export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+  return db
+    .prepare(
+      `SELECT p.id, p.title, p.kind, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
+       FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
+    )
+    .bind(JSON.stringify(ids), uid);
 }
 
 /**

@@ -4,7 +4,7 @@ import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
 import { bearerToken, hasCapability, requireUser, sessionToken } from '../auth/session';
 import type { AppEnv } from '../env';
-import { IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
+import { EPOCH_HEADER, IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
 import { isImportLocked } from '../import/lock';
 import { room } from './page-room';
 
@@ -28,6 +28,9 @@ function forwarded(request: Request, identity: RoomIdentity): Request {
   }
   headers.set(IDENTITY_HEADER, identityHeader(identity));
   const url = new URL(request.url);
+  // Only a plain token passes: it is compared, never stored or echoed.
+  const epoch = url.searchParams.get('epoch');
+  if (epoch !== null && /^[0-9A-Za-z]{1,20}$/.test(epoch)) headers.set(EPOCH_HEADER, epoch);
   url.search = '';
   return new Request(url, { headers });
 }
@@ -59,6 +62,8 @@ rooms.get('/:id', async (c) => {
     comments: me.via !== 'token' || hasCapability(me, 'read_comments'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
+    // A token's socket writes as its connection: its body mentions use that connection's budget (P7-C1).
+    ...(me.connection ? { via: me.connection.id } : {}),
   };
   const res = await (await room(c.env, pageId)).fetch(forwarded(c.req.raw, identity));
   if (res.status !== 101 || !res.webSocket) return res;

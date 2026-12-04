@@ -214,6 +214,41 @@ describe('what goes', () => {
   });
 });
 
+/**
+ * What the largest purge spends on backlinks (Plan 6 Task 6, F37): its 1,998 `page_links` rows (one
+ * per row deleted) and one more statement over the set. Re-measured 2026-12-02: 7,047 written (was
+ * 5,049), ~71,300 read (was ~60,300), 4 D1 calls.
+ */
+const PURGE_LINKS_WRITTEN = 2_000;
+const PURGE_LINKS_READ = 8_000;
+
+describe('the container block index (Plan 7 Task 5)', () => {
+  it("purgeStatements deletes the purged pages' block_index rows (the button and the cron alike); other pages keep theirs", async () => {
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    const root = await pageFor([[owner, 'full']], 'Bloklu kök');
+    const child = await insertPage({ title: 'Bloklu alt', createdBy: owner.id, parent: root });
+    const kept = await pageFor([[owner, 'full']], 'Kalan');
+    const byCron = await pageFor([[owner, 'full']], 'Cronla');
+    const bodies: Record<string, ReturnType<typeof toggle>> = {};
+    for (const id of [root, child, kept, byCron]) {
+      bodies[id] = toggle();
+      expect((await send('PUT', `/api/pages/${id}/content`, owner, { mode: 'replace', blocks: [bodies[id]] })).status).toBe(200);
+    }
+    const rows = (id: string) => count('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?', id);
+    expect([await rows(root), await rows(child), await rows(kept), await rows(byCron)]).toEqual([1, 1, 1, 1]);
+    await trash(owner, root);
+    expect((await purge(owner, root)).status).toBe(200);
+    expect([await rows(root), await rows(child), await rows(kept)]).toEqual([0, 0, 1]);
+    // The daily cron's purge runs the same statements.
+    await trash(owner, byCron);
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now() - 31 * 86_400_000, byCron).run();
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), e as never);
+    expect(await exists(byCron)).toBe(false);
+    expect(await rows(byCron)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM block_index WHERE block_id = ?', bodies[kept]!.id)).toBe(1);
+  });
+});
+
 describe('limits (free plan)', () => {
   it(`a subtree over PURGE_MAX_PAGES (${PURGE_MAX_PAGES}) is refused (413) and left to the cron; nothing is deleted`, async () => {
     const page = await pageFor([[owner, 'full']], 'Çok büyük');
@@ -229,6 +264,12 @@ describe('limits (free plan)', () => {
   it('the largest subtree: rows written, rows read and D1 calls within the measured bounds (spec §12)', async () => {
     const page = await pageFor([[owner, 'full']], 'En büyük');
     await bulkUnder(page, PURGE_MAX_PAGES - 1);
+    // Backlinks (Plan 6 Task 6, F37): every page links to the root, and a page outside to each of them.
+    const outside = await pageFor([[owner, 'full']], 'Dışarıdan bağlanan');
+    await e.DB.prepare(
+      `INSERT INTO page_links (from_id, to_id) SELECT id, ?1 FROM pages WHERE parent_id = ?1 UNION ALL SELECT ?2, id FROM pages WHERE parent_id = ?1`,
+    ).bind(page, outside).run();
+    expect(await count('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?1 OR from_id = ?2', page, outside)).toBe(2 * (PURGE_MAX_PAGES - 1));
     await trash(owner, page);
     const counting = countingDb(e.DB);
     const ctx = createExecutionContext();
@@ -240,10 +281,12 @@ describe('limits (free plan)', () => {
     // Measured 2026-12-01 (fix round 1): 5,049 rows written, ~52,300 read, 4 D1 calls (session, purge batch, the drain's two).
     // Re-measured 2026-12-02 with comment_threads in purgeStatements (Plan 6 Task 3, F37): 5,049 written
     // (no thread rows here), ~60,300 read (each statement walks the 1,000-page set again), 4 D1 calls.
-    expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500);
-    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000);
+    // Re-measured with block_index in purgeStatements (Plan 7 Task 5): the delete probes its page index per page, no measurable read.
+    expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500 + PURGE_LINKS_WRITTEN);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000 + PURGE_LINKS_READ);
     expect(counting.calls()).toBeLessThanOrEqual(4);
     expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?`, page)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?1 OR from_id = ?2', page, outside)).toBe(0);
     // The rooms the request could not drain wait for the cron.
     expect(await count('SELECT COUNT(*) AS n FROM room_purge_queue')).toBeGreaterThan(0);
     await e.DB.prepare('DELETE FROM room_purge_queue').run();
@@ -501,6 +544,9 @@ describe('fix round 1: relation values lose the deleted rows (PR8-R1 e)', () => 
     expect(await exists(b2!)).toBe(false);
     expect((await props(a1!))[bag]).toEqual([b3]);
     expect((await props(c1!))[tek]).toBeUndefined();
+    // The cron also started the search backfill (migrations leave meta.backfill not done): it would
+    // step every second over this file's thousands of pages, its alarms landing in later tests.
+    await stopBackfill();
   });
 });
 
@@ -530,6 +576,14 @@ function failingCleanupDb(real: D1Database, seen: { n: number }): D1Database {
       const v = Reflect.get(target, key);
       return typeof v === 'function' ? v.bind(target) : v;
     },
+  });
+}
+/** Ends the search backfill a cron run started (meta.backfill 'done', no step due) and sets the DO's alarm from what is left. */
+async function stopBackfill() {
+  await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key = 'backfill'`).run();
+  await runInDurableObject(workspaceStub(), async (inst: Workspace, state) => {
+    await state.storage.delete(['backfill_at', 'backfill_tries']);
+    await (inst as unknown as { schedule(): Promise<void> }).schedule();
   });
 }
 /** Runs the DO's alarm with the cleanup retry made due now. */
@@ -631,6 +685,8 @@ describe('fix round 2 (PR8-R2)', () => {
     const rel = pid(sa, 'Bağ');
     expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [rel]: [b1, b2] } })).status).toBe(200);
     const seen = { n: 0 };
+    // No other timed job of the DO (a backfill step) may fire while the alarm is checked (CI flake, 2026-12-02).
+    expect(await runInDurableObject(workspaceStub(), (_i: Workspace, st) => st.storage.get('backfill_at'))).toBeUndefined();
     await withDoDb(failingCleanupDb(e.DB, seen), async () => {
       await trash(owner, b1!);
       // The purge itself stands; only the cleanup waits.

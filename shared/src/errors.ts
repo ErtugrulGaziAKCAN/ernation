@@ -70,6 +70,7 @@ export const ERRORS = {
   missing_version: 'Notion-Version başlığı gerekli.',
   unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
   invalid_request_url: 'Böyle bir API adresi yok.',
+  single_data_source: "Bir veritabanında tek veri kaynağı olabilir (birden çok kaynak Aşama 2'de).",
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
@@ -140,7 +141,7 @@ export const ERRORS = {
   purge_not_whole: 'Bu sayfanın altındaki bazı sayfalar çöp kutusunda değil; kalıcı olarak silinemez. Önce onları taşıyın ya da çöpe atın.',
   purge_too_large: 'Kalıcı olarak silmek için çok büyük: en çok {max} sayfa ya da satır. Çöp kutusu onu 30 gün sonra kendiliğinden siler.',
   position_full: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.',
-  rows_not_supported: 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.',
+  template_not_movable: 'Şablonlar veritabanında kalır; dışarı taşınamaz.',
   invalid_title: 'Geçersiz başlık.',
   title_too_long: 'Başlık en fazla {max} karakter olabilir.',
   invalid_cover: 'Geçersiz kapak.',
@@ -156,6 +157,18 @@ export const ERRORS = {
   content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
   invalid_content: 'İçerik okunamadı.',
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  // Anchor and match edits of a page body (Plan 7 Task 4, shared/src/blocks/markdown-edit.ts)
+  anchor_not_found: '“{anchor}” ile başlayan blok bulunamadı.',
+  anchor_ambiguous: '“{anchor}” birden çok yerde geçiyor; daha uzun bir parça verin.',
+  match_not_found: 'Değiştirilecek metin bulunamadı.',
+  match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
+  too_many_edits: 'Bir istekte en çok {max} değişiklik yapılabilir; daha küçük parçalara bölün.',
+  room_busy: 'Bu sayfa şu an çok sayıda yapay zekâ düzenlemesi alıyor; {seconds} sn sonra yeniden deneyin. Sayfayı açık düzenleyen kişiler etkilenmez.',
+  hidden_placeholder_in_body: 'Gövde “Erişilemeyen sayfa” yer tutucusu içeriyor; yer tutucular yalnız oldukları yerde kalabilir (insert ya da update ile); yeni gövdeye koymayın.',
+  content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
+  // The Notion-shaped API's pages (Plan 7 Task 4)
+  not_a_page: 'Bu bir veritabanı; sayfa değil.',
+  workspace_parent: 'ErNation’da sayfa bir teamspace’te ya da bir sayfanın altında durur; teamspace’e taşımak için uygulamayı ya da MCP move-pages aracını kullanın.',
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 
@@ -179,9 +192,14 @@ export const ERRORS = {
   text_too_long: 'Bir metin parçası en çok {max} karakter olabilir.',
   invalid_rich_text: 'Zengin metin geçersiz.',
   hidden_reference_changed: '“{property}” göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın.',
+  // Notion-shaped blocks (/v1/blocks, Plan 7 Task 5)
+  block_not_found: 'Blok bulunamadı.',
+  invalid_block: 'Blok geçersiz.',
+  too_many_blocks: 'Bir istekte en çok {max} blok gönderilebilir.',
+  table_has_merged_cells: 'Birleştirilmiş hücreleri olan bir tablo API ile değiştirilemez.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
-  invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
+  invalid_unique_id_prefix: 'Önek harfle başlar; en çok 10 büyük harf, rakam ve kısa çizgidir, kısa çizgiyle bitemez.',
 
   // Databases: pages and schema changes (worker/src/databases)
   not_a_database: 'Bu sayfa bir veritabanı değil.',
@@ -248,6 +266,13 @@ export const ERRORS = {
   invalid_file: 'Dosya yüklenemedi.',
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
+
+  // Staged uploads (Plan 7 Task 7: POST /v1/file_uploads)
+  upload_not_found: 'Yükleme bulunamadı.',
+  upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
+  upload_not_ready: 'Dosya henüz gönderilmedi.',
+  file_urls_unavailable: 'Dosya indirme adresleri şu an verilemiyor: sunucuda imza anahtarı (FILE_URL_SECRET) tanımlı değil; çalışma alanı sahibine bildirin.',
+  upload_quota: 'Bekleyen yüklemeleriniz en çok {max} MB olabilir; önce onları ekleyin ya da bir saat bekleyin.',
 
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
   thread_not_found: 'Yorum dizisi bulunamadı.',

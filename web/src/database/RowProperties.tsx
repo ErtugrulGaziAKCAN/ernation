@@ -1,9 +1,11 @@
 import { layoutSections, normalizeLayout, type PropertyDef } from '@ernation/shared';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, type DbRow, type RowProperties as RowRead, type TreePage } from '../api';
+import { api, ApiError, type DbRow, type RowProperties as RowRead, type TreePage } from '../api';
+import { hasCommentValue, propertyTakesComments, setPropertySlot, setRowSchema } from '../comments/comment-state';
 import { getLocale, useT } from '../i18n';
 import { usePageState } from '../page/page-state';
+import { loadOffTree } from '../shell/off-tree';
 import type { CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
 import { rememberTitles } from './cells/RelationCell';
@@ -22,6 +24,9 @@ import './database.css';
 // header, under the title; then the sections (the first, unnamed one holds the properties in no
 // section), a relation set to "table" as a table of its rows (RelationView); properties hidden
 // always or when empty fold under "{n} alan daha". A `views` notice (a layout write) reads it again.
+// Plan 6 Task 5: every property that takes comments (not the title, nothing computed) has a place
+// for its comment button (PropertyComments, drawn by the row's editor: an icon on hover, its open
+// count when it has threads); the schema's names and order go to the comments panel.
 
 export function RowProperties({ page }: { page: TreePage }) {
   const m = useT();
@@ -37,9 +42,16 @@ export function RowProperties({ page }: { page: TreePage }) {
     // GET …/properties answers both the schema and the row: one read serves the pair the store asks for.
     let stash: RowRead | null = null;
     let seesDatabase = false;
-    // Related pages' titles come with the row (P4-R76).
+    // Related pages' titles come with the row (P4-R76). A row moved out of its database meanwhile
+    // (Plan 7 Task 4b) is a page now: its page is read again, and the view shows it as one.
     const read = () =>
-      api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r));
+      api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then(
+        (r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r),
+        (e: unknown) => {
+          if (e instanceof ApiError && e.code === 'not_a_row') void loadOffTree(page.id, true);
+          throw e;
+        },
+      );
     let made: DbStore | null = null;
     made = createDbStore(dbId, {
       database: async () => {
@@ -80,6 +92,11 @@ export function RowProperties({ page }: { page: TreePage }) {
   const row = state.rows.find((r) => r.id === page.id);
   const schema = state.info?.schema;
   const props = schema?.properties.filter((p) => p.type !== 'title') ?? [];
+  const names = useMemo(() => schema?.properties.map((p) => ({ id: p.id, name: p.name })) ?? null, [schema]);
+  useEffect(() => {
+    setRowSchema(page.id, names);
+    return () => setRowSchema(page.id, null);
+  }, [page.id, names]);
   if (!row || !schema || !props.length) return null;
   // A template's values need `edit` on its database (Plan 6 Task 8).
   const editable = rowEditable(row) && !detail?.trashed_at && !detail?.locked && (!detail?.template || row.level === 'edit' || row.level === 'full');
@@ -87,7 +104,7 @@ export function RowProperties({ page }: { page: TreePage }) {
   const { pinned, sections, hidden } = layoutSections(schema, layout, row.values);
   const write = (k: string, v: unknown) => void store.write(row.id, { [k]: v });
   const item = (p: PropertyDef) => (
-    <PropertyRow key={p.id} prop={p} row={row} ctx={ctx} editable={editable} table={layout.relations[p.id] === 'table'} target={targets.current[p.id] ?? null} onWrite={write} />
+    <PropertyRow key={p.id} pageId={page.id} prop={p} row={row} ctx={ctx} editable={editable} table={layout.relations[p.id] === 'table'} target={targets.current[p.id] ?? null} onWrite={write} />
   );
 
   return (
@@ -102,6 +119,7 @@ export function RowProperties({ page }: { page: TreePage }) {
               <div className="row-prop-value">
                 <PropertyCell prop={p} row={row} ctx={ctx} place="page" editable={editable} onWrite={write} />
               </div>
+              <PropertyCommentSlot pageId={page.id} prop={p} row={row} />
             </div>
           ))}
         </section>
@@ -134,7 +152,7 @@ export function RowProperties({ page }: { page: TreePage }) {
 }
 
 /** One property of the row page: its name and its value, a relation shown as a table under the layout's choice. */
-function PropertyRow(props: { prop: PropertyDef; row: DbRow; ctx: CellCtx; editable: boolean; table: boolean; target: string | null; onWrite(k: string, v: unknown): void }) {
+function PropertyRow(props: { pageId: string; prop: PropertyDef; row: DbRow; ctx: CellCtx; editable: boolean; table: boolean; target: string | null; onWrite(k: string, v: unknown): void }) {
   const { prop, row } = props;
   return (
     <div className={`row-prop${props.table ? ' row-prop-table' : ''}`} data-property={prop.id}>
@@ -148,6 +166,21 @@ function PropertyRow(props: { prop: PropertyDef; row: DbRow; ctx: CellCtx; edita
           <PropertyCell prop={prop} row={row} ctx={props.ctx} place="page" editable={props.editable} onWrite={props.onWrite} />
         )}
       </div>
+      <PropertyCommentSlot pageId={props.pageId} prop={prop} row={row} />
     </div>
   );
+}
+
+/** Where a property's comment button goes (the row's editor draws it there, PropertyComments); nothing for a property that takes no comments. */
+export function PropertyCommentSlot({ pageId, prop, row }: { pageId: string; prop: PropertyDef; row: DbRow }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const takes = propertyTakesComments(prop);
+  const hasValue = hasCommentValue(row.values[prop.id]);
+  // A property that stops taking comments (its type changed to a computed one) drops its place (review round 1, finding 8).
+  useEffect(() => {
+    const el = ref.current;
+    setPropertySlot(pageId, prop.id, el && takes ? { el, hasValue } : null);
+  }, [pageId, prop.id, hasValue, takes]);
+  useEffect(() => () => setPropertySlot(pageId, prop.id, null), [pageId, prop.id]);
+  return takes ? <span ref={ref} className="row-prop-comments" data-testid="row-prop-comments" /> : null;
 }

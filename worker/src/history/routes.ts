@@ -2,10 +2,10 @@ import { MAX_CONTENT_JSON_BYTES, type Level } from '@ernation/shared';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import { Hono } from 'hono';
-import { checkLevel, checkReadLevel, pageAccess } from '../acl/acl';
+import { checkLevel, checkReadLevel, pageAccess, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
-import { requireUser } from '../auth/session';
-import type { AppEnv } from '../env';
+import { requireUser, type AuthUser } from '../auth/session';
+import type { AppEnv, Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { room, type RestoreRefusal } from '../rooms/page-room';
 
@@ -66,7 +66,7 @@ export function hexBytes(hex: string): Uint8Array {
 }
 
 /** The level history needs: `edit` on a database (P4-R16), the content-write level on a page. */
-const levelFor = (access: { page: { kind: string } } | null): Level => (access?.page.kind === 'database' ? 'edit' : 'edit_content');
+export const levelFor = (access: { page: { kind: string } } | null): Level => (access?.page.kind === 'database' ? 'edit' : 'edit_content');
 
 type VersionRow = { id: string; at: number; kind: 'auto' | 'restore'; restored_from: string | null; restored_from_at: number | null; actors: string };
 
@@ -83,8 +83,27 @@ history.get('/:id/history', async (c) => {
   const me = await requireUser(c);
   const limit = intParam(c.req.query('limit'), 1, MAX_LIMIT, DEFAULT_LIMIT);
   const before = intParam(c.req.query('before'), 1, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
-  const pageId = c.req.param('id');
-  const db = c.env.DB;
+  const { versions, next } = await listVersions(c.env.DB, me, c.req.param('id'), { before, limit });
+  return c.json({ versions, next });
+});
+
+/** A version as the history list gives it. */
+export type VersionOut = { id: string; at: number; actors: { id: string; name: string }[]; kind: 'auto' | 'restore'; restored_from: string | null; restored_from_at: number | null };
+
+/**
+ * A page's versions, newest first, `limit` (1–50) before `before` (ms), with the editors' names, and
+ * `next` (the `before` of the next page, null at the beginning). The content-write level (a database:
+ * `edit`). `agent`: MCP's rule (P7-R57): a template and template content are 404 page_not_found, as a
+ * hidden page. One D1 batch (`pageAccess` plus the rows).
+ */
+export async function listVersions(
+  db: D1Database,
+  me: AuthUser,
+  pageId: string,
+  opts: { before?: number; limit?: number; agent?: boolean } = {},
+): Promise<{ versions: VersionOut[]; next: number | null; access: PageAccess }> {
+  const limit = opts.limit ?? DEFAULT_LIMIT;
+  const before = opts.before ?? Number.MAX_SAFE_INTEGER;
   // One row more than asked: whether there is a next page. A restore row keeps its source's time
   // (0015), so its label outlives thinning; names are read through `users` (an id without a user keeps '').
   const rows = db.prepare(
@@ -95,11 +114,12 @@ history.get('/:id/history', async (c) => {
      WHERE h.page_id = ?1 AND h.at < ?2 ORDER BY h.at DESC, h.id DESC LIMIT ?3`,
   ).bind(pageId, before, limit + 1);
   const { access, extra } = await pageAccess(db, me, pageId, [rows]);
+  if (opts.agent) agentPage(access);
   // A read: the import lock caps writes only (P8-R74).
-  checkReadLevel(access, levelFor(access));
+  const checked = checkReadLevel(access, levelFor(access));
   const found = (extra[0]?.results ?? []) as VersionRow[];
   const shown = found.slice(0, limit);
-  return c.json({
+  return {
     versions: shown.map((r) => ({
       id: r.id,
       at: r.at,
@@ -109,8 +129,14 @@ history.get('/:id/history', async (c) => {
       restored_from_at: r.restored_from_at,
     })),
     next: found.length > limit ? shown.at(-1)!.at : null,
-  });
-});
+    access: checked,
+  };
+}
+
+/** MCP's rule for version reads and restores (P7-R57): a template or content under one answers as a page that does not exist. */
+export function agentPage(access: PageAccess | null): void {
+  if (access && access.level !== 'none' && (access.page.template || access.page.under_template)) fail(404, 'page_not_found');
+}
 
 history.get('/:id/history/:vid', async (c) => {
   const me = await requireUser(c);
@@ -156,15 +182,23 @@ history.post('/:id/history/:vid/restore', async (c) => {
   const me = await requireUser(c);
   requireJson(c);
   await jsonBody(c, 1024);
-  const pageId = c.req.param('id');
-  const vid = c.req.param('vid');
-  const db = c.env.DB;
+  return c.json(await restoreVersion(c.env, me, c.req.param('id'), c.req.param('vid')));
+});
+
+/**
+ * Restores version `vid` of page `pageId` (the route above; MCP restore-version with `agent`, which
+ * refuses templates and template content as 404, P7-R57). The rules of the route's comment; answers
+ * a page's `{ edited_at, state }` or a database's `{ restored, trashed, recreated, skipped }`.
+ */
+export async function restoreVersion(env: Env, me: AuthUser, pageId: string, vid: string, opts: { agent?: boolean } = {}): Promise<unknown> {
+  const db = env.DB;
   const now = Date.now();
   const recent = db.prepare(
     `SELECT COUNT(*) AS n, MIN(at) AS first FROM history WHERE page_id = ?1 AND kind = 'restore' AND at > ?2 AND actors = ?3`,
   ).bind(pageId, now - HOUR_MS, JSON.stringify([me.id]));
   const exists = db.prepare('SELECT 1 AS ok FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
   const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [recent, exists] : [recent]);
+  if (opts.agent) agentPage(access);
   const checked = requireLive(access, levelFor(access));
   // A database template's body: `edit` and the web session (P6-R65 I1).
   requireTemplateWrite(me, checked);
@@ -176,8 +210,8 @@ history.post('/:id/history/:vid/restore', async (c) => {
     const retryAfter = Math.max(1, Math.ceil(((used.first ?? now) + HOUR_MS - now) / 1000));
     fail(429, 'restore_limited', { params: { max: RESTORES_PER_HOUR }, headers: { 'Retry-After': String(retryAfter) } });
   }
-  if (page.kind === 'database') return c.json(unwrap(await workspace(c.env).restore(callerOf(me), page.id, vid)));
-  const r = await (await room(c.env, page.id)).restore(vid, me.id);
+  if (page.kind === 'database') return unwrap(await workspace(env).restore(callerOf(me), page.id, vid));
+  const r = await (await room(env, page.id)).restore(vid, me.id);
   if (!r.ok) fail(STATUS[r.code], r.code);
-  return c.json({ edited_at: r.editedAt, state: r.state });
-});
+  return { edited_at: r.editedAt, state: r.state };
+}

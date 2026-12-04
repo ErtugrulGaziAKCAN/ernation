@@ -223,7 +223,8 @@ function scoped(rows: readonly QueryRow[], parent: Map<string, string | null>, s
  * hide groups and their rows, drop empty groups, order the rest; `max_groups` and
  * `max_sub_groups` cut what is left (`groups_truncated`, `sub_groups_truncated`). A calendar's
  * `range` and `no_date` (Plan 5 Task 13) keep rows as the filter does, on the same masked rows.
- * Templates (`template: true`) are left out before anything runs.
+ * Templates (`template: true`) are left out before anything runs. `flat` (Notion's keyset listing):
+ * the passing rows in one sorted list, ties by id, no context ancestors (see QueryOptions).
  */
 export function runQuery(schema: Schema, all: readonly QueryRow[], q: Query, ctx: QueryCtx, opts: QueryOptions = {}): QueryResult {
   // A template (Plan 6 Task 8, F10) is no row of any view, count, calculation, group, chart or calendar.
@@ -237,7 +238,17 @@ export function runQuery(schema: Schema, all: readonly QueryRow[], q: Query, ctx
   const pass = (r: QueryRow) => (matches === null || matches(r)) && (search === null || search(r)) && (window === null || window(r));
 
   let ordered: { row: QueryRow; context: boolean }[];
-  if (schema.sub_items === null) {
+  if (opts.flat) {
+    // Notion's listing: passing rows only (a sub-item's context ancestors are left out), one sort.
+    let kept: QueryRow[];
+    if (schema.sub_items === null) kept = rows.filter(pass);
+    else {
+      const shown = scoped(rows, parentsOf(rows), q.sub_items ?? 'parents_and_children', pass);
+      kept = rows.filter((r) => shown.get(r.id) === false);
+    }
+    kept.sort(rowComparator(props, q.sorts ?? [], kept, ctx, true));
+    ordered = kept.map((row) => ({ row, context: false }));
+  } else if (schema.sub_items === null) {
     const kept = rows.filter(pass);
     kept.sort(rowComparator(props, q.sorts ?? [], kept, ctx));
     ordered = kept.map((row) => ({ row, context: false }));

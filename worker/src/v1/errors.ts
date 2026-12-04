@@ -63,9 +63,9 @@ export function toNotionError(status: number, code: string, params?: ErrorParams
 export const V1_HEADERS = { 'notion-version': NOTION_VERSION, 'cache-control': 'no-store' } as const;
 
 /** A /v1 error response: Notion's error object with the /v1 headers (and `headers`, such as Retry-After). */
-export function notionErrorResponse(status: number, code: string, params?: ErrorParams, headers: Record<string, string> = {}): Response {
+export function notionErrorResponse(status: number, code: string, params?: ErrorParams, headers: Record<string, string> = {}, extra: Record<string, unknown> = {}): Response {
   const error = toNotionError(status, code, params);
-  return new Response(JSON.stringify(error), {
+  return new Response(JSON.stringify({ ...error, ...extra }), {
     status: error.status,
     headers: { 'content-type': 'application/json; charset=UTF-8', ...V1_HEADERS, ...headers },
   });
@@ -82,7 +82,7 @@ export async function v1OnError(err: Error, _c: Context): Promise<Response> {
     return notionErrorResponse(500, 'unexpected');
   }
   const res = err.getResponse();
-  let body: { code?: unknown; params?: unknown } = {};
+  let body: { code?: unknown; params?: unknown; edited_at?: unknown; current_markdown?: unknown } = {};
   try {
     body = (await res.json()) as typeof body;
   } catch {
@@ -91,7 +91,12 @@ export async function v1OnError(err: Error, _c: Context): Promise<Response> {
   const code = typeof body.code === 'string' ? body.code : 'unexpected';
   const params = body.params && typeof body.params === 'object' ? (body.params as ErrorParams) : undefined;
   const retry = res.headers.get('retry-after');
-  return notionErrorResponse(res.status, code, params, retry ? { 'retry-after': retry } : {});
+  // A body conflict carries what to merge into (ErNation extensions, as `ernation_code`): the body's
+  // time `if_unchanged_since` takes and its markdown as the caller may see it (P7-R67).
+  const extra: Record<string, unknown> = {};
+  if (typeof body.edited_at === 'string') extra.edited_at = body.edited_at;
+  if (typeof body.current_markdown === 'string') extra.current_markdown = body.current_markdown;
+  return notionErrorResponse(res.status, code, params, retry ? { 'retry-after': retry } : {}, extra);
 }
 
 /** `v1.notFound` (and the app's 404 under /v1): an address the API does not have. */
