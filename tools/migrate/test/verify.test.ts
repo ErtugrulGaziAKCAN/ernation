@@ -6,6 +6,7 @@ import { type ReportItem } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
 import { mapOptionId } from '../src/transform/options';
 import { compare, type CompareResult, type Probe } from '../src/verify/compare';
+import { sweepStatus } from '../src/load/delta';
 import { readAccepted, verdict, writeReport } from '../src/verify/report';
 import { id, IDS, PROP, RELATED, text } from './fixtures/workspace';
 
@@ -15,7 +16,7 @@ import { id, IDS, PROP, RELATED, text } from './fixtures/workspace';
 // read-backs (manifest, values). Each test changes the mirror or the workspace in one way.
 // Nothing here reaches a network, the Keychain, Notion or a real ErNation.
 
-import { AT_READ, ERN, extended, extracted, KEY, kinds, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, runAll, RUNS, serve, setDir } from './verify-fixture';
+import { AT_READ, ERN, extended, extracted, KEY, kinds, mirror, OPT, ORIGIN, PROPS, READ, rowOf, run, runAll, RUNS, serve, setDir, sweepDone } from './verify-fixture';
 
 let base: string;
 let dir: string;
@@ -62,6 +63,48 @@ describe('verify', () => {
     expect(verdict(r, { accepted: [] }).problems).toContain('fark: 1');
     expect(verdict(r, { accepted: [{ what: 'property:dropped', objects: [`${IDS.database}:${PROP.related}`], by: 't', at: 't' }] }).problems).not.toContain('fark: 1');
     expect(verdict(r, { accepted: [{ what: 'property:dropped', objects: [`${IDS.database}:başka`], by: 't', at: 't' }] }).problems).toContain('fark: 1');
+  });
+
+  // P8-R103 round 3 (B): a renamed property or a relabelled option is a difference.
+  it('a renamed property, a relabelled option and a dropped option are schema diffs', async () => {
+    await extracted(extended().ws);
+    const m = mirror();
+    expect((await run(m)).diffs).toEqual([]);
+    type Def = { id: string; name: string; config?: { options?: { id: string; name: string }[] } };
+    const props = (m.notion.get(IDS.database)!.schema as { properties: Def[] }).properties;
+    const tags = props.find((p) => p.id === PROPS.tags)!;
+    const state = props.find((p) => p.id === PROPS.state)!;
+    tags.name = 'Başka ad';
+    tags.config!.options![0]!.name = 'Yeni etiket';
+    state.config!.options = [];
+    const r = await run(m);
+    const schema = r.diffs.filter((d) => d.kind === 'schema');
+    expect(schema.map((d) => [d.property, d.notion])).toEqual(
+      expect.arrayContaining([
+        [PROPS.tags, 'name:Etiketler'],
+        [PROPS.tags, expect.stringMatching(/^option:.*:Bir$/)],
+        [PROPS.state, `option:${OPT.open}`],
+      ]),
+    );
+    expect(schema.length).toBe(3);
+    expect(verdict(r, { accepted: [] }).exitCode).not.toBe(0);
+  });
+
+  // P8-R103 round 3 (C): a root page is in its own space.
+  it('a root in the wrong teamspace or another person\'s private space is a parent diff', async () => {
+    await extracted(extended().ws);
+    const m = mirror();
+    expect((await run(m)).diffs).toEqual([]);
+    expect(m.notion.get(IDS.root)!.parent).toEqual({ kind: 'teamspace', id: IDS.teamspace });
+    expect(m.notion.get(IDS.private)!.parent).toEqual({ kind: 'private', id: ERN.ayse });
+    m.notion.get(IDS.root)!.parent = { kind: 'teamspace', id: id(0x9999) };
+    m.notion.get(IDS.private)!.parent = { kind: 'private', id: ERN.bora };
+    const r = await run(m);
+    expect(r.diffs.map((d) => [d.kind, d.page]).sort()).toEqual([['parent', IDS.private], ['parent', IDS.root]].sort());
+    // A teamspace for a private root, and a private space for a teamspace root, are wrong too.
+    m.notion.get(IDS.root)!.parent = { kind: 'private', id: ERN.ayse };
+    m.notion.get(IDS.private)!.parent = { kind: 'teamspace', id: IDS.teamspace };
+    expect((await run(m)).diffs.map((d) => d.kind)).toEqual(['parent', 'parent']);
   });
 
   it('a missing row, a changed number, a formula off by 1, a 3-character body loss, a changed unique number and a wrong author each produce one diff of the right kind', async () => {
@@ -226,7 +269,8 @@ describe('verify', () => {
     expect(r.diffs).toEqual([]);
     expect(r.notionTruncated).toEqual(expect.arrayContaining([{ row: IDS.row1, property: PROPS.linkCount }, { row: IDS.row1, property: PROPS.link }]));
     const all = { accepted: r.unsupported.map((i) => ({ what: i.what, objects: [i.object], by: 'test', at: READ })) };
-    expect(verdict(r, all)).toMatchObject({ exitCode: 3, problems: [`Notion'da kesilmiş değer: ${r.notionTruncated.length}`] });
+    sweepDone();
+    expect(verdict({ ...r, sweep: sweepStatus(dir) }, all)).toMatchObject({ exitCode: 3, problems: [`Notion'da kesilmiş değer: ${r.notionTruncated.length}`] });
     // Both sides holding the same 25: still cut.
     rowOf(m, IDS.row1).computed[PROPS.linkCount] = { t: 'number', v: 25 };
     rowOf(m, IDS.row1).values[PROPS.link] = more.slice(0, 25);
@@ -357,12 +401,33 @@ describe('verify', () => {
   });
 });
 
+// P8-R103 round 3 (D, E): verify fails unless a comment sweep finished under the latest freeze.
+describe('the comment sweep gate', () => {
+  it('fails without a freeze, without a sweep, with an unfinished or older-freeze sweep, and passes once one finished', async () => {
+    await extracted(extended().ws);
+    const exit = async () => verdict(await run(mirror()), { accepted: [] });
+    const gate = async () => (await exit()).problems.filter((x) => x.startsWith('yorum taraması'));
+    expect(await gate()).toHaveLength(1);
+    expect((await run(mirror())).sweep).toEqual({ complete: false, reason: 'no_freeze' });
+    writeFileSync(join(dir, 'map', 'freeze.json'), JSON.stringify({ started: READ, id: 'f1' }));
+    expect((await run(mirror())).sweep.reason).toBe('no_sweep');
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: READ, done: false, freeze: 'f1' }));
+    expect((await run(mirror())).sweep.reason).toBe('unfinished');
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: READ, done: true, freeze: 'f0' }));
+    expect((await run(mirror())).sweep.reason).toBe('other_freeze');
+    expect((await exit()).exitCode).not.toBe(0);
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: READ, done: true, freeze: 'f1' }));
+    expect(await gate()).toEqual([]);
+    expect((await run(mirror())).sweep).toEqual({ complete: true, reason: null });
+  });
+});
+
 describe('accepted.json', () => {
   const item = (what: ReportItem['what'], object = IDS.root): ReportItem => ({ kind: 'unsupported', object, what });
   const result = (unsupported: ReportItem[]): CompareResult => ({
     diffs: [], timeDependent: [], paritySensitive: [], notionTruncated: [], unsupported, dropped: [], mapped: [], people: { mapped: 0, placeholders: 0 }, counts: {},
     listed: { settle: [], closeDropped: 0, skippedFavorites: [], pending: [] }, uncompared: 0, compared: { rows: 0, values: 0, computed: 0, bodies: 0, shapes: 0 },
-    toShare: [], unknownNotes: [],
+    toShare: [], unknownNotes: [], sweep: { complete: true, reason: null },
   });
 
   it('an unaccepted api_unavailable item fails with exit 3 and passes once accepted.json lists each item by id', async () => {

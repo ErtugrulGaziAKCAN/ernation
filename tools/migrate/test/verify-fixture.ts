@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { blocksToSearchText, notionChildren, toNotionBlock, type Block, type BlockCtx, type Computed } from '@ernation/shared';
 import { expect } from 'vitest';
@@ -42,6 +42,13 @@ let dir = '';
 export const setDir = (d: string) => {
   dir = d;
 };
+
+/** A comment sweep that finished under the current freeze (what `migrate freeze` then `delta --comments-sweep` leave): verify fails without one. */
+export function sweepDone(runDirectory: string = dir, freezeId = 'freeze-test'): void {
+  mkdirSync(join(runDirectory, 'map'), { recursive: true });
+  writeFileSync(join(runDirectory, 'map', 'freeze.json'), JSON.stringify({ started: READ, id: freezeId }));
+  writeFileSync(join(runDirectory, 'map', 'comments-sweep.json'), JSON.stringify({ started: READ, done: true, freeze: freezeId }));
+}
 
 export const token = (prop: string) => `{{notion:block_property:${prop}:${IDS.dataSource}:x}}`;
 /** Random text no report may hold. */

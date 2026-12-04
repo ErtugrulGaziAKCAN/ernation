@@ -802,6 +802,27 @@ describe('read-back in Notion shape (POST /api/import/notion)', () => {
   });
 });
 
+describe('read-back references (P8-R103 item A)', () => {
+  it('a sub-page or database block naming a page outside the run reads as the neutral label, never its title or body', async () => {
+    const page = uuid();
+    const outside = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Gizli Başlık Xyz' }))).page.id as string;
+    await send('PUT', `/api/pages/${outside}/content`, owner, { mode: 'replace', blocks: [paragraph('gövde', uuid())] });
+    const inRun = uuid();
+    const sub = { id: uuid(), type: 'subpage', props: { pageId: outside, label: '' }, children: [] };
+    const inside = { id: uuid(), type: 'subpage', props: { pageId: inRun, label: '' }, children: [] };
+    const dbb = { id: uuid(), type: 'database', props: { databaseId: outside }, children: [] };
+    await batch([pageRec(inRun, { title: 'Çalışma Sayfası', content: [paragraph('x', uuid())] }), pageRec(page, { title: 'Başvuran', content: [sub, inside, dbb] })]);
+    const res = await SELF.fetch(`${ORIGIN}/api/import/notion`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify({ ids: [page] }) });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const text = await res.text();
+    expect(text).not.toContain('Gizli Başlık Xyz');
+    const blocks = (JSON.parse(text) as { items: { blocks: Rec[] }[] }).items[0]!.blocks;
+    expect(blocks[0]).toMatchObject({ type: 'child_page', has_children: false });
+    // A page of the run still resolves to its title.
+    expect(JSON.stringify(blocks[1])).toContain('Çalışma Sayfası');
+  });
+});
+
 describe('a close racing a batch (review round 2)', () => {
   it('a write batch that the close made a no-op answers import_closed, never applied', async () => {
     const page = uuid();

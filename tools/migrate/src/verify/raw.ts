@@ -334,7 +334,8 @@ export type Expected = {
   /** Each ErNation database → the Notion data source it holds. */
   sourceOf: Map<string, string>;
   /** Every ErNation id → the Notion object it came from (a database's second data source → that database). */
-  parents: Map<string, { kind: 'root' | 'page' | 'database'; id: string | null }>;
+  /** `root` (a root's own Notion id) is set on a `root` entry: its space is the root's (P8-R103). */
+  parents: Map<string, { kind: 'root' | 'page' | 'database'; id: string | null; root?: string }>;
 };
 
 /**
@@ -476,16 +477,16 @@ export function expectedObjects(dir: string, inventory: Inventory): Expected {
     }
     return ds;
   };
-  const parents = new Map<string, { kind: 'root' | 'page' | 'database'; id: string | null }>();
+  const parents = new Map<string, { kind: 'root' | 'page' | 'database'; id: string | null; root?: string }>();
   for (const [id, kind] of kinds) {
     const o = pages.get(id) ?? databases.get(id);
-    if (roots.has(id)) parents.set(id, { kind: 'root', id: null });
+    if (roots.has(id)) parents.set(id, { kind: 'root', id: null, root: id });
     else if (kind === 'row' && o) parents.set(id, { kind: 'database', id: ernOfSource(rowSource(o)) });
     else if (o) parents.set(id, { kind: 'page', id: parentOf(o) });
     else {
       // A database's second data source: where its database is.
       const owner = [...databases.values()].find((d) => (d.data_sources ?? []).some((r) => (uuidOf(r.id) ?? r.id) === id));
-      if (owner) parents.set(id, roots.has(owner.id) ? { kind: 'root', id: null } : { kind: 'page', id: parentOf(owner) });
+      if (owner) parents.set(id, roots.has(owner.id) ? { kind: 'root', id: null, root: owner.id } : { kind: 'page', id: parentOf(owner) });
     }
   }
   return { kinds, rowsOf, aliases, bodies, copies, sourceOf, parents };

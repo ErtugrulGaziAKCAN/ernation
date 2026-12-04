@@ -573,6 +573,33 @@ describe('load', () => {
     expect(asked(IDS.root)).toBe(rootThen + 1);
   });
 
+  // P8-R103 round 3 (E): the pass carries the id of its freeze; a plain delta voids an unfinished pass.
+  it('--comments-sweep ties a pass to its freeze id and a plain delta voids an unfinished pass', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const asked = (pageId: string) => notion.log.filter((r) => r.path === '/v1/comments' && r.search.get('block_id') === pageId).length;
+    notion.fail(`/v1/comments?block_id=${IDS.child}`, 500, 'internal_server_error');
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z', { commentsSweep: true });
+    const freeze = readJson('map', 'freeze.json') as { id: string };
+    expect(freeze.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false, freeze: freeze.id });
+    notion.heal(`/v1/comments?block_id=${IDS.child}`);
+    // Notion was in use between the two passes (a plain delta ran): the old pass is not resumed.
+    await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', {});
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: false, voided: true });
+    const rootThen = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T15:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootThen + 1);
+    expect(readJson('map', 'comments-sweep.json')).toMatchObject({ done: true, freeze: freeze.id });
+    // A pass of another freeze id (a hand-edited or older record) is not resumed either.
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: '2099-01-01T00:00:00.000Z', done: false, freeze: 'other' }));
+    const rootAgain = asked(IDS.root);
+    await runDelta(notion, ern, '2026-11-26T16:00:00.000Z', { commentsSweep: true });
+    expect(asked(IDS.root)).toBe(rootAgain + 1);
+  });
+
   it('--comments-sweep downloads the attachments of the comments it finds', async () => {
     const ws = workspace();
     const notion = await extracted({ ws });

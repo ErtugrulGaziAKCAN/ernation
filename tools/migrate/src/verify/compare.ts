@@ -9,21 +9,23 @@
 // must be accepted by name (accepted.json). Values never leave this module: the report keeps ids.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { MAX_TITLE, stripInvisible, type Computed, type PropertyDef, type Schema } from '@ernation/shared';
+import { MAX_TITLE, cleanName, stripInvisible, type Computed, type PropertyDef, type Schema } from '@ernation/shared';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError } from '../config';
 import { INVENTORY_FILE, readInventory } from '../inventory';
 import { Ledger } from '../ledger';
+import { sweepStatus } from '../load/delta';
 import { FileResolver, fileKeys, filePage, swapFiles } from '../load/files';
 import { buildRecords, type LoadRecord } from '../load/plan';
 import { CLOSE_RELATIONS_FILE, ErnationClient } from '../load/send';
 import type { NotionClient } from '../notion/client';
 import { REPORT_KEYS, ReportSink, kindFor, type ReportClass, type ReportItem, type ReportKey } from '../report-keys';
+import { mapOptionId } from '../transform/options';
 import { OWN_DATA_SOURCE, formulaTokens, propertyNames } from '../transform/formula';
 import { ernationComputed, ernationValue, notionComputed, notionValue, sameCanon, type Canon, type NormalizeCtx } from './normalize';
 import { commentFiles, ernStructure, expectedObjects, iconFile, propertyFiles, rawBodyText, rawCommentText, rawStructure, syncedOriginals, treeFiles, type Overrides, type RawRefs } from './raw';
 
-export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time' | 'block' | 'title' | 'parent' | 'comment_text';
+export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time' | 'block' | 'title' | 'parent' | 'comment_text' | 'schema';
 
 export type Diff = {
   database?: string;
@@ -69,6 +71,8 @@ export type CompareResult = {
   toShare: string[];
   /** Extract notes whose key this build has no class for: verify fails on them (P8-R99). */
   unknownNotes: { key: string; id: string }[];
+  /** Whether a comment sweep finished after the latest freeze (P8-R103): verify fails without it. */
+  sweep: { complete: boolean; reason: string | null };
 };
 
 export type CompareOptions = {
@@ -418,7 +422,22 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     // Parent: a root at the top of its space, anything else under its Notion parent.
     const at = expected.parents.get(id);
     if (at) {
-      const ok = at.kind === 'root' ? it.parent.kind === 'teamspace' || it.parent.kind === 'private' : it.parent.kind === at.kind && it.parent.id === at.id;
+      let ok = at.kind === 'root' ? it.parent.kind === 'teamspace' || it.parent.kind === 'private' : it.parent.kind === at.kind && it.parent.id === at.id;
+      // A root sits in its own space: the teamspace it was sent to, or its owner's private space.
+      if (ok && at.kind === 'root' && at.root !== undefined) {
+        const root = inventory.roots.find((r) => r.id === at.root);
+        const space = root ? (root.space_override ?? root.space) : null;
+        if (space) {
+          if (space.kind === 'teamspace') {
+            const ts = inventory.teamspaces.find((t) => t.notion_id === space.teamspace);
+            const want = ts ? (ts.target.mode === 'existing' ? ts.target.teamspace : ts.notion_id) : space.teamspace;
+            ok = it.parent.kind === 'teamspace' && it.parent.id === want;
+          } else {
+            const want = people.get(space.owner);
+            ok = it.parent.kind === 'private' && want !== undefined && it.parent.id === want;
+          }
+        }
+      }
       if (!ok) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'parent', notion: at.kind === 'root' ? 'root' : at.id, ernation: it.parent.id ?? it.parent.kind });
     }
     // Block structure, text, links and states.
@@ -437,9 +456,31 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     if (kind === 'database') {
       const ds = dataSources.get(expected.sourceOf.get(id) ?? '');
       const have = new Set((it.schema?.properties ?? []).map((p) => p.id));
+      // Names as the transform cleans them (schema.ts): an empty one is "Adsız n" in schema order, over every property.
+      let emptyProps = 0;
       for (const p of Object.values(ds?.properties ?? {})) {
-        if (idForms(p.id).some((f) => have.has(f))) continue;
-        diffs.push({ database: id, property: p.id, kind: 'missing', notion: p.type, ernation: null });
+        const cleaned = cleanName((p as { name?: string }).name ?? '');
+        const wantName = cleaned === null ? `Adsız ${++emptyProps}` : cleaned;
+        const mine = (it.schema?.properties ?? []).find((q) => idForms(p.id).some((f) => f === q.id));
+        if (!mine) {
+          diffs.push({ database: id, property: p.id, kind: 'missing', notion: p.type, ernation: null });
+          continue;
+        }
+        // A renamed property is a difference (P8-R103 round 3).
+        if (mine.name !== wantName) diffs.push({ database: id, property: p.id, kind: 'schema', notion: `name:${wantName}`, ernation: `name:${mine.name}` });
+        // Select, multi-select and status options: each by its (mapped) id, with its cleaned name.
+        if (p.type === 'select' || p.type === 'multi_select' || p.type === 'status') {
+          const raw = ((p[p.type] as { options?: { id: string; name: string }[] } | undefined)?.options ?? []) as { id: string; name: string }[];
+          const have2 = new Map(((mine as { config?: { options?: { id: string; name: string }[] } }).config?.options ?? []).map((o) => [o.id, o.name]));
+          let emptyOpts = 0;
+          for (const o of raw) {
+            const oc = cleanName(o.name ?? '');
+            const wantOpt = oc === null ? `Adsız ${++emptyOpts}` : oc;
+            const got = have2.get(mapOptionId(o.id));
+            if (got === undefined) diffs.push({ database: id, property: p.id, kind: 'schema', notion: `option:${o.id}`, ernation: null });
+            else if (got !== wantOpt) diffs.push({ database: id, property: p.id, kind: 'schema', notion: `option:${o.id}:${wantOpt}`, ernation: `option:${o.id}:${got}` });
+          }
+        }
       }
       if (it.schema) ernSchemas.set(id, { properties: it.schema.properties, sub_items: null } as Schema);
     }
@@ -799,6 +840,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     compared,
     toShare: [...toShare].sort(),
     unknownNotes,
+    sweep: sweepStatus(dir),
   };
 }
 

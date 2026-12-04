@@ -11,7 +11,7 @@ import { MigrateError, readConfig, TARGETS, type MigrateConfig, type Target } fr
 import { deltaSince, extract, extractExitCode } from './extract/walk';
 import { INVENTORY_FILE, readInventory } from './inventory';
 import { Ledger } from './ledger';
-import { delta, recordFreeze } from './load/delta';
+import { delta, recordFreeze, voidSweep } from './load/delta';
 import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
 import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
@@ -226,6 +226,7 @@ async function runLoad(args: Args, dir: string, config: MigrateConfig, io: Io): 
     if (d.unreached.length) io.out(`Notion'da değişen ama köklerin dışında kalan ${d.unreached.length} sayfa (envantere eklenmeli): report/delta-unreached.json`);
     r = d;
   } else {
+    await voidSweep(dir);
     r = await load(base);
   }
   io.out(`Gönderildi: ${r.sent}, uygulandı: ${r.applied}, aynı: ${r.unchanged}, ertelendi: ${r.deferred}, atlanan favori: ${r.skipped}, yazılan satır: ${r.rowsWritten}.`);

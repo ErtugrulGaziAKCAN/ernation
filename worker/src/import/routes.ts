@@ -307,7 +307,7 @@ type NotionTree = NotionBlock & { children?: NotionTree[] };
  * 7's /v1 renderer gives it (`toNotionBlock`, a table's rows through `notionChildren`), every block's
  * children nested under `children`, built from D1's copy of the body; `schema` a database's
  * properties; `comments` the live comments with their thread, block, author and text. Two D1 calls
- * besides the key's (the items with their pages, databases and comments; the referenced titles).
+ * besides the key's (the items with their pages, databases and comments; the referenced titles, limited to the run's own pages: a reference to any other page renders as the neutral unresolved label).
  */
 importRoutes.post('/notion', async (c) => {
   const { runId: run } = await requireImportKey(c);
@@ -335,8 +335,8 @@ importRoutes.post('/notion', async (c) => {
   const refIds = [...new Set([...bodies.values()].flatMap((blocks) => refIdsOf(blocks, origin)))];
   const refs = new Map<string, { title: string; kind: string; has_body: boolean }>();
   if (refIds.length > 0) {
-    const r = await db.prepare(`SELECT id, title, kind, COALESCE(length(CAST(content_json AS BLOB)), 0) > 2 AS has_body FROM pages WHERE id IN (SELECT value FROM json_each(?1))`)
-      .bind(JSON.stringify(refIds)).all<{ id: string; title: string; kind: string; has_body: number }>();
+    const r = await db.prepare(`SELECT id, title, kind, COALESCE(length(CAST(content_json AS BLOB)), 0) > 2 AS has_body FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND id IN (SELECT target_id FROM import_items WHERE +run_id = ?2 AND kind IN ('page', 'database', 'row'))`)
+      .bind(JSON.stringify(refIds), run).all<{ id: string; title: string; kind: string; has_body: number }>();
     for (const x of r.results) refs.set(x.id, { title: x.title, kind: x.kind, has_body: x.has_body === 1 });
   }
   const byPage = new Map<string, Record<string, unknown>[]>();

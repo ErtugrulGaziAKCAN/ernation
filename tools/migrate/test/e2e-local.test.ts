@@ -1,4 +1,4 @@
-import { cpSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -112,6 +112,10 @@ describe.skipIf(!ENABLED)('end-to-end against a local Worker', () => {
   it('the fixture workspace migrates with zero diffs', async () => {
     const loaded = await main(['load', '--run', 'yerel', '--settle-now'], io());
     expect(loaded).toBe(0);
+    // The comment sweep is Notion's: the fixture has none, so its record is written as `delta --comments-sweep` leaves it.
+    mkdirSync(join(dir, 'map'), { recursive: true });
+    writeFileSync(join(dir, 'map', 'freeze.json'), JSON.stringify({ started: '2026-11-26T09:00:00.000Z', id: 'e2e-freeze' }));
+    writeFileSync(join(dir, 'map', 'comments-sweep.json'), JSON.stringify({ started: '2026-11-26T09:01:00.000Z', done: true, freeze: 'e2e-freeze' }));
     // verify runs after the load's last answer (never on a timer).
     const out: string[] = [];
     const code = await main(['verify', '--run', 'yerel'], { ...io(), out: (l: string) => out.push(l), err: (l: string) => out.push(l) });

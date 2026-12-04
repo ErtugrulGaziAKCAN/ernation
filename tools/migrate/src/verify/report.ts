@@ -86,6 +86,7 @@ export function verdict(r: CompareResult, accepted: Accepted, strict = false): V
   if (strict && r.timeDependent.length > 0) problems.push(`zamana bağlı formül farkı: ${r.timeDependent.length} (--strict)`);
   // A list Notion cut at 25 is read whole before it is compared (P8-R99): one left cut always fails.
   if (r.notionTruncated.length > 0) problems.push(`Notion'da kesilmiş değer: ${r.notionTruncated.length}`);
+  if (!r.sweep.complete) problems.push(`yorum taraması bitmedi: dondurmadan sonra tamamlanmış bir \`delta --comments-sweep\` yok (${r.sweep.reason})`);
   for (const [key, n] of countBy(r.unknownNotes, (x) => x.key)) problems.push(`sınıfı olmayan okuma notu: ${key} ×${n}`);
   if (strict && r.uncompared > 0) problems.push(`karşılaştırılamayan formül/toplama: ${r.uncompared} (--strict)`);
   return { exitCode: problems.length > 0 ? EXIT_VERIFY_FAILED : 0, problems, unaccepted };

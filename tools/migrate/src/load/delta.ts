@@ -9,6 +9,7 @@
 // a `trash` record (stamped at import time by the server, F25). `commentsSweep` reads every page's
 // and row's comments again, page-level and on every block (P8-R65, P8-R99: the cutover run's sweep
 // for comments on unchanged pages).
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -71,6 +72,8 @@ export async function delta(ctx: DeltaCtx): Promise<DeltaResult> {
   const unreached = await changedOutside(ctx.client, ctx.dir, ctx.since);
   await writePrivate(join(ctx.dir, 'report', 'delta-unreached.json'), `${JSON.stringify(unreached)}\n`);
   await writePrivate(join(ctx.dir, 'report', 'delta-gone.json'), `${JSON.stringify(await classifyUnreached(ctx.client, ctx.dir, loaded))}\n`);
+  // A plain delta after a stopped sweep voids that pass: Notion was in use meanwhile (P8-R103).
+  if (!ctx.commentsSweep) await voidSweep(ctx.dir);
   if (ctx.commentsSweep) {
     const swept = await sweepComments(ctx, ctx.extractNow ?? (() => new Date(ctx.now?.() ?? Date.now())));
     if (swept.failed > 0) ctx.log?.(`Yorum taraması: ${swept.failed} sayfanın yorumları okunamadı (report/${SWEEP_NOTES}); bir sonraki çalıştırma yeniden dener.`);
@@ -171,19 +174,42 @@ async function goneRows(client: NotionClient, dir: string, loaded: (id: string) 
 }
 
 /** Where an unfinished comment sweep keeps the start of its pass (P8-R99). */
-const SWEEP_FILE = 'comments-sweep.json';
+export const SWEEP_FILE = 'comments-sweep.json';
 /** When the current edit freeze started (P8-R103): written by `migrate freeze`, or by the first sweep that finds none. */
 export const FREEZE_FILE = 'freeze.json';
 /** Reads that failed in the sweep, by page: retried by the next run, a difference for verify until then. */
 export const SWEEP_NOTES = 'sweep-notes.json';
 
-/** Records that the edit freeze starts at `at` (the owner's `migrate freeze`, the cutover runbook's step). */
+/** Records that the edit freeze starts at `at` (the owner's `migrate freeze`, the cutover runbook's step): a new freeze gets a new id, which every sweep pass carries. */
 export async function recordFreeze(dir: string, at: Date): Promise<void> {
   await mkdir(join(dir, 'map'), { recursive: true, mode: 0o700 });
-  await writePrivate(join(dir, 'map', FREEZE_FILE), JSON.stringify({ started: at.toISOString() }));
+  await writePrivate(join(dir, 'map', FREEZE_FILE), JSON.stringify({ started: at.toISOString(), id: randomUUID() }));
 }
 
 const readJsonFile = <T>(path: string, empty: T): T => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as T) : empty);
+
+type SweepMarker = { started?: string; done?: boolean; freeze?: string; voided?: boolean };
+
+/** An unfinished sweep pass is not resumed after a plain `delta`/`load` ran (Notion was in use between): its marker is voided. */
+export async function voidSweep(dir: string): Promise<void> {
+  const path = join(dir, 'map', SWEEP_FILE);
+  const open = readJsonFile<SweepMarker>(path, {});
+  if (open.started !== undefined && open.done !== true && open.voided !== true) await writePrivate(path, JSON.stringify({ ...open, voided: true }));
+}
+
+/**
+ * Whether a comment sweep finished after the latest freeze (P8-R103): the freeze record has an id and
+ * the last pass carries that id, ran to the end with no failed read. `reason` names what is missing.
+ */
+export function sweepStatus(dir: string): { complete: boolean; reason: 'no_freeze' | 'no_sweep' | 'unfinished' | 'other_freeze' | null } {
+  const freeze = readJsonFile<{ id?: string }>(join(dir, 'map', FREEZE_FILE), {}).id;
+  if (typeof freeze !== 'string' || freeze === '') return { complete: false, reason: 'no_freeze' };
+  const marker = readJsonFile<SweepMarker>(join(dir, 'map', SWEEP_FILE), {});
+  if (marker.started === undefined) return { complete: false, reason: 'no_sweep' };
+  if (marker.freeze !== freeze) return { complete: false, reason: 'other_freeze' };
+  if (marker.done !== true) return { complete: false, reason: 'unfinished' };
+  return { complete: true, reason: null };
+}
 
 /**
  * Every page's and row's comments read again (P8-R65, P8-R99, P8-R103): the page-level list and the
@@ -191,7 +217,8 @@ const readJsonFile = <T>(path: string, empty: T): T => (existsSync(path) ? (JSON
  * comment added after the full read on a page or row whose edit time did not move is not lost; their
  * attachments are downloaded through the extract's file store. Each page is a ledger unit keyed by
  * the start of the pass (`map/comments-sweep.json`). An unfinished pass is resumed only when it began
- * after the current freeze started (`map/freeze.json`); otherwise the pass starts afresh. A read that
+ * under the current freeze (the freeze id in `map/freeze.json`, carried by the pass; a plain delta or
+ * load voids it); otherwise the pass starts afresh. A read that
  * fails (a 404, the 429 limit used up, a server error) is a note on its page (`report/sweep-notes.json`,
  * `comment:sweep_failed`) and the page is left for the next run, never fatal. A file that cannot be
  * downloaded is recorded in the file index, which the load reports (`file:failed`). Calls: one per
@@ -202,12 +229,18 @@ async function sweepComments(ctx: DeltaCtx, now: () => Date): Promise<{ failed: 
   await mkdir(join(dir, 'map'), { recursive: true, mode: 0o700 });
   const freezePath = join(dir, 'map', FREEZE_FILE);
   if (!existsSync(freezePath)) await recordFreeze(dir, now());
-  const freeze = readJsonFile<{ started?: string }>(freezePath, {}).started ?? '';
+  let freezeId = readJsonFile<{ id?: string }>(freezePath, {}).id;
+  if (typeof freezeId !== 'string' || freezeId === '') {
+    // A freeze record from before ids: tied to nothing, so it is renewed.
+    await recordFreeze(dir, now());
+    freezeId = readJsonFile<{ id?: string }>(freezePath, {}).id!;
+  }
   const marker = join(dir, 'map', SWEEP_FILE);
-  const open = readJsonFile<{ started?: string; done?: boolean }>(marker, {});
-  const resume = open.started !== undefined && open.done !== true && open.started >= freeze;
+  const open = readJsonFile<SweepMarker>(marker, {});
+  // An unfinished pass is resumed only when it belongs to this very freeze and no plain run voided it.
+  const resume = open.started !== undefined && open.done !== true && open.voided !== true && open.freeze === freezeId;
   const started = resume ? open.started! : now().toISOString();
-  await writePrivate(marker, JSON.stringify({ started, done: false }));
+  await writePrivate(marker, JSON.stringify({ started, done: false, freeze: freezeId }));
   const notesPath = join(dir, 'report', SWEEP_NOTES);
   const notes = new Map((resume ? readJsonFile<{ key: string; id: string; detail?: string }[]>(notesPath, []) : []).map((n) => [n.id, n]));
   const saveNotes = async () => {
@@ -254,6 +287,6 @@ async function sweepComments(ctx: DeltaCtx, now: () => Date): Promise<{ failed: 
     await ledger.mark(key, 'extracted', { edited: started, read: now().toISOString() });
   }
   await saveNotes();
-  await writePrivate(marker, JSON.stringify({ started, done: failed === 0 }));
+  await writePrivate(marker, JSON.stringify({ started, done: failed === 0, freeze: freezeId }));
   return { failed };
 }
