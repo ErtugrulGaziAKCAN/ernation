@@ -451,7 +451,14 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
         // The editor's schema version (P6-R77) and the epoch this document claims (Plan 8, P8-R83).
-        params: async () => ({ ...ROOM_PARAMS, ...(await claim()) }),
+        params: async () => {
+          const claimed = await claim();
+          // The library calls `connect()` again once this resolves, which switches a destroyed provider
+          // back on: a room given back before its first connect (or while it asks) must never open a
+          // socket, so a destroyed room's answer never comes.
+          if (closed) await new Promise<never>(() => undefined);
+          return { ...ROOM_PARAMS, ...claimed };
+        },
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.

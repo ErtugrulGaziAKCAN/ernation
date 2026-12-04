@@ -248,6 +248,18 @@ describe('room.ts and the rooms epoch', () => {
     expect(room.maintenance.get()).toBe(false);
   });
 
+  it('a room given back while its first connect still asks for the claim never opens a socket (the library switches a destroyed provider back on once the answer comes)', async () => {
+    const { openRoom } = await import('../src/editor/room');
+    const room = openRoom('p1', { persistAs: NAME, ready: Promise.resolve(), account: 'u' });
+    const provider = FakeProvider.all[FakeProvider.all.length - 1]!;
+    const asked = provider.opts.params(); // the connect's params, still waiting for the copy's stamp
+    room.destroy();
+    let answered = false;
+    void asked.then(() => (answered = true));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(answered).toBe(false);
+  });
+
   it('another close code retries nothing by itself and a destroyed room never reconnects', async () => {
     const { room, provider } = await open(false);
     provider.emit('connection-close', { code: 1006 });

@@ -218,7 +218,14 @@ function closeIfDone(pageId: string, entry: Live) {
   // A stale room (the room closed it with 4410) has nothing left to deliver: its edits are doomed.
   const end = entry.room.ended.get();
   if (end || entry.room.stale.get()) return close(pageId, entry, { keep: end === 'update' });
-  if (!entry.loaded || entry.room.pending.get()) return;
+  if (entry.room.pending.get()) return;
+  if (!entry.loaded) {
+    // Given back before its copy opened (the copy waits for the room's first hello, which a page that is
+    // being left or deleted never gets): with no mark naming edits on the device there is nothing to
+    // deliver, so the room closes now (its copy stays as it is) instead of reconnecting to a page that may be gone.
+    if (!entry.marked) close(pageId, entry);
+    return;
+  }
   if (entry.settled || entry.keep) close(pageId, entry);
   else void settle(pageId, entry);
 }
