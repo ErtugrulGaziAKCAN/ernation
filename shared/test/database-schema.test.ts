@@ -13,6 +13,7 @@ import {
   type PropertyDef,
   type Schema,
 } from '../src/database';
+import { isGrantLevel } from '../src/permissions';
 import { DB_ID, PROPS, SCHEMA } from './fixtures/database';
 
 const TARGETS = new Map<string, Schema>([[DB_ID, SCHEMA]]);
@@ -265,11 +266,35 @@ describe('rollup result types', () => {
 describe('people notify (F44)', () => {
   it('a missing notify is all; users and none are kept; anything else is refused', () => {
     const people = (config: unknown) => ok(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]), new Map()).properties[1]!.config;
-    expect(people(undefined)).toEqual({ limit: null, notify: 'all' });
-    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users' });
-    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none' });
+    expect(people(undefined)).toEqual({ limit: null, notify: 'all', row_access: null });
+    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users', row_access: null });
+    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none', row_access: null });
     expect(validateSchema(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config: { notify: 'groups' } }]), new Map()).ok).toBe(false);
     expect(peopleNotify({ limit: null } as PeopleConfig)).toBe('all');
-    expect(peopleNotify({ limit: null, notify: 'none' })).toBe('none');
+    expect(peopleNotify({ limit: null, notify: 'none', row_access: null })).toBe('none');
+  });
+});
+
+describe('people row_access (Plan 5b Task 1, R18/F13)', () => {
+  const raw = (config: unknown) => input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]);
+  const people = (config: unknown) => ok(raw(config), new Map()).properties[1]!.config;
+
+  it('people config keeps row_access and defaults it to null', () => {
+    expect(people({ limit: null })).toEqual({ limit: null, notify: 'all', row_access: null });
+    expect(people({ row_access: 'edit' })).toEqual({ limit: null, notify: 'all', row_access: 'edit' });
+    expect(people({ row_access: null })).toEqual({ limit: null, notify: 'all', row_access: null });
+    for (const level of ['view', 'comment', 'edit_content', 'edit', 'full'] as const) expect(people({ row_access: level })).toMatchObject({ row_access: level });
+    for (const bad of ['none', 'owner', 1, true, {}]) {
+      expect(validateSchema(raw({ row_access: bad }), new Map()), JSON.stringify(bad)).toEqual({ ok: false, code: 'invalid_schema' });
+    }
+  });
+
+  it('normalizing keeps notify', () => {
+    expect(people({ notify: 'none', row_access: 'view' })).toEqual({ limit: null, notify: 'none', row_access: 'view' });
+  });
+
+  it('isGrantLevel accepts every level but none', () => {
+    expect(['view', 'comment', 'edit_content', 'edit', 'full'].every(isGrantLevel)).toBe(true);
+    expect([undefined, null, 'none', 'owner', 3].some(isGrantLevel)).toBe(false);
   });
 });

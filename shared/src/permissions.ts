@@ -4,6 +4,10 @@ export type Level = (typeof LEVELS)[number];
 
 export const isLevel = (v: unknown): v is Level => typeof v === 'string' && (LEVELS as readonly string[]).includes(v);
 
+/** A level something can grant (Plan 5b, a people property's `row_access`): every level but `none`. */
+export type GrantLevel = Exclude<Level, 'none'>;
+export const isGrantLevel = (v: unknown): v is GrantLevel => v !== 'none' && isLevel(v);
+
 const rank = (l: Level) => LEVELS.indexOf(l);
 
 /** True when `have` is `need` or wider. */

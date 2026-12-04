@@ -349,7 +349,7 @@ describe('db-store', () => {
       properties: [
         ...SCHEMA.properties,
         { id: 'one', name: 'Tek proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: 1 } },
-        { id: 'who', name: 'Sorumlu', type: 'people', config: { limit: 1 } },
+        { id: 'who', name: 'Sorumlu', type: 'people', config: { limit: 1, row_access: null } },
       ],
     };
     const write = vi

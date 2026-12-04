@@ -2,6 +2,7 @@
 // dropped, missing ones get their defaults, and the limits and naming rules of spec §4 hold.
 import type { ErrorCode, ErrorParams } from '../errors';
 import { cleanLabel, stripInvisible } from '../labels';
+import { isGrantLevel, type GrantLevel } from '../permissions';
 import { ROLLUP_FUNCTIONS_BY_TYPE } from './result-types';
 import {
   DATE_FORMATS,
@@ -233,8 +234,13 @@ function config(type: PropertyType, raw: unknown, targets: ReadonlyMap<string, S
     case 'last_edited_time':
       return dateConfig(c);
     case 'people':
-      // A missing `notify` is 'all' (F44): written out, so every validated schema names it.
-      return { limit: pick(c.limit, null, (v) => v === null || v === 1), notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)) };
+      // A missing `notify` is 'all' (F44) and a missing `row_access` null (Plan 5b): written out, so
+      // every validated schema names them.
+      return {
+        limit: pick(c.limit, null, (v) => v === null || v === 1),
+        notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)),
+        row_access: pick<GrantLevel | null>(c.row_access, null, (v) => v === null || isGrantLevel(v)),
+      };
     case 'relation':
       return relationConfig(c, targets);
     case 'formula':
