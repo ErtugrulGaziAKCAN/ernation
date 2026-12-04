@@ -509,6 +509,33 @@ export function bodyStatements(d1: D1Database, bodies: Map<string, { json: strin
 }
 
 /**
+ * The copies' bodies rewritten before their write batch (P7-R93 follow-up): when they fit one read
+ * (`readBytes`, the held budget's share, as one step of rewriteAfter), they are read and rewritten
+ * now and `statements(mark)` writes them in the copy's own batch, so a copy never holds its source's
+ * block ids, even between two batches. Larger copies (`rest`) are rewritten after the batch by
+ * rewriteAfter, in reads of `readBytes` (P4-R73 I3); a page room that loads one meanwhile finds its
+ * ids owned by the source and renames its blocks (P7-R104).
+ */
+export async function rewriteBefore(
+  d1: D1Database,
+  items: { id: string; to: string; bytes: number }[],
+  rewrite: (to: string, json: string | null) => RewrittenBody | null,
+  readBytes: number,
+  stats?: DuplicateStats,
+): Promise<{ statements: (mark: string) => D1PreparedStatement[]; rest: { id: string; to: string; bytes: number }[] }> {
+  if (items.length === 0 || groupsOf(items, readBytes).length > 1) return { statements: () => [], rest: items };
+  const res = await d1.prepare(`SELECT id, content_json FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND ${REWRITE_SQL('pages')}`).bind(JSON.stringify(items.map((x) => x.id))).all<{ id: string; content_json: string | null }>();
+  const to = new Map(items.map((x) => [x.id, x.to]));
+  const out = new Map<string, RewrittenBody>();
+  for (const row of res.results) {
+    stats?.bodiesRead.push(row.id);
+    const r = rewrite(to.get(row.id)!, row.content_json);
+    if (r) out.set(to.get(row.id)!, r);
+  }
+  return { statements: (mark) => bodyStatements(d1, out, mark), rest: [] };
+}
+
+/**
  * After the copies are written (P4-R73 I3): their bodies that hold a subpage block or a file address
  * are read in reads of at most `readBytes` of JSON, rewritten (`rewriteBody`) and written back, one
  * read at a time, so at most DUPLICATE_HELD_BYTES of body text is held; each read's write rides in
@@ -983,6 +1010,8 @@ export async function duplicatePages(
   const copied = await copyFiles(env, d1, placed, newPages);
   if (copied === 'storage_full') return refuse(413, 'storage_full');
 
+  // The copies' bodies with new block ids, in the write batch when they fit one read (P7-R93).
+  const early = await rewriteBefore(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url), linkMap), limits.readBytes, opts.stats);
   // One write batch: the root (its guard: the caller still sees the original and may add a page
   // next to it, and the files fit), then everything else under the mark (the root copy exists).
   const now = Date.now();
@@ -1036,6 +1065,8 @@ export async function duplicatePages(
     );
   }
   stmts.push(...fileRowStatements(d1, by, now, placed, MARK));
+  // The copied bodies (after their pages and linked views): new block ids from the start.
+  stmts.push(...early.statements(MARK));
   stmts.push(
     d1.prepare(
       insertChangesSql(
@@ -1063,7 +1094,7 @@ export async function duplicatePages(
   }
   // Written: bodies follow (chunked, P4-R73 I3), then the DO computes the new databases'
   // formulas and rollups (a failure there is a pending recompute, never a refusal: P4-R73 I2).
-  const complete = await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url), linkMap), limits.readBytes, opts.stats);
+  const complete = await rewriteAfter(d1, early.rest, (to, json) => rewriteBody(json, map, (url) => files.url(to, url), linkMap), limits.readBytes, opts.stats);
   const newDbs = dbIds.map((id) => map.get(id)!);
   for (const id of dbIds) store.setTargets(map.get(id)!, copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!));
   return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs, incomplete: !complete, inline: root.inline === 1 });

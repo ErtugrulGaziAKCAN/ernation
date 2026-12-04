@@ -450,9 +450,14 @@ describe('duplicating a page (P4-R7)', () => {
     const root = await child(top, 'Yarım kalan');
     const kid = await child(root, 'Çocuk');
     await setBody(root, [sub(kid, 'Çocuk')]);
+    // Bodies over one read are rewritten after the copy's batch (P7-R93: smaller ones in it, so a
+    // failed read there refuses the whole duplicate); two bodies and a tiny read make that happen here.
+    await setBody(kid, [para('çocuk gövdesi')]);
     const answer = await runInDurableObject(ws(), async (inst: Workspace) => {
       const own = inst as unknown as { env: Env };
       const real = own.env;
+      const limits = { ...inst.duplicateLimits };
+      inst.duplicateLimits.readBytes = 10;
       const failing = new Set<D1PreparedStatement>();
       // The rewrite's body read fails, as a D1 error would.
       const db = new Proxy(real.DB, {
@@ -476,6 +481,7 @@ describe('duplicating a page (P4-R7)', () => {
         return r.ok ? JSON.parse(r.value) : r;
       } finally {
         own.env = real;
+        inst.duplicateLimits = limits;
       }
     });
     expect(answer).toMatchObject({ rewrite_incomplete: true, page: { title: 'Yarım kalan' } });

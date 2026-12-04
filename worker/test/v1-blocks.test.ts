@@ -588,3 +588,150 @@ describe('review round 1: the index stays right (P7-R98 F11)', () => {
     expect(await resolves()).toBe(200);
   });
 });
+
+describe('the first owner of a block id keeps it (P7-R104)', () => {
+  const owner = async (id: string) => e.DB.prepare('SELECT page_id FROM block_index WHERE block_id = ?').bind(id).first<string>('page_id');
+  /** Page A owns toggle X (indexed through its room); page B is empty, both readable by bea. */
+  async function pair() {
+    const x = b('toggleListItem', [t('A aç')], [p('A içi')]);
+    const a = await bodyPage([x]);
+    expect(await owner(x.id)).toBe(a);
+    const bPage = await bodyPage([p('B')]);
+    return { x, a, bPage };
+  }
+  /** B's top-level toggle as the room holds it now, and checks that A's X and B's toggle each resolve to their page. */
+  async function settled(x: Block, a: string, bPage: string) {
+    const bToggle = (await roomBlocks(bPage)).find((k) => k.type === 'toggleListItem')!;
+    expect(bToggle.id).not.toBe(x.id);
+    expect(await owner(x.id)).toBe(a);
+    expect(await owner(bToggle.id)).toBe(bPage);
+    expect(await ok(await v1('GET', `/v1/blocks/${x.id}`, beaToken))).toMatchObject({ parent: { type: 'page_id', page_id: a } });
+    expect(await ok(await v1('GET', `/v1/blocks/${bToggle.id}`, beaToken))).toMatchObject({ parent: { type: 'page_id', page_id: bPage } });
+    expect((await children(beaToken, x.id)).map((k) => plain(k.paragraph.rich_text))).toEqual(['A içi']);
+    // B's D1 copy holds its own id too.
+    expect((await d1Blocks(bPage)).map((k) => k.id)).toContain(bToggle.id);
+    return bToggle;
+  }
+  const copyOfX = (x: Block): Block => ({ ...x, content: [t('B aç')], children: [p('B içi')] });
+
+  it('PUT replace with another page’s block id: B’s block gets a new id, A keeps X', async () => {
+    const { x, a, bPage } = await pair();
+    expect((await send('PUT', `/api/pages/${bPage}/content`, ali, { mode: 'replace', blocks: [copyOfX(x)] })).status).toBe(200);
+    const mine = await settled(x, a, bPage);
+    expect((await children(beaToken, mine.id)).map((k) => plain(k.paragraph.rich_text))).toEqual(['B içi']);
+  });
+
+  it('PUT append with another page’s block id: the same', async () => {
+    const { x, a, bPage } = await pair();
+    expect((await send('PUT', `/api/pages/${bPage}/content`, ali, { mode: 'append', blocks: [copyOfX(x)] })).status).toBe(200);
+    await settled(x, a, bPage);
+  });
+
+  it('a paste in the editor (a client’s Yjs update carrying X): the same, once the room copies', async () => {
+    const { x, a, bPage } = await pair();
+    await runInDurableObject(roomOf(bPage), async (inst: PageRoom) => {
+      applyBlockOps(inst.document, [{ op: 'append', parent: null, after: null, blocks: [copyOfX(x)] }], { uid: ali.id });
+      await inst.runDue(Date.now(), { force: true });
+    });
+    await settled(x, a, bPage);
+  });
+
+  it('a page that shared X before this fix (an old duplicate): its first read gives its block a new id, its threads follow, D1 and Yjs', async () => {
+    const { x, a, bPage } = await pair();
+    // B's own toggle Y with a block thread, then B's index forgotten and Y owned by A (as an old duplicate left it).
+    const y = b('toggleListItem', [t('B aç')], [p('B içi')]);
+    expect((await send('PUT', `/api/pages/${bPage}/content`, ali, { mode: 'replace', blocks: [y] })).status).toBe(200);
+    const made = await send('POST', `/api/pages/${bPage}/threads`, ali, { initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Blokta', styles: {} }] }] }, metadata: { anchor: 'block', block: y.id } });
+    expect(made.status, await made.clone().text()).toBe(200);
+    const thread = ((await made.json()) as { id: string }).id;
+    await e.DB.prepare('UPDATE block_index SET page_id = ? WHERE block_id = ?').bind(a, y.id).run();
+    await runInDurableObject(roomOf(bPage), (_inst: PageRoom, state) => state.storage.sql.exec('DELETE FROM containers'));
+    // The walk reaches B: its baseline finds Y owned by A.
+    const top = await children(beaToken, bPage);
+    const renamed = (await roomBlocks(bPage))[0]!.id;
+    expect(renamed).not.toBe(y.id);
+    expect(top[0].id).toBe(renamed);
+    expect(await owner(renamed)).toBe(bPage);
+    expect(await owner(y.id)).toBe(a);
+    expect(await e.DB.prepare('SELECT block_id FROM comment_threads WHERE id = ?').bind(thread).first('block_id')).toBe(renamed);
+    expect(await e.DB.prepare('SELECT DISTINCT block_id FROM comments WHERE thread_id = ?').bind(thread).first('block_id')).toBe(renamed);
+    const meta = await runInDurableObject(roomOf(bPage), (inst: PageRoom) => (inst.document.getMap('threads').get(thread) as Y.Map<unknown>).get('metadata'));
+    expect(meta).toMatchObject({ anchor: 'block', block: renamed });
+    // And a pre-existing D1-only duplicate (no room yet): X in B's body.
+    const legacy = await insertPage({ title: 'Eski kopya', createdBy: ali.id, parent: (await e.DB.prepare('SELECT parent_id FROM pages WHERE id = ?').bind(bPage).first<string>('parent_id'))! });
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify([copyOfX(x)]), legacy).run();
+    await children(beaToken, legacy);
+    await settled(x, a, legacy);
+  });
+});
+
+describe('copies never hold their source’s block ids (P7-R93 follow-up)', () => {
+  const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+  /** Runs `act` with the Workspace DO's D1 watched: after each of its batches, whether a page other than `source` held `marker`. */
+  async function watched(source: string, marker: string, act: () => Promise<void>): Promise<boolean[]> {
+    const seen: boolean[] = [];
+    await runInDurableObject(ws(), (inst) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const db = new Proxy(real.DB, {
+        get(target, key) {
+          if (key === 'batch') return async (s: D1PreparedStatement[]) => {
+            const r = await target.batch(s);
+            const n = await target.prepare(`SELECT COUNT(*) AS n FROM pages WHERE id <> ?1 AND content_json LIKE '%' || ?2 || '%'`).bind(source, marker).first<number>('n');
+            seen.push((n ?? 0) > 0);
+            return r;
+          };
+          const v = Reflect.get(target, key);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      holder.env = { ...real, DB: db };
+      (globalThis as { __restoreWs?: () => void }).__restoreWs = () => (holder.env = real);
+    });
+    try {
+      await act();
+    } finally {
+      await runInDurableObject(ws(), () => (globalThis as { __restoreWs?: () => void }).__restoreWs?.());
+    }
+    return seen;
+  }
+
+  it('a page duplicate, a row duplicate, a template copied from a template and a row from a template', async () => {
+    const x = b('toggleListItem', [t('Kaynak')], [p('iç')]);
+    // A page.
+    const page = await bodyPage([x]);
+    let seen = await watched(page, x.id, async () => {
+      const r = await send('POST', `/api/pages/${page}/duplicate`, ali, { subpage_block: false });
+      expect(r.status, await r.clone().text()).toBe(201);
+    });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen).not.toContain(true);
+    // A database row with that body, and a template with it.
+    const db = await newDb(ali, 'Kopyalanan', [], [[bea, 'edit']]);
+    const made = await send('POST', `/api/databases/${db.id}/rows`, ali, { rows: [{ title: 'Satır' }] });
+    const row = ((await made.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    const rx = b('toggleListItem', [t('Satır')], [p('iç')]);
+    expect((await send('PUT', `/api/pages/${row}/content`, ali, { mode: 'replace', blocks: [rx] })).status).toBe(200);
+    seen = await watched(row, rx.id, async () => {
+      const r = await send('POST', `/api/databases/${db.id}/rows/${row}/duplicate`, ali, {});
+      expect(r.status, await r.clone().text()).toBe(201);
+    });
+    expect(seen).not.toContain(true);
+    const copyRow = (await e.DB.prepare('SELECT id FROM pages WHERE parent_id = ? AND id <> ? AND title = ?').bind(db.id, row, 'Satır').first<string>('id'))!;
+    expect((await d1Blocks(copyRow))[0]!.id).not.toBe(rx.id);
+    const tm = await send('POST', `/api/databases/${db.id}/templates`, ali, { title: 'Şablon' });
+    const tpl = ((await tm.json()) as { template: { id: string } }).template.id;
+    const tx = b('toggleListItem', [t('Şablon')], [p('iç')]);
+    expect((await send('PUT', `/api/pages/${tpl}/content`, ali, { mode: 'replace', blocks: [tx] })).status).toBe(200);
+    seen = await watched(tpl, tx.id, async () => {
+      const r = await send('POST', `/api/databases/${db.id}/templates`, ali, { from: tpl });
+      expect(r.status, await r.clone().text()).toBe(201);
+      const f = await send('POST', `/api/databases/${db.id}/rows/from-template`, ali, { template: tpl, tz: 'UTC' });
+      expect(f.status, await f.clone().text()).toBe(201);
+    });
+    expect(seen).not.toContain(true);
+    const copies = (await e.DB.prepare(`SELECT content_json FROM pages WHERE parent_id = ? AND id <> ? AND content_json LIKE '%Şablon%'`).bind(db.id, tpl).all<{ content_json: string }>()).results;
+    expect(copies).toHaveLength(2);
+    for (const c of copies) expect(c.content_json).not.toContain(tx.id);
+  });
+});

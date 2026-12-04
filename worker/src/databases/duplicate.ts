@@ -14,6 +14,7 @@ import {
   planSubtreeCopy,
   removeCopies,
   rewriteAfter,
+  rewriteBefore,
   rewriteBody,
   scanMediaFiles,
   subPagesStatement,
@@ -215,6 +216,14 @@ export async function duplicateRow(
   const newPages = [...map.values()];
   if ((await copyFiles(env, d1, placed, newPages)) === 'storage_full') return refuse(413, 'storage_full');
 
+  // The copies' bodies with new block ids, in the write batch when they fit one read (P7-R93).
+  const early = await rewriteBefore(
+    d1,
+    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
+    limits.readBytes,
+    opts.stats,
+  );
   // One write batch through the rows' write path (rows.ts commit): its guard is the caller's
   // edit_content on the database, the original still visible, and the files fitting.
   txn.guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})
@@ -232,6 +241,7 @@ export async function duplicateRow(
       ? [d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`, by))
           .bind(JSON.stringify(pages.map((p) => map.get(p.id)!)), by.id, now)]
       : []),
+    ...early.statements(mark),
   ];
   const { changed, stale } = reconcileSets(store, ctx.computer, ensured, full);
   let out;
@@ -249,7 +259,7 @@ export async function duplicateRow(
   for (const d of below.databases) store.setTargets(d.id, d.schema);
   const rewritten = await rewriteAfter(
     d1,
-    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    early.rest,
     (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
     limits.readBytes,
     opts.stats,

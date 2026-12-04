@@ -15,7 +15,7 @@ import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
 import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
-import { baselineHeld, blockIndexStatements, indexStateChanged, type IndexState } from './block-index';
+import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
@@ -46,6 +46,8 @@ const CURSOR_MS = 3_600_000;
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
 const LOAD = Symbol('load');
+/** Transaction origin of the room giving its blocks new ids (P7-R104): an edit by no one. */
+const RENAME = Symbol('rename');
 /** Transaction origin of the room's own comment-thread writes (threadOp): no content edit. */
 const THREAD_OP = Symbol('threads');
 
@@ -919,6 +921,8 @@ export class PageRoom extends YServer {
     let copy: CopyOutcome = 'none';
     /** The copy landed after the "too large" state: the editors' banner goes. */
     let fits = false;
+    /** Ids of this page's blocks another page owns in the index (P7-R104): renamed once the run is over. */
+    let renamed: string[] = [];
     if (flush) {
       // The covered edits leave the clock before any await; edits arriving meanwhile mark it again.
       const before = c.flushedAt;
@@ -939,7 +943,11 @@ export class PageRoom extends YServer {
           const results = await db.batch(out.statements);
           if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
           // A baseline past the day's index budget (P7-R98 F7) landed no row: the room stays unindexed.
-          if (baselineHeld(results, out.indexChecked) && indexStateChanged(prevIndex, out.index)) this.saveIndex(out.index);
+          // An id another page owns stays its (P7-R104): not this room's, and its block is renamed below.
+          const { held, owned } = indexOutcome(results, out.idx, out.statements.length - out.idx.statements.length);
+          const mine = owned.length ? out.index.filter((id) => !owned.includes(id)) : out.index;
+          if (held && indexStateChanged(prevIndex, mine)) this.saveIndex(mine);
+          if (owned.length) renamed = owned;
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -1010,6 +1018,8 @@ export class PageRoom extends YServer {
     c.retryAt = failed ? now + this.timing.flushMs : null;
     this.saveClock();
     await this.schedule();
+    // Blocks whose ids another page owns get new ones, and the copy that indexes them follows at once.
+    if (renamed.length && (await this.renameOwned(renamed))) await this.runDueNow(Date.now(), { force: true });
     if (tooLarge) {
       this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
       for (const id of this.held.keys()) {
@@ -1036,7 +1046,7 @@ export class PageRoom extends YServer {
    * difference of the page's container ids (block-index.ts, against `prevIndex`, Plan 7 Task 5);
    * `index` is what to store then.
    */
-  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; indexChecked: boolean } | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean, prevIndex: IndexState): { statements: D1PreparedStatement[]; refs: RefState; index: string[]; idx: IndexStatements } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
     try {
@@ -1054,7 +1064,7 @@ export class PageRoom extends YServer {
     const index = containerIds(blocks);
     const idx = blockIndexStatements(db, this.name, index, prevIndex);
     // The index's statements come last: a baseline's budget check is the batch's last result.
-    return { statements: [...statements, ...refs.statements, ...idx.statements], refs: refs.next, index, indexChecked: idx.checked };
+    return { statements: [...statements, ...refs.statements, ...idx.statements], refs: refs.next, index, idx };
   }
 
   /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
@@ -1415,16 +1425,64 @@ export class PageRoom extends YServer {
         return;
       }
       const db = this.roomEnv.DB;
+      let owned: string[] = [];
       try {
         const idx = blockIndexStatements(db, this.name, next, null);
         // Within the day's index budget (P7-R98 F7); past it, a later read or copy tries again.
-        if (baselineHeld(await db.batch(idx.statements), idx.checked)) this.saveIndex(next);
+        const out = indexOutcome(await db.batch(idx.statements), idx, 0);
+        owned = out.owned;
+        if (out.held) this.saveIndex(next.filter((id) => !owned.includes(id)));
       } catch (e) {
         this.warnOnce('ROOM_INDEX_FAILED', errorKind(e));
       }
+      // Ids another page owns (an old duplicate, a paste): this page's blocks get new ones, indexed by the copy that follows (P7-R104).
+      if (owned.length && (await this.renameOwned(owned))) await this.runDueNow(Date.now(), { force: true });
     });
     this.running = run.catch(() => {});
     await run;
+  }
+
+  /**
+   * The first owner of a block id keeps it (P7-R104): this page's blocks whose ids another page owns
+   * in the index get new ids. Their comment threads follow first in D1 (`comment_threads` and
+   * `comments` of this page naming the old id: block threads, and text threads' block), then one Yjs
+   * transaction gives the blocks their new ids (an edit: the copy that follows indexes them) and one
+   * the room's own (`threads`) moves block threads' anchors. False when nothing changed (D1 failed:
+   * the next copy finds them again).
+   */
+  private async renameOwned(ids: string[]): Promise<boolean> {
+    const map = Object.fromEntries(ids.map((id) => [id, crypto.randomUUID()]));
+    const db = this.roomEnv.DB;
+    const remap = (table: string) =>
+      db.prepare(`UPDATE ${table} SET block_id = (SELECT j.value FROM json_each(?2) j WHERE j.key = ${table}.block_id) WHERE page_id = ?1 AND block_id IN (SELECT key FROM json_each(?2))`).bind(this.name, JSON.stringify(map));
+    try {
+      await db.batch([remap('comment_threads'), remap('comments')]);
+    } catch (e) {
+      this.warnOnce('ROOM_RENAME_FAILED', errorKind(e));
+      return false;
+    }
+    const elements: Y.XmlElement[] = [];
+    const stack: (Y.XmlElement | Y.XmlFragment)[] = [this.document.getXmlFragment(FRAGMENT)];
+    while (stack.length > 0) {
+      for (const c of stack.pop()!.toArray()) {
+        if (!(c instanceof Y.XmlElement)) continue;
+        const id = c.getAttribute('id');
+        if (typeof id === 'string' && Object.hasOwn(map, id)) elements.push(c);
+        stack.push(c);
+      }
+    }
+    this.document.transact(() => {
+      for (const el of elements) el.setAttribute('id', map[el.getAttribute('id') as string]!);
+    }, RENAME);
+    const threads = this.document.getMap<Y.Map<unknown>>(THREADS_MAP);
+    this.document.transact(() => {
+      for (const t of threads.values()) {
+        const meta = t instanceof Y.Map ? (t.get('metadata') as { anchor?: string; block?: string } | undefined) : undefined;
+        if (meta?.anchor === 'block' && typeof meta.block === 'string' && Object.hasOwn(map, meta.block)) t.set('metadata', { ...meta, block: map[meta.block] });
+      }
+    }, THREAD_OP);
+    console.warn(JSON.stringify({ event: 'ROOM_BLOCKS_RENAMED', page: this.name, blocks: ids.length }));
+    return elements.length > 0;
   }
 
   /**

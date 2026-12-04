@@ -1,6 +1,6 @@
 import { blockRefs, blocksToSearchText, containerIds, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
 import { CHUNK_JSON, chunks } from './schema-ops';
-import { baselineHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheckStmt, budgetClaimStmt, budgetLeft, claimHeldSql, newClaim } from '../rooms/block-index';
+import { claimHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheckStmt, budgetClaimStmt, budgetLeft, claimHeldSql, newClaim } from '../rooms/block-index';
 
 // The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
 // page written before migration 0022 to what the write paths now keep. Per page it rewrites
@@ -242,6 +242,6 @@ export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH
   if (claim) stmts.push(budgetCheckStmt(d1, claim));
   const results = await d1.batch(stmts);
   // Rooms spent the budget between the read and the write: nothing was written, the next cron goes on.
-  if (claim && !baselineHeld(results, true)) return { done: false, pages: 0, containers: 0, paused: true };
+  if (claim && !claimHeld(results)) return { done: false, pages: 0, containers: 0, paused: true };
   return { done, pages: taken, containers: rows.length, ...(stopped ? { paused: true } : {}) };
 }

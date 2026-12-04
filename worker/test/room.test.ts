@@ -701,7 +701,8 @@ describe('the container block index (Plan 7 Task 5, migration 0030)', () => {
     });
     console.log(`BLOCK_INDEX_FLUSH ${JSON.stringify(measured)}`);
     expect(measured.inside.statements).toBe(1);
-    expect(measured.add.statements).toBe(2);
+    // The copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
+    expect(measured.add.statements).toBe(3);
     expect(measured.removed.statements).toBe(2);
     // One row over the copy's own writes: an insert counts the row and its two indexes, a delete the row (measured).
     expect(measured.add.written - measured.inside.written).toBe(BLOCK_INDEX_INSERT_WRITES);

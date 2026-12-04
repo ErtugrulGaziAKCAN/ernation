@@ -21,18 +21,23 @@ function minus(a: string[], b: string[]): string[] {
 }
 
 /**
- * New ids of page `pageId`, inserted only while the page exists; an id another page held moves to
- * this one (a block id is unique per document, not per workspace: a duplicated page shares its
- * source's ids until edited, and the page copied last answers for them). Rows already right cost no write.
+ * New ids of page `pageId`, inserted only while the page exists. The first owner of an id keeps it
+ * (P7-R104): an id another page holds is never moved (block ids are unique per document, not per
+ * workspace: a paste across pages, a client's own blocks or an old duplicate can share one); the room
+ * learns it from `ownedStmt` and gives its own block a new id. Rows already right cost no write.
  */
-function insertStmt(db: D1Database, pageId: string, ids: string[]): D1PreparedStatement {
+function insertStmt(db: D1Database, pageId: string, ids: string[], guard = '', ...binds: unknown[]): D1PreparedStatement {
   return db
     .prepare(
-      `INSERT INTO block_index (block_id, page_id) SELECT value, ?1 FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)
-       ON CONFLICT (block_id) DO UPDATE SET page_id = excluded.page_id WHERE page_id <> excluded.page_id`,
+      `INSERT INTO block_index (block_id, page_id) SELECT value, ?1 FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)${guard}
+       ON CONFLICT (block_id) DO NOTHING`,
     )
-    .bind(pageId, JSON.stringify(ids));
+    .bind(pageId, JSON.stringify(ids), ...binds);
 }
+
+/** Which of `ids` another page owns, read after the insert in the same batch: `{ block_id }` rows (P7-R104). */
+const ownedStmt = (db: D1Database, pageId: string, ids: string[]): D1PreparedStatement =>
+  db.prepare(`SELECT block_id FROM block_index WHERE block_id IN (SELECT value FROM json_each(?2)) AND page_id <> ?1`).bind(pageId, JSON.stringify(ids));
 
 // ---------- the daily budget of filling the index (P7-R98 F7) ----------
 //
@@ -96,44 +101,50 @@ export function budgetLeft(value: string | null | undefined, cap = BLOCK_INDEX_D
  * - `prev` null (a baseline): every row of the page not in `next` is deleted and `next` inserted
  *   (rows the backfill or an earlier copy already wrote cost no write), within the day's budget
  *   (P7-R98 F7): the claim, the guarded rows, and the check whose `held` says whether the baseline
- *   landed (`checked`: the last statement is that check). A baseline past the budget writes nothing
- *   and the room stays unindexed until its next copy or read.
+ *   landed. A baseline past the budget writes nothing and the room stays unindexed until its next
+ *   copy or read.
+ * Either way an inserted id another page owns stays that page's (P7-R104); `owned` reads which.
  */
-export function blockIndexStatements(db: D1Database, pageId: string, next: string[], prev: IndexState, cap = BLOCK_INDEX_DAY_CONTAINERS): { statements: D1PreparedStatement[]; checked: boolean } {
+export function blockIndexStatements(db: D1Database, pageId: string, next: string[], prev: IndexState, cap = BLOCK_INDEX_DAY_CONTAINERS): IndexStatements {
   if (prev === null) {
     const del = db.prepare(`DELETE FROM block_index WHERE page_id = ?1 AND block_id NOT IN (SELECT value FROM json_each(?2))`).bind(pageId, JSON.stringify(next));
-    if (next.length === 0) return { statements: [del], checked: false };
+    if (next.length === 0) return { statements: [del], check: -1, owned: -1 };
     const claim = newClaim(next.length, cap);
     return {
-      statements: [
-        budgetClaimStmt(db, claim),
-        del,
-        db
-          .prepare(
-            `INSERT INTO block_index (block_id, page_id) SELECT value, ?1 FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1) AND ${claimHeldSql('?3')}
-             ON CONFLICT (block_id) DO UPDATE SET page_id = excluded.page_id WHERE page_id <> excluded.page_id`,
-          )
-          .bind(pageId, JSON.stringify(next), claim.nonce),
-        budgetCheckStmt(db, claim),
-      ],
-      checked: true,
+      statements: [budgetClaimStmt(db, claim), del, insertStmt(db, pageId, next, ` AND ${claimHeldSql('?3')}`, claim.nonce), budgetCheckStmt(db, claim), ownedStmt(db, pageId, next)],
+      check: 3,
+      owned: 4,
     };
   }
-  if (sameList(prev, next)) return { statements: [], checked: false };
+  if (sameList(prev, next)) return { statements: [], check: -1, owned: -1 };
   const gone = minus(prev, next);
   const added = minus(next, prev);
   return {
     statements: [
       ...(gone.length ? [db.prepare(`DELETE FROM block_index WHERE page_id = ?1 AND block_id IN (SELECT value FROM json_each(?2))`).bind(pageId, JSON.stringify(gone))] : []),
-      ...(added.length ? [insertStmt(db, pageId, added)] : []),
+      ...(added.length ? [insertStmt(db, pageId, added), ownedStmt(db, pageId, added)] : []),
     ],
-    checked: false,
+    check: -1,
+    owned: added.length ? (gone.length ? 2 : 1) : -1,
   };
 }
 
-/** Whether a batch's baseline landed: its last result's `held` (the budget's check), or true for a batch with no check. */
-export const baselineHeld = (results: D1Result[], checked: boolean): boolean =>
-  !checked || (results.at(-1)?.results[0] as { held?: number } | undefined)?.held === 1;
+/**
+ * A copy's index statements (`blockIndexStatements`) and where their answers are among them: `check`,
+ * the baseline's budget check (P7-R98 F7; -1: none), and `owned`, the ids the insert found owned by
+ * another page (P7-R104; -1: none inserted).
+ */
+export type IndexStatements = { statements: D1PreparedStatement[]; check: number; owned: number };
+
+/** What a batch holding `idx` (from position `at`) says: whether its baseline landed, and the ids another page owns. */
+export function indexOutcome(results: D1Result[], idx: IndexStatements, at: number): { held: boolean; owned: string[] } {
+  const held = idx.check < 0 || (results[at + idx.check]?.results[0] as { held?: number } | undefined)?.held === 1;
+  const owned = idx.owned < 0 || !held ? [] : ((results[at + idx.owned]?.results ?? []) as { block_id: string }[]).map((r) => r.block_id);
+  return { held, owned };
+}
 
 /** True when `next` must be stored after its copy landed. */
 export const indexStateChanged = (prev: IndexState, next: string[]): boolean => prev === null || !sameList(prev, next);
+
+/** Whether a batch whose last result is a budget check (`budgetCheckStmt`) held its claim. */
+export const claimHeld = (results: D1Result[]): boolean => (results.at(-1)?.results[0] as { held?: number } | undefined)?.held === 1;
