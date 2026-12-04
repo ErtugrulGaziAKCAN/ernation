@@ -288,6 +288,7 @@ export const en: Messages = {
     invalid_block: 'The block isn’t valid.',
     too_many_blocks: 'One request can send at most {max} blocks.',
     table_has_merged_cells: 'A table with merged cells can’t be changed through the API.',
+    list_format_by_depth: 'A numbered list’s format (1., a., i.) follows its nesting depth; another format can’t be used here.',
     rollup_of_rollup: 'A rollup can’t summarize another rollup.',
     unique_id_exists: 'This database already has an ID property.',
     invalid_unique_id_prefix: 'The prefix starts with a letter and has at most 10 capital letters, digits and hyphens; it cannot end with a hyphen.',

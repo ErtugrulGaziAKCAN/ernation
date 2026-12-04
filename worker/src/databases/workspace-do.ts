@@ -34,7 +34,7 @@ import { backAgain, dropFromHolders, dropFromRelations, relationHolders, type Ho
 import { movePageRows, type MovedRows } from './page-rows';
 import type { Mover } from '../pages/write';
 import {
-  BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS,
+  BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep, BLOCK_INDEX_DAY_CONTAINERS, parentBlockStep, UNPLACED_SQL,
   blockIndexStep,
 } from './backfill';
 import {
@@ -688,7 +688,8 @@ export class Workspace extends DurableObject {
    */
   startBackfill(): Promise<{ started: boolean }> {
     return this.lock(async () => {
-      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill')`).all<{ value: string }>();
+      // The two passes' watermarks, and whether a database waits for its place (the parent_block pass, Task 9c): one D1 read.
+      const states = await this.d1.prepare(`SELECT value FROM meta WHERE key IN ('backfill', 'block_index_backfill') UNION ALL SELECT CASE WHEN ${UNPLACED_SQL} THEN 'due' ELSE 'done' END`).all<{ value: string }>();
       if (states.results.every((r) => r.value === 'done')) return { started: false };
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       await this.ctx.storage.put(BACKFILL_AT_KEY, Date.now());
@@ -736,8 +737,13 @@ export class Workspace extends DurableObject {
       if (search.done) {
         // Within the day's budget of index rows, shared with the page rooms (P7-R98 F7): a step that stops short waits for the next daily cron.
         const step = await blockIndexStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
-        done = step.done;
         paused = step.paused === true;
+        // Then the parent_block pass (Task 9c), on the same budget, until no database waits for its place.
+        if (step.done) {
+          const placing = await parentBlockStep(this.d1, this.backfillBatchBytes, this.blockIndexDayContainers);
+          done = placing.done;
+          paused = placing.paused === true;
+        }
       }
       await this.ctx.storage.delete(BACKFILL_TRIES_KEY);
       if (done || paused) await this.ctx.storage.delete(BACKFILL_AT_KEY);

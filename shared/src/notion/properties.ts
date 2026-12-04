@@ -81,6 +81,8 @@ export function toNotionProperty(prop: PropertyDef, ctx: NotionPropertyCtx): Rec
       config = {
         options: options(prop.config.options),
         groups: prop.config.groups.map((g) => ({ id: g.id, name: STATUS_GROUP_NAMES[g.id], color: STATUS_GROUP_COLORS[g.id], option_ids: g.option_ids })),
+        // Read-only in Notion: the default option's name (null when none is configured).
+        default_option: prop.config.options.find((o) => o.id === prop.config.default)?.name ?? null,
       };
       break;
     case 'formula':

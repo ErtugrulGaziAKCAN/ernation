@@ -61,7 +61,14 @@ export { fromNotionPageValue, WORKSPACE_TZ, type PageValueResult, type ReadFile 
 export { keepRefs, mapNotionHref, mentionDate, notionColor, plainRichText, readRichText, safeHref, type NotionRichTextItem, type RichTextRefs } from './read-rich-text';
 export {
   colorUpdate,
+  childrenDepth,
+  childrenDepths,
+  listFormat,
+  listFormatRefused,
+  LIST_FORMATS,
+  type ListFormat,
   containerIds,
+  nestedOwnBlocks,
   findBlock,
   fromNotionBlocks,
   fromNotionBlockUpdate,
