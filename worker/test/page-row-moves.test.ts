@@ -389,6 +389,65 @@ describe('a database version restore after a row left (P7-R97)', () => {
     });
   }
 
+  it('a row that left and came back is restored as any row of the database (round 2)', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Dönen satır');
+    const { id: db, schema } = await newDb(ali, 'Dönülen', [{ name: 'Sayı', type: 'number' }], [], { parent });
+    const n = pid(schema, 'Sayı');
+    const [x] = await rows(ali, db, [{ title: 'Dönen', values: { [n]: 5 } }]);
+    await snapshotNow();
+    const v = await lastVersion(db);
+    await moved(ali, x.id, under(parent));
+    await moved(ali, x.id, under(db));
+    expect(await propsOf(x.id)).toEqual({});
+    const res = await send('POST', `/api/pages/${db}/history/${v}/restore`, ali, {});
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await json(res)).toMatchObject({ restored: 1, left: 0, recreated: 0 });
+    expect(await propsOf(x.id)).toEqual({ [n]: 5 });
+    expect(await stored(x.id)).toMatchObject({ kind: 'row', parent_id: db });
+  });
+
+  for (const where of ['a page', 'another database'] as const) {
+    it(`a row that left as ${where} and was then trashed stays left and in the trash (round 2)`, async () => {
+      const parent = await pageFor([[ali, 'full']], `Çöpe giden ${where}`);
+      const { id: db } = await newDb(ali, 'Çöpün kaynağı', [], [], { parent });
+      const { id: other } = await newDb(ali, 'Çöpün varışı', [], [], { parent });
+      const [x] = await rows(ali, db, [{ title: 'Giden çöp' }, { title: 'Kalan' }]);
+      const url = await upload(x.id);
+      await snapshotNow();
+      const v = await lastVersion(db);
+      await moved(ali, x.id, under(where === 'a page' ? parent : other));
+      expect((await send('DELETE', `/api/pages/${x.id}`, ali)).status).toBe(200);
+      const before = await stored(x.id);
+      const res = await send('POST', `/api/pages/${db}/history/${v}/restore`, ali, {});
+      expect(res.status, await res.clone().text()).toBe(200);
+      expect(await json(res)).toMatchObject({ left: 1, recreated: 0 });
+      expect(await stored(x.id)).toEqual(before);
+      expect((await e.DB.prepare('SELECT trashed_at FROM pages WHERE id = ?').bind(x.id).first('trashed_at'))).not.toBeNull();
+      expect(await fileBytes(url)).toEqual([7, 8, 9]);
+    });
+  }
+
+  it('restoring the database a row moved into leaves it where it is now (round 2)', async () => {
+    const parent = await pageFor([[ali, 'full']], 'Varışın sürümü');
+    const { id: a } = await newDb(ali, 'Çıkış A', [], [], { parent });
+    const { id: b } = await newDb(ali, 'Varış B', [], [], { parent });
+    const [x] = await rows(ali, a, [{ title: 'A’dan B’ye' }]);
+    await moved(ali, x.id, under(b));
+    await snapshotNow();
+    const vb = await lastVersion(b);
+    // Back to A: B's version holds x, which is A's row now.
+    await moved(ali, x.id, under(a));
+    const url = await upload(x.id);
+    const before = await stored(x.id);
+    const res = await send('POST', `/api/pages/${b}/history/${vb}/restore`, ali, {});
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect(await json(res)).toMatchObject({ left: 1, recreated: 0 });
+    expect(await stored(x.id)).toEqual(before);
+    expect(await titles(ali, a)).toEqual(['A’dan B’ye']);
+    expect(await titles(ali, b)).toEqual([]);
+    expect(await fileBytes(url)).toEqual([7, 8, 9]);
+  });
+
   it('a related database’s restore never puts the left row back in a relation (P7-R97 3)', async () => {
     const parent = await pageFor([[ali, 'full']], 'İlişki sürümü');
     const { id: a } = await newDb(ali, 'A sürüm', [], [], { parent });
@@ -461,6 +520,30 @@ describe('the change log names a row that left (P7-R97 9)', () => {
     const forBea = (await poll(bea)).filter((c) => c.kind === 'left');
     expect(forBea).toEqual([expect.objectContaining({ page_id: x.id, kind: 'left' }), expect.objectContaining({ page_id: '', kind: 'left' })]);
     expect((await poll(ali)).filter((c) => c.kind === 'left').map((c) => c.page_id)).toEqual([x.id, z.id]);
+  });
+
+  it('a row moved into another database: the `left` entry names the source it left (`ds`) and the one it is in (`to_ds`) (round 2)', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'view']], 'Satırdan satıra günlük');
+    const { id: a } = await newDb(ali, 'Eski kaynak', [], [], { parent });
+    const { id: b } = await newDb(ali, 'Yeni kaynak', [], [], { parent });
+    const { id: hidden } = await newDb(ali, 'Beanın görmediği');
+    const [x, y] = await rows(ali, a, [{ title: 'gezen' }, { title: 'saklanan' }]);
+    const since = await top();
+    await moved(ali, x.id, under(b));
+    await moved(ali, y.id, under(hidden));
+    const poll = async (who: Who) => ((await json(await send('GET', `/api/changes?since=${since}&rows=1`, who))).changes as Record<string, unknown>[]).filter((c) => c.kind === 'left');
+    // Bea sees A and B: x left A for B; y left A for a database she cannot see (no id, no to_ds).
+    expect(await poll(bea)).toEqual([
+      { seq: expect.any(Number), page_id: x.id, kind: 'left', ds: a, to_ds: b },
+      { seq: expect.any(Number), page_id: '', kind: 'left', ds: a },
+    ]);
+    expect((await poll(ali)).map((c) => [c.page_id, c.ds, c.to_ds])).toEqual([[x.id, a, b], [y.id, a, hidden]]);
+    // The default poll names no data source and no database id in its kind.
+    const plain = (await json(await send('GET', `/api/changes?since=${since}`, ali))).changes as Record<string, unknown>[];
+    expect(plain.filter((c) => c.kind === 'left')).toEqual([
+      { seq: expect.any(Number), page_id: x.id, kind: 'left' },
+      { seq: expect.any(Number), page_id: y.id, kind: 'left' },
+    ]);
   });
 });
 

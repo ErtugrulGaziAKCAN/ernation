@@ -895,7 +895,9 @@ export async function movePage(
   if (out) {
     stmts.push(
       prep(db, bumpDatabasesSql('?15', MARK), p),
-      prep(db, changed(`SELECT ?1 AS page_id, 'left' AS kind, ?7 AS acl_id, ?2 AS actor_id, ?3 AS at WHERE ${MARK}`), p),
+      // The kind names the database it left (`left:<id>`): the rows=1 poll answers it as `left` with
+      // that data source as `ds` and, for a row now in another database, that one as `to_ds` (changes.ts).
+      prep(db, changed(`SELECT ?1 AS page_id, 'left:' || ?15 AS kind, ?7 AS acl_id, ?2 AS actor_id, ?3 AS at WHERE ${MARK}`), p),
     );
   }
   if (newAcl !== oldAcl) {
