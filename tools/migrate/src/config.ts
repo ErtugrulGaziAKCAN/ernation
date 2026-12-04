@@ -59,7 +59,9 @@ export const DEFAULT_CONFIG: MigrateConfig = Object.freeze({
   otherWritesPerDay: null,
   batchWriteReserve: 600,
   measuredRowsPerPage: null,
-  blockComments: 'auto',
+  // Every block comment is read (Task 11b, P8-R95 g): `auto` (scan rows' blocks only under the cap)
+  // left 18 databases unscanned in the rehearsal. The rehearsal workspace costs ~63.6k more calls.
+  blockComments: 'all',
   blockCommentCallCap: 30_000,
   settleWindow: Object.freeze({ from: '00:00', to: '07:00', tz: 'Europe/Istanbul' }),
   maxFileMb: 20,

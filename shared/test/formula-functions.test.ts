@@ -320,6 +320,23 @@ describe('formula functions', () => {
     expect(c.formula.deps.via).toEqual([{ path: [{ relation: PROPS.ilgili.id, db: DB }], props: ['title', PROPS.puan.id] }]);
   });
 
+  // Task 11b: a `let` with three pairs whose body joins plain and styled text with `+`: `format`
+  // first, then `repeat` styled with a colour picked by an `if` inside an `if`.
+  it('let with three pairs feeding format, repeat and a style coloured by nested if', () => {
+    const gauge = (k: number) => run(`let(k, ${k}, w, k * 2, tag, "Yük", tag + " " + style(format(k * 10) + " birim", "i") + style(repeat("=", w), if(k > 4, "red", if(w >= 6, "purple", "yellow"))))`);
+    expect(gauge(3)).toMatchObject({
+      t: 'text',
+      v: 'Yük 30 birim======',
+      s: [
+        { type: 'text', text: 'Yük ', styles: {} },
+        { type: 'text', text: '30 birim', styles: { italic: true } },
+        { type: 'text', text: '======', styles: { textColor: 'purple' } },
+      ],
+    });
+    expect(gauge(5)).toMatchObject({ v: 'Yük 50 birim==========', s: [{}, {}, { styles: { textColor: 'red' } }] });
+    expect(gauge(1)).toMatchObject({ v: 'Yük 10 birim==', s: [{}, {}, { styles: { textColor: 'yellow' } }] });
+  });
+
   it('style', () => {
     table([
       ['style("Uyarı", "b", "red")', { t: 'text', v: 'Uyarı', s: [{ type: 'text', text: 'Uyarı', styles: { bold: true, textColor: 'red' } }] }],

@@ -581,7 +581,8 @@ type SettleOutcome = { state: 'done' | 'waiting' | 'budget'; problems: SettlePro
 /**
  * POST /api/import/settle/:db until `done` for every database of a relation component whose loaded
  * content changed since it was last settled (review M2: a rollup reads the other databases of its
- * component), keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
+ * component), then once more for each (Task 11: the second pass reads the others' settled values),
+ * keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
  * window unless `settleNow`; the cursor is kept in `map/settle.json`, so a stop resumes mid-database.
  */
 const SETTLE_PROBLEMS = 'settle-problems.json';
@@ -591,9 +592,15 @@ async function writeSettleProblems(dir: string, problems: SettleProblem[]): Prom
   await writePrivate(join(dir, 'report', SETTLE_PROBLEMS), `${JSON.stringify(problems, null, 2)}\n`);
 }
 
+/** Settle passes over one relation component at most (P8-R99). */
+export const SETTLE_MAX_PASSES = 10;
+
 async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: ErnationClient, now: () => number): Promise<SettleOutcome> {
   const known = join(ctx.dir, 'report', SETTLE_PROBLEMS);
   const problems: SettleProblem[] = existsSync(known) ? (JSON.parse(readFileSync(known, 'utf8')) as SettleProblem[]) : [];
+  const addProblem = (item: SettleProblem) => {
+    if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+  };
   const keysOf = new Map<string, string[]>();
   const componentOf = new Map<string, string[]>();
   for (const r of records) {
@@ -625,38 +632,70 @@ async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: E
   const open = () => ctx.settleNow === true || inSettleWindow(now(), ctx.config.settleWindow);
   if (!open()) return { state: 'waiting', problems };
   const progressPath = join(ctx.dir, 'map', 'settle.json');
-  const progress: Record<string, { digest: string; cursor: string | null }> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
-  for (const { db, digest } of needs) {
-    let cursor = progress[db]?.digest === digest ? progress[db]!.cursor : null;
-    for (;;) {
-      if (!open()) return { state: 'waiting', problems };
-      if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
-      const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
-      if (res.status !== 200) {
-        const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
-        throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
-      }
-      const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
-      const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
-      await ctx.ledger.addRowsWritten(rows);
-      // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
-      if ((b.problems ?? []).length > 0) {
-        for (const p of b.problems!) {
-          const item = { db, row: p.row, property: p.property, code: p.code };
-          if (!problems.some((x) => x.db === item.db && x.row === item.row && x.property === item.property && x.code === item.code)) problems.push(item);
+  /** Per database: its component's digest, the pass it is at (from 1), the step's cursor and the rows each pass wrote. */
+  type Progress = { digest: string; cursor: string | null; pass?: number; wrote?: number[] };
+  const progress: Record<string, Progress> = existsSync(progressPath) ? JSON.parse(readFileSync(progressPath, 'utf8')) : {};
+  const save = () => writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
+  // A component (databases joined by relations) is settled pass after pass until a pass changes no
+  // row (P8-R99, review 7): a rollup reads the others' values, and a chain of them needs one pass per
+  // link. A database alone needs one pass (the server repeats its own passes for a self relation). At
+  // most SETTLE_MAX_PASSES; a component still changing then is listed (settle_not_converged).
+  const byComponent = new Map<string, string[]>();
+  for (const { db, digest } of needs) byComponent.set(digest, [...(byComponent.get(digest) ?? []), db]);
+  for (const [digest, dbs] of byComponent) {
+    const alone = dbs.length === 1 && (componentOf.get(dbs[0]!) ?? [dbs[0]!]).length === 1;
+    let converged = false;
+    for (let pass = 1; pass <= SETTLE_MAX_PASSES && !converged; pass++) {
+      let wrote = 0;
+      for (const db of dbs) {
+        const saved = progress[db]?.digest === digest ? progress[db]! : null;
+        const at = saved?.pass ?? 1;
+        if (at > pass) {
+          wrote += saved?.wrote?.[pass] ?? 0;
+          continue;
         }
-        await writeSettleProblems(ctx.dir, problems);
+        let cursor = at === pass ? (saved?.cursor ?? null) : null;
+        const counts = [...(saved?.wrote ?? [])];
+        counts[pass] = at === pass ? (counts[pass] ?? 0) : 0;
+        for (;;) {
+          if (!open()) return { state: 'waiting', problems };
+          if (overBudget(ctx.ledger, ctx.config)) return { state: 'budget', problems };
+          const res = await client.call('POST', `/api/import/settle/${db}`, { json: cursor === null ? {} : { cursor } });
+          if (res.status !== 200) {
+            const code = typeof res.body.code === 'string' ? res.body.code : `http_${res.status}`;
+            throw new LoadStop(1, code, `ErNation hesaplamayı reddetti (HTTP ${res.status}, ${code}).`);
+          }
+          const b = res.body as { done?: boolean; cursor?: string | null; rows_written?: number; problems?: { row: string; property: string; code: string }[] };
+          const rows = Number.isInteger(b.rows_written) && b.rows_written! >= 0 ? b.rows_written! : 0;
+          await ctx.ledger.addRowsWritten(rows);
+          counts[pass] = (counts[pass] ?? 0) + rows;
+          // Listed at each step (relation_target_missing until close, Task 4): a report, never a failure.
+          if ((b.problems ?? []).length > 0) {
+            for (const p of b.problems!) addProblem({ db, row: p.row, property: p.property, code: p.code });
+            await writeSettleProblems(ctx.dir, problems);
+          }
+          if (b.done) {
+            progress[db] = { digest, cursor: null, pass: pass + 1, wrote: counts };
+            await save();
+            break;
+          }
+          cursor = b.cursor ?? null;
+          progress[db] = { digest, cursor, pass, wrote: counts };
+          await save();
+        }
+        wrote += counts[pass] ?? 0;
       }
-      if (b.done) {
-        await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
-        delete progress[db];
-        await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
-        break;
-      }
-      cursor = b.cursor ?? null;
-      progress[db] = { digest, cursor };
-      await writePrivate(progressPath, `${JSON.stringify(progress)}\n`);
+      converged = alone || (pass >= 2 && wrote === 0);
     }
+    if (!converged) {
+      for (const db of dbs) addProblem({ db, row: '', property: '', code: 'settle_not_converged' });
+      await writeSettleProblems(ctx.dir, problems);
+    }
+    for (const db of dbs) {
+      await ctx.ledger.mark(`settle:${db}`, 'loaded', { hash: digest });
+      delete progress[db];
+    }
+    await save();
   }
   return { state: 'done', problems };
 }

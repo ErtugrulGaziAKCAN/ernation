@@ -23,6 +23,7 @@ export function richTextRefs(ctx: TransformCtx, object: string): RichTextRefs {
   return {
     user: (id) => ctx.people.get(id) ?? null,
     page: (id) => ctx.migrated.has(id),
+    resolve: (id) => ctx.aliases?.get(id) ?? id,
     origin: ctx.origin,
     tz: ctx.tz,
     lost: (kind, id) =>
