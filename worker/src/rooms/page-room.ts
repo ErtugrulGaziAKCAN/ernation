@@ -1868,9 +1868,19 @@ export class PageRoom extends YServer {
         ? [db.prepare(`UPDATE import_items SET hash = ?3 WHERE source_id = ?1 AND run_id = ?2 AND EXISTS (SELECT 1 FROM pages WHERE id = ?4 AND import_run = ?2)
             AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'open')`).bind(opts.item, opts.run, ROOM_PENDING, this.name)]
         : [];
+      // Plan 7's block index (P8-R93): the body's containers are this page's (the DO gave fresh ids to
+      // those another page owned), the ones that went leave; while the page is the open run's.
+      const containers = containerIds(list);
+      const ownRun = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?3) AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?3 AND state = 'open')`;
+      const indexes = [
+        db.prepare(`DELETE FROM block_index WHERE page_id = ?1 AND block_id NOT IN (SELECT value FROM json_each(?2)) AND ${ownRun}`).bind(this.name, JSON.stringify(containers), opts.run),
+        ...(containers.length
+          ? [db.prepare(`INSERT INTO block_index (block_id, page_id) SELECT value, ?1 FROM json_each(?2) WHERE ${ownRun} ON CONFLICT (block_id) DO NOTHING`).bind(this.name, JSON.stringify(containers), opts.run)]
+          : []),
+      ];
       let written: D1Result[];
       try {
-        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark]);
+        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark, ...indexes]);
       } catch (e) {
         this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
         return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
@@ -1903,6 +1913,7 @@ export class PageRoom extends YServer {
       }
       // The body's links and mentions are what D1 now holds: the next copy notifies none of them.
       this.saveRefs({ pages, users: refs.users.map((u) => `${u.block}:${u.user}`) });
+      this.saveIndex(containers);
       this.saveLocal();
       return { ok: true, rows_written: written.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0) };
     });

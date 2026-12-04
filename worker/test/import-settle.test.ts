@@ -7,7 +7,8 @@ import type { Env } from '../src/env';
 import { checkRoomAccess } from '../src/rooms/access';
 import type { PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
-import { bootstrapOwner, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { bootstrapOwner, mintToken, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { remapBlockId } from '../src/import/apply';
 import { workspaceStub } from './import-helpers';
 import { connectRoom } from './room-client';
 
@@ -326,6 +327,50 @@ describe('bodies and threads through the page room', () => {
     const moved = { ...t, page: b, hash: h() };
     expect(statusOf(await batch([moved]), t.id as string)).toMatchObject({ status: 'refused', code: 'import_target_exists' });
     expect((await one('SELECT page_id FROM comment_threads WHERE id = ?', t.id))!.page_id).toBe(a);
+  });
+
+  it('an imported body whose block id another page owns gets a new id at import; nothing is renamed later and /v1/blocks resolves both pages (P8-R93)', async () => {
+    const X = uuid();
+    const listItem = (id: string, text: string, child: string) => ({
+      id, type: 'bulletListItem', props: {}, content: [{ type: 'text', text, styles: {} }], children: [paragraph(child)],
+    });
+    // An ordinary page owns X in the block index (a container: it has a child).
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'Sahibi' }))).page.id as string;
+    const put = await send('PUT', `/api/pages/${ordinary}/content`, owner, { mode: 'replace', blocks: [listItem(X, 'Sıradan madde', 'Sıradan çocuk')] });
+    expect(put.status, await put.clone().text()).toBe(200);
+    await e.DB.prepare('INSERT INTO block_index (block_id, page_id) VALUES (?1, ?2) ON CONFLICT (block_id) DO NOTHING').bind(X, ordinary).run();
+    expect((await one('SELECT page_id FROM block_index WHERE block_id = ?', X))!.page_id).toBe(ordinary);
+    // The import brings a page whose body has a block with the same id.
+    const page = uuid();
+    const rec = pageRec(page, { title: 'Çakışan', content: [listItem(X, 'Notion maddesi', 'Notion çocuğu')] });
+    expect((await batch([rec])).applied).toBe(1);
+    const fresh = remapBlockId(page, X);
+    const body = JSON.parse((await one('SELECT content_json FROM pages WHERE id = ?', page))!.content_json) as Block[];
+    expect(body[0]!.id).toBe(fresh);
+    expect(await one('SELECT page_id FROM block_index WHERE block_id = ?', fresh)).toEqual({ page_id: page });
+    expect(await one('SELECT page_id FROM block_index WHERE block_id = ?', X)).toEqual({ page_id: ordinary });
+    // A thread on the block, sent in a later batch with Notion's id, is anchored at the new one.
+    const t = threadRec(page, [comment(ayse.id, 'Maddeye')], { anchor: { kind: 'block', block: X } });
+    expect(statusOf(await batch([t]), t.id as string)?.status).toBe('applied');
+    expect(await one('SELECT block_id FROM comment_threads WHERE id = ?', t.id)).toEqual({ block_id: fresh });
+    // /v1/blocks resolves each id to its own page; the imported page's room renames nothing.
+    const token = await mintToken(owner);
+    const children = async (id: string) => {
+      const res = await SELF.fetch(`${ORIGIN}/v1/blocks/${id}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+      expect(res.status, await res.clone().text()).toBe(200);
+      return JSON.stringify(await res.json());
+    };
+    expect(await children(X)).toContain('Sıradan çocuk');
+    expect(await children(fresh)).toContain('Notion çocuğu');
+    expect(JSON.parse((await one('SELECT content_json FROM pages WHERE id = ?', page))!.content_json)[0].id).toBe(fresh);
+    // A delta of the body keeps the same new id (stable across resends), through the room.
+    const delta = { ...rec, content: [listItem(X, 'Notion maddesi (değişti)', 'Notion çocuğu')], hash: h() };
+    expect(statusOf(await batch([delta]), page)?.status).toBe('applied');
+    const after = JSON.parse((await one('SELECT content_json FROM pages WHERE id = ?', page))!.content_json) as Block[];
+    expect(after[0]!.id).toBe(fresh);
+    expect(await runInDurableObject(room(page), (inst: PageRoom) => readBlocks(inst.document)[0]!.id)).toBe(fresh);
+    expect(await one('SELECT page_id FROM block_index WHERE block_id = ?', X)).toEqual({ page_id: ordinary });
+    expect(await children(fresh)).toContain('Notion çocuğu');
   });
 
   it('a comment over Plan 6’s caps is refused (the CLI cuts first)', async () => {

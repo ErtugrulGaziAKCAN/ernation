@@ -1,5 +1,7 @@
+import * as sha256 from 'lib0/hash/sha256';
 import {
   blockRefs,
+  containerIds,
   blocksToMarkdown,
   blocksToSearchText,
   cleanName,
@@ -146,6 +148,8 @@ export type ImportLine = {
   key: string; record: ImportRecord | null; refusal?: { reason: string }; bytes: number; body?: BodyColumns | null;
   /** The pages a page's or row's body links to (Plan 6 `blockRefs`: page mentions, page links, /p/ links), made before the lock. */
   links?: string[];
+  /** The body's container block ids (Plan 7 `containerIds`: what `block_index` holds), made before the lock. */
+  containers?: string[];
 };
 
 /** What the DO's cache learns from a batch (it is updated in place, never reconciled; F9). */
@@ -279,6 +283,7 @@ export function parseLines(lines: Uint8Array[]): ImportLine[] {
       if (r.kind === 'page' || r.kind === 'row') {
         line.body = bodyColumns(r.content);
         line.links = r.content ? [...blockRefs(r.content, r.id).pages].sort() : [];
+        line.containers = r.content ? containerIds(r.content) : [];
       }
       return line;
     }
@@ -342,6 +347,21 @@ const parseJson = <T>(text: string | null | undefined, fallback: T): T => {
 };
 
 /** Every id the batch's records name, by what is read about them. */
+/**
+ * The id an imported block takes when another page owns its id in Plan 7's `block_index` (P8-R93):
+ * derived from the page and the Notion id (SHA-256, UUID-shaped, version 8), so every plan, resend and
+ * delta of the record, and a thread anchored to the block in a later batch, find the same one.
+ */
+export function remapBlockId(page: string, id: string): string {
+  const h = [...sha256.digest(new TextEncoder().encode(`ernation-block:${page}:${id}`)).slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${h.slice(18, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Blocks with the ids of `map` renamed (the rest as they are). */
+function renameBlocks(blocks: Block[], map: ReadonlyMap<string, string>): Block[] {
+  return blocks.map((b) => ({ ...b, id: map.get(b.id) ?? b.id, children: renameBlocks(b.children ?? [], map) }) as Block);
+}
+
 function referenced(lines: ImportLine[]) {
   const pages = new Set<string>();
   const dbs = new Set<string>();
@@ -353,6 +373,8 @@ function referenced(lines: ImportLine[]) {
   const keys = new Set<string>();
   const numbers: [string, number][] = [];
   const sources = new Set<string>();
+  /** Block ids whose `block_index` owner is read: bodies' containers, threads' block anchors and their remapped ids (P8-R93). */
+  const blocks = new Set<string>();
   const parentOf = (p: ImportParent) => {
     if (p.kind === 'teamspace') teamspaces.add(p.id);
     else if (p.kind === 'private') users.add(p.owner);
@@ -361,9 +383,10 @@ function referenced(lines: ImportLine[]) {
   const granted = (gs: ImportGrant[]) => {
     for (const g of gs) (g.principal.startsWith('u:') ? users : teamspaces).add(g.principal.slice(2));
   };
-  for (const { key, record: r } of lines) {
+  for (const { key, record: r, containers } of lines) {
     if (!r) continue;
     keys.add(key);
+    if ((r.kind === 'page' || r.kind === 'row') && containers) for (const c of containers) blocks.add(c).add(remapBlockId(r.id, c));
     switch (r.kind) {
       case 'teamspace':
         teamspaces.add(r.id);
@@ -414,6 +437,7 @@ function referenced(lines: ImportLine[]) {
         break;
       case 'thread':
         pages.add(r.page);
+        if (r.anchor.kind === 'block') blocks.add(r.anchor.block).add(remapBlockId(r.page, r.anchor.block));
         for (const c of r.comments) {
           users.add(c.author);
           for (const m of blockRefs(c.body).users) users.add(m.user);
@@ -421,7 +445,7 @@ function referenced(lines: ImportLine[]) {
         break;
     }
   }
-  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers, sources };
+  return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers, sources, blocks };
 }
 
 const USER_COLUMNS = 'id, role, disabled_at, placeholder, source, status';
@@ -461,6 +485,8 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
     ).bind(JSON.stringify(ref.numbers)),
     // Databases already holding the data source ids the batch names (Plan 7's databases_data_source index is unique).
     d1.prepare(`SELECT page_id, data_source_id FROM databases WHERE data_source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.sources)),
+    // Which page owns each block id the bodies hold (Plan 7 `block_index`, first owner wins: P8-R93).
+    d1.prepare(`SELECT block_id, page_id FROM block_index WHERE block_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.blocks)),
   ]);
 }
 
@@ -497,6 +523,8 @@ type Plan = {
   links: { id: string; host: string; block: string; db: string; views: string }[];
   /** Plan 6's `page_links` of new pages' and rows' bodies: [from, to]. */
   pageLinks: [string, string][];
+  /** Plan 7's `block_index` rows of new pages' and rows' containers: [page, block] (P8-R93). */
+  blockIndex: [string, string][];
   /** Changed bodies of existing pages and rows: through their rooms after the write batch (Task 4). */
   bodies: RoomBody[];
   /** Comment threads: through their pages' rooms after the bodies (Task 4). */
@@ -513,7 +541,7 @@ type Plan = {
 
 const emptyPlan = (): Plan => ({
   teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], moves: [], dbsNew: [], dbsChanged: [], bump: new Set(),
-  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], bodies: [], threads: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], blockIndex: [], bodies: [], threads: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
   shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
 });
 
@@ -535,6 +563,8 @@ class Batch {
   private readonly members = new Set<string>();
   private readonly users = new Map<string, UserRead>();
   private readonly prefixes = new Map<string, string>();
+  /** Block id → the page owning it in Plan 7's `block_index` (D1, then claims of this batch: P8-R93). */
+  private readonly blockOwners = new Map<string, string>();
   /** Data source id → the database holding it in D1 (`databases.data_source_id`). */
   private readonly sources = new Map<string, string>();
   private readonly links = new Map<string, LinkRead>();
@@ -553,7 +583,7 @@ class Batch {
     readonly now: number,
     res: D1Result[],
   ) {
-    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers, sources] = res;
+    const [runRes, items, targets, pages, purged, dbs, teamspaces, members, users, prefixes, links, numbers, sources, owners] = res;
     const runRow = runRes?.results[0] as { created_by: string; state: string } | undefined;
     this.owner = runRow?.created_by ?? '';
     this.closed = runRow?.state !== 'open';
@@ -586,6 +616,31 @@ class Batch {
     }
     for (const n of (numbers?.results ?? []) as { db: string; n: number; id: string }[]) this.numbers.set(`${n.db}:${n.n}`, n.id);
     for (const s of (sources?.results ?? []) as { page_id: string; data_source_id: string }[]) this.sources.set(s.data_source_id, s.page_id);
+    for (const o of (owners?.results ?? []) as { block_id: string; page_id: string }[]) this.blockOwners.set(o.block_id, o.page_id);
+  }
+
+  /**
+   * A body as page `page` imports it (P8-R93): its container ids that another page owns in
+   * `block_index` (or another record of this batch claimed) take `remapBlockId` ids, and every
+   * container it then holds is claimed for `page` (the rest of the batch and its threads see it), so
+   * no room ever renames an imported block. Null when nothing is renamed.
+   */
+  freshBlocks(page: string, content: Block[] | null, containers: string[] | undefined): { content: Block[]; containers: string[] } | null {
+    if (!content || !containers || containers.length === 0) return null;
+    const map = new Map<string, string>();
+    for (const c of containers) {
+      const owner = this.blockOwners.get(c);
+      if (owner !== undefined && owner !== page) map.set(c, remapBlockId(page, c));
+    }
+    const final = containers.map((c) => map.get(c) ?? c);
+    for (const c of final) this.blockOwners.set(c, page);
+    return map.size === 0 ? null : { content: renameBlocks(content, map), containers: final.sort() };
+  }
+
+  /** A thread's block anchor on `page` as the page imported it: the remapped id when the block took one (P8-R93). */
+  anchorOf(page: string, block: string): string {
+    const mapped = remapBlockId(page, block);
+    return this.blockOwners.get(block) !== page && this.blockOwners.get(mapped) === page ? mapped : block;
   }
 
   /**
@@ -606,7 +661,7 @@ class Batch {
       [this.madeTeamspaces, [...this.madeTeamspaces]], [this.nodes, [...this.nodes].map(([k, n]) => [k, { ...n }])],
       [this.dbs, [...this.dbs].map(([k, d]) => [k, { ...d }])], [this.teamspaces, [...this.teamspaces]], [this.members, [...this.members]],
       [this.prefixes, [...this.prefixes]], [this.links, [...this.links]], [this.hostLinks, [...this.hostLinks].map(([k, x]) => [k, new Set(x)])],
-      [this.numbers, [...this.numbers]], [this.sources, [...this.sources]],
+      [this.numbers, [...this.numbers]], [this.sources, [...this.sources]], [this.blockOwners, [...this.blockOwners]],
     ];
     return () => {
       for (const [k, n] of lists) (p[k as keyof Plan] as unknown[]).length = n;
@@ -862,15 +917,15 @@ class Batch {
 
   // --- kinds ----------------------------------------------------------------------------------------
 
-  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined, links: string[] = []): Outcome {
+  apply(key: string, r: ImportRecord, body: BodyColumns | null | undefined, links: string[] = [], containers: string[] = []): Outcome {
     switch (r.kind) {
       case 'teamspace':
         return this.teamspace(r);
       case 'page':
       case 'database':
-        return this.page(key, r, body, links);
+        return this.page(key, r, body, links, containers);
       case 'row':
-        return this.row(key, r, body, links);
+        return this.row(key, r, body, links, containers);
       case 'schemas':
         return this.schemas(key, r);
       case 'linked_view':
@@ -902,7 +957,9 @@ class Batch {
       if (!(c.author === this.owner || this.notionPerson(c.author))) return invalid('author');
       for (const m of blockRefs(c.body).users) if (!this.user(m.user)) return invalid('mention');
     }
-    this.plan.threads.push({ key, record: r });
+    // A block that took a new id at import (another page owned its id: P8-R93) is anchored by that id.
+    const anchor = r.anchor.kind === 'block' ? { kind: 'block' as const, block: this.anchorOf(r.page, r.anchor.block) } : r.anchor;
+    this.plan.threads.push({ key, record: anchor === r.anchor ? r : { ...r, anchor } });
     return APPLIED;
   }
 
@@ -966,7 +1023,19 @@ class Batch {
     return null;
   }
 
-  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined, links: string[]): Outcome {
+  /**
+   * A page's or row's body as it is imported (P8-R93): its blocks with the container ids another page
+   * owns renamed (`freshBlocks`), their body columns made again when any was, and its containers (the
+   * `block_index` rows a new page writes). Null when the renamed body no longer fits one D1 row.
+   */
+  private imported(id: string, content: Block[] | null, containers: string[], body: BodyColumns): { blocks: Block[] | null; body: BodyColumns; containers: string[] } | null {
+    const fresh = this.freshBlocks(id, content, containers);
+    if (!fresh) return { blocks: content, body, containers };
+    const cols = bodyColumns(fresh.content);
+    return cols ? { blocks: fresh.content, body: cols, containers: fresh.containers } : null;
+  }
+
+  private page(key: string, r: ImportPage | ImportDatabase, body: BodyColumns | null | undefined, links: string[], containers: string[] = []): Outcome {
     const it = this.item(key, r.kind, r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -989,13 +1058,14 @@ class Batch {
       }
       db = { schema: r.schema, views };
     }
-    if (target) return this.changedPage(key, r, target, db, body);
+    if (target) return this.changedPage(key, r, target, db, body, containers);
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     // An inline database lives in a page's (or a row page's) body (Plan 5 Task 10).
     if (r.kind === 'database' && r.inline && !where.node) return invalid('inline');
     // Every check before anything is queued (P8-R85): the body, then the grants.
-    const cols = r.kind === 'page' ? body : EMPTY_BODY;
+    const made = r.kind === 'page' && body ? this.imported(r.id, r.content, containers, body) : null;
+    const cols = r.kind === 'page' ? (made?.body ?? null) : EMPTY_BODY;
     if (!cols) return invalid('content_too_large');
     const grants = r.acl === 'inherit' ? null : this.grantsOf(r.acl.grants, { kind: where.space_kind, id: where.space_id });
     if (grants && 'status' in grants) return grants;
@@ -1007,6 +1077,7 @@ class Batch {
     if (page.tr === null) this.plan.creates.push(r.id);
     this.addNode(page);
     for (const to of links) this.plan.pageLinks.push([r.id, to]);
+    for (const c of made?.containers ?? []) this.plan.blockIndex.push([r.id, c]);
     if (r.kind === 'database') {
       this.plan.dbsNew.push({
         id: r.id, schema: JSON.stringify(db!.schema), views: JSON.stringify(db!.views), prefix: r.uid_prefix, inline: r.inline ? 1 : 0, next: r.next_unique_id,
@@ -1026,7 +1097,7 @@ class Batch {
    * A changed record of the run's own page or database: its own columns, and a move when its parent
    * changed (F10; one a batch, others deferred). Its ACL changes only through `share` records.
    */
-  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined): Outcome {
+  private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined, containers: string[] = []): Outcome {
     // A new body too large for one D1 row is refused like a new page's (P8-R85), never stored as seen.
     if (r.kind === 'page' && !body) return invalid('content_too_large');
     const where = this.parentOf(r.parent);
@@ -1054,7 +1125,11 @@ class Batch {
     }
     if (r.kind === 'database') this.databaseChanged(r, db!);
     // A changed body goes through the room; the item waits for it (Task 4).
-    if (r.kind === 'page' && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: r.content ?? [], by: r.edited_by, at: r.edited_at });
+    if (r.kind === 'page' && this.bodyChanged.has(r.id)) {
+      const made = this.imported(r.id, r.content, containers, body!);
+      if (!made) return invalid('content_too_large');
+      this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at });
+    }
     else this.noteItem(key, r.kind, r.id, r.hash);
     return APPLIED;
   }
@@ -1107,7 +1182,7 @@ class Batch {
     return out;
   }
 
-  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined, links: string[]): Outcome {
+  private row(key: string, r: ImportRow, body: BodyColumns | null | undefined, links: string[], containers: string[] = []): Outcome {
     const it = this.item(key, 'row', r.hash);
     if ('done' in it) return it.done;
     const bad = this.checkMeta(r);
@@ -1133,6 +1208,8 @@ class Batch {
     const props = Object.keys(values.values).length > 0 ? JSON.stringify(values.values) : null;
     const rowCols = { props, sp: searchPropsText(db.schema, values.values) || null, n: r.unique_num, pe: r.edited_at };
     if (!body) return invalid('content_too_large');
+    const made = this.imported(r.id, r.content, containers, body);
+    if (!made) return invalid('content_too_large');
     if (target) {
       // A row in the trash stays there: the cache takes it as trashed (P8-R85).
       const cols = {
@@ -1144,19 +1221,20 @@ class Batch {
     } else {
       // A row of a database in the trash is in the trash with it (F4).
       const cols = {
-        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, body, this.trashedAt(dbNode)),
+        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: dbNode.space_kind, space_id: dbNode.space_id, acl_id: dbNode.acl_id, custom: false, under_row: dbNode.under_row }, made.body, this.trashedAt(dbNode)),
         ...rowCols,
       };
       this.plan.pagesNew.push(cols);
       this.addNode(cols);
       this.noteRow(r.db, cols);
       for (const to of links) this.plan.pageLinks.push([r.id, to]);
+      for (const c of made.containers) this.plan.blockIndex.push([r.id, c]);
     }
     if (r.unique_num !== null) {
       this.numbers.set(`${r.db}:${r.unique_num}`, r.id);
       this.plan.counters.set(r.db, Math.max(this.plan.counters.get(r.db) ?? 0, r.unique_num + 1));
     }
-    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: r.content ?? [], by: r.edited_by, at: r.edited_at });
+    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at });
     else this.noteItem(key, 'row', r.id, r.hash);
     return APPLIED;
   }
@@ -1590,6 +1668,16 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       plan.pageLinks,
     );
   }
+  // Plan 7's block index of the new bodies (P8-R93): the import owns its containers from the start, so
+  // no room renames an imported block later (ids another page held were renamed before the write).
+  if (plan.blockIndex.length) {
+    add(
+      `INSERT INTO block_index (block_id, page_id) SELECT j.value ->> '$[1]', j.value ->> '$[0]' FROM json_each(?1) j
+       WHERE ${open} AND EXISTS (SELECT 1 FROM pages f WHERE f.id = (j.value ->> '$[0]') AND f.import_run = ?2)
+       ON CONFLICT (block_id) DO NOTHING`,
+      plan.blockIndex,
+    );
+  }
   // Moves (F10): one page a batch, `movePage`'s statements.
   for (const m of plan.moves) out.push(...moveStatements(d1, run, by, now, m));
   // Unique-id counters never go back (F11).
@@ -1886,7 +1974,7 @@ export async function applyImport(
       const restore = state.mark();
       let out: Outcome;
       try {
-        out = state.apply(line.key, line.record, line.body, line.links);
+        out = state.apply(line.key, line.record, line.body, line.links, line.containers);
         // Tests: a record that fails after its plan is built (`Workspace.importFault`).
         if (opts.fault === line.key) throw new Error('import fault (test)');
       } catch (e) {
