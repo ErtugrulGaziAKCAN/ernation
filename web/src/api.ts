@@ -636,11 +636,14 @@ export const api = {
     /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
     planRows: (roots: string[], signal?: AbortSignal) =>
       request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
-    /** Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
-    pages: (ids: string[], signal?: AbortSignal) =>
-      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
-    /** Which of ≤ 1,000 ids the caller can see. */
-    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids }, signal).then((r) => r.visible),
+    /**
+     * Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller
+     * may not export are absent (a guest's without full access; template content unless `root`, the export's root, is one).
+     */
+    pages: (ids: string[], root: string, signal?: AbortSignal) =>
+      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids, root }, signal),
+    /** Which of ≤ 1,000 ids the caller may export (as `pages`). */
+    visible: (ids: string[], root: string, signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids, root }, signal).then((r) => r.visible),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
     csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),
