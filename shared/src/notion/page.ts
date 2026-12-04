@@ -121,6 +121,9 @@ export function toNotionPage(p: { row?: NotionRowInput; meta: PageMeta }, schema
     parent: parentOf(meta, ctx),
     archived: trashed,
     in_trash: trashed,
+    // Notion's archive (separate from trash) is a page or ancestor archived. ErNation archives only
+    // teamspaces, whose pages nobody can read (acl.ts), so every page a caller reads is unarchived.
+    is_archived: false,
     is_locked: meta.locked,
     properties,
     url: `${ctx.origin.replace(/\/+$/, '')}/p/${meta.id}`,

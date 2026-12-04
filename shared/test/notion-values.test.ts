@@ -329,6 +329,7 @@ describe('toNotionPage', () => {
       parent: { type: 'data_source_id', data_source_id: DS, database_id: DB },
       archived: false,
       in_trash: false,
+      is_archived: false,
       is_locked: false,
       properties: { Görev: EXPECTED['Görev'] },
       url: `${ORIGIN}/p/${ROWS.self}`,

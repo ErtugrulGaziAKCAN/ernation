@@ -44,7 +44,7 @@ type Item = {
   parent_kind: string; parent_id: string | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string;
   space_kind: string; title_name: string | null; parent_ds: string | null;
-  db: { schema: string; ds: string; inline: number; description: string | null } | null; related: Record<string, { ds: string; schema: Schema }> | null;
+  db: { schema: string; ds: string; inline: number; description: string | null; parent_block?: string | null } | null; related: Record<string, { ds: string; schema: Schema }> | null;
 };
 
 const EMPTY = { object: 'list', results: [], next_cursor: null, has_more: false, type: 'page_or_data_source', page_or_data_source: {} };
@@ -128,7 +128,7 @@ function dataSource(c: Context<AppEnv>, item: Item, seen: (id: string) => boolea
     created_at: item.created_at, created_by: item.created_by, edited_at: item.edited_at, edited_by: item.edited_by,
     parent_kind: item.parent_kind, parent_id: item.parent_id, space_kind: item.space_kind,
     schema: db.schema, data_source_id: db.ds === item.id ? null : db.ds, inline: db.inline, parent_seen: item.parent_id !== null ? 1 : 0,
-    description: db.description ?? null,
+    description: db.description ?? null, parent_block: db.parent_block ?? null,
   };
   const related = new Map<string, RelatedDb>(Object.entries(item.related ?? {}).map(([id, r]) => [id, { ds: r.ds, schema: r.schema }]));
   return dataSourceObject(c, row, related, seen, signedFile);

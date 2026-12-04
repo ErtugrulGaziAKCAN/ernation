@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 import { applyBlockOps, readBlocks, writeBlocks } from '../src/blocks/yjs';
 import type { Block, InlineContent } from '../src/blocks/types';
 import {
-  colorUpdate, containerIds, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
+  colorUpdate, containerIds, nestedOwnBlocks, fromNotionBlocks, fromNotionBlockUpdate, inlineSplice, MAX_BLOCKS_PER_REQUEST, notionBlockType, notionChildren, tableHasMergedCells,
   tableRowId, toNotionBlock, type BlockCtx,
 } from '../src/notion';
 
@@ -271,6 +271,24 @@ describe('the container index and block updates', () => {
     const sub = blk('subpage', { pageId: SEEN }, undefined, [blk('paragraph')]);
     const button = blk('button', { blocks: JSON.stringify([blk('toggleListItem', {}, [], [blk('paragraph')])]) });
     expect(containerIds([toggle, table, list, sub, button, blk('paragraph')])).toEqual([toggle.id, table.id, list.id, col1.id, col2.id].sort());
+  });
+
+  it('nestedOwnBlocks (Task 9c): a database or page whose own block sits in a column or toggle, with that block; never at the top, a linked view, a button template', () => {
+    const [a, b, c, d, e] = ['a', 'b', 'c', 'd', 'e'].map((x) => `${x.repeat(8)}-0000-4000-8000-000000000000`) as [string, string, string, string, string];
+    const inline = blk('database', { databaseId: a, linkId: '' });
+    const col1 = blk('column', {}, undefined, [blk('paragraph'), inline]);
+    const list = blk('columnList', {}, undefined, [col1, blk('column', {}, undefined, [blk('paragraph')])]);
+    const sub = blk('subpage', { pageId: b, label: 'B' });
+    const toggle = blk('toggleListItem', {}, [t('t')], [blk('toggleListItem', {}, [t('u')], [sub])]);
+    // At the top first, then again in a column: the first one decides (the top).
+    const topC = blk('database', { databaseId: c, linkId: '' });
+    const laterC = blk('column', {}, undefined, [blk('database', { databaseId: c, linkId: '' })]);
+    // A linked view of d is no block of d's own; e only in a button's template.
+    const linked = blk('column', {}, undefined, [blk('database', { databaseId: d, linkId: 'view-1' })]);
+    const button = blk('button', { blocks: JSON.stringify([blk('toggleListItem', {}, [], [blk('subpage', { pageId: e })])]) });
+    const inner = toggle.children[0]!;
+    expect(nestedOwnBlocks([list, toggle, topC, blk('columnList', {}, undefined, [laterC, linked]), button])).toEqual([[a, col1.id], [b, inner.id]]);
+    expect(nestedOwnBlocks([])).toEqual([]);
   });
 
   it('fromNotionBlockUpdate: the fields of the type, nothing else; notionBlockType tells whether it matches', () => {

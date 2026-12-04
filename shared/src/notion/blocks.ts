@@ -326,6 +326,36 @@ export function containerIds(blocks: Block[]): string[] {
   return out.sort();
 }
 
+/**
+ * The pages and databases whose own block (a `subpage` block, an inline `database` block without a
+ * link) sits inside another block, with that block's id: `[page or database id, holding block id]`,
+ * sorted by id. Notion names that block as such a database's parent (`database_parent.block_id`,
+ * Plan 7 Task 9c). The first own block of an id in document order decides: one at the top of the
+ * body is none. Never the blocks of a button's template.
+ */
+export function nestedOwnBlocks(blocks: Block[]): [string, string][] {
+  const seen = new Set<string>();
+  const out: [string, string][] = [];
+  // Depth first in document order: [block, the block holding it (null at the top)].
+  const stack: [Block, string | null][] = [];
+  const push = (list: unknown, parent: string | null) => {
+    const kids = Array.isArray(list) ? (list as Block[]).filter((b) => b && typeof b === 'object') : [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i]!, parent]);
+  };
+  push(blocks, null);
+  while (stack.length > 0) {
+    const [b, parent] = stack.pop()!;
+    const props = (b.props ?? {}) as Record<string, unknown>;
+    const own = b.type === 'subpage' ? props.pageId : b.type === 'database' && !props.linkId ? props.databaseId : undefined;
+    if (typeof own === 'string' && own !== '' && !seen.has(own)) {
+      seen.add(own);
+      if (parent !== null) out.push([own, parent]);
+    }
+    push(b.children, b.id);
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
 // ---------- Notion's inputs ----------
 
 class Refused extends Error {

@@ -57,6 +57,7 @@ export {
 export {
   colorUpdate,
   containerIds,
+  nestedOwnBlocks,
   findBlock,
   fromNotionBlocks,
   fromNotionBlockUpdate,

@@ -251,6 +251,7 @@ export const EXPECTED_SCHEMA: Record<string, unknown> = {
         { id: 'in_progress', name: 'In progress', color: 'blue', option_ids: ['st-isle'] },
         { id: 'complete', name: 'Complete', color: 'green', option_ids: ['st-tamm'] },
       ],
+      default_option: 'Yeni',
     },
   },
   Tarih: { id: 'tarih001', name: 'Tarih', type: 'date', description: '', date: {} },
