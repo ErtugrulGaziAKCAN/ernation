@@ -11,7 +11,9 @@ import './backlinks.css';
 
 // Backlinks under a page's title (Plan 6 Task 6, parity §2.5 "Geri bağlantılar"): the pages whose
 // body links to this one that the reader can see. GET /api/pages/:id brings the count and the newest
-// 20 (F35); the full list (≤ 200) is read when it is opened. The count stops at 100 (P6-R78): "99+". "Sayfayı özelleştir" picks the mode:
+// 20 (F35); the full list (≤ 200) is read when it is opened. The count stops at 100 (P6-R78): "99+".
+// At that cap the server's first 20 are the newest of the 100 it counted, not of all, so neither mode
+// shows them: the lists stay newest-first, from the full list (P6-R79). "Sayfayı özelleştir" picks the mode:
 // - 'popover': "{n} geri bağlantı" opening the list;
 // - 'expanded': the first 20 under the title, "Tümünü göster" reads the rest;
 // - 'off': nothing.
@@ -75,6 +77,7 @@ export function Backlinks({ pageId, backlinks }: { pageId: string; backlinks: Pa
   if (!backlinks || mode === 'off') return null;
   const count = backlinks.count ?? 0;
   if (count === 0) return null;
+  const first = count > 99 ? [] : (backlinks.first ?? []);
 
   if (mode === 'popover') {
     return (
@@ -93,7 +96,7 @@ export function Backlinks({ pageId, backlinks }: { pageId: string; backlinks: Pa
         {anchor && (
           <Popover anchor={anchor} onClose={() => setAnchor(null)} label={m.backlinks.title} className="backlinks-popover" width={320}>
             <ul className="backlinks-list" data-testid="backlinks-popover">
-              {(full ?? backlinks.first ?? []).map((p) => (
+              {(full ?? first).map((p) => (
                 <Item key={p.id} page={p} onOpen={() => setAnchor(null)} />
               ))}
             </ul>
@@ -103,7 +106,7 @@ export function Backlinks({ pageId, backlinks }: { pageId: string; backlinks: Pa
     );
   }
 
-  const shown = all && full ? full : (backlinks.first ?? []);
+  const shown = all && full ? full : first;
   return (
     <section className="backlinks expanded" aria-label={m.backlinks.title} data-testid="backlinks">
       <h2 className="backlinks-heading">

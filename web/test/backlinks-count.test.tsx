@@ -21,4 +21,13 @@ describe('the backlink count', () => {
     const few = renderToStaticMarkup(<Backlinks pageId="p" backlinks={{ mode: 'expanded', count: 7, first }} />);
     expect(few).toContain('<span class="backlinks-n">7</span>');
   });
+
+  it('a capped count shows no partial list: the newest-first full list comes with "Tümünü göster" (P6-R79)', () => {
+    // At the cap, the server's first 20 are the newest of an arbitrary 100, not of all: not shown.
+    const expanded = renderToStaticMarkup(<Backlinks pageId="p" backlinks={{ mode: 'expanded', count: 100, first }} />);
+    expect(expanded).not.toContain('data-testid="backlink-item"');
+    expect(expanded).toContain('data-testid="backlinks-show-all"');
+    const few = renderToStaticMarkup(<Backlinks pageId="p" backlinks={{ mode: 'expanded', count: 7, first }} />);
+    expect(few).toContain('data-testid="backlink-item"');
+  });
 });
