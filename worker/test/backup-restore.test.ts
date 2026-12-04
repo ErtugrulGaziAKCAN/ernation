@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { PIECE_BYTES, RESTORE_BODY_BYTES, type Cell, type Cursor } from '@ernation/shared/backup';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { backupDoor } from './backup-door-helpers';
@@ -438,5 +438,70 @@ describe('file heal and room state', () => {
     const second = await restoreDoor(`/rooms/${page}/state?size=2`, { method: 'PUT', body: new Uint8Array([0, 0]) });
     expect(second.status).toBe(409);
     expect((await json<{ code: string }>(second)).code).toBe('room_not_empty');
+  });
+});
+
+describe('review fixes: maintenance row, manifest id, resumable close (Plan 9 Task 6 F1, F3, F7)', () => {
+  const NIGHT = 'gece-2026-12-01';
+  const mustOpen = async (body: Record<string, unknown> = { manifest: NIGHT }) => {
+    const res = await post('/open', body);
+    expect(res.status).toBe(200);
+    return json<{ closed?: boolean }>(res);
+  };
+
+  it('F1: a dump holding meta.maintenance = 1 never turns the restored workspace into maintenance; the other meta rows still go in', async () => {
+    await wipe();
+    await mustOpen();
+    const res = await restoreDoor('/rows/meta', { method: 'POST', body: JSON.stringify([['maintenance', '1'], ['block_index_day', '2026-12-02']]) });
+    expect(res.status).toBe(200);
+    const meta = await metaOf();
+    expect(meta.maintenance).toBeUndefined();
+    expect(meta.block_index_day).toBe('2026-12-02');
+    expect(await post('/close', {})).toHaveProperty('status', 200);
+    expect((await metaOf()).maintenance).toBeUndefined();
+  });
+
+  it('F7: an open restore records its manifest and refuses a different one (409 restore_manifest_mismatch); the same one, or none, resumes', async () => {
+    await wipe();
+    await mustOpen();
+    const other = await post('/open', { manifest: 'gece-2026-12-02' });
+    expect(other.status).toBe(409);
+    expect((await json<{ code: string }>(other)).code).toBe('restore_manifest_mismatch');
+    await mustOpen();
+    await mustOpen({});
+    expect((await post('/open', { manifest: 7 })).status).toBe(400);
+    expect((await post('/close', {})).status).toBe(200);
+  });
+
+  it('F3: a close whose batch committed but a later step failed is resumable: open says closed, rows are refused, close again finishes without a second epoch bump or trigger copy', async () => {
+    await wipe();
+    const triggersBefore = await triggers();
+    await mustOpen();
+    const files = await import('../src/files/routes');
+    const real = files.recountFilesBytes;
+    const spy = vi.spyOn(files, 'recountFilesBytes').mockImplementationOnce(async () => {
+      throw new Error('d1 blip');
+    });
+    let first: Response;
+    try {
+      first = await post('/close', { reset_rooms: true });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(first.status).toBe(500);
+    expect(real).toBeTypeOf('function');
+    expect(await triggers()).toEqual(triggersBefore);
+    expect(await restoreTables()).toEqual(['_restore_state']);
+    const roomsEpoch = (await metaOf()).rooms_epoch;
+    const epoch = (await metaOf()).epoch;
+    // The tool's rerun: open answers (never restore_target_not_empty) and says the close batch is done.
+    expect(await mustOpen()).toMatchObject({ closed: true });
+    expect((await restoreDoor('/rows/pages', { method: 'POST', body: '[]' })).status).toBe(409);
+    const again = await post('/close', { reset_rooms: true });
+    expect(again.status).toBe(200);
+    expect((await json<{ fts: string }>(again)).fts).toBe('ok');
+    expect(await restoreTables()).toEqual([]);
+    expect(await triggers()).toEqual(triggersBefore);
+    expect(await metaOf()).toMatchObject({ rooms_epoch: roomsEpoch, epoch });
   });
 });

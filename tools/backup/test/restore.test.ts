@@ -178,6 +178,50 @@ describeAge('restore', () => {
     expect(dst.closeCalls.length).toBe(1);
   });
 
+  it('F3: a restore whose close batch committed but a later step failed is resumable (open answers closed, close runs again, no row is sent twice)', async () => {
+    const m = await night();
+    dst.failCloseAfterBatch = true;
+    await expect(run(m.id, { resetRooms: true })).rejects.toMatchObject({ code: 'target_unavailable' });
+    expect(dst.opened).toBe(true);
+    expect(dst.closed).toBe(true);
+    const sent = dst.sent.length;
+    const epochAfterBatch = dst.epoch;
+    dst.failCloseAfterBatch = false;
+    const out = await run(m.id, { resetRooms: true });
+    expect(out.done).toBe(true);
+    expect(dst.opened).toBe(false);
+    expect(dst.sent.length).toBe(sent);
+    expect(dst.epoch).toBe(epochAfterBatch);
+    expect(rows(dst, 'SELECT COUNT(*) AS n FROM pages')[0]!.n).toBe(5);
+  });
+
+  it('F11: decrypted scratch a killed run left (parts, files, rooms, manifest) is removed when the next run starts; the ledger and d1x stay', async () => {
+    addPages(40);
+    const m = await night();
+    const now = Date.UTC(2026, 11, 3, 5, 0);
+    expect((await run(m.id, { budget: 30, now: () => now })).done).toBe(false);
+    const work = join(runDir, 'restore', m.id);
+    for (const d of ['parts', 'files', 'rooms', 'manifest']) {
+      await mkdir(join(work, d), { recursive: true });
+      await writeFile(join(work, d, 'stale.plain'), 'plain');
+    }
+    expect((await run(m.id, { budget: 30, now: () => now })).done).toBe(false);
+    for (const d of ['parts', 'files', 'rooms', 'manifest']) expect((await readdir(join(work, d)).catch(() => [] as string[])).includes('stale.plain'), d).toBe(false);
+    expect((await readdir(work)).sort()).toEqual(expect.arrayContaining(['d1x', 'restore-ledger.json']));
+  });
+
+  it('F7: an open restore refuses another night’s manifest and sends nothing for it', async () => {
+    addPages(40);
+    const first = await night();
+    const second = await night(NIGHT + DAY);
+    const now = Date.UTC(2026, 11, 3, 5, 0);
+    expect((await run(first.id, { budget: 30, now: () => now })).done).toBe(false);
+    const sent = dst.sent.length;
+    await expect(run(second.id, { budget: 30, now: () => now + DAY })).rejects.toMatchObject({ code: 'restore_manifest_mismatch' });
+    expect(dst.sent.length).toBe(sent);
+    expect(dst.manifest).toBe(first.id);
+  });
+
   it('filesMaxBytes restores files in id order until the limit and lists the rest', async () => {
     const a = addFile(4_000);
     const b = addFile(4_000);
@@ -301,6 +345,34 @@ describeAge('restore', () => {
     const skipped = await check({ manifestId: m.id, store, target: targetOf(dst), identity: keys.identity, tmp: join(dir, 'check'), reportDir: join(dir, 'reports'), repoDir: join(dir, 'repo'), skippedFiles: [gone] });
     expect(skipped.diffs.filter((d) => d.file)).toEqual([]);
     expect(await readFile(join(dir, 'reports', 'report.md'), 'utf8')).toContain('1 dosya');
+  });
+
+  it('F1: check reports a restored workspace that holds the maintenance flag on', async () => {
+    const m = await night();
+    await run(m.id);
+    dst.db.prepare("INSERT INTO meta (key, value) VALUES ('maintenance', '1')").run();
+    const report = await check({ manifestId: m.id, store, target: targetOf(dst), identity: keys.identity, tmp: join(dir, 'check'), reportDir: join(dir, 'reports'), repoDir: join(dir, 'repo') });
+    expect(report.diffs).toContainEqual({ table: 'meta', kind: 'maintenance' });
+    expect(await readFile(join(dir, 'reports', 'report.md'), 'utf8')).toContain('bakım bayrağı açık');
+  });
+
+  it('F8: a check that aborts leaves a report that says it did not finish, never "fark yok", and replaces an older clean one', async () => {
+    const m = await night();
+    await run(m.id);
+    const reportDir = join(dir, 'reports');
+    const ok = await check({ manifestId: m.id, store, target: targetOf(dst), identity: keys.identity, tmp: join(dir, 'check'), reportDir, repoDir: join(dir, 'repo') });
+    expect(ok.diffs).toEqual([]);
+    expect(await readFile(join(reportDir, 'report.md'), 'utf8')).toContain('fark yok');
+    const broken = new Target(FAKE_ORIGIN, FAKE_KEY, (async (input: string | URL | { url: string }, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/rows/pages')) throw new Error('network');
+      return dst.fetch(input as never, init);
+    }) as typeof fetch, { sleep: async () => undefined });
+    await expect(check({ manifestId: m.id, store, target: broken, identity: keys.identity, tmp: join(dir, 'check'), reportDir, repoDir: join(dir, 'repo') })).rejects.toBeDefined();
+    const md = await readFile(join(reportDir, 'report.md'), 'utf8');
+    expect(md).toContain('kontrol tamamlanamadı');
+    expect(md).not.toContain('fark yok');
+    expect(JSON.parse(await readFile(join(reportDir, 'report.json'), 'utf8')).complete).toBe(false);
   });
 
   it('check: a row whose parent was written after the parent’s table was read is a warning, not a diff', async () => {

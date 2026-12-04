@@ -14,7 +14,7 @@ import { gunzipSync } from 'node:zlib';
 import type { BackupStore } from './store/types';
 import { TargetError, type CatalogTable, type Target } from './target';
 
-export type Diff = { table?: string; file?: string; kind: 'rows' | 'hash' | 'missing' | 'size' | 'fts' | 'derived' };
+export type Diff = { table?: string; file?: string; kind: 'rows' | 'hash' | 'missing' | 'size' | 'fts' | 'derived' | 'maintenance' };
 export type Warning = { kind: 'dangling'; table: string; column: string; count: number };
 export type CheckResult = { diffs: Diff[]; warnings: Warning[] };
 
@@ -69,6 +69,10 @@ export async function check(ctx: CheckContext): Promise<CheckResult> {
   const warnings: Warning[] = [];
   let later: string[] = [];
   let manifest: Manifest | null = null;
+  let complete = false;
+  // A report of an earlier run never stands for this one: it goes before anything is read.
+  await rm(join(reportDir, 'report.md'), { force: true });
+  await rm(join(reportDir, 'report.json'), { force: true });
   try {
     manifest = await loadManifest(ctx.store, ctx.manifestId, join(ctx.tmp, 'manifest'));
     const d1 = await openD1(ctx.store, manifest, ctx.identity, ctx.tmp);
@@ -182,10 +186,12 @@ export async function check(ctx: CheckContext): Promise<CheckResult> {
       }
     }
     log(`kontrol: ${diffs.length} fark, ${warnings.length} uyarı`);
+    complete = true;
     return { diffs, warnings };
   } finally {
-    const result = { diffs, warnings };
-    if (manifest) await writeReport(reportDir, manifest, result, ctx.skippedFiles ?? [], later);
+    // The report says "no differences" only for a check that ran to its end; an aborted one says it did not finish.
+    if (complete && manifest) await writeReport(reportDir, manifest, { diffs, warnings }, ctx.skippedFiles ?? [], later);
+    else await writeIncompleteReport(reportDir, ctx.manifestId);
     await rm(join(ctx.tmp, 'd1x'), { recursive: true, force: true });
   }
 }
@@ -207,6 +213,8 @@ async function derivedMeta(ctx: CheckContext, manifest: Manifest, table: Catalog
   const rooms = values.get('rooms_epoch');
   const bytes = values.get('files_bytes');
   const total = files.reduce((n, f) => n + f.size, 0);
+  // The owner's maintenance flag is never restored: a restored workspace that holds it on is a finding.
+  if (values.get('maintenance') === '1') diff({ table: 'meta', kind: 'maintenance' });
   if (!epoch || epoch === manifest.epoch) diff({ table: 'meta', kind: 'derived' });
   else if (rooms !== undefined && rooms !== '0' && !/^[0-9a-f]{16}$/.test(rooms)) diff({ table: 'meta', kind: 'derived' });
   else if (bytes !== undefined && bytes !== String(total)) diff({ table: 'meta', kind: 'derived' });
@@ -282,6 +290,7 @@ const KIND_TEXT: Record<Diff['kind'], string> = {
   size: 'boyut farklı',
   fts: 'arama dizini tutarsız',
   derived: 'türetilmiş değer kurala uymuyor',
+  maintenance: 'bakım bayrağı açık (geri yükleme onu kopyalamaz)',
 };
 
 /** `report.md` (Turkish: Özet, Farklar, Uyarılar, Atlanan dosyalar, Sonraki göçler) and `report.json`; counts, table names and ids only. */
@@ -314,7 +323,14 @@ async function writeReport(dir: string, m: Manifest, r: CheckResult, skipped: st
     '',
   ].join('\n');
   await writeFile(join(dir, 'report.md'), md);
-  await writeFile(join(dir, 'report.json'), JSON.stringify({ manifest: m.id, diffs: r.diffs, warnings: r.warnings, skipped: skipped.length, later }, null, 2));
+  await writeFile(join(dir, 'report.json'), JSON.stringify({ manifest: m.id, complete: true, diffs: r.diffs, warnings: r.warnings, skipped: skipped.length, later }, null, 2));
+}
+
+/** `report.md` of a check that stopped before its end: no result, never "fark yok". */
+async function writeIncompleteReport(dir: string, manifestId: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'report.md'), ['# Geri yükleme kontrolü', '', '## Özet', '', `- Gece: ${manifestId}`, '- Sonuç: kontrol tamamlanamadı', '', 'Kontrol bir hatayla yarıda kaldı; sonuç yoktur. Komutu yeniden çalıştırın.', ''].join('\n'));
+  await writeFile(join(dir, 'report.json'), JSON.stringify({ manifest: manifestId, complete: false }, null, 2));
 }
 
 /** Adds a line to the report's end (the drill records "Sonraki göçler sorunsuz uygulandı: {n}" after it applied the later migrations). */

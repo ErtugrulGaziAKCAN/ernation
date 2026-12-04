@@ -432,6 +432,10 @@ export class PageRoom extends YServer {
    * hello yet) sends no guard. test/room-batch-guard.test.ts keeps a raw `.batch(` out of this folder.
    */
   private async roomBatch(statements: D1PreparedStatement[]): Promise<D1Result[]> {
+    // A restore in progress (RESTORE_MODE, Plan 9 Task 6): a room that survived into the new D1 keeps its copy
+    // waiting (the batch fails like any D1 failure and the alarm retries) until the restore is closed and the
+    // rooms are reset; its post-backup content must never land in the half-restored database.
+    if (restoreModeOn(this.roomEnv)) throw new Error('restore_mode');
     const db = this.roomEnv.DB;
     const epoch = this.clock.roomsEpoch;
     if (epoch === null) return db.batch(statements);

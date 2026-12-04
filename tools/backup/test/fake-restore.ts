@@ -13,7 +13,12 @@ export class FakeRestoreDoor extends FakeTarget {
   /** false: the restore routes answer 404 `not_found` (RESTORE_MODE off). */
   restoreMode = true;
   opened = false;
+  /** The close batch ran (the real door keeps `_restore_state` until the steps after it finish). */
   closed = false;
+  /** The night's manifest id the open restore recorded. */
+  manifest: string | undefined;
+  /** true: `close` fails (500) after its batch, as the real door does when a later step fails. */
+  failCloseAfterBatch = false;
   /** Every `restore/rows` body sent: its table and the rows' first cells (ids), in order. */
   readonly sent: { table: string; rows: Cell[][] }[] = [];
   readonly closeCalls: boolean[] = [];
@@ -67,12 +72,17 @@ export class FakeRestoreDoor extends FakeTarget {
     if (!this.restoreMode) return json({ code: 'not_found' }, 404);
     const route = parts[1];
     if (route === 'open') {
+      const manifest = (JSON.parse(String(body)) as { manifest?: string }).manifest;
       if (!this.opened) {
         if ((this.db.prepare('SELECT COUNT(*) AS n FROM pages').get() as { n: number }).n > 0) return json({ code: 'restore_target_not_empty' }, 409);
         this.opened = true;
         this.closed = false;
+        this.manifest = manifest;
+      } else if (manifest !== undefined) {
+        if (this.manifest !== undefined && this.manifest !== manifest) return json({ code: 'restore_manifest_mismatch' }, 409);
+        this.manifest ??= manifest;
       }
-      return json({ schema_version: this.migrations.at(-1) ?? '', migrations: [...this.migrations] });
+      return json({ schema_version: this.migrations.at(-1) ?? '', migrations: [...this.migrations], closed: this.closed });
     }
     if (route === 'fts') {
       const pages = (this.db.prepare('SELECT COUNT(*) AS n FROM pages').get() as { n: number }).n;
@@ -97,15 +107,19 @@ export class FakeRestoreDoor extends FakeTarget {
       return json({ ok: true });
     }
     if (!this.opened) return json({ code: 'restore_not_open' }, 409);
+    if ((route === 'rows' || route === 'cell') && this.closed) return json({ code: 'restore_not_open' }, 409);
     if (route === 'rows') return this.rowsIn(parts[2]!, String(body));
     if (route === 'cell') return this.cellIn(parts[2]!, parts[3]!, url, String(body));
     if (route === 'close') {
       const reset = (JSON.parse(String(body)) as { reset_rooms?: boolean }).reset_rooms === true;
       this.closeCalls.push(reset);
-      this.epoch = randomUUID();
-      this.db.prepare('DELETE FROM files WHERE page_id IS NULL').run();
+      if (!this.closed) {
+        this.epoch = randomUUID();
+        this.db.prepare('DELETE FROM files WHERE page_id IS NULL').run();
+        this.closed = true;
+      }
+      if (this.failCloseAfterBatch) return json({ code: 'internal_error' }, 500);
       this.opened = false;
-      this.closed = true;
       return json({ fts: 'ok' });
     }
     return json({ code: 'not_found' }, 404);

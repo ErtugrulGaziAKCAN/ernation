@@ -30,12 +30,22 @@ const restoreOnly = createMiddleware<AppEnv>(async (c, next) => {
   await next();
 });
 
-const isOpen = async (db: D1Database): Promise<boolean> =>
-  (await db.prepare(`SELECT 1 AS x FROM sqlite_schema WHERE type = 'table' AND name = '_restore_state'`).first()) !== null;
+/** The `_restore_state` rows (`manifest`, `opened_at`, `closed`, `reset_rooms`), or null when no restore is open. */
+async function stateOf(db: D1Database): Promise<Map<string, string> | null> {
+  if (!(await db.prepare(`SELECT 1 AS x FROM sqlite_schema WHERE type = 'table' AND name = '_restore_state'`).first())) return null;
+  return new Map((await db.prepare('SELECT k, v FROM _restore_state').all<{ k: string; v: string }>()).results.map((r) => [r.k, r.v]));
+}
 
-/** A route that works only inside an open restore. */
+/** A route that works only inside an open restore (`close` also while its steps after the batch are still to finish). */
 const needOpen = createMiddleware<AppEnv>(async (c, next) => {
-  if (!(await isOpen(c.env.DB))) fail(409, 'restore_not_open');
+  if ((await stateOf(c.env.DB)) === null) fail(409, 'restore_not_open');
+  await next();
+});
+
+/** A route that puts rows in: an open restore whose close batch has not run (the triggers are back after it). */
+const needRowsOpen = createMiddleware<AppEnv>(async (c, next) => {
+  const state = await stateOf(c.env.DB);
+  if (state === null || state.has('closed')) fail(409, 'restore_not_open');
   await next();
 });
 
@@ -65,11 +75,12 @@ export function insertRowsSql(t: TableInfo): string {
   const names = t.key ? t.columns : ['rowid', ...t.columns];
   const cols = names.map((n) => (n === 'rowid' && !t.key ? 'rowid' : ident(n))).join(', ');
   const exprs = names.map((_, i) => cellSql(i)).join(', ');
-  const tail =
-    t.name === 'meta'
-      ? `ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE meta.key NOT IN (${META_KEPT.map((k) => `'${k}'`).join(', ')})`
-      : 'ON CONFLICT DO NOTHING';
-  return `INSERT INTO ${ident(t.name)} (${cols}) SELECT ${exprs} FROM json_each(?1) WHERE true ${tail}`;
+  const meta = t.name === 'meta';
+  const tail = meta ? `ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE meta.key NOT IN (${META_KEPT.map((k) => `'${k}'`).join(', ')})` : 'ON CONFLICT DO NOTHING';
+  // The owner's maintenance flag is never copied from a dump (a night taken during a rewind holds it on): the
+  // restored workspace comes up open unless the runbook turns the flag on itself.
+  const where = meta ? `json_extract(value, '$[0]') <> 'maintenance'` : 'true';
+  return `INSERT INTO ${ident(t.name)} (${cols}) SELECT ${exprs} FROM json_each(?1) WHERE ${where} ${tail}`;
 }
 
 /** `WHERE` over a cursor's values (`?1…`): the rowid, the INTEGER PRIMARY KEY or the key columns. */
@@ -79,13 +90,19 @@ function keyWhere(t: TableInfo, key: (string | number)[]): { sql: string; binds:
 }
 
 /**
- * POST /open → `{ schema_version, migrations }`. With no `_restore_state`, `users` must be empty (409
- * `restore_target_not_empty`); the bookkeeping tables are created and every trigger is saved and dropped in one
- * batch. A second call answers again (a restore resumed on another day).
+ * POST /open { manifest? } → `{ schema_version, migrations, closed }`. With no `_restore_state`, `users` must be
+ * empty (409 `restore_target_not_empty`); the bookkeeping tables are created, the night's manifest id is
+ * recorded and every trigger is saved and dropped in one batch. A second call answers again (a restore resumed
+ * on another day) but refuses another night's manifest (409 `restore_manifest_mismatch`: two nights would
+ * merge). `closed`: the close batch already ran and only its last steps remain (call `close` again).
  */
 backupRestore.post('/open', requireBackupKey, restoreOnly, async (c) => {
   const db = c.env.DB;
-  if (!(await isOpen(db))) {
+  const b = await jsonBody(c, 1024);
+  if (b.manifest !== undefined && (typeof b.manifest !== 'string' || !/^[A-Za-z0-9_.-]{1,100}$/.test(b.manifest))) fail(400, 'invalid_request');
+  const manifest = b.manifest as string | undefined;
+  let state = await stateOf(db);
+  if (state === null) {
     if (await db.prepare('SELECT 1 AS x FROM users LIMIT 1').first()) fail(409, 'restore_target_not_empty');
     const triggers = (await db.prepare(`SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' ORDER BY rowid`).all<{ name: string; sql: string }>()).results;
     await db.batch([
@@ -93,12 +110,18 @@ backupRestore.post('/open', requireBackupKey, restoreOnly, async (c) => {
       db.prepare('CREATE TABLE _restore_cells (tbl TEXT NOT NULL, key TEXT NOT NULL, col TEXT NOT NULL, off INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (tbl, key, col, off))'),
       db.prepare('CREATE TABLE _restore_triggers (seq INTEGER PRIMARY KEY, name TEXT NOT NULL, sql TEXT NOT NULL)'),
       db.prepare(`INSERT INTO _restore_state (k, v) VALUES ('opened_at', ?1)`).bind(String(Date.now())),
+      ...(manifest === undefined ? [] : [db.prepare(`INSERT INTO _restore_state (k, v) VALUES ('manifest', ?1)`).bind(manifest)]),
       ...triggers.map((t, i) => db.prepare('INSERT INTO _restore_triggers (seq, name, sql) VALUES (?1, ?2, ?3)').bind(i + 1, t.name, t.sql)),
       ...triggers.map((t) => db.prepare(`DROP TRIGGER ${ident(t.name)}`)),
     ]);
+    state = new Map(manifest === undefined ? [] : [['manifest', manifest]]);
+  } else if (manifest !== undefined) {
+    const mine = state.get('manifest');
+    if (mine !== undefined && mine !== manifest) fail(409, 'restore_manifest_mismatch');
+    if (mine === undefined) await db.prepare(`INSERT INTO _restore_state (k, v) VALUES ('manifest', ?1)`).bind(manifest).run();
   }
   const migrations = (await db.prepare('SELECT name FROM d1_migrations ORDER BY id').all<{ name: string }>()).results.map((r) => r.name);
-  return c.json({ schema_version: migrations.at(-1) ?? '', migrations }, 200, jsonNoStore);
+  return c.json({ schema_version: migrations.at(-1) ?? '', migrations, closed: state.has('closed') }, 200, jsonNoStore);
 });
 
 /**
@@ -106,7 +129,7 @@ backupRestore.post('/open', requireBackupKey, restoreOnly, async (c) => {
  * batch: foreign keys deferred, then `INSERT … SELECT … FROM json_each(?1) … ON CONFLICT DO NOTHING` (`meta`
  * updates by key except its derived keys). Rows that exist stay as they are: a window sent twice writes nothing.
  */
-backupRestore.post('/rows/:table', requireBackupKey, restoreOnly, needOpen, async (c) => {
+backupRestore.post('/rows/:table', requireBackupKey, restoreOnly, needRowsOpen, async (c) => {
   const text = await boundedText(c.req.raw, RESTORE_BODY_BYTES);
   if (!text.startsWith('[')) fail(400, 'invalid_request');
   const t = await readTable(c.env.DB, c.req.param('table'));
@@ -127,7 +150,7 @@ backupRestore.post('/rows/:table', requireBackupKey, restoreOnly, needOpen, asyn
  * characters) → `{ ok }`. A piece goes to `_restore_cells`; on `last` the cell is set to the pieces joined in
  * `off` order (cast back to TEXT or BLOB as the dumped cell was) and its pieces are deleted.
  */
-backupRestore.post('/cell/:table/:column', requireBackupKey, restoreOnly, needOpen, async (c) => {
+backupRestore.post('/cell/:table/:column', requireBackupKey, restoreOnly, needRowsOpen, async (c) => {
   const t = await readTable(c.env.DB, c.req.param('table'));
   const column = c.req.param('column');
   if (!t.columns.includes(column)) fail(404, 'backup_table_unknown');
@@ -224,28 +247,33 @@ backupRestore.get('/fts', requireBackupKey, restoreOnly, async (c) => c.json(awa
 /**
  * POST /close { reset_rooms? } → `{ fts }`. One batch: the triggers back in `seq` order, the search index
  * rebuilt, a new change-log epoch (and rooms epoch with `reset_rooms`), staged uploads dropped, the shards'
- * full marks cleared, the bookkeeping tables dropped. Then `files_bytes` and the shard sums are recounted, the
- * index is checked and the Workspace DO forgets its cache. Rooms are not touched here: the tool loops
- * `POST /api/backup/rooms/reset` afterwards.
+ * full marks cleared, the working tables dropped and `closed` recorded in `_restore_state`. Then `files_bytes`
+ * and the shard sums are recounted, the index is checked, the Workspace DO forgets its cache and `_restore_state`
+ * goes. A call after a failure past the batch skips the batch (no second epoch bump) and finishes those steps:
+ * `open` answers `closed` meanwhile, so the tool can always continue. Rooms are not touched here: the tool
+ * loops `POST /api/backup/rooms/reset` afterwards.
  */
 backupRestore.post('/close', requireBackupKey, restoreOnly, needOpen, async (c) => {
   const b = await jsonBody(c, 1024);
   if (b.reset_rooms !== undefined && typeof b.reset_rooms !== 'boolean') fail(400, 'invalid_request');
   const db = c.env.DB;
-  const triggers = (await db.prepare('SELECT sql FROM _restore_triggers ORDER BY seq').all<{ sql: string }>()).results;
-  await db.batch([
-    ...triggers.map((t) => db.prepare(t.sql)),
-    db.prepare(`INSERT INTO pages_fts (pages_fts) VALUES ('rebuild')`),
-    bumpEpoch(db),
-    ...(b.reset_rooms === true ? [bumpRoomsEpoch(db)] : []),
-    db.prepare('DELETE FROM files WHERE page_id IS NULL'),
-    db.prepare('UPDATE file_shards SET full_bytes = NULL'),
-    db.prepare('DROP TABLE _restore_cells'),
-    db.prepare('DROP TABLE _restore_triggers'),
-    db.prepare('DROP TABLE _restore_state'),
-  ]);
+  if (!(await stateOf(db))!.has('closed')) {
+    const triggers = (await db.prepare('SELECT sql FROM _restore_triggers ORDER BY seq').all<{ sql: string }>()).results;
+    await db.batch([
+      ...triggers.map((t) => db.prepare(t.sql)),
+      db.prepare(`INSERT INTO pages_fts (pages_fts) VALUES ('rebuild')`),
+      bumpEpoch(db),
+      ...(b.reset_rooms === true ? [bumpRoomsEpoch(db)] : []),
+      db.prepare('DELETE FROM files WHERE page_id IS NULL'),
+      db.prepare('UPDATE file_shards SET full_bytes = NULL'),
+      db.prepare('DROP TABLE _restore_cells'),
+      db.prepare('DROP TABLE _restore_triggers'),
+      db.prepare(`INSERT INTO _restore_state (k, v) VALUES ('closed', '1')`),
+    ]);
+  }
   await recountFilesBytes(db);
   const fts = (await ftsState(db)).integrity;
   await workspaceDo(c.env).resetAfterRewind();
+  await db.prepare('DROP TABLE _restore_state').run();
   return c.json({ fts }, 200, jsonNoStore);
 });

@@ -3,7 +3,7 @@
 // identity file (`--identity` or AGE_IDENTITY: its path, never its content), the store (`--store`), the run folder
 // (`--run-dir`). A missing setting stops the run before anything is read, naming it, never a value.
 // Exit 0: done; 1: failed or the check found differences; 75: stopped for the day's D1 write budget (run it again after 03:00 TSİ).
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -16,6 +16,7 @@ import { errorCode } from './nightly';
 import { loadManifest, EXIT_BUDGET, DEFAULT_BUDGET, resetRooms, restore } from './restore';
 import { loadManifests, newestManifest } from './retention';
 import { runDir } from './rundir';
+import { installSignalCleanup, makeTmp, removeTmp, sweepStaleTmp } from './tmp';
 import { loadBackupKey, Target } from './target';
 import { ConfigError, openStore } from './cli';
 
@@ -27,7 +28,7 @@ export const RESTORE_COMMANDS = ['migrate', 'restore', 'reset-rooms', 'check', '
 
 export const RESTORE_USAGE = [
   '          ernation-backup migrate --manifest <gece|newest> --store <depo> --upto manifest|all --d1 <ad> (--local --persist-to <klasör> | --remote [--env staging])',
-  '          ernation-backup restore --target <origin> --store <depo> [--manifest <gece>] [--budget <satır>] [--files-max-bytes <bayt>] [--reset-rooms]',
+  '          ernation-backup restore --target <origin> --store <depo> [--manifest <gece>] [--budget <satır>] [--files-max-bytes <bayt>] [--no-reset-rooms]',
   '          ernation-backup reset-rooms --target <origin>',
   '          ernation-backup check --target <origin> --store <depo> [--manifest <gece>] [--report-to <origin>]',
   '          ernation-backup heal --target <origin> --store <depo> [--manifest <gece>]',
@@ -50,6 +51,7 @@ const options = {
   budget: { type: 'string' },
   'files-max-bytes': { type: 'string' },
   'reset-rooms': { type: 'boolean' },
+  'no-reset-rooms': { type: 'boolean' },
   'report-to': { type: 'string' },
   upto: { type: 'string' },
   d1: { type: 'string' },
@@ -60,6 +62,16 @@ const options = {
   'export-crosscheck': { type: 'boolean' },
   'no-crosscheck': { type: 'boolean' },
 } as const;
+
+/**
+ * Whether `restore` resets the rooms (new rooms epoch at close, every room emptied afterwards). On unless
+ * `--no-reset-rooms` says otherwise: a disaster restore into a Worker whose Durable Objects survived needs it, and
+ * forgetting a flag must not skip it silently. `--reset-rooms` stays accepted (the default); both together are a setting error.
+ */
+export function resetRoomsChoice(values: { 'reset-rooms'?: boolean; 'no-reset-rooms'?: boolean }): boolean {
+  if (values['reset-rooms'] === true && values['no-reset-rooms'] === true) throw new ConfigError('--reset-rooms / --no-reset-rooms');
+  return values['no-reset-rooms'] !== true;
+}
 
 const count = (v: string | undefined, setting: string, fallback: number): number => {
   if (v === undefined) return fallback;
@@ -86,6 +98,9 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
       console.log(rewindSqlCommand(values.env === 'staging'));
       return 0;
     }
+    // Plaintext scratch of a killed earlier run goes first; a kill by SIGINT/SIGTERM removes this run's own.
+    installSignalCleanup();
+    await sweepStaleTmp(TMP_ROOT);
     const repoDir = resolve(values['repo-dir'] ?? REPO_DIR);
     const dir = runDir({ flag: values['run-dir'], env, platform: process.platform });
     const tmpRoot = resolve(TMP_ROOT);
@@ -119,7 +134,7 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
       if (values.local && !values['persist-to']) throw new ConfigError('--persist-to');
       if (values.env !== undefined && values.env !== 'staging') throw new ConfigError('--env');
       await mkdirTmp(tmpRoot);
-      const tmp = await mkdtemp(join(tmpRoot, 'migrate-'));
+      const tmp = await makeTmp(tmpRoot, 'migrate-');
       try {
         const manifest = await loadManifest(store, manifestId, join(tmp, 'm'));
         const out = await migrate({
@@ -133,7 +148,7 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
         console.log(`göçler uygulandı: ${out.applied.length}`);
         return 0;
       } finally {
-        await rm(tmp, { recursive: true, force: true });
+        await removeTmp(tmp);
       }
     }
     const target = await targetOf(values.target, env);
@@ -147,7 +162,7 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
         runDir: dir,
         budget: count(values.budget, '--budget', DEFAULT_BUDGET),
         ...(values['files-max-bytes'] !== undefined ? { filesMaxBytes: count(values['files-max-bytes'], '--files-max-bytes', 0) } : {}),
-        resetRooms: values['reset-rooms'] === true,
+        resetRooms: resetRoomsChoice(values),
         repoDir,
         log,
       });
@@ -156,7 +171,7 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
       return 0;
     }
     await mkdirTmp(tmpRoot);
-    const tmp = await mkdtemp(join(tmpRoot, `${command}-`));
+    const tmp = await makeTmp(tmpRoot, `${command}-`);
     try {
       if (command === 'heal') {
         await heal({ manifestId, store, target, identity, tmp, log });
@@ -176,7 +191,7 @@ export async function restoreMain(argv: string[], env: NodeJS.ProcessEnv = proce
       }
       return ok ? 0 : 1;
     } finally {
-      await rm(tmp, { recursive: true, force: true });
+      await removeTmp(tmp);
     }
   } catch (e) {
     if (e instanceof ConfigError) {
@@ -217,14 +232,14 @@ async function manifestOf(store: ReturnType<typeof openStore>, flag: string | un
     return flag.startsWith('gece-') ? flag : `gece-${flag}`;
   }
   await mkdirTmp(tmpRoot);
-  const tmp = await mkdtemp(join(tmpRoot, 'list-'));
+  const tmp = await makeTmp(tmpRoot, 'list-');
   try {
     const { manifests } = await loadManifests(store, await store.listSets(), tmp);
     const newest = newestManifest(manifests);
     if (!newest) throw new ConfigError('--manifest', 'depoda gece yok');
     return newest.id;
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    await removeTmp(tmp);
   }
 }
 

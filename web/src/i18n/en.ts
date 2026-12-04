@@ -276,6 +276,7 @@ export const en: Messages = {
     backup_table_unknown: 'This table isn’t backed up.',
     restore_target_not_empty: 'A restore only goes into an empty database.',
     restore_not_open: 'No restore is open.',
+    restore_manifest_mismatch: 'The open restore belongs to another night; continue with the same one.',
     restore_order: 'Parent rows must be restored first: a row’s parent is not there yet.',
     file_exists: 'This file’s bytes are already there.',
     room_not_empty: 'This room already has state; reset the rooms first.',

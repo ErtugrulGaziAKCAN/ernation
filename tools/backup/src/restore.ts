@@ -14,6 +14,7 @@ import { decryptFile, untar, untarGz } from './crypt';
 import { cellIndex, keyOf } from './dump';
 import { checkMigrations, RestoreError } from './migrate';
 import { MANIFEST } from './retention';
+import { trackTmp } from './tmp';
 import { hashFile } from './store/dir';
 import type { BackupStore } from './store/types';
 import type { Catalog, CatalogTable, Target } from './target';
@@ -215,6 +216,19 @@ export async function restore(ctx: RestoreContext): Promise<RestoreResult> {
   const log = ctx.log ?? (() => undefined);
   const work = join(ctx.runDir, 'restore', ctx.manifestId);
   await mkdir(work, { recursive: true, mode: 0o700 });
+  // Decrypted scratch of a killed earlier run (parts, files and rooms mid-way) is removed first; what a restore keeps
+  // for its days (the d1x folder, the ledger) stays. A SIGINT/SIGTERM removes the same folders (tmp.ts).
+  const scratch = ['manifest', 'parts', 'files', 'rooms'].map((n) => join(work, n));
+  for (const dir of scratch) await rm(dir, { recursive: true, force: true });
+  const untrack = scratch.map(trackTmp);
+  try {
+    return await restoreIn(ctx, work, now, log);
+  } finally {
+    for (const undo of untrack) undo();
+  }
+}
+
+async function restoreIn(ctx: RestoreContext, work: string, now: () => number, log: (line: string) => void): Promise<RestoreResult> {
   const manifest = await loadManifest(ctx.store, ctx.manifestId, join(work, 'manifest'));
   // The schema must match before anything is sent, and the identity before any request is made.
   await checkMigrations(manifest, ctx.repoDir);
@@ -243,19 +257,20 @@ export async function restore(ctx: RestoreContext): Promise<RestoreResult> {
 
   try {
     if (!ledger.closeDone) {
-      const open = await ctx.target.restoreOpen();
+      const open = await ctx.target.restoreOpen(ctx.manifestId);
       const have = new Set(open.migrations);
       const missing = manifest.migrations.find((m) => !have.has(m.name));
       if (missing || open.migrations.length !== manifest.migrations.length) {
         throw new RestoreError('restore_schema_mismatch', missing ? `Hedef veritabanında göç ${missing.name} yok.` : 'Hedef veritabanının göçleri yedeğinkilerle aynı değil.');
       }
-      if (!ledger.tablesDone) {
+      // `open.closed`: an earlier run's close batch committed and a later step failed; only `close` is left.
+      if (!open.closed && !ledger.tablesDone) {
         const catalog = await ctx.target.catalog();
         await restoreTables({ ctx, manifest, d1, work, catalog, ledger, save, spend, used, stopForBudget, log });
         ledger.tablesDone = true;
         await save();
       }
-      if (!ledger.filesDone) {
+      if (!open.closed && !ledger.filesDone) {
         await restoreFiles({ ctx, manifest, work, ledger, save, log });
         ledger.filesDone = true;
         await save();

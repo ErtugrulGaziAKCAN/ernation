@@ -131,9 +131,12 @@ export class Target {
   // Restore (Plan 9 Task 6): the door's `/restore/*` routes, which exist only while RESTORE_MODE is on, and
   // the live-workspace helpers a restore and a heal share.
 
-  /** `POST /restore/open`: the target's migrations; resumes an open restore. */
-  restoreOpen(): Promise<{ schema_version: string; migrations: string[] }> {
-    return this.#json('/restore/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  /**
+   * `POST /restore/open`: the target's migrations; resumes an open restore of the same night (another night's
+   * manifest id is refused, 409 `restore_manifest_mismatch`). `closed`: the close batch already ran.
+   */
+  restoreOpen(manifest: string): Promise<{ schema_version: string; migrations: string[]; closed: boolean }> {
+    return this.#json('/restore/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ manifest }) });
   }
 
   /** `POST /restore/rows/:table`: one body (a JSON array of rows, ≤ RESTORE_BODY_BYTES). */

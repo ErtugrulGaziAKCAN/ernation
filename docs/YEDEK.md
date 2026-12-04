@@ -80,23 +80,23 @@ Hiç eski bir commit'e dönmeyin: D1 göçleri kodun önünde koşar, eski kod y
    GITHUB_TOKEN=$(gh auth token) npx tsx tools/backup/src/cli.ts migrate --manifest newest --store github:<yedek-deposu> --upto manifest --remote --d1 ernation-yeni
    ```
 
-4. **(sahip)** İki Worker'ı sırayla dağıtın (önce `ernation-sql`; KURULUM §4–5; bu dağıtımda göç adımı yoktur):
+4. **(sahip)** Yeni D1 sunulmadan **önce** gizli değerleri yeniden koyun (değerleri komut sorar; kimseye göstermeyin). `RESTORE_MODE` en önce gelir: yeni D1 ilk sunulduğu andan itibaren salt okunur olur; aksi hâlde aradaki ilk giriş ya da ilk-sahip kaydı bir `users` satırı oluşturur ve geri yükleme `restore_target_not_empty` ile reddedilir (D1'i silip yeniden oluşturmak gerekir): `RESTORE_MODE` (değer `on`), `BACKUP_KEY_SHA256` (yedek anahtarının SHA-256'sı) ve `FILE_URL_SECRET` (daha önce verilmiş imzalı adresler çalışmaz olur, sorun değil):
+
+   ```sh
+   npx wrangler secret put RESTORE_MODE --config worker/wrangler.jsonc
+   ```
+
+5. **(sahip)** İki Worker'ı sırayla dağıtın (önce `ernation-sql`; KURULUM §4–5; bu dağıtımda göç adımı yoktur):
 
    ```sh
    npx wrangler deploy --config worker/wrangler.sql.jsonc
    npx wrangler deploy --config worker/wrangler.jsonc
    ```
 
-5. **(sahip)** Gizli değerleri yeniden koyun (değerleri komut sorar; kimseye göstermeyin): `FILE_URL_SECRET` (daha önce verilmiş imzalı adresler çalışmaz olur, sorun değil), `BACKUP_KEY_SHA256` (yedek anahtarının SHA-256'sı) ve `RESTORE_MODE` (değer `on`):
+6. **(sahip)** Günlerce, `done` diyene kadar aynı komut (kimlik dosyası yalnız yolla verilir; içeriği hiçbir yere yazılmaz). Açık bir geri yükleme başka bir geceyle sürdürülmez (`restore_manifest_mismatch`). Odalar varsayılan olarak sıfırlanır (yeni oda dönemi, her oda boşaltılır); yalnız bilerek atlamak için `--no-reset-rooms`:
 
    ```sh
-   npx wrangler secret put RESTORE_MODE --config worker/wrangler.jsonc
-   ```
-
-6. **(sahip)** Günlerce, `done` diyene kadar aynı komut (kimlik dosyası yalnız yolla verilir; içeriği hiçbir yere yazılmaz):
-
-   ```sh
-   GITHUB_TOKEN=$(gh auth token) AGE_IDENTITY=<kimlik-dosyası> npx tsx tools/backup/src/cli.ts restore --target <adres> --store github:<yedek-deposu> --reset-rooms
+   GITHUB_TOKEN=$(gh auth token) AGE_IDENTITY=<kimlik-dosyası> npx tsx tools/backup/src/cli.ts restore --target <adres> --store github:<yedek-deposu>
    ```
 
 7. **(sahip)** Doğrulayın; rapor `report.md` olarak çalışma klasörüne yazılır (konumu çıktıda). Çıkış kodu 0 yalnız fark yokken:
@@ -157,6 +157,8 @@ GITHUB_TOKEN=$(gh auth token) npx tsx tools/backup/src/cli.ts mirror --store git
 - **`prune_limit`, `prune_store_shrank` (budama reddi):** hiçbir şey silinmedi; deponun listesi eksik ya da kısaldı. Elle silinen bir gece için bölümün sonundaki `forget-night`.
 - **`restore_target_not_empty`:** hedefte kullanıcı var; geri yükleme yalnız boş bir veritabanına yapılır.
 - **`room_not_empty`:** oda boş değil; önce `reset-rooms`.
+- **`restore_manifest_mismatch`:** hedefte başka bir gecenin geri yüklemesi açık; o geceyle sürdürün ya da D1'i silip yeniden oluşturun.
+- **Şifresi çözülmüş geçici dosyalar:** geri yükleme günlerce sürerken `<çalışma-klasörü>/restore/<gece>` çalışma alanının açık metnini tutar. Tamamlanan geri yükleme bu klasörü kendisi siler; bırakılan ya da yarıda kalan bir geri yüklemeden sonra `<çalışma-klasörü>/restore` klasörünü silin. `check`, `heal` ve `migrate`'in `tools/backup/.tmp` altındaki geçici klasörleri komut bitince, SIGINT/SIGTERM'de ve (SIGKILL sonrası) bir sonraki komutun başında silinir.
 - **Elle yedek** (araç çalışmazsa): her `full` tablo için `npx wrangler d1 export ernation --remote --table <tablo> --no-schema --output <dosya>`; şema `worker/migrations`'tandır. Dışa aktarma D1'i kilitler: ekibin uyuduğu saatte yapın.
 
 

@@ -80,7 +80,7 @@ export async function drill(ctx: DrillContext): Promise<boolean> {
     });
     const target = new Target(worker.url, key);
     ctx.log(`prova: ${manifestId} yerel çalışma alanına geri yükleniyor`);
-    await restore({ manifestId, store: ctx.store, target, identity: ctx.identity, runDir: ctx.runDir, budget: Number.MAX_SAFE_INTEGER, resetRooms: true, repoDir: ctx.repoDir, now, log: ctx.log });
+    await restore({ manifestId, store: ctx.store, target, identity: ctx.identity, runDir: state, budget: Number.MAX_SAFE_INTEGER, resetRooms: true, repoDir: ctx.repoDir, now, log: ctx.log });
     const reportDir = join(state, 'reports', manifestId);
     const result = await check({ manifestId, store: ctx.store, target, identity: ctx.identity, tmp: join(tmp, 'check'), reportDir, repoDir: ctx.repoDir, log: ctx.log });
     // The later migrations (the ones after the night's) run on the restored database: a failure is a diff.
@@ -105,7 +105,6 @@ export async function drill(ctx: DrillContext): Promise<boolean> {
   } finally {
     if (worker) await worker.stop().catch(() => undefined);
     await rm(state, { recursive: true, force: true });
-    await rm(join(ctx.runDir, 'restore', manifestId || 'x'), { recursive: true, force: true });
   }
   if (ctx.reportTo && ctx.key) {
     try {
