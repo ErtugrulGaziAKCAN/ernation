@@ -237,6 +237,18 @@ class UnknownStatus extends Error {
 }
 
 /** Checks a value written to `prop` and returns its stored shape (null clears the value). */
+/**
+ * A database's description (P7-R78, Notion's rich-text description under the title): rich text as
+ * a rich_text value holds it, with the same limit (MAX_TEXT_CHARS). None, `[]` and only empty runs
+ * are no description (null); anything else that is not such rich text is refused.
+ */
+export function databaseDescription(input: unknown): { ok: true; value: InlineContent[] | null } | { ok: false } {
+  if (input === null) return { ok: true, value: null };
+  const items = parseInline(input);
+  if (!items || inlineChars(items) > MAX_TEXT_CHARS) return { ok: false };
+  return { ok: true, value: items.some((i) => i.type !== 'text' || i.text !== '') ? items : null };
+}
+
 export function normalizeValue(prop: PropertyDef, input: unknown, ctx: ValueCtx): ValueResult {
   if (READ_ONLY_TYPES.has(prop.type)) return { ok: false, code: 'property_read_only', params: { property: prop.name } };
   if (input === null || input === undefined) return { ok: true, value: null };

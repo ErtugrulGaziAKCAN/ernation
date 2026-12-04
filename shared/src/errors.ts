@@ -62,6 +62,15 @@ export const ERRORS = {
   token_limit: 'En fazla {max} etkin erişim anahtarı olabilir.',
   token_not_found: 'Erişim anahtarı bulunamadı.',
   token_self_only: 'Bir erişim anahtarı yalnız kendini silebilir; diğerleri için oturum açın.',
+  capability_missing: 'Bu erişim anahtarının bu işlem için yeteneği yok ({capability}).',
+  invalid_capabilities: 'Yetenek listesi geçersiz.',
+  rate_limited: 'Çok fazla istek. Bir dakika sonra yeniden deneyin.',
+
+  // Notion-shaped REST API (/v1)
+  missing_version: 'Notion-Version başlığı gerekli.',
+  unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
+  invalid_request_url: 'Böyle bir API adresi yok.',
+  single_data_source: "Bir veritabanında tek veri kaynağı olabilir (birden çok kaynak Aşama 2'de).",
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
@@ -132,7 +141,7 @@ export const ERRORS = {
   purge_not_whole: 'Bu sayfanın altındaki bazı sayfalar çöp kutusunda değil; kalıcı olarak silinemez. Önce onları taşıyın ya da çöpe atın.',
   purge_too_large: 'Kalıcı olarak silmek için çok büyük: en çok {max} sayfa ya da satır. Çöp kutusu onu 30 gün sonra kendiliğinden siler.',
   position_full: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.',
-  rows_not_supported: 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.',
+  template_not_movable: 'Şablonlar veritabanında kalır; dışarı taşınamaz.',
   invalid_title: 'Geçersiz başlık.',
   title_too_long: 'Başlık en fazla {max} karakter olabilir.',
   invalid_cover: 'Geçersiz kapak.',
@@ -148,8 +157,29 @@ export const ERRORS = {
   content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
   invalid_content: 'İçerik okunamadı.',
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  // Anchor and match edits of a page body (Plan 7 Task 4, shared/src/blocks/markdown-edit.ts)
+  anchor_not_found: '“{anchor}” ile başlayan blok bulunamadı.',
+  anchor_ambiguous: '“{anchor}” birden çok yerde geçiyor; daha uzun bir parça verin.',
+  match_not_found: 'Değiştirilecek metin bulunamadı.',
+  match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
+  too_many_edits: 'Bir istekte en çok {max} değişiklik yapılabilir; daha küçük parçalara bölün.',
+  room_busy: 'Bu sayfa şu an çok sayıda yapay zekâ düzenlemesi alıyor; {seconds} sn sonra yeniden deneyin. Sayfayı açık düzenleyen kişiler etkilenmez.',
+  hidden_placeholder_in_body: 'Gövde “Erişilemeyen sayfa” yer tutucusu içeriyor; yer tutucular yalnız oldukları yerde kalabilir (insert ya da update ile); yeni gövdeye koymayın.',
+  content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
+  // The Notion-shaped API's pages (Plan 7 Task 4)
+  not_a_page: 'Bu bir veritabanı; sayfa değil.',
+  workspace_parent: 'ErNation’da sayfa bir teamspace’te ya da bir sayfanın altında durur; teamspace’e taşımak için uygulamayı ya da MCP move-pages aracını kullanın.',
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
+
+  // MCP query mode `sql` (Plan 7 Task 8)
+  sql_invalid: 'SQL sorgusu geçersiz: {message}',
+  sql_read_only: 'SQL kipi yalnız okur.',
+  sql_timeout: 'SQL sorgusu çok uzun sürdü.',
+  sql_too_many_tables: 'Bir sorguda en çok {max} veri kaynağı.',
+  sql_too_large: 'SQL değeri, tabloları ya da yanıtı çok büyük (en çok {max} bayt); sorguyu daraltın.',
+  sql_busy: 'Aynı anda çok sayıda SQL sorgusu çalışıyor; {seconds} sn sonra yeniden deneyin.',
+  sql_unavailable: 'SQL kipi şu an kullanılamıyor (sürüm geçişi); biraz sonra yeniden deneyin.',
 
   // Version history
   version_not_found: 'Sürüm bulunamadı.',
@@ -167,9 +197,19 @@ export const ERRORS = {
   invalid_property_value: '“{property}” alanının değeri geçersiz.',
   property_read_only: '“{property}” alanı otomatik hesaplanır; elle değiştirilemez.',
   invalid_status_option: '“{option}” bu durum alanının seçenekleri arasında yok.',
+  // Notion-shaped rich text (shared/src/notion)
+  text_too_long: 'Bir metin parçası en çok {max} karakter olabilir.',
+  invalid_rich_text: 'Zengin metin geçersiz.',
+  hidden_reference_changed: '“{property}” göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın.',
+  // Notion-shaped blocks (/v1/blocks, Plan 7 Task 5)
+  block_not_found: 'Blok bulunamadı.',
+  invalid_block: 'Blok geçersiz.',
+  too_many_blocks: 'Bir istekte en çok {max} blok gönderilebilir.',
+  table_has_merged_cells: 'Birleştirilmiş hücreleri olan bir tablo API ile değiştirilemez.',
+  list_format_by_depth: 'Numaralı listenin biçimi (1., a., i.) iç içelik derinliğinden gelir; bu yerde başka biçim kullanılamaz.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
-  invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
+  invalid_unique_id_prefix: 'Önek harfle başlar; en çok 10 büyük harf, rakam ve kısa çizgidir, kısa çizgiyle bitemez.',
 
   // Databases: pages and schema changes (worker/src/databases)
   not_a_database: 'Bu sayfa bir veritabanı değil.',
@@ -206,6 +246,21 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // The Notion import (Plan 8 Task 1: worker/src/import)
+  import_key_invalid: 'İçe aktarma anahtarı geçersiz ya da süresi dolmuş.',
+  import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
+  import_open: 'Açık bir taşıma zaten var.',
+  import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
+  import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',
+  import_file_pending: 'Bu dosyanın yüklemesi sürüyor; biraz sonra yeniden gönderin.',
+  // Import batches (Plan 8 Task 3: worker/src/import/apply.ts); the first three are per-record result codes.
+  import_target_exists: 'Bu kimlikte ErNation\'da oluşturulmuş bir sayfa var; taşıma onu değiştirmez.',
+  import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',
+  import_parent_forbidden: 'Bu kaydın üst öğesi bu taşımaya ait değil.',
+  import_batch_too_large: 'İçe aktarma parçası çok büyük ({max}).',
+  import_move_cycle: 'Bu taşıma bir sayfayı kendi altına taşırdı.',
+
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',
   template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',
@@ -223,6 +278,13 @@ export const ERRORS = {
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
 
+  // Staged uploads (Plan 7 Task 7: POST /v1/file_uploads)
+  upload_not_found: 'Yükleme bulunamadı.',
+  upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
+  upload_not_ready: 'Dosya henüz gönderilmedi.',
+  file_urls_unavailable: 'Dosya indirme adresleri şu an verilemiyor: sunucuda imza anahtarı (FILE_URL_SECRET) tanımlı değil; çalışma alanı sahibine bildirin.',
+  upload_quota: 'Bekleyen yüklemeleriniz en çok {max} MB olabilir; önce onları ekleyin ya da bir saat bekleyin.',
+
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
   thread_not_found: 'Yorum dizisi bulunamadı.',
   comment_not_found: 'Yorum bulunamadı.',
@@ -238,6 +300,9 @@ export const ERRORS = {
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
 
+  // Notion import (Plan 8: worker/src/import)
+  invalid_import_record: 'İçe aktarma kaydı geçersiz: {reason}.',
+  placeholder_not_shareable: 'Bu kişinin henüz hesabı yok; önce davet edin.',
   // Backup (Plan 9: worker/src/backup)
   backup_key_invalid: 'Yedek anahtarı geçersiz.',
   backup_table_unknown: 'Bu tablo yedeklenmiyor.',

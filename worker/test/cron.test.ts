@@ -4,6 +4,7 @@ import { beforeAll, expect, it } from 'vitest';
 import worker from '../src/index';
 import { purgeTrash } from '../src/pages/write';
 import { room, type PageRoom } from '../src/rooms/page-room';
+import { filesStub, type Files } from '../src/files/files-do';
 import { bootstrapOwner, countingEnv, type Who } from './helpers';
 
 // The daily cron also drops auth leftovers: expired sessions and login backoff
@@ -144,7 +145,9 @@ it('a page purged from the trash is queued and its room emptied by the next cron
 });
 
 it('counts every subrequest of a run against the free plan’s 50: the room purges take what the other jobs and the Files shards leave', async () => {
-  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  // The archived-notification cleanup (Plan 6 Task 7, F48) is one DELETE, counted in the budget.
+  expect(CRON_D1_CALLS.notifications).toBe(1);
   const now = Date.now();
   // A large purge day: 60 rooms queued, all 8 Files shards in use.
   await env.DB.batch([
@@ -160,6 +163,79 @@ it('counts every subrequest of a run against the free plan’s 50: the room purg
   expect(n.rooms).toBe(50 - cronD1Calls() - 8);
   const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM room_purge_queue').first<number>('n');
   expect(left).toBe(60 - n.rooms);
+  await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
+});
+
+/** A staged upload of `owner` whose hour has passed: an upload row, its `files` row with no page in `shard`, and (optionally) its chunk. */
+async function expiredUpload(now: number, shard: number, size = 100, withChunk = true): Promise<{ upload: string; file: string }> {
+  const upload = crypto.randomUUID();
+  const file = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard) VALUES (?1, NULL, 'eski.txt', 'text/plain', ?2, 1, ?3, ?4, ?5)`)
+      .bind(file, size, owner.id, now - 2 * 3_600_000, shard),
+    env.DB.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?1 WHERE key = 'files_bytes'`).bind(size),
+    env.DB.prepare(`INSERT INTO file_shards (shard, bytes) VALUES (?1, ?2) ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`).bind(shard, size),
+    env.DB.prepare(`INSERT INTO file_uploads (id, user_id, filename, content_type, size, file_id, status, created_at, expires_at) VALUES (?1, ?2, 'eski.txt', 'text/plain', ?3, ?4, 'uploaded', ?5, ?6)`)
+      .bind(upload, owner.id, size, file, now - 2 * 3_600_000, now - 3_600_000),
+  ]);
+  if (withChunk) {
+    const put = await filesStub(env as never, shard).put(file, upload, new Blob([new Uint8Array(size)]).stream(), size);
+    expect(put.ok).toBe(true);
+  }
+  return { upload, file };
+}
+
+it('an upload older than 1 h is expired by the cron, its chunks dropped from the Files shards and its reservation freed', async () => {
+  const now = Date.now();
+  const bytes = async () => Number((await env.DB.prepare(`SELECT value FROM meta WHERE key = 'files_bytes'`).first<{ value: string }>())!.value);
+  const shardBytes = async (n: number) => (await env.DB.prepare('SELECT bytes FROM file_shards WHERE shard = ?').bind(n).first<{ bytes: number }>())?.bytes ?? 0;
+  const before = await bytes();
+  const before1 = await shardBytes(1);
+  const old = await expiredUpload(now, 1, 300);
+  // A pending upload past its hour (never sent) and a live one in its hour.
+  const pending = crypto.randomUUID();
+  const live = crypto.randomUUID();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO file_uploads (id, user_id, filename, content_type, status, created_at, expires_at) VALUES (?1, ?2, 'a', 'text/plain', 'pending', ?3, ?4)`).bind(pending, owner.id, now - 7_200_000, now - 3_600_000),
+    env.DB.prepare(`INSERT INTO file_uploads (id, user_id, filename, content_type, status, created_at, expires_at) VALUES (?1, ?2, 'b', 'text/plain', 'pending', ?3, ?4)`).bind(live, owner.id, now, now + 3_600_000),
+  ]);
+  expect(await bytes()).toBe(before + 300);
+
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+
+  const status = async (id: string) => env.DB.prepare('SELECT status FROM file_uploads WHERE id = ?').bind(id).first<string>('status');
+  expect(await status(old.upload)).toBe('expired');
+  expect(await status(pending)).toBe('expired');
+  expect(await status(live)).toBe('pending');
+  expect(await env.DB.prepare('SELECT 1 FROM files WHERE id = ?').bind(old.file).first()).toBeNull();
+  expect(await bytes()).toBe(before);
+  expect(await shardBytes(1)).toBe(before1);
+  await runInDurableObject(filesStub(env as never, 1) as unknown as DurableObjectStub<Files>, async (_i, state) => {
+    expect(state.storage.sql.exec('SELECT COUNT(*) AS n FROM chunks WHERE file_id = ?', old.file).one().n).toBe(0);
+  });
+});
+
+it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D1_CALLS.uploads counted', async () => {
+  const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  const { UPLOAD_PURGE_D1_CALLS } = await import('../src/v1/file-uploads');
+  expect(CRON_D1_CALLS.uploads).toBe(UPLOAD_PURGE_D1_CALLS);
+  const now = Date.now();
+  // A large purge day: 60 rooms queued, all 8 Files shards in use, and an expired upload in each shard.
+  await env.DB.batch([
+    ...Array.from({ length: 60 }, (_, i) => env.DB.prepare('INSERT INTO room_purge_queue (page_id, queued_at) VALUES (?, ?)').bind(crypto.randomUUID(), now - 1000 + i)),
+    ...Array.from({ length: 8 }, (_, i) => env.DB.prepare('INSERT OR IGNORE INTO file_shards (shard, bytes) VALUES (?, 0)').bind(i)),
+  ]);
+  const uploads = [];
+  for (let i = 0; i < 8; i++) uploads.push(await expiredUpload(now, i, 10, false));
+  const { counted, n } = countingEnv(env as never);
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), counted as never);
+  expect(CRON_SUBREQUESTS).toBe(50);
+  expect(n.d1).toBeLessThanOrEqual(cronD1Calls());
+  // 8 Files calls drop the uploads' chunks, 8 the purged pages': the rooms take the rest.
+  expect(n.files).toBe(16);
+  expect(n.d1 + n.rooms + n.files).toBeLessThanOrEqual(50);
+  expect(n.rooms).toBe(50 - cronD1Calls() - 8 - 8);
+  for (const u of uploads) expect(await env.DB.prepare('SELECT status FROM file_uploads WHERE id = ?').bind(u.upload).first('status')).toBe('expired');
   await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
 });
 

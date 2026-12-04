@@ -1,4 +1,5 @@
 import type { ManagedPerson, Role } from '../api';
+import type { SettingsTab } from './settings-ui';
 
 // Pure rules of the settings window (unit tested): which roles a caller may
 // set, who may be disabled, how the people lists are split and filtered, the
@@ -15,6 +16,16 @@ export function roleChoices(me: Role, target: Role): Role[] {
 }
 
 export const isPeopleAdmin = (role: Role) => role === 'owner' || role === 'membership_admin';
+
+/**
+ * Whether `role` may open settings section `tab`: Genel and Notion'dan taşıma (Plan 8 Task 1) are
+ * the owner's, Kişiler and Teamspace'ler every non-guest's, the account sections everyone's.
+ */
+export function settingsTabAllowed(tab: SettingsTab, role: Role): boolean {
+  if (tab === 'workspace' || tab === 'import') return role === 'owner';
+  if (tab === 'people' || tab === 'teamspaces') return role !== 'guest';
+  return true;
+}
 
 /** Whether the caller may turn `target` off or back on. */
 export function canToggleDisabled(me: Role, meId: string, target: Pick<ManagedPerson, 'id' | 'role'>): boolean {

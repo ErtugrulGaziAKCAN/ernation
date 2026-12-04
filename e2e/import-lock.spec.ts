@@ -1,0 +1,133 @@
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { apiIn, createWatch, row, sidebar, signInViaUi, stateDir } from './helpers';
+
+// Plan 8 Task 1: while the Notion import runs, what it made is read-only (an imported page's editor,
+// title and database table) and says so, while an ordinary page next to it stays editable; the
+// owner's Settings › Notion'dan taşıma shows the run and finishes it, after which the page edits.
+// The import's own writes are Tasks 3–4: here the run's pages are stamped in the run's local D1
+// (e2e/serve.mjs's `--persist-to`), as Workspace.importBatch will stamp them.
+
+const { watch, errors, unexpected } = createWatch([/^owner 401 GET \/auth\/me$/]);
+
+// settings.spec.ts made the first owner a member and İkinci Üye (share.spec.ts) the owner: the import
+// is the owner's, so this spec signs in as that owner (as signup.spec.ts does).
+const OWNER = { email: 'uye2@ernation.test', password: 'e2e-sifre-uye-2' };
+
+test.describe.configure({ mode: 'serial' });
+
+let ctx: BrowserContext;
+let owner: Page;
+let ts = '';
+let P = '';
+let Q = '';
+let D = '';
+let R = '';
+
+/** Runs `sql` against the run's local D1. */
+function sql(command: string) {
+  const root = join(__dirname, '..');
+  const run = spawnSync(
+    join(root, 'node_modules', '.bin', 'wrangler'),
+    ['d1', 'execute', 'DB', '--local', '--persist-to', join(stateDir(), 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'), '--command', command],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1' } },
+  );
+  if (run.status !== 0) throw new Error(`wrangler d1 execute: ${run.stderr}`);
+}
+
+const editorBody = (page: Page) => page.getByTestId('page-editor').locator('.ProseMirror').first();
+
+async function open(page: Page, id: string) {
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-title')).toBeVisible({ timeout: 15_000 });
+}
+
+test.beforeAll(async ({ browser }) => {
+  ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  owner = await ctx.newPage();
+  watch(owner, 'owner');
+  await signInViaUi(owner, OWNER);
+  ts = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Taşıma', access: 'open' })).teamspace.id;
+  const page = async (title: string) => (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title })).page.id;
+  Q = await page('Sıradan sayfa');
+  P = await page('Notion sayfası');
+  await apiIn(owner, 'PUT', `/api/pages/${P}/content`, { mode: 'replace', markdown: 'Notion’dan gelen metin' });
+  D = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Notion tablosu', properties: [{ name: 'Puan', type: 'number' }] })).page.id;
+  R = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${D}/rows`, { rows: [{ title: 'Notion satırı' }] })).rows[0]!.id;
+  const run = (await apiIn<{ run: { id: string } }>(owner, 'POST', '/api/import/runs', {})).run.id;
+  const now = Date.now();
+  sql(
+    `UPDATE pages SET import_run = '${run}' WHERE id IN ('${P}', '${D}', '${R}');
+     UPDATE databases SET version = version + 1 WHERE page_id = '${D}';
+     UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = '${D}') WHERE id = '${R}';
+     INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at) VALUES
+       ('${P}', 'page', '${P}', 'h', '${run}', ${now}), ('${D}', 'database', '${D}', 'h', '${run}', ${now}), ('${R}', 'row', '${R}', 'h', '${run}', ${now});`,
+  );
+});
+
+test.afterAll(async () => {
+  await ctx.close();
+});
+
+test('an imported page and table are read-only and say so; an ordinary page stays editable', async () => {
+  await open(owner, P);
+  await expect(owner.getByTestId('import-banner')).toHaveText('Bu sayfa Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.');
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(editorBody(owner)).toHaveAttribute('contenteditable', 'false');
+  await expect(owner.getByTestId('page-title')).toHaveAttribute('contenteditable', 'false');
+  await expect(row(owner, 'Notion sayfası').getByTestId('import-badge')).toHaveText('Taşınıyor');
+  await expect(row(owner, 'Sıradan sayfa').getByTestId('import-badge')).toHaveCount(0);
+
+  await open(owner, D);
+  await expect(owner.getByTestId('import-banner')).toBeVisible();
+  await expect(owner.getByText('Notion satırı')).toBeVisible();
+  await expect(owner.getByTestId('db-add-row')).toHaveCount(0);
+
+  await open(owner, Q);
+  await expect(owner.getByTestId('import-banner')).toHaveCount(0);
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(editorBody(owner)).toHaveAttribute('contenteditable', 'true');
+  await editorBody(owner).click();
+  await owner.keyboard.type('Sıradan sayfa yazılabilir');
+  await expect(editorBody(owner)).toContainText('Sıradan sayfa yazılabilir');
+  expect(unexpected(), errors.join('\n')).toEqual([]);
+});
+
+test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page then edits; a page open across the close is refused and reloads', async () => {
+  // A page open in another tab while the run closes (Plan 8 Task 5, P8-R86): the close bumps the rooms epoch.
+  const watcher = await ctx.newPage();
+  await open(watcher, Q);
+  await expect(watcher.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
+  const win = owner.getByRole('dialog', { name: 'Ayarlar' });
+  await win.getByRole('tab', { name: 'Notion\'dan taşıma' }).click();
+  const panel = win.getByTestId('settings-import');
+  await expect(panel.getByTestId('import-state')).toHaveText('Taşıma sürüyor.');
+  await expect(panel.getByTestId('import-counts')).toContainText('Salt okunur sayfa');
+  await panel.getByRole('button', { name: 'Yeni anahtar' }).click();
+  await expect(panel.getByTestId('import-key').getByRole('textbox')).toHaveValue(/^eri_[A-Za-z0-9_-]{43}$/);
+  await panel.getByRole('button', { name: 'Taşımayı bitir' }).click();
+  const confirm = owner.getByRole('dialog', { name: 'Taşımayı bitir' });
+  await expect(confirm).toContainText('Bitirince Notion\'dan gelen sayfalar düzenlenebilir olur');
+  await confirm.getByRole('button', { name: 'Taşımayı bitir' }).click();
+  await expect(panel.getByTestId('import-state')).toHaveText('Taşıma tamamlandı.');
+  await expect(panel.getByRole('button', { name: 'Taşımayı başlat' })).toHaveCount(0);
+  await owner.keyboard.press('Escape');
+
+  // The watcher's socket drops and comes back (the app's own offline/online handling, no real network
+  // loss): its reconnect says the old rooms epoch, the room answers 4410 and the page reloads.
+  const reloaded = watcher.waitForEvent('load');
+  await watcher.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await watcher.evaluate(() => window.dispatchEvent(new Event('online')));
+  await reloaded;
+  await expect(watcher.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await watcher.close();
+
+  await open(owner, P);
+  await expect(owner.getByTestId('import-banner')).toHaveCount(0);
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(editorBody(owner)).toHaveAttribute('contenteditable', 'true');
+  await expect(row(owner, 'Notion sayfası').getByTestId('import-badge')).toHaveCount(0);
+  expect(unexpected(), errors.join('\n')).toEqual([]);
+});

@@ -671,6 +671,27 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(props[author]).toEqual([gone]);
   });
 
+  it('a placeholder of the Notion import is never matched from text, and people → text keeps its name (Plan 8 Task 2)', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const ph = crypto.randomUUID();
+    const nid = crypto.randomUUID();
+    await e.DB.prepare(
+      `INSERT INTO users (id, email, name, role, created_at, disabled_at, placeholder, source, claim_email)
+       VALUES (?1, ?2, 'Notion Kişisi', 'member', 1, 1, 1, ?3, 'notion-kisi@veritabani.test')`,
+    ).bind(ph, `notion-${nid}@placeholder.invalid`, `notion:${nid}`).run();
+    const out = await ops(ali, db, [
+      { op: 'add', property: { name: 'Metin', type: 'rich_text' } },
+      { op: 'add', property: { name: 'Ekip', type: 'people' } },
+    ]);
+    const [metin, ekip] = [prop(out.schema, 'Metin').id, prop(out.schema, 'Ekip').id];
+    const row = await newRow(ali, db, 'Bir');
+    await setProps(row, { [metin]: text(`Notion Kişisi, notion-kisi@veritabani.test, notion-${nid}@placeholder.invalid`), [ekip]: [ph] });
+    await ops(ali, db, [{ op: 'change_type', id: metin, type: 'people' }, { op: 'change_type', id: ekip, type: 'rich_text' }]);
+    const props = await propsOf(row);
+    expect(props[metin]).toBeUndefined();
+    expect((props[ekip] as { text: string }[])[0]!.text).toBe('Notion Kişisi');
+  });
+
   it('a same-type change_type without options keeps the options and the cells; an options list replaces the old one (ids keep an option)', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     const out = await ops(ali, db, [{ op: 'add', property: { name: 'Renk', type: 'select', config: { options: [{ name: 'Mavi' }, { name: 'Sarı' }] } } }]);
@@ -854,7 +875,8 @@ describe('row freshness (0018 triggers)', () => {
     // pages_rows_dbv entry) and one `row` change row for the database; before, ~7 (3,513 and 3,514).
     // Plan 6 (P6-R61, P6-R62): the trash state is in the search index, so each row's index is rewritten
     // too (+2 a row), and in idx_pages_acl, which now holds it (+1; before Plan 6, 1,512 and 1,513).
-    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 3018, restore: 3019 });
+    // Plan 7 Task 6: the restored database page enters pages_recent again (+1; rows are not in it).
+    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 3018, restore: 3020 });
   });
 
   it('a row title PATCH moves databases.version and the row’s dbv; rows under a page without a databases row still insert', async () => {

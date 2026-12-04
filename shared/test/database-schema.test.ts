@@ -6,7 +6,9 @@ import {
   ROLLUP_FUNCTIONS,
   ROLLUP_FUNCTIONS_BY_TYPE,
   rollupResultType,
+  peopleNotify,
   validateSchema,
+  type PeopleConfig,
   type FType,
   type PropertyDef,
   type Schema,
@@ -70,12 +72,15 @@ describe('validateSchema', () => {
       .toBe('option_name_comma');
     expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id' }, { id: 'u2', name: 'K2', type: 'unique_id' }])).code)
       .toBe('unique_id_exists');
-    for (const prefix of ['grv', '1AB', 'ABCDEFGHIJK', 'A-B', '']) {
+    // Notion's characters (P7-R78): capital letters, digits and hyphens, a letter first (P7-R92: `2026-11-19` is never an address), no hyphen last, at most 10.
+    for (const prefix of ['grv', 'Tch-TST', 'ABCDEFGHIJK', 'ABCD-EFGHIJ', '-AB', 'AB-', '-', 'A_B', 'A B', 'ÇAĞ', '', '1AB', '2026-11', '9']) {
       expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).code, prefix)
         .toBe('invalid_unique_id_prefix');
     }
-    expect(ok(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix: 'A123456789' } }])).properties[1]!.config)
-      .toEqual({ prefix: 'A123456789' });
+    for (const prefix of ['A123456789', 'TCH-TST', 'A-B', 'A--B', 'X', 'AB-CD-EF-G', 'A1-2']) {
+      expect(ok(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).properties[1]!.config, prefix)
+        .toEqual({ prefix });
+    }
   });
 
   it('keeps the title fixed: a missing or retyped title property is refused', () => {
@@ -254,5 +259,17 @@ describe('rollup result types', () => {
         expect(rollupResultType(fn, p(type), 'any'), `${type} ${fn}`).toBeNull();
       }
     }
+  });
+});
+
+describe('people notify (F44)', () => {
+  it('a missing notify is all; users and none are kept; anything else is refused', () => {
+    const people = (config: unknown) => ok(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]), new Map()).properties[1]!.config;
+    expect(people(undefined)).toEqual({ limit: null, notify: 'all' });
+    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users' });
+    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none' });
+    expect(validateSchema(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config: { notify: 'groups' } }]), new Map()).ok).toBe(false);
+    expect(peopleNotify({ limit: null } as PeopleConfig)).toBe('all');
+    expect(peopleNotify({ limit: null, notify: 'none' })).toBe('none');
   });
 });

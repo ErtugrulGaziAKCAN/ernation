@@ -2,14 +2,15 @@ import { useSyncExternalStore } from 'react';
 
 // A tiny router (no library): history.pushState + popstate.
 // Routes: /login, /join (token in the fragment), /signup, / (home), /p/<pageId> (`?v=<view>` a
-// database view, `?peek=<row>` a row opened over it).
+// database view, `?peek=<row>` a row opened over it, `?thread=<id>` a comment thread selected when the
+// page, or the peeked row, opens: Plan 6 Task 5; the Inbox and "Yorum bağlantısını kopyala" link to it).
 
 export type Route =
   | { name: 'login'; error: string | null; next: string }
   | { name: 'join' }
   | { name: 'signup'; error: string | null }
   | { name: 'home' }
-  | { name: 'page'; pageId: string; view?: string; peek?: string };
+  | { name: 'page'; pageId: string; view?: string; peek?: string; thread?: string };
 
 const listeners = new Set<() => void>();
 const notify = () => {
@@ -52,7 +53,8 @@ export function parseRoute(path: string, search: string): Route {
     const q = new URLSearchParams(search);
     const view = q.get('v');
     const peek = q.get('peek');
-    return { name: 'page', pageId: decodeURIComponent(m[1]!), ...(view ? { view } : {}), ...(peek ? { peek } : {}) };
+    const thread = q.get('thread');
+    return { name: 'page', pageId: decodeURIComponent(m[1]!), ...(view ? { view } : {}), ...(peek ? { peek } : {}), ...(thread ? { thread } : {}) };
   }
   return { name: 'home' };
 }
@@ -79,8 +81,8 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
   if (!path.includes('#') && location.pathname + location.search === path) return;
   // The same page without a query: a page address keeps its view and peek (`?v=`, `?peek=`, Plan 5).
   if (path.startsWith('/p/') && !path.includes('?') && !path.includes('#') && location.pathname === path) return;
-  if (opts.replace) history.replaceState(entry(depth()), '', path);
-  else history.pushState(entry(depth() + 1), '', path);
+  if (opts.replace) history.replaceState(entry(depth(), history.state), '', path);
+  else history.pushState(entry(depth() + 1, history.state), '', path);
   notify();
 }
 
@@ -89,7 +91,11 @@ const depth = () => {
   const d = (history.state as { ernDepth?: unknown } | null)?.ernDepth;
   return typeof d === 'number' ? d : 0;
 };
-const entry = (ernDepth: number) => ({ ernDepth });
+/** A history entry of the app: its depth, and what else the app keeps in the state (the stale-reload guard's `ernStaleAt`, room-epoch.ts). */
+const entry = (ernDepth: number, old: unknown) => {
+  const at = (old as { ernStaleAt?: unknown } | null)?.ernStaleAt;
+  return typeof at === 'number' ? { ernDepth, ernStaleAt: at } : { ernDepth };
+};
 
 /** ⌘[: the previous address of the app; at the first one it stays (no leaving for the site before). */
 export function back() {
@@ -102,6 +108,21 @@ export function forward() {
 }
 
 export const pagePath = (pageId: string | null) => (pageId ? `/p/${pageId}` : '/');
+
+/** `path` + `search` + `hash` without the query parameter `name`. */
+export function withoutParam(path: string, search: string, hash: string, name: string): string {
+  const q = new URLSearchParams(search);
+  q.delete(name);
+  const rest = q.toString();
+  return `${path}${rest ? `?${rest}` : ''}${hash}`;
+}
+
+/** Drops a query parameter from the address in place (no new history entry), and the route follows (`?thread=` once it was shown). */
+export function dropParam(name: string): void {
+  if (!new URLSearchParams(location.search).has(name)) return;
+  history.replaceState(history.state, '', withoutParam(location.pathname, location.search, location.hash, name));
+  notify();
+}
 
 export function useRoute(): Route {
   return useSyncExternalStore(

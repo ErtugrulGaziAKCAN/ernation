@@ -9,10 +9,12 @@ import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
 import { addressesStmt, addressOf, type AddressRow } from './address';
+import { newDescription, readDescription, type DescriptionMerge } from './description';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { hiddenViewIdsSql } from './views';
+import { resolveFileUploads } from '../v1/file-uploads';
 import { hideTargets } from './schema-mask';
 import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
@@ -34,16 +36,28 @@ const body = (c: Context<AppEnv>) => {
   return jsonBody(c, MAX_BODY);
 };
 const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => c.body(text, status, { 'content-type': 'application/json; charset=UTF-8' });
+/**
+ * Bodies that may carry a database's description (P7-R92 F9): 20,000 characters of rich text in
+ * any script (4 bytes each, with its JSON) fit, so the character limit, not the body, is the
+ * bound. The JSON parse stays well inside the CPU budget.
+ */
+export const DESCRIPTION_MAX_BODY = 262_144;
 
 /**
  * POST /api/databases: a database page where `parent` says (a page, a teamspace or the caller's
  * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
  * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
- * rollups and formulas go through the schema route) and one table view. `inline: true` (only under
+ * rollups and formulas go through the schema route), one table view and its `description` (rich
+ * text, P7-R78; changed later with PATCH /api/pages/:id). `inline: true` (only under
  * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10), its table view
  * loading 25 rows (`load_limit`, P5-R83); it starts with no rows either way. Two D1 calls.
  */
-export async function createDatabase(db: D1Database, me: AuthUser, input: Record<string, unknown>): Promise<{ text: string; page: { id: string; title: string } | null }> {
+export async function createDatabase(
+  db: D1Database,
+  me: AuthUser,
+  input: Record<string, unknown>,
+  desc: { origin: string; merge: DescriptionMerge } = { origin: '', merge: 'agent' },
+): Promise<{ text: string; page: { id: string; title: string } | null }> {
   const props = input.properties ?? [];
   // An inline database (Plan 5 Task 10, F14) lives inside a page's body: only under a page.
   const inline = input.inline ?? false;
@@ -60,6 +74,9 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
     ],
     sub_items: null,
   };
+  // Its description (P7-R78): rich text as a rich_text value holds it; nothing is stored yet, so a
+  // placeholder or a reference to a page the writer cannot see is refused (P7-R92 F3/F5).
+  const description = input.description === undefined ? null : await newDescription(db, callerOf(me), desc.origin, input.description, desc.merge);
   const checked = validateSchema(raw, new Map());
   if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
   const schema = checked.schema;
@@ -76,6 +93,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
         views: JSON.stringify(views),
         uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
         inline,
+        description,
       },
     })) as [string];
   } catch (e) {
@@ -103,8 +121,10 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
               'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
                 AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
               'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
+              'imported', json(CASE WHEN p.import_run IS NULL THEN 'false' ELSE 'true' END),
               'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
-              'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
+              'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j,
+              d.description AS description
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
     ).bind(id, me.id, host),
     // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
@@ -174,12 +194,25 @@ export function databaseJson(results: D1Result[]): string | null {
  * views_version}}`, JSON built by D1 in the batch that reads the access
  * (`view`; a trashed database stays readable, as GET /api/pages/:id). One D1 call.
  */
-export async function databaseBody(db: D1Database, me: AuthUser, id: string, host: string | null = null): Promise<string> {
+export async function databaseBody(db: D1Database, me: AuthUser, id: string, host: string | null = null, origin = ''): Promise<string> {
   const { access, extra } = await pageAccess(db, me, id, databaseStatements(db, me, id, host));
   checkLevel(access, 'view');
-  const j = databaseJson(extra);
+  const j = await describedJson(db, me, origin, extra);
   if (!j) fail(400, 'not_a_database');
   return `{"database":${j}}`;
+}
+
+/**
+ * databaseJson with the database's `description` (P7-R78), masked for the caller as their rich
+ * text cells are (P7-R92 F5): one more D1 call only when it names pages. Spliced before the
+ * object's closing brace: D1's JSON is never re-encoded for it.
+ */
+export async function describedJson(db: D1Database, me: AuthUser, origin: string, results: D1Result[]): Promise<string | null> {
+  const j = databaseJson(results);
+  if (!j) return null;
+  const raw = (results[0]?.results[0] as { description?: string | null } | undefined)?.description ?? null;
+  const shown = raw === null ? null : await readDescription(db, callerOf(me), origin, raw);
+  return `${j.slice(0, -1)},"description":${JSON.stringify(shown)}}`;
 }
 
 /** Mounted at /api/databases. */
@@ -187,11 +220,12 @@ export const databases = new Hono<AppEnv>();
 
 databases.post('/', async (c) => {
   const me = await requireUser(c);
-  const input = await body(c);
+  requireJson(c);
+  const input = await jsonBody(c, DESCRIPTION_MAX_BODY);
   // As POST /api/pages: `subpage_block: false` when the caller writes the block itself.
   const { subpage_block: subpageBlock = true, ...fields } = input;
   if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
-  const { text, page } = await createDatabase(c.env.DB, me, fields);
+  const { text, page } = await createDatabase(c.env.DB, me, fields, { origin: new URL(c.req.url).origin, merge: 'agent' });
   const parent = fields.parent as { kind?: unknown; id?: unknown };
   if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && page) {
     // An inline database's block is a `database` block (its ref block), not a subpage block.
@@ -205,6 +239,30 @@ databases.post('/', async (c) => {
  * in the parent's body a subpage block) or back (placement.ts; `edit` on the database and
  * `edit_content` on its parent page; not under a page → 400 not_in_page) → `{ inline }`. One DO call.
  */
+/**
+ * PATCH /api/databases/:id/description { description, if_schema_version? } (`edit`, unlocked, live;
+ * P7-R78, P7-R92): the description as rich text, null or [] removing it. Its id-less page mentions
+ * are the placeholders of references the caller cannot see, as GET gives them: the Workspace DO
+ * merges them against the stored value under its lock (409 hidden_reference_changed for a changed
+ * one or a new hidden reference). `if_schema_version` (a tab's edit): the version it read, else 409
+ * schema_conflict. Answers `{ description, schema_version }`. One DO call.
+ */
+databases.patch('/:id/description', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  requireJson(c);
+  const input = await jsonBody(c, DESCRIPTION_MAX_BODY);
+  const v = input.if_schema_version;
+  if (input.description === undefined || (v !== undefined && !Number.isSafeInteger(v))) fail(400, 'invalid_request');
+  const r = unwrap(
+    await workspace(c.env).describe(callerOf(me), id, {
+      description: input.description, merge: 'agent', origin: new URL(c.req.url).origin, ...(v !== undefined ? { if_schema_version: v as number } : {}),
+    }),
+  );
+  return c.json({ description: r.description, schema_version: r.schema_version });
+});
+
 databases.post('/:id/placement', async (c) => {
   const me = await requireUser(c);
   const { inline } = await body(c);
@@ -254,7 +312,7 @@ databases.get('/:id', async (c) => {
   // ?host=<page>: `in_page` says whether the database is that page's child (a database block's host);
   // false for a page the caller cannot see, so it never tells a hidden parent apart (review M6).
   const host = c.req.query('host') ?? null;
-  return jsonText(c, await databaseBody(c.env.DB, me, c.req.param('id'), host !== null && UUID.test(host) ? host : null));
+  return jsonText(c, await databaseBody(c.env.DB, me, c.req.param('id'), host !== null && UUID.test(host) ? host : null, new URL(c.req.url).origin));
 });
 
 databases.patch('/:id/schema', async (c) => {
@@ -309,7 +367,7 @@ databases.post('/:id/rows/read', async (c) => {
   const input = await body(c);
   if (!UUID.test(id)) fail(404, 'page_not_found');
   const opt = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
-  return jsonText(c, unwrap(await workspace(c.env).rows(callerOf(me), input.ids, { tz: opt('tz'), locale: opt('locale'), db: id })));
+  return jsonText(c, unwrap(await workspace(c.env).rows(callerOf(me), input.ids, { tz: opt('tz'), locale: opt('locale'), db: id, origin: new URL(c.req.url).origin })));
 });
 
 /**
@@ -421,7 +479,7 @@ databases.post('/:id/rows', async (c) => {
   const { access } = await pageAccess(c.env.DB, me, id);
   const { page } = requireLive(access, 'edit_content');
   if (page.kind !== 'database') fail(400, 'not_a_database');
-  return jsonText(c, unwrap(await workspace(c.env).createRows(callerOf(me), id, input.rows)), 201);
+  return jsonText(c, unwrap(await workspace(c.env).createRows(callerOf(me), id, input.rows, { origin: new URL(c.req.url).origin })), 201);
 });
 
 /**
@@ -468,13 +526,14 @@ databases.post('/:id/query', async (c) => {
     c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
-  const { page, level } = checkLevel(access, 'view');
+  // A read: the reader's level without the import cap (P8-R74); rows of imported content answer at view (rowOut).
+  const { page, readLevel: level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
   if (link !== null) {
     const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
     if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
   }
-  return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
+  return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level }, new URL(c.req.url).origin)));
 });
 
 /**
@@ -494,7 +553,8 @@ databases.post('/:id/export', async (c) => {
     c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
-  const { page, level } = checkLevel(access, 'view');
+  // A read: the reader's level without the import cap (P8-R74); rows of imported content answer at view (rowOut).
+  const { page, readLevel: level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
   if (link !== null) {
     const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
@@ -552,7 +612,7 @@ resolve.get('/:ref', async (c) => {
 export async function getProperties(c: Context<AppEnv>) {
   const me = await requireUser(c);
   const opt = (k: string) => c.req.query(k) || undefined;
-  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true });
+  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true, origin: new URL(c.req.url).origin });
   return jsonText(c, unwrap(out));
 }
 
@@ -568,10 +628,22 @@ export async function patchProperties(c: Context<AppEnv>) {
   const since = input.if_unchanged_since;
   if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
   if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
+  const rowId = c.req.param('id') ?? '';
+  // Staged uploads named by files values (`{ name, file_upload }`, /v1/file_uploads; Plan 7 Task 7)
+  // are attached to the row first and written as its files; a refused write puts them back.
+  const staged = await resolveFileUploads(c.env, me, rowId, input.values as Record<string, unknown>);
   // A template's values need the web session (F26, the DO dispatches them).
-  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, {
-    session: me.via === 'session',
-    ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
-  });
+  let out: Awaited<ReturnType<ReturnType<typeof workspace>['writeValues']>>;
+  try {
+    out = await workspace(c.env).writeValues(callerOf(me), rowId, staged.values, {
+      session: me.via === 'session',
+      origin: new URL(c.req.url).origin,
+      ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
+    });
+  } catch (e) {
+    await staged.undo();
+    throw e;
+  }
+  if (!out.ok) await staged.undo();
   return jsonText(c, unwrap(out));
 }

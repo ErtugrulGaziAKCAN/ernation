@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Tree, TreePage } from '../src/api';
-import { dropOnPage, favoriteAfter, zoneAt } from '../src/shell/dnd';
+import { dropOnPage, dropOnSpace, favoriteAfter, moveNotice, zoneAt } from '../src/shell/dnd';
 import { ancestors, buildModel, childrenOf, rootOf, teamspaceKey } from '../src/shell/tree-model';
 
 const TS = 'ts1';
@@ -91,9 +91,55 @@ describe('sidebar drag and drop', () => {
     expect(dropOnPage(m, 'c', 'lone', 'inside')).toEqual({ parent: { kind: 'page', id: 'lone' }, after: undefined });
   });
 
+  it('inside a database the page becomes its row; a row from a table drops like a page, but not into its own database (Task 4b)', () => {
+    const withDb = buildModel({ ...tree, pages: [...tree.pages, page('db1', TS, 'teamspace', 'a3', { kind: 'database' }), page('db2', 'a', 'page', 'a2', { kind: 'database' })] });
+    expect(dropOnPage(withDb, 'c', 'db1', 'inside')).toEqual({ parent: { kind: 'page', id: 'db1' }, after: undefined });
+    // A row is in no tree: only with its database is it a known drag.
+    expect(dropOnPage(withDb, 'r1', 'b', 'inside')).toBeNull();
+    expect(dropOnPage(withDb, 'r1', 'b', 'inside', 'db1')).toEqual({ parent: { kind: 'page', id: 'b' }, after: undefined });
+    expect(dropOnPage(withDb, 'r1', 'b', 'after', 'db1')).toEqual({ parent: { kind: 'teamspace', id: TS }, after: 'b' });
+    expect(dropOnPage(withDb, 'r1', 'db2', 'inside', 'db1')).toEqual({ parent: { kind: 'page', id: 'db2' }, after: undefined });
+    expect(dropOnPage(withDb, 'r1', 'db1', 'inside', 'db1')).toBeNull();
+    expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME })).toBeNull();
+    expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME }, 'db1')).toEqual({ parent: { kind: 'private', id: ME }, after: undefined });
+  });
+
+  it('says when a move turned a page into a row or dropped a row’s values (review 7)', () => {
+    expect(moveNotice('row', false)).toBe('intoDatabase');
+    expect(moveNotice('page', true)).toBe('outOfDatabase');
+    // A row moved into another database loses its values too.
+    expect(moveNotice('row', true)).toBe('rowToDatabase');
+    expect(moveNotice('page', false)).toBeNull();
+    expect(moveNotice('database', false)).toBeNull();
+  });
+
   it('reorders favorites', () => {
     expect(favoriteAfter(['x', 'y', 'z'], 'z', 'y', 'before')).toBe('x');
     expect(favoriteAfter(['x', 'y', 'z'], 'z', 'x', 'before')).toBeNull();
     expect(favoriteAfter(['x', 'y', 'z'], 'x', 'z', 'after')).toBe('z');
+  });
+});
+
+describe('pages of the open Notion import (Plan 8 Task 1)', () => {
+  const im = buildModel({
+    ...tree,
+    pages: [
+      page('n', TS, 'teamspace', 'a3', { imported: true, level: 'view' }),
+      page('n-1', 'n', 'page', 'a0', { imported: true, level: 'view' }),
+      page('q', TS, 'teamspace', 'a4'),
+    ],
+    favorites: [],
+    shared: [],
+  });
+
+  it('nothing drops into an imported page or next to its children; an imported page does not move', () => {
+    expect(dropOnPage(im, 'q', 'n', 'inside')).toBeNull();
+    expect(dropOnPage(im, 'q', 'n-1', 'after')).toBeNull();
+    expect(dropOnPage(im, 'n', 'q', 'after')).toBeNull();
+    expect(dropOnPage(im, 'n-1', 'q', 'inside')).toBeNull();
+  });
+
+  it('an ordinary page still drops next to an imported one at the top of its teamspace', () => {
+    expect(dropOnPage(im, 'q', 'n', 'before')).toEqual({ parent: { kind: 'teamspace', id: TS }, after: null });
   });
 });

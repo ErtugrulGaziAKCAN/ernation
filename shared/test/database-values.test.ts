@@ -145,3 +145,22 @@ describe('normalizeValue', () => {
     expect(refuse(PROPS.files, [{ name: 'a.png', url: '/etc/passwd' }])).toBe('invalid_property_value');
   });
 });
+
+describe('databaseDescription (P7-R78)', () => {
+  it('takes rich text as a rich_text value holds it; none, [] and empty runs are no description', async () => {
+    const { databaseDescription } = await import('../src');
+    expect(databaseDescription(RICH)).toEqual({ ok: true, value: RICH });
+    const mention = [{ type: 'mention', props: { kind: 'page', id: '6f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b', label: 'Kurallar' } }];
+    expect(databaseDescription(mention)).toEqual({ ok: true, value: [{ type: 'mention', props: { kind: 'page', id: '6f1e2d3c-4b5a-4987-8a6b-5c4d3e2f1a0b', date: '', label: 'Kurallar' }, content: undefined }] });
+    expect(databaseDescription(null)).toEqual({ ok: true, value: null });
+    expect(databaseDescription([])).toEqual({ ok: true, value: null });
+    expect(databaseDescription([{ type: 'text', text: '', styles: {} }])).toEqual({ ok: true, value: null });
+  });
+
+  it('refuses a non-array, an unknown inline type and more text than a rich_text value holds', async () => {
+    const { databaseDescription } = await import('../src');
+    for (const bad of ['metin', 5, {}, [{ type: 'image' }], [{ type: 'text', text: 3 }]]) expect(databaseDescription(bad), JSON.stringify(bad)).toEqual({ ok: false });
+    expect(databaseDescription([{ type: 'text', text: 'a'.repeat(MAX_TEXT_CHARS), styles: {} }]).ok).toBe(true);
+    expect(databaseDescription([{ type: 'text', text: 'a'.repeat(MAX_TEXT_CHARS + 1), styles: {} }])).toEqual({ ok: false });
+  });
+});

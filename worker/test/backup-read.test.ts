@@ -3,6 +3,7 @@ import { BIG_CELL_BYTES, PIECE_BYTES, WINDOW_BYTES, WINDOW_ROWS, type Cell, type
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { b64url, bootstrapOwner, createTeamspace, insertPage, mintToken, ORIGIN, send, sha256Hex, type Who } from './helpers';
+import { refStatements } from '../src/rooms/refs';
 
 // Plan 9 Task 1: the read-only backup door. Every answer is one JSON string built by D1 in a
 // window of ≤ 500 rows and ≤ 1,500,000 UTF-8 bytes; cells over 400,000 bytes come as {$big} and
@@ -264,7 +265,8 @@ describe('the backup door', () => {
     });
     expect((await door(`/api/backup/rows/pages?after=${rid - 1}`, { db })).status).toBe(200);
     expect(lengths).toHaveLength(4);
-    expect(Math.max(...lengths)).toBeLessThan(60_000);
+    // Measured 62,043 bytes after the Plans 6–8 merge (pages gained columns); 80,000 keeps a margin under 100,000.
+    expect(Math.max(...lengths)).toBeLessThan(80_000);
   });
 
   it('a blob cell under 400,000 bytes is {$b: hex}; integers, reals, text and NULL keep their types', async () => {
@@ -373,12 +375,11 @@ describe('the backup door', () => {
   });
 
   it('page_links (WITHOUT ROWID) seeded with 1,200 links is walked once with a JSON-array cursor', async () => {
-    // Plan 6 Task 6's table (0024_links.sql), not in this base yet: the same DDL, seeded directly.
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS page_links (from_id TEXT NOT NULL, to_id TEXT NOT NULL, PRIMARY KEY (to_id, from_id)) WITHOUT ROWID').run();
+    // Plan 6 Task 6's real table (0024_links.sql), written through the page room's D1-copy statements
+    // (refStatements, a baseline copy of each linking page): 30 pages each linking to the same 40.
     const ids = (await env.DB.prepare('SELECT id FROM pages ORDER BY rid LIMIT 40').all<{ id: string }>()).results.map((r) => r.id);
-    await env.DB.prepare(
-      `INSERT INTO page_links (from_id, to_id) SELECT f.value, t.value FROM json_each(?1) f, json_each(?2) t`,
-    ).bind(JSON.stringify(ids.slice(0, 30)), JSON.stringify(ids)).run();
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM page_links').first<number>('n')).toBe(0);
+    await env.DB.batch(ids.slice(0, 30).flatMap((from) => refStatements(env.DB, from, { pages: ids, users: [] }, null, []).statements));
     catalog = (await (await door('/api/backup/catalog')).json()) as Catalog;
     expect(table('page_links')).toMatchObject({ kind: 'full', alias: null, key: ['to_id', 'from_id'], without_rowid: true, columns: ['from_id', 'to_id'] });
     const { rows, answers } = await walk('page_links');

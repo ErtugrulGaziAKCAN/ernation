@@ -4,6 +4,11 @@ on:
   pull_request:
 permissions:
   contents: read
+# A newer push to the same branch (or PR) cancels the older run: parallel task branches share
+# GitHub Free's 20 concurrent jobs, and a superseded run only holds the queue up. main keeps every run.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -28,11 +33,16 @@ jobs:
         env:
           REQUIRE_AGE: '1'
       - run: npm run build -w web
+      # Both Worker scripts build as wrangler deploys them (the SQL runner is its own script, ernation-sql;
+      # P7-R110): dry runs, nothing reaches Cloudflare. Workers Builds deploys ernation-sql first (docs/KURULUM.md §5).
+      - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation-sql" --config worker/wrangler.sql.jsonc
+      - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation" --config worker/wrangler.jsonc
       # The backup manifest's zod schema stays out of every web chunk, lazy ones included
       # (web/test/first-load.test.ts guards only the first load's static imports).
       - name: No zod in the web bundle
         run: |
           if grep -l 'ZodError' web/dist/assets/*.js; then echo 'zod reached the web bundle (@ernation/shared/backup?)'; exit 1; fi
+  desktop:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

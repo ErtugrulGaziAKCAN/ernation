@@ -21,8 +21,13 @@
     "not_found_handling": "single-page-application",
     // /authorize (the consent page), /token, /register and /.well-known/* belong to the
     // MCP connector's OAuth flow (Task 17); /mcp/* keeps any sub-path out of the SPA fallback.
-    "run_worker_first": ["/api/*", "/auth/*", "/mcp", "/mcp/*", "/authorize", "/token", "/register", "/.well-known/*"]
+    // /v1/* is the Notion-shaped REST API (Plan 7).
+    "run_worker_first": ["/api/*", "/auth/*", "/v1/*", "/mcp", "/mcp/*", "/authorize", "/token", "/register", "/.well-known/*"]
   },
+  // Workers Rate Limiting (Plan 7 Task 1, spec §7 "İstek sınırı"): 180 calls a minute per access
+  // token or OAuth connection on /v1, /api and /mcp (src/index.ts serve()); web sessions are not
+  // limited. namespace_id is this account's own number for the counter space.
+  "ratelimits": [{ "name": "API_LIMIT", "namespace_id": "1001", "simple": { "limit": 180, "period": 60 } }],
   // The MCP connector's guide (src/mcp/instructions.md) is bundled as text.
   "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
   "d1_databases": [
@@ -41,11 +46,15 @@
   // (src/rooms/page-room.ts), the file store (src/files/files-do.ts) and the one Workspace object
   // that owns every database write (src/databases/workspace-do.ts). `wrangler deploy` applies the
   // migrations itself. A new class needs a new tag (v3, ...); never edit an applied tag.
+  // SQL_RUNNER (MCP `query` mode `sql`) is the SqlRunner class of the separate Worker `ernation-sql`
+  // (wrangler.sql.jsonc, src/sql/; review round 3 P7-R110: SQL never runs in this script's isolates).
+  // It has its own migration there; deploy `ernation-sql` first (docs/KURULUM.md §4–5).
   "durable_objects": {
     "bindings": [
       { "name": "PAGE_ROOM", "class_name": "PageRoom" },
       { "name": "FILES", "class_name": "Files" },
-      { "name": "WORKSPACE", "class_name": "Workspace" }
+      { "name": "WORKSPACE", "class_name": "Workspace" },
+      { "name": "SQL_RUNNER", "class_name": "SqlRunner", "script_name": "ernation-sql" }
     ]
   },
   "migrations": [

@@ -1,4 +1,5 @@
-import { levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
+import { aclRankSql, levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
+import { importCapSql } from '../import/lock';
 
 // Read side of the page tree (spec §6 sidebar, §7). Responses are JSON text
 // built by D1 (json_group_array / json_object) and joined here as strings, so
@@ -31,7 +32,9 @@ const masked = (col: string, visible: string) => `CASE WHEN ${visible} THEN ${co
 /**
  * The page fields of the tree, as a json_object over the row aliased `p`, with
  * the caller's (`uid`) level from `rank`. `known` overrides the per-row checks
- * of parent and space visibility with columns the caller computed already.
+ * of parent and space visibility with columns the caller computed already. A
+ * page of the open import run (Plan 8) is at most `view` and carries
+ * `imported: true` (the sidebar's "Taşınıyor" badge, the editor's banner).
  */
 export const treePageJson = (
   p: string,
@@ -42,10 +45,11 @@ export const treePageJson = (
 ) => {
   const parent = known?.parent ?? parentVisibleSql(p, uid, pageVisible);
   const space = known?.space ?? spaceVisibleSql(p, uid);
-  return `json_object(
+  return `json_patch(json_object(
   'id', ${p}.id, 'parent_id', ${masked(`${p}.parent_id`, parent)}, 'parent_kind', ${masked(`${p}.parent_kind`, parent)}, 'kind', ${p}.kind,
   'title', ${p}.title, 'icon', ${p}.icon, 'position', ${p}.position,
-  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, space)}, 'level', ${levelOfRankSql(rank)})`;
+  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, space)}, 'level', ${levelOfRankSql(importCapSql(p, rank))}),
+  CASE WHEN ${p}.import_run IS NULL THEN '{}' ELSE '{"imported":true}' END)`;
 };
 
 /** The tree fields plus cover and locked: what page writes return. */
@@ -55,18 +59,23 @@ export const pageJson = (p: string, rank: string, uid: string) =>
 /**
  * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view and comment options (font,
  * comments_top, comments_inline, small_text, full_width), the body's own edit time and editor (content_edited_*, else the
- * creation: the value an AI passes back as if_unchanged_since), trashed_at and `template` (a
- * database template's page, Plan 6 Task 8). A trashed page whose parent is in the trash too also
- * names that parent (`trashed_parent`, Plan 6 Task 13: only the top page is restored or deleted,
- * as the trash lists it), when the reader can see it; the parent's id is masked otherwise, and a
- * live page or a trash root has no such key. The subquery runs only for a trashed page.
+ * creation: the value an AI passes back as if_unchanged_since), trashed_at, `template` (a
+ * database template's page, Plan 6 Task 8) and `backlinks: { mode }` (Task 6; GET /api/pages/:id adds
+ * the visible count and the first ones, pages/backlinks.ts) and `under_template` (a page under one: its body and
+ * comments need `edit` too, P6-R68; the editor hides the comment controls below it). A trashed
+ * page whose parent is in the trash too also names that parent (`trashed_parent`, Plan 6 Task 13:
+ * only the top page is restored or deleted, as the trash lists it), when the reader can see it;
+ * the parent's id is masked otherwise, and a live page or a trash root has no such key. The
+ * subquery runs only for a trashed page.
  */
 export const pageDetailJson = (p: string, rank: string, uid: string) =>
   `json_patch(json_insert(${pageJson(p, rank, uid)}, '$.font', ${p}.font, '$.comments_top', ${p}.comments_top, '$.comments_inline', ${p}.comments_inline,
      '$.small_text', json(CASE WHEN ${p}.small_text THEN 'true' ELSE 'false' END),
      '$.full_width', json(CASE WHEN ${p}.full_width THEN 'true' ELSE 'false' END),
      '$.edited_at', COALESCE(${p}.content_edited_at, ${p}.created_at), '$.edited_by', COALESCE(${p}.content_edited_by, ${p}.created_by),
-     '$.trashed_at', ${p}.trashed_at, '$.template', json(CASE WHEN ${p}.template THEN 'true' ELSE 'false' END)),
+     '$.trashed_at', ${p}.trashed_at, '$.template', json(CASE WHEN ${p}.template THEN 'true' ELSE 'false' END),
+     '$.backlinks', json_object('mode', ${p}.backlinks),
+     '$.under_template', json(CASE WHEN ${p}.under_template THEN 'true' ELSE 'false' END)),
    CASE WHEN ${p}.trashed_at IS NOT NULL AND ${p}.parent_kind IN ('page', 'database') THEN json_object('trashed_parent',
      (SELECT tp.id FROM pages tp WHERE tp.id = ${p}.parent_id AND tp.trashed_at IS NOT NULL AND ${rankOnPageSql('tp', uid)} > 0)) ELSE '{}' END)`;
 
@@ -133,7 +142,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
                         ELSE (SELECT space_id FROM pages WHERE id = substr(m.acl_id, 3)) END AS space_id
                FROM my_acl m) x),
        vis AS MATERIALIZED (
-         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, a.r,
+         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, p.import_run, a.r,
                 CASE p.parent_kind
                   WHEN 'private' THEN p.parent_id = ?1
                   WHEN 'teamspace' THEN CASE WHEN ${sameSpace} AND p.parent_id = a.space_id THEN a.space_known ELSE ${listed('p.parent_id')} END
@@ -171,7 +180,8 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
 /**
  * GET /api/trash for user ?1: trashed pages they have `full` on whose parent
  * is not in the trash too (a trashed subtree is listed, and restored, by its
- * top page), newest first. One D1 call.
+ * top page), newest first; pages of the open import run too (a read: the lock caps writes only,
+ * P8-R74; restoring or deleting one answers 409 import_locked). One D1 call.
  */
 export async function trashBody(db: D1Database, userId: string): Promise<string> {
   const parent = parentVisibleSql('p', '?1', visiblePageSql('?1'));
@@ -183,7 +193,7 @@ export async function trashBody(db: D1Database, userId: string): Promise<string>
      FROM pages p
      WHERE p.trashed_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND pp.trashed_at IS NOT NULL)
-       AND ${rankOnPageSql('p', '?1')} = 5`,
+       AND ${aclRankSql('p', '?1')} = 5`,
   ).bind(userId).first<{ pages: string }>();
   return `{"pages":${row!.pages}}`;
 }

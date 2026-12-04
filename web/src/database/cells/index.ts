@@ -29,6 +29,8 @@ export type CellCtx = {
   now: number;
   /** People the reader may list (GET /api/users), for names. */
   users: ReadonlyMap<string, { name: string; email: string }>;
+  /** Names of the people the shown rows name whom the reader may not list (the answer's `people`), for cells only. */
+  names?: Readonly<Record<string, string>>;
   /** Titles of related pages the reader can see. */
   titles: ReadonlyMap<string, string>;
   /** A database template's page (Plan 6 Task 8): people cells offer "Ben", date cells "Bugün" and "Şimdi". */
@@ -104,7 +106,7 @@ export function formulaErrorText(m: Messages, c: Extract<Computed, { t: 'error' 
 
 // A template's "Ben" (Plan 6 Task 8) reads as the word, never as a person.
 const people = (ids: string[], ctx: CellCtx): CellView =>
-  ids.length ? { kind: 'people', people: ids.map((id) => ({ id, name: id === TEMPLATE_ME ? ctx.m.templates.me : (ctx.users.get(id)?.name ?? '') })) } : { kind: 'empty' };
+  ids.length ? { kind: 'people', people: ids.map((id) => ({ id, name: id === TEMPLATE_ME ? ctx.m.templates.me : (ctx.users.get(id)?.name ?? ctx.names?.[id] ?? '') })) } : { kind: 'empty' };
 
 function computedView(prop: PropertyDef, c: unknown, ctx: CellCtx): CellView {
   if (!isObj(c)) return { kind: 'empty' };

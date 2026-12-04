@@ -104,6 +104,8 @@ export const tr = {
   },
 
   sidebar: {
+    /** The badge of a page the open Notion import made (Plan 8 Task 1). */
+    importing: 'Taşınıyor',
     workspaceMenu: 'Çalışma alanı menüsü',
     newPage: 'Yeni sayfa',
     search: 'Ara',
@@ -148,8 +150,11 @@ export const tr = {
   },
   move: {
     title: 'Taşı',
-    placeholder: 'Sayfa ya da teamspace ara…',
+    placeholder: 'Sayfa, veritabanı ya da teamspace ara…',
     none: 'Sonuç yok',
+    intoDatabase: 'Sayfa veritabanına satır olarak taşındı.',
+    outOfDatabase: 'Satır sayfaya dönüştü; alan değerleri kaldırıldı.',
+    rowToDatabase: 'Satır öteki veritabanına taşındı; alan değerleri kaldırıldı.',
   },
   workspaceMenu: {
     settings: 'Ayarlar',
@@ -167,6 +172,31 @@ export const tr = {
       workspace: 'Genel',
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
+      import: "Notion'dan taşıma",
+    },
+    /** Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only). */
+    importer: {
+      hint: "Notion çalışma alanını taşıma aracı (tools/migrate) bu anahtarla yükler. Taşıma bir kez yapılır; Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur.",
+      none: 'Taşıma başlatılmadı.',
+      open: 'Taşıma sürüyor.',
+      closing: 'Taşımanın bitirilmesi yarım kaldı; yeniden bitirin.',
+      closed: 'Taşıma tamamlandı.',
+      start: 'Taşımayı başlat',
+      startConfirm: "Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur; çalışma alanının geri kalanı kullanılabilir.",
+      key: 'İçe aktarma anahtarı',
+      keyOnce: 'Bu anahtarı şimdi kopyalayın; bir daha gösterilmez. {date} tarihine kadar geçerli.',
+      keyHint: "Anahtarı Anahtar Zinciri'ne kaydet: {command}",
+      copyKey: 'Anahtarı kopyala',
+      keyCopied: 'Anahtar kopyalandı.',
+      newKey: 'Yeni anahtar',
+      newKeyDone: 'Yeni anahtar oluşturuldu; eskisi artık çalışmıyor.',
+      finish: 'Taşımayı bitir',
+      finishConfirm: "Bitirince Notion'dan gelen sayfalar düzenlenebilir olur ve içe aktarma bir daha açılamaz.",
+      finished: "Taşıma bitti; Notion'dan gelen sayfalar artık düzenlenebilir.",
+      counts: 'Taşınanlar',
+      kinds: { users: 'Kişi', teamspaces: "Teamspace", pages: 'Sayfa', databases: 'Veritabanı', rows: 'Satır', threads: 'Yorum dizisi', files: 'Dosya' },
+      locked: 'Salt okunur sayfa',
+      bytes: 'Dosya boyutu',
     },
     // Hesabım
     profile: 'Profil',
@@ -233,6 +263,23 @@ export const tr = {
     created: (d: string) => `Oluşturuldu: ${d}`,
     lastUsed: (d: string) => `Son kullanım: ${d}`,
     neverUsed: 'Hiç kullanılmadı',
+    // Erişim anahtarının yetenekleri (Notion'un adları ve gruplaması)
+    capabilities: 'Yetenekler',
+    capabilitiesHint: 'Anahtar yalnız seçtiğiniz işleri yapar; hiçbir zaman sizin izinlerinizin ötesine geçmez.',
+    capabilityGroups: { content: 'İçerik', comments: 'Yorumlar', users: 'Kullanıcı bilgisi' },
+    capabilityNames: {
+      read_content: 'İçerik okuma',
+      update_content: 'İçerik güncelleme',
+      insert_content: 'İçerik ekleme',
+      read_comments: 'Yorum okuma',
+      insert_comments: 'Yorum ekleme',
+    },
+    userInfo: { none: 'Yok', no_email: 'E-postasız', with_email: 'E-postalı' },
+    capabilitiesNone: 'En az bir yetenek seçin.',
+    capabilitiesAll: 'Tüm yetenekler',
+    capabilitiesReadOnly: 'Salt okunur',
+    capabilitiesUserInfo: 'Kullanıcı bilgisi',
+    capabilitiesUserEmail: 'Kullanıcı bilgisi (e-postalı)',
     // Bağlantılar → Bağlı uygulamalar (OAuth ile bağlanan AI uygulamaları)
     connectedApps: 'Bağlı uygulamalar',
     connectedAppsHint: 'Claude gibi uygulamalar ErNation’a “İzin ver” ile bağlanır ve sizin izinlerinizle çalışır. Kaldırdığınız uygulamanın erişimi hemen biter.',
@@ -292,6 +339,16 @@ export const tr = {
     rejected: (name: string) => `${name} için gelen istek reddedildi.`,
     rejectTitle: 'İstek reddedilsin mi?',
     rejectText: (name: string, email: string) => `${name} (${email}) için oluşturulan hesap silinir. Kişi isterse yeniden istek gönderebilir.`,
+    rejectClaimText: (name: string, email: string) =>
+      `${name} (${email}) isteği reddedilir. Notion’dan gelen kişi kaydı silinmez; içerikteki adıyla hesapsız kalır.`,
+    claimsImported: 'Taşımadan gelen kişiyi üstlenir',
+    // Taşımadan gelen kişiler (Notion içe aktarması)
+    importedPeople: 'Taşımadan gelen kişiler',
+    importedPeopleHint:
+      'Notion’dan taşınan içerikte adı geçen, henüz hesabı olmayan kişiler. Davet ettiğiniz kişi aynı e-postayla katılınca bu kaydı üstlenir; içerikteki adı onunla kalır.',
+    inviteImported: 'Davet et',
+    inviteImportedOf: (name: string) => `Davet et: ${name}`,
+    noImportedEmail: 'E-postası yok',
     pendingRequests: (n: number) => `${n} bekleyen katılma isteği`,
     noMembers: 'Bu aramayla eşleşen kimse yok.',
     noGuests: 'Misafir yok.',
@@ -357,6 +414,40 @@ export const tr = {
     title: 'Gelen Kutusu',
     empty: 'Gelen kutunuz boş',
     emptyHint: 'Bahsetmeler, yorumlar ve yanıtlar burada görünür.',
+    archive: 'Arşiv',
+    unreadOnly: 'Yalnız okunmamış',
+    markAllRead: 'Tümünü okundu say',
+    archiveRead: 'Okunanları arşivle',
+    archiveAll: 'Tümünü arşivle',
+    show: 'Göster',
+    markRead: 'Okundu say',
+    markUnread: 'Okunmadı say',
+    archiveItem: 'Arşivle',
+    unarchive: 'Arşivden çıkar',
+    reply: 'Yanıtla…',
+    resolve: 'Çöz',
+    resolved: 'Çözüldü',
+    archiveEmpty: 'Arşiv boş',
+    /** The "⋯" button's accessible name (ours). */
+    options: 'Gelen Kutusu seçenekleri',
+    /** The kinds to show (the "⋯" menu's "Göster" part). */
+    kinds: { mention: 'Bahsetmeler', comments: 'Yorumlar ve yanıtlar', assigned: 'Atamalar', share: 'Paylaşımlar' },
+    lines: {
+      mention: (actor: string) => `${actor} sizden bahsetti`,
+      comment: (actor: string) => `${actor} yorum yaptı`,
+      reply: (actor: string) => `${actor} yanıtladı`,
+      assigned: (actor: string, property: string) => `${actor} sizi “${property}” alanına ekledi`,
+      share: (actor: string) => `${actor} sizinle bir sayfa paylaştı`,
+    },
+    /** The badge's meaning, joined to the sidebar row's name: "Gelen Kutusu, 3 okunmamış". */
+    unread: (n: number | string) => `${n} okunmamış`,
+    many: '99+',
+    /** An actor whose account is gone (ours). */
+    someone: 'Biri',
+    /** A refused read or archive: the item is back as it was (ours). */
+    failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
+    /** The reply box's send button (ours). */
+    send: 'Gönder',
   },
   home: {
     title: 'Ana sayfa',
@@ -380,6 +471,9 @@ export const tr = {
     history: 'Geçmiş',
     versionHistory: 'Sürüm geçmişi',
     duplicate: 'Çoğalt',
+    customize: 'Sayfayı özelleştir',
+    comments: 'Yorumlar',
+    openComments: (n: number) => `${n} açık yorum`,
   },
   /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
   presence: {
@@ -594,10 +688,13 @@ export const tr = {
     placeholder: "Komutlar için '/' yazın",
     body: 'Sayfa içeriği',
     reconnecting: 'Yeniden bağlanıyor… Değişiklikleriniz bağlantı gelince kaydedilecek.',
+    offlineDropped: 'Çevrimdışı düzenlemeler atıldı: sayfa geri alındı.',
     tooLarge: 'Bu sayfa çok büyük: arama ve dışa aktarma kopyası artık güncellenmiyor. Sayfayı alt sayfalara bölün.',
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',
     locked: 'Bu sayfa kilitli.',
+    /** A page, database or row the open Notion import made (Plan 8 Task 1). */
+    imported: "Bu sayfa Notion'dan taşınıyor; taşıma bitene kadar salt okunur.",
     unlockForMe: 'Bana aç',
     unlockForEveryone: 'Herkese aç',
     /** The lock banner of a database page (Plan 5 Task 9, F32). */
@@ -862,6 +959,8 @@ export const tr = {
   /** Databases (Plan 4 Task 10): the table, its cells and the row page. */
   database: {
     defaultTitle: 'Ad',
+    /** A database's description under its title (P7-R78). */
+    description: { add: 'Açıklama ekle', edit: 'Açıklamayı düzenle', label: 'Açıklama', placeholder: 'Bu veritabanı ne için?' },
     /** Inline databases and linked views in a page's body (Plan 5 Task 10). */
     inline: {
       pickerTitle: 'Bir veritabanı seçin',
@@ -962,6 +1061,9 @@ export const tr = {
       /** The property header's button. */
       open: (name: string) => `Alanı düzenle: ${name}`,
       search: 'Alan türü ara',
+      /** A people property's notification setting (Plan 6 Task 6, F44). */
+      notify: 'Bildirim',
+      notifyChoices: { all: 'Kullanıcılar ve gruplar', users: 'Yalnız kullanıcılar', none: 'Yok' },
     },
     options: {
       title: 'Seçenekler',
@@ -1019,6 +1121,8 @@ export const tr = {
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
       partnerName: (db: string) => `${db} üzerindeki adı`,
+      partnerSelf: 'Karşı alanın adı',
+      partnerSelfHint: 'Boşsa bu alanın kendisi',
       twoWay: 'Çift yönlü ilişki',
       offText: (name: string, db: string) => `“${name}” alanı ${db} veritabanında silinecek ve değerleri gidecek. Devam edilsin mi?`,
       remove: 'Kaldır',
@@ -1628,6 +1732,14 @@ export const tr = {
     inaccessible: 'Erişilemeyen sayfa',
   },
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
+  /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
+  backlinks: {
+    count: (n: number) => `${n} geri bağlantı`,
+    title: 'Geri bağlantılar',
+    modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
+    showAll: 'Tümünü göster',
+    close: 'Kapat',
+  },
   templates: {
     newRow: 'Yeni',
     more: 'Şablonlar ve boş sayfa',
@@ -1653,6 +1765,74 @@ export const tr = {
     meHint: 'Şablonu kullanan kişi',
     todayHint: 'Şablonun kullanıldığı gün',
     startWith: 'Bir şablonla başlayın',
+  },
+  /** Comments in the editor (Plan 6 Task 4): inline and block comments, the composer, reactions. */
+  comments: {
+    comment: 'Yorum',
+    addReaction: 'Tepki ekle',
+    newComment: 'Yorum ekle…',
+    reply: 'Yanıtla…',
+    send: 'Gönder',
+    cancel: 'İptal',
+    deleteConfirm: 'Bu yorum silinsin mi?',
+    discardConfirm: 'Yazdığınız yorum silinsin mi?',
+    edit: 'Düzenle',
+    delete: 'Sil',
+    resolve: 'Çöz',
+    reopen: 'Yeniden aç',
+    deleteThread: 'Diziyi sil',
+    copyLink: 'Yorum bağlantısını kopyala',
+    linkCopied: 'Yorum bağlantısı kopyalandı',
+    threadMenu: 'Dizi işlemleri',
+    moreActions: 'Diğer işlemler',
+    edited: 'düzenlendi',
+    deleted: 'Bu yorum silindi',
+    resolvedBy: (name: string) => `${name} çözdü`,
+    count: (n: number) => `${n} yorum`,
+    contextDeleted: 'Yorumlanan metin silindi',
+    moreReplies: (n: number) => `${n} yanıt daha`,
+    reactedBy: 'Tepki verenler',
+    reaction: (emoji: string, n: number) => `${emoji} tepkisi, ${n} kişi`,
+    attach: 'Dosya ekle',
+    uploading: 'Yükleniyor…',
+    hiddenPerson: 'Erişilemeyen kişi',
+    someone: 'Bir kişi',
+    keep: 'Vazgeç',
+    deleteThreadConfirm: 'Bu yorum dizisi silinsin mi?',
+    notPlaced: 'Yorum eklenemedi.',
+    posted: 'Yorum gönderildi',
+    deletedNotice: 'Yorum silindi',
+    threadDeleted: 'Yorum dizisi silindi',
+    reopened: 'Yorum yeniden açıldı',
+    commentOn: (label: string) => `Yorum: ${label}`,
+    countOn: (n: number, label: string) => `${n} yorum: ${label}`,
+  },
+  /** The comments panel, the page discussion and property comments (Plan 6 Task 5, web/src/comments). */
+  commentsPanel: {
+    title: 'Yorumlar',
+    status: 'Yorum durumu',
+    open: 'Açık',
+    resolved: 'Çözülmüş',
+    person: 'Kişi',
+    everyone: 'Herkes',
+    contextDeleted: 'Bağlamı silinmiş',
+    noOpen: 'Bu sayfada açık yorum yok',
+    noResolved: 'Çözülmüş yorum yok',
+    close: 'Paneli kapat',
+    discussion: 'Sayfa tartışması',
+    addComment: 'Yorum ekle…',
+    add: 'Yorum ekle',
+    propertyCount: (n: number) => `${n} yorum`,
+    onProperty: (label: string, name: string) => `${label}: ${name}`,
+  },
+  /** "⋯ › Sayfayı özelleştir" (web/src/page/CustomizePage.tsx): the page's comment options (Plan 6 Task 5). */
+  customize: {
+    discussions: 'Sayfa tartışmaları',
+    show: 'Göster',
+    off: 'Kapalı',
+    inline: 'Satır içi yorumlar',
+    margin: 'Metnin yanında',
+    minimal: 'Yalnız simge',
   },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
   desktopUpdate: {

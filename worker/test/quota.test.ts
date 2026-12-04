@@ -1,7 +1,8 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
-import type { Schema, SearchInput } from '@ernation/shared';
+import { ALL_CAPABILITIES, type Schema, type SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
+import { runTool } from '../src/mcp/tools';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
@@ -9,6 +10,7 @@ import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
 import type { PageRoom } from '../src/rooms/page-room';
+import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
 import { b64url, bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
@@ -214,6 +216,180 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(counting.rowsRead()).toBeLessThanOrEqual(20);
   });
 
+  it('a warm /v1 query of 100 rows by database id reads ≤ 17 rows and is 2 D1 calls + 1 DO call in the Worker (Plan 7 Task 3)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const body = JSON.stringify({ page_size: 100, sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }] });
+    const v1 = (e: Record<string, unknown>) =>
+      worker.fetch(
+        new Request(`${ORIGIN}/v1/data_sources/${database}/query`, {
+          method: 'POST', headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' }, body,
+        }),
+        e as never,
+        createExecutionContext(),
+      );
+    // Warm the DO first.
+    expect((await v1({ ...env })).status).toBe(200);
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    const res = await v1({ ...env, DB: counting.db, WORKSPACE: ns });
+    const out = (await res.json()) as { results: unknown[]; has_more: boolean; next_cursor: string | null };
+    expect(res.status).toBe(200);
+    expect(out.results).toHaveLength(100);
+    expect(out.has_more).toBe(true);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+    // Measured (spec §12): 14, the token lookup and pageAccess with the data source lookup (review m6: measured + 3).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(17);
+    // The DO's side of a warm Notion-shaped query: the version row and the database page, as a web query (measured 5).
+    const warm = await inDo((inst) => inst.query({ id: member.id, role: member.role }, database, { format: 'notion', page_size: 100, origin: ORIGIN, lang: 'tr' }, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(8);
+    expect(warm.calls).toBe(1);
+  });
+
+  it('an MCP SQL query is one DO call in the Worker (Plan 7 Task 8, P7-R32/F25)', async () => {
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    let runnerCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    // The Worker never reaches the runner itself: only the Workspace DO does (with its own env).
+    const runner = { idFromName: () => (runnerCalls++, null), get: () => (runnerCalls++, null) };
+    const me: AuthUser = { id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:sql', label: 'SQL' } };
+    const query = `SELECT count(*) AS n, max("Ad") FROM "collection://${database}"`;
+    const run = (e: Record<string, unknown>, db: D1Database) =>
+      runTool({ db, me, origin: ORIGIN, env: e as unknown as Env, waitUntil: () => {} }, 'query', { mode: 'sql', data_sources: [`collection://${database}`], query });
+    // Warm the DO first.
+    expect((await run({ ...env }, env.DB)).isError).toBe(false);
+    const out = await run({ ...env, DB: counting.db, WORKSPACE: ns, SQL_RUNNER: runner }, counting.db);
+    expect(out.isError, out.content[0]!.text).toBe(false);
+    expect(JSON.parse(out.content[0]!.text)).toEqual({ columns: ['n', 'max("Ad")'], rows: [[500, 'Görev 99']], has_more: false });
+    // One D1 call (the data sources' access, the collection:// lookup in it) and one DO call; /mcp adds its token lookup.
+    expect(counting.calls()).toBe(1);
+    expect(doCalls).toBe(1);
+    expect(runnerCalls).toBe(0);
+    // Measured: 13 rows (the database page, the data source lookup and the member's rank on it, as pageAccess reads).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(16);
+    // The DO's side of a warm SQL query: as a warm query (the version row and the database page), nothing written.
+    const warm = await inDo((inst) => inst.sql({ id: member.id, role: member.role, connection: { id: 't:sql' } }, [database], query, [], { levels: ['edit'], origin: ORIGIN }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(8);
+    expect(warm.calls).toBe(1);
+    expect(warm.written).toBe(0);
+  });
+
+  it('a title-only /v1 query of rows that mention pages and relate to rows looks up no referenced page: 1 DO D1 call (P7-R58)', async () => {
+    // 100 rows, each with a relation to another of its rows, a page mention and an own-origin link
+    // to a page the member cannot see (Plan 8's import turns Notion mentions into these). Its own
+    // database: the other tests' rows stay unrelated.
+    const linked = await insertPage({ title: 'Bağlantılı', createdBy: owner.id, teamspace: genel });
+    const schema = {
+      properties: [
+        { id: 'title', name: 'Ad', type: 'title', config: {} },
+        { id: 'notes', name: 'Notlar', type: 'rich_text', config: {} },
+        { id: 'link', name: 'Bağlantı', type: 'url', config: {} },
+        { id: 'rel', name: 'Bağlı', type: 'relation', config: { target: linked, partner: null, limit: null } },
+      ],
+      sub_items: null,
+    };
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(linked),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(linked, JSON.stringify(schema)),
+    ]);
+    const hidden = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? LIMIT 200`).bind(arsiv).all<{ id: string }>()).results.map((r) => r.id);
+    const ids = Array.from({ length: 100 }, () => crypto.randomUUID());
+    const now = Date.now();
+    await env.DB.batch(
+      Array.from({ length: 100 }, (_, i) => {
+        const props = {
+          notes: [{ type: 'text', text: 'Bkz. ', styles: {} }, { type: 'mention', props: { kind: 'page', id: hidden[i]!, date: '', label: 'x' } }],
+          link: `${ORIGIN}/p/${hidden[100 + i]!}`,
+          rel: [ids[(i + 1) % 100]!],
+        };
+        return env.DB.prepare(
+          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+           VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, ?5, ?5, '', ?6, ?7, ?6, ?7, ?8)`,
+        ).bind(ids[i]!, linked, genel, `t:${genel}`, `Bağ ${i}`, owner.id, now + i, JSON.stringify(props));
+      }),
+    );
+    const by = { id: member.id, role: member.role };
+    const ask = (props: string[]) => inDo((inst) => inst.query(by, linked, { format: 'notion', page_size: 100, filter_properties: props, origin: ORIGIN, lang: 'tr' }, { level: 'edit' }));
+    // Cold first (the rows, the relation targets), then warm.
+    expect((await ask(['title'])).value.ok).toBe(true);
+    const titleOnly = await ask(['title']);
+    expect(titleOnly.value.ok).toBe(true);
+    const page = JSON.parse((titleOnly.value as { value: string }).value) as { results: { properties: Record<string, unknown> }[] };
+    expect(page.results).toHaveLength(100);
+    expect(Object.keys(page.results[0]!.properties)).toEqual(['Ad']);
+    // Measured 5 (review m6: measured + 3): the version row and the database page, in one call; no referenced page is looked up.
+    expect(titleOnly.calls).toBe(1);
+    expect(titleOnly.read).toBeLessThanOrEqual(8);
+    // A query that returns the text still resolves its mentions (one VISIBLE_SQL lookup: measured 227 rows, the 200 references and the ACLs).
+    const withNotes = await ask(['title', 'Notlar']);
+    expect(withNotes.value.ok).toBe(true);
+    expect(withNotes.calls).toBe(2);
+    expect(JSON.stringify((withNotes.value as { value: string }).value)).not.toContain(hidden[0]!);
+  });
+
+  it('an MCP query looks up mentioned pages only when a returned value mentions one: no extra D1 call without (P7-R72)', async () => {
+    const notes = await insertPage({ title: 'Notlu', createdBy: owner.id, teamspace: genel });
+    const schema = { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }, { id: 'notes', name: 'Notlar', type: 'rich_text', config: {} }], sub_items: null };
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(notes),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(notes, JSON.stringify(schema)),
+    ]);
+    const hidden = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? LIMIT 1`).bind(arsiv).first<string>('id'))!;
+    const now = Date.now();
+    const row = (i: number, value: unknown[]) =>
+      env.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+         VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, ?5, ?5, '', ?6, ?7, ?6, ?7, ?8)`,
+      ).bind(crypto.randomUUID(), notes, genel, `t:${genel}`, `Not ${i}`, owner.id, now + i, JSON.stringify({ notes: value }));
+    await env.DB.batch(Array.from({ length: 50 }, (_, i) => row(i, [{ type: 'text', text: `yalnız metin ${i}`, styles: {} }])));
+    const by = { id: member.id, role: member.role, connection: { id: 't:quota' } };
+    const ask = () => inDo((inst) => inst.query(by, notes, { format: 'agent', by_name: true, page_size: 100, origin: ORIGIN }, { level: 'edit' }));
+    expect((await ask()).value.ok).toBe(true);
+    // Warm, no mention in any value: the version row and the database page, one call, as before.
+    const plain = await ask();
+    expect(plain.value.ok).toBe(true);
+    expect(plain.calls).toBe(1);
+    // One row mentions a page the member cannot see: one lookup for the whole answer, not one per value.
+    await env.DB.batch([
+      row(50, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }]),
+      row(51, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }, { type: 'link', href: `/p/${hidden}`, content: [{ type: 'text', text: 'bağ', styles: {} }] }]),
+    ]);
+    expect((await ask()).value.ok).toBe(true);
+    const mentioned = await ask();
+    expect(mentioned.calls).toBe(2);
+    expect((mentioned.value as { value: string }).value).not.toContain(hidden);
+    // An agent's new row looks referenced pages up only when a value names one (P7-R75).
+    const make = (value: string) => inDo((inst) => inst.createRows(by, notes, [{ title: 'Yeni', values: { Notlar: value } }], { pages: true, agent: { origin: ORIGIN } }));
+    expect((await make('ısınma')).value.ok).toBe(true);
+    const plainRow = await make('yalnız metin');
+    expect(plainRow.value.ok).toBe(true);
+    const seenPage = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? AND kind = 'page' LIMIT 1`).bind(genel).first<string>('id'))!;
+    const withRef = await make(`<mention-page id="${seenPage}">Görünür</mention-page>`);
+    expect(withRef.value.ok).toBe(true);
+    // Measured: 2 calls (the read batch and the commit) without a reference; with one, the check and the answer's masking add one lookup each.
+    expect(plainRow.calls).toBe(2);
+    expect(withRef.calls).toBe(4);
+  });
+
   it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
     const since = await top();
     const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;
@@ -272,6 +448,61 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(warm.read).toBeLessThanOrEqual(30);
     expect(warm.calls).toBe(1);
     expect(warm.written).toBe(0);
+  });
+});
+
+describe('D1 rows of /v1 blocks (Plan 7 Task 5, spec §12)', () => {
+  it('GET children of a container reads ≤ 12 rows and makes 1 room call; of the page, the same', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas blok', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Bloklu', createdBy: owner.id, teamspace: genel });
+    const toggle = { id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: Array.from({ length: 30 }, (_, i) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: `Satır ${i}`, styles: {} }], children: [] })) };
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [toggle] })).status).toBe(200);
+    const get = (path: string, e: Record<string, unknown>) =>
+      worker.fetch(new Request(ORIGIN + path, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), e as never, createExecutionContext());
+    // Warm (the room's document loaded, as in a walk).
+    expect((await get(`/v1/blocks/${page}/children`, { ...env })).status).toBe(200);
+    for (const [what, id, results] of [['container', toggle.id, 30], ['page', page, 1]] as const) {
+      const counting = countingDb(env.DB);
+      const { counted, n } = countingEnv(env as never);
+      const res = await get(`/v1/blocks/${id}/children`, { ...counted, DB: counting.db });
+      const out = (await res.json()) as { results: unknown[] };
+      expect(res.status).toBe(200);
+      expect(out.results).toHaveLength(results);
+      console.log(`GET /v1/blocks/<${what}>/children: ${counting.rowsRead()} rows read, ${counting.calls()} D1 calls, ${n.rooms} room calls`);
+      // The token, then the block's page (block_index) with the caller's rank and the page's times in one statement.
+      expect(counting.calls()).toBe(2);
+      expect(counting.rowsRead()).toBeLessThanOrEqual(12);
+      expect(n.rooms).toBe(1);
+    }
+  });
+  it('the first walk of a page no room copied since deploy writes its container rows once: 3 a container and the day counter (P7-R98 F11)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas soğuk', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Soğuk', createdBy: owner.id, teamspace: genel });
+    const toggle = () => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [], children: [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }] });
+    await env.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify(Array.from({ length: 12 }, toggle)), page).run();
+    // The room's own D1 (its seed, its visibility read, its baseline) is counted here, not the Worker's.
+    const written = await runInDurableObject(env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page)), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const c = countingDb(real.DB);
+      holder.env = { ...real, DB: c.db };
+      try {
+        await inst.onLoad();
+        const r = await inst.blockChildren(null, null, 100, { pageId: page, uid: member.id, agent: true, origin: ORIGIN, lang: 'tr', tz: 'UTC', times: { created_at: 1, edited_at: 1, created_by: owner.id, edited_by: owner.id } });
+        expect(r.ok).toBe(true);
+        return { written: c.rowsWritten(), read: c.rowsRead() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    console.log(`first walk of a 12-container page: ${written.written} rows written, ${written.read} read`);
+    expect(written.written).toBe(12 * 3 + 1);
+    // A second read writes nothing.
+    const again = await worker.fetch(new Request(`${ORIGIN}/v1/blocks/${page}/children`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), { ...env } as never, createExecutionContext());
+    expect(again.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id = ?').bind(page).first('n')).toBe(12);
   });
 });
 
@@ -587,9 +818,10 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
       // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
       // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
       // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
-      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1.
+      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1. Plan 6 Task 7:
+      // an unread notification is also in notifications_unread (0027): create 52 / 13, reply 52 / 12.
       expect(m.read).toBeLessThanOrEqual(60);
-      expect(m.written).toBeLessThanOrEqual(12);
+      expect(m.written).toBeLessThanOrEqual(13);
     }
   });
 
@@ -621,7 +853,8 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
 // Read: the mention check twice (the checks row and the thread's guard, ~95 rows each for a guest:
 // their listable set), the notifications (21 recipients × their rank on a page with 22 grants,
 // ~58 each), the inbox_seq bump (~9 a person). Written: thread 3, comment 4, 21 notifications × 4, 21 bumps.
-const COMMENT_20 = { read: 1652, written: 112 };
+// Plan 6 Task 7: each of the 21 notifications also writes its notifications_unread entry (0027): 112 → 133 written.
+const COMMENT_20 = { read: 1656, written: 133 };
 
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
@@ -635,7 +868,7 @@ const SUBTREE_500 = { share: { written: 2529, read: 7600 }, reset: { written: 25
 const SUBTREE_3000 = { share: { written: 15029, read: 45100 }, reset: { written: 15026, read: 51108 }, move: { written: 18019, read: 128637 }, trash: { written: 18012, read: 53295 }, restore: { written: 18013, read: 51141 } };
 
 describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
-  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'session' });
+  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'session' });
   /** searchPages for the member with its D1 rows counted. */
   async function measuredSearch(input: SearchInput) {
     const counting = countingDb(env.DB);
@@ -887,7 +1120,10 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     // Measured (after Tasks 1 and 8): cells 2,657 read, 1,802 written; rows form 2,651 and 1,802 (each new row's insert
     // and change row with their index entries, and the permission rule the guard evaluates per row).
     // The cells form adds only the people the importer may list (refStatements' agent read).
-    expect(warm.read).toBeLessThanOrEqual(2_700);
+    // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
+    // column CHECK reads one row per inserted page (measured: the same column without its CHECK
+    // reads 2,687, as before).
+    expect(warm.read).toBeLessThanOrEqual(2_950);
     // The difference is the people the importer may list: one row per account here.
     const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
     expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);
@@ -928,6 +1164,238 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
   });
 });
 
+describe('the import lock (Plan 8 Task 1, F6)', () => {
+  /** Rows read by `init` on `path` through the real Worker as `who` (session lookup included), with its status. */
+  async function measured(who: Who, path: string, init: RequestInit) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(ORIGIN + path, { ...init, headers: { cookie: who.cookie, ...(init.headers as Record<string, string>) } }), { ...env, DB: counting.db } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    res.webSocket?.accept();
+    res.webSocket?.close();
+    return { status: res.status, rows: counting.rowsRead(), calls: counting.calls() };
+  }
+  const patch = (who: Who, id: string, title: string) =>
+    measured(who, `/api/pages/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+  const upgrade = (who: Who, id: string) => measured(who, `/api/rooms/${id}`, { headers: { upgrade: 'websocket' } });
+
+  // Measured on the base of Plan 8 Task 1 (d501518, no lock) with this very probe (a fresh member in
+  // their own new teamspace), four runs: write 65–76 rows in 2 D1 calls, upgrade 13–15, recheck 17–21.
+  // The spread is the data, not the lock: random ids move the permission subqueries' scans by a few
+  // rows from run to run (the same statements gave [2,7,3,23,14,4,20] and [2,7,2,21,12,4,18]). The
+  // ceilings are the base's highest plus 10 %; the exact "nothing more" is the twin test below.
+  const BASE_MAX = { write: 84, upgrade: 17, recheck: 23 };
+
+  it('the lock check adds no D1 row read to a page write or a room upgrade', async () => {
+    const who = await newUser(owner, 'kilit@quota.test', 'member');
+    const ts = await createTeamspace(who, 'Kilit', 'open');
+    const page = async (title: string) => (await (await send('POST', '/api/pages', who, { parent: { kind: 'teamspace', id: ts }, title })).json() as { page: { id: string } }).page.id;
+    const ordinary = await page('Sıradan');
+    const imported = await page('Taşınan');
+    const run = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).bind(run, owner.id, Date.now()),
+      env.DB.prepare('UPDATE pages SET import_run = ?1 WHERE id = ?2').bind(run, imported),
+    ]);
+    const write = await patch(who, ordinary, 'Yeni ad');
+    const refused = await patch(who, imported, 'Yeni ad');
+    expect([write.status, refused.status]).toEqual([200, 409]);
+    const open = await upgrade(who, ordinary);
+    const view = await upgrade(who, imported);
+    expect([open.status, view.status]).toEqual([101, 101]);
+    const hash = (await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(who.id).first<string>('token_hash'))!;
+    const recheck = async (id: string) => {
+      const counting = countingDb(env.DB);
+      const { checkRoomAccess } = await import('../src/rooms/access');
+      const access = await checkRoomAccess(counting.db, id, { kind: 'session', hash });
+      return { level: access?.level, rows: counting.rowsRead() };
+    };
+    const [a, b] = [await recheck(ordinary), await recheck(imported)];
+    expect([a.level, b.level]).toEqual(['full', 'view']);
+    console.log(`import lock: page write ${write.rows} rows / ${write.calls} calls, refused ${refused.rows}; room upgrade ${open.rows}/${view.rows}; recheck ${a.rows}/${b.rows}`);
+    // Within what the same requests read before the lock existed.
+    expect(write.rows).toBeLessThanOrEqual(BASE_MAX.write);
+    expect(open.rows).toBeLessThanOrEqual(BASE_MAX.upgrade);
+    expect(a.rows).toBeLessThanOrEqual(BASE_MAX.recheck);
+    expect(write.calls).toBe(2);
+    expect(refused.rows).toBeLessThanOrEqual(write.rows);
+    expect(refused.calls).toBe(write.calls);
+    expect(view.rows).toBe(open.rows);
+    expect(b.rows).toBe(a.rows);
+  });
+
+  it('the cap reads exactly what the uncapped rank reads, on an ordinary and an imported page (no extra row)', async () => {
+    const { aclRankSql, rankOnPageSql } = await import('../src/acl/acl');
+    const ids = (await env.DB.prepare(`SELECT id FROM pages WHERE import_run IS NOT NULL LIMIT 1`).all<{ id: string }>()).results.map((r) => r.id);
+    const plain = (await env.DB.prepare(`SELECT id FROM pages WHERE import_run IS NULL AND kind = 'page' LIMIT 1`).all<{ id: string }>()).results.map((r) => r.id);
+    for (const id of [...ids, ...plain]) {
+      const rows = async (rank: string) =>
+        (await env.DB.prepare(`SELECT ${rank} AS r FROM pages p WHERE p.id = ?1`).bind(id, owner.id).all()).meta.rows_read;
+      expect(await rows(rankOnPageSql('p', '?2'))).toBe(await rows(aclRankSql('p', '?2')));
+    }
+    expect(ids.length + plain.length).toBe(2);
+  });
+
+  it('GET /api/import/status reads the run’s items through import_items(run_id, kind), not every item', async () => {
+    const run = crypto.randomUUID();
+    const other = crypto.randomUUID();
+    const statusOwner = owner;
+    // 300 items of this run and 3,000 of another run id (only one run ever exists; the rest stand for any other rows).
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3300)
+       INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
+       SELECT 's' || i, CASE i % 3 WHEN 0 THEN 'page' WHEN 1 THEN 'row' ELSE 'database' END, 't' || i, 'h', CASE WHEN i <= 300 THEN ?1 ELSE ?2 END, 0 FROM n`,
+    ).bind(run, other).run();
+    await env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'closed', ?2, 9e15)`).bind(run, statusOwner.id).run();
+    const r = await measured(statusOwner, '/api/import/status', {});
+    expect(r.status).toBe(200);
+    console.log(`import status: ${r.rows} rows read in ${r.calls} D1 calls`);
+    // The run's 300 items (covering index), its locked pages and files (none), the run row and the session.
+    expect(r.rows).toBeLessThanOrEqual(330);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM import_items WHERE run_id IN (?1, ?2)').bind(run, other),
+      env.DB.prepare('DELETE FROM import_runs WHERE id = ?1').bind(run),
+    ]);
+  });
+});
+
+describe('the import key’s run-item check (Plan 8 Task 1 F7, review of Task 3)', () => {
+  it('requireRunItems reads only the asked items, not every item of the run', async () => {
+    const { requireRunItems } = await import('../src/import/door');
+    const run = crypto.randomUUID();
+    // A run with 2,000 items (the import_items_run_kind index would let SQLite walk all of them).
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+       INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
+       SELECT 'q-' || ?1 || '-' || i, 'row', 'q-' || ?1 || '-' || i, 'h', ?1, 0 FROM n`,
+    ).bind(run).run();
+    const counting = countingDb(env.DB);
+    await requireRunItems(counting.db, run, [`q-${run}-7`, `q-${run}-1500`]);
+    expect(counting.calls()).toBe(1);
+    // Two ids: their json_each elements and index entries, never the run's 2,000 items.
+    expect(counting.rowsRead()).toBeLessThanOrEqual(10);
+  });
+});
+
+describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
+  it('a room wake reads no epoch row and each connection one meta lookup', async () => {
+    const id = await insertPage({ title: 'Epoch', createdBy: owner.id, teamspace: genel });
+    const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(id));
+    const rows = await runInDurableObject(stub, async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const live = holder.env;
+      const measure = async (fn: () => Promise<unknown> | unknown) => {
+        const counting = countingDb(env.DB);
+        holder.env = { ...live, DB: counting.db };
+        try {
+          await fn();
+        } finally {
+          holder.env = live;
+        }
+        return { rows: counting.rowsRead(), calls: counting.calls() };
+      };
+      await inst.onLoad(); // the first load stores the page's seed
+      const wake = await measure(() => inst.onLoad());
+      const sent: string[] = [];
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      const connect = () => {
+        const fake = { id: 'c' + Math.random(), state: undefined, readyState: 1, send: (m: unknown) => void sent.push(String(m)), close() {}, setState(v: unknown) { (this as { state: unknown }).state = v; } };
+        return inst.onConnect(fake as never, { request: new Request('https://ernation.test/', { headers: { [IDENTITY_HEADER]: identity } }) } as never);
+      };
+      const first = await measure(connect);
+      const second = await measure(connect);
+      return { wake, first, second, hellos: sent.filter((m) => m.includes('"hello"')).length };
+    });
+    expect(rows.wake).toEqual({ rows: 0, calls: 0 });
+    expect(rows.first.calls).toBe(1);
+    expect(rows.first.rows).toBeLessThanOrEqual(2);
+    expect(rows.second).toEqual(rows.first);
+    expect(rows.hellos).toBe(2);
+  });
+});
+
+describe('the import’s settle and read-back (Plan 8 Task 4, F16)', () => {
+  it('a settle step stays within the 5 M step cap and a values page stays ≤ 3 D1 calls in the Worker', async () => {
+    const run = crypto.randomUUID();
+    const key = `eri_${'k'.repeat(43)}`;
+    const { sha256Hex } = await import('../src/auth/crypto');
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).bind(run, owner.id, Date.now()),
+      env.DB.prepare(`INSERT INTO import_keys (key_hash, run_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)`).bind(await sha256Hex(key), run, Date.now(), Date.now() + 86_400_000),
+    ]);
+    const call = async (method: string, path: string, body?: string, type = 'application/json') => {
+      const counting = countingDb(env.DB);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(ORIGIN + path, { method, headers: { authorization: `Bearer ${key}`, ...(body ? { 'content-type': type } : {}) }, body }), { ...env, DB: counting.db } as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status, await res.clone().text()).toBe(200);
+      return { body: (await res.json()) as Record<string, any>, calls: counting.calls() };
+    };
+    await call('POST', '/api/import/users', JSON.stringify({ users: [{ notion_id: crypto.randomUUID(), email: 'owner@quota.test', name: 'Sahip', avatar_url: null, bot: false }] }));
+    const db = crypto.randomUUID();
+    const hash = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const meta = (id: string, title: string) => ({ id, title, icon: null, cover: null, position: 'a0', created_by: owner.id, created_at: 1, edited_by: owner.id, edited_at: 2, locked: false, hash: hash() });
+    const heavy = 'repeat("a", 5000).split("").map(current + "b" + "c" + "d" + "e" + "f" + "g" + "h").length()';
+    const records = [{
+      kind: 'database', ...meta(db, 'Ölçü'), parent: { kind: 'private', owner: owner.id }, acl: 'inherit', data_source_id: db, inline: false,
+      schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, { id: 'f', type: 'formula', name: 'F', config: { expression: heavy } }], sub_items: null },
+      views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], uid_prefix: null, next_unique_id: 1, content: null,
+    }];
+    const ndjson = (rs: unknown[]) => rs.map((r) => JSON.stringify(r)).join('\n') + '\n';
+    expect((await call('POST', '/api/import/batch', ndjson(records), 'application/x-ndjson')).body.applied).toBe(1);
+    const rows = Array.from({ length: 78 }, (_, i) => ({ kind: 'row', ...meta(crypto.randomUUID(), `Satır ${i}`), db, props: {}, unique_num: null, content: null }));
+    for (let i = 0; i < rows.length; i += 13) expect((await call('POST', '/api/import/batch', ndjson(rows.slice(i, i + 13)), 'application/x-ndjson')).body.applied).toBe(13);
+    // 78 rows × ~78,000 steps ≈ 6 M: the first step stops at the cap, the second finishes.
+    const first = await call('POST', `/api/import/settle/${db}`, '{}');
+    expect(first.body.done).toBe(false);
+    expect(first.body.steps_used).toBeLessThanOrEqual(5_000_000);
+    expect(first.body.steps_used).toBeGreaterThan(4_800_000);
+    expect(first.calls).toBe(2); // the key and the run item
+    const second = await call('POST', `/api/import/settle/${db}`, JSON.stringify({ cursor: first.body.cursor }));
+    expect(second.body.done).toBe(true);
+    console.log(`import settle: ${first.body.rows_written + second.body.rows_written} rows written for ${rows.length} rows; steps ${first.body.steps_used} + ${second.body.steps_used}`);
+    const values = await call('GET', `/api/import/values/${db}?at=${Date.now()}&tz=Europe/Istanbul`);
+    expect(values.body.rows).toHaveLength(78);
+    expect(values.calls).toBeLessThanOrEqual(3);
+    const manifest = await call('GET', '/api/import/manifest');
+    expect(manifest.calls).toBeLessThanOrEqual(2);
+
+    // Measured D1 rows written per kind (P8-R92 F4: Task 10's daily budget uses these), from the answers' rows_written.
+    const para = (text: string) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+    const page = crypto.randomUUID();
+    const pageRec = { kind: 'page', ...meta(page, 'Ölçülen'), parent: { kind: 'private', owner: owner.id }, acl: 'inherit', content: [para('Gövde bir')] };
+    const newPage = (await call('POST', '/api/import/batch', ndjson([pageRec]), 'application/x-ndjson')).body.rows_written as number;
+    const changedBody = (await call('POST', '/api/import/batch', ndjson([{ ...pageRec, content: [para('Gövde iki')], hash: hash() }]), 'application/x-ndjson')).body.rows_written as number;
+    const thread = (n: number) => ({
+      kind: 'thread', id: crypto.randomUUID(), page, anchor: { kind: 'page' }, resolved_at: null, hash: hash(),
+      comments: Array.from({ length: n }, (_, i) => ({ id: crypto.randomUUID(), author: owner.id, body: [para(`Yorum ${i}`)], created_at: 10 + i, edited_at: null })),
+    });
+    const thread1 = (await call('POST', '/api/import/batch', ndjson([thread(1)]), 'application/x-ndjson')).body.rows_written as number;
+    const thread3 = (await call('POST', '/api/import/batch', ndjson([thread(3)]), 'application/x-ndjson')).body.rows_written as number;
+    const form = new FormData();
+    form.append('name', 'ölçü.txt');
+    form.append('file', new Blob(['ölçülen dosya']), 'blob');
+    const fileCtx = createExecutionContext();
+    const encoded = new Response(form);
+    const formBytes = await encoded.arrayBuffer();
+    const fileRes = await worker.fetch(new Request(`${ORIGIN}/api/import/file?page=${page}&source_key=${'ab'.repeat(32)}`, {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': encoded.headers.get('content-type')!, 'content-length': String(formBytes.byteLength) }, body: formBytes,
+    }), env as never, fileCtx);
+    await waitOnExecutionContext(fileCtx);
+    expect(fileRes.status, await fileRes.clone().text()).toBe(201);
+    const file = ((await fileRes.json()) as { rows_written: number }).rows_written;
+    const settled = first.body.rows_written + second.body.rows_written;
+    const costs = { newPage, changedBody, thread1, thread3, perComment: (thread3 - thread1) / 2, file, settlePerRow: settled / rows.length };
+    console.log(`import costs (rows written): ${JSON.stringify(costs)}`);
+    expect(costs.settlePerRow).toBeLessThanOrEqual(1.05); // 1 a row (computed has no index or trigger) and the database's synced once
+    expect(costs.perComment).toBeLessThanOrEqual(4);
+    expect(costs.thread1).toBeLessThanOrEqual(12);
+    expect(costs.file).toBeLessThanOrEqual(10);
+    expect(costs.changedBody).toBeLessThanOrEqual(10);
+    await env.DB.prepare(`UPDATE import_runs SET state = 'closed' WHERE id = ?1`).bind(run).run();
+  });
+});
+
 describe('D1 rows of the backup door (Plan 9 Task 1, spec §12)', () => {
   it('a rows answer of 500 pages, a byte-cut answer and an ids answer of 1,000 versions: rows read and D1 calls recorded', async () => {
     // A key made for this run; the door compares its SHA-256.
@@ -964,12 +1432,13 @@ describe('D1 rows of the backup door (Plan 9 Task 1, spec §12)', () => {
     const ids = await read('/api/backup/ids/history');
     expect(ids.body.ids).toHaveLength(1000);
     console.log(`backup rows answer of 500 pages: ${rows.rows} rows read in ${rows.calls} D1 calls; a byte-cut answer of ${cutRows.body.rows!.length} pages: ${cutRows.rows} rows read; ids answer of 1,000 versions: ${ids.rows} rows read in ${ids.calls} D1 calls`);
-    // The schema lookup reads sqlite_schema (~100 rows) and the table's columns (~40). A window that fits reads its
-    // rows twice, sizes then JSON (500 pages: 1,184 rows read); a byte-cut one adds a running sum over its expected cut (measured: 466 pages
-    // of 500 candidates, 3,016 rows read). An ids answer reads its rows once (1,000 versions: 1,118 rows read).
-    expect(rows.rows).toBeLessThanOrEqual(2 * 500 + 200);
-    expect(cutRows.rows).toBeLessThanOrEqual(500 + 5 * cutRows.body.rows!.length + 200);
-    expect(ids.rows).toBeLessThanOrEqual(1000 + 200);
+    // The schema lookup reads sqlite_schema (~130 rows after the Plans 6–8 merge) and the table's columns (~50). A window
+    // that fits reads its rows twice, sizes then JSON (500 pages: 1,184 rows read; 1,219 after the merge); a byte-cut one
+    // adds a running sum over its expected cut (measured: 466 pages of 500 candidates, 3,016 rows read; after the merge
+    // 464 pages, 3,041). An ids answer reads its rows once (1,000 versions: 1,118 rows read; 1,149 after the merge).
+    expect(rows.rows).toBeLessThanOrEqual(2 * 500 + 300);
+    expect(cutRows.rows).toBeLessThanOrEqual(500 + 5 * cutRows.body.rows!.length + 300);
+    expect(ids.rows).toBeLessThanOrEqual(1000 + 300);
     expect([rows.calls, cutRows.calls, ids.calls, rows.written, ids.written]).toEqual([2, 2, 2, 0, 0]);
   });
 });

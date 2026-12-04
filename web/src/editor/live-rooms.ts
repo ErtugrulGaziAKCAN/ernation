@@ -1,4 +1,4 @@
-import { deleteCopy, localCopyName, markUnsynced, whileUnused } from '../page/unsynced';
+import { deleteCopy, localCopyName, markUnsynced, storedUnsynced, whileUnused } from '../page/unsynced';
 import { openRoom, type Room } from './room';
 
 // The open rooms, per page (F2). A page's editor takes its room here and gives it back when it
@@ -6,17 +6,46 @@ import { openRoom, type Room } from './room';
 // stays open in the background until the room holds them, so leaving a page while offline loses
 // nothing; then it closes and its IndexedDB copy is deleted. Taking a page again while its room is
 // still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted.
+//
+// The copy is shared by every tab of this browser that has the page open, and a tab's document
+// holds only what it loaded and typed: another tab's edits written to the copy later (typed offline,
+// that tab then closed) are not in it. So a room is done with its copy, and its mark (page/unsynced.ts)
+// is cleared, only once it has read the copy again into its document and the room confirmed that
+// (P6-R75): a read that brings anything new makes the document unsynced, the room sends it and
+// waits for the room's answer, then reads the copy once more.
 
-type Live = { room: Room; users: number; off: () => void; unlock: () => Promise<void>; name: string | null; loaded: boolean };
+type Live = {
+  room: Room;
+  users: number;
+  off: () => void;
+  unlock: () => Promise<void>;
+  name: string | null;
+  loaded: boolean;
+  /** The copy was read again with nothing new since the room last confirmed every edit (`settle`). */
+  settled: boolean;
+  /** A read of the copy is running. */
+  settling: boolean;
+  /** This room holds a mark: it took one over or had edits of its own. */
+  marked: boolean;
+  /** The copy could not be read again: it is kept, with its mark. */
+  keep: boolean;
+  /** Brings the mark up to the room's state and closes an unused room that is done. */
+  follow: () => void;
+};
 const live = new Map<string, Live>();
 let owner: string | null = null;
 
 /** The signed-in account: its rooms keep their local copies under its name. */
 export function setRoomsOwner(uid: string | null) {
   if (uid === owner) return;
-  for (const [pageId, l] of [...live]) if (l.users === 0) close(pageId, l);
+  // Another account: its copies stay, unconfirmed (its next start sends what they hold).
+  for (const [pageId, l] of [...live]) if (l.users === 0) close(pageId, l, { keep: true });
   owner = uid;
 }
+
+/** Pages whose next room opens without a device copy (a second 4410 within a minute, room-epoch.ts). */
+const fresh = new Set<string>();
+export const openFresh = (pageId: string) => void fresh.add(pageId);
 
 export function acquireRoom(pageId: string): Room {
   const had = live.get(pageId);
@@ -26,16 +55,33 @@ export function acquireRoom(pageId: string): Room {
     if (had.room.provider.awareness.getLocalState() === null) had.room.provider.awareness.setLocalState({});
     return had.room;
   }
-  const name = owner ? localCopyName(owner, pageId) : null;
+  const name = owner && !fresh.delete(pageId) ? localCopyName(owner, pageId) : null;
   // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
   const lock = name ? holdShared(name) : null;
-  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
-  const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false };
+  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted, account: owner } : {});
+  const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false, settled: false, settling: false, marked: false, keep: false, follow: () => {} };
+  // A copy the account's marker names (a window closed before the room confirmed its edits): this
+  // room takes the mark over, pending until the copy is in the document. Then the mark follows the
+  // room's own edits, so it is cleared even when the copy holds nothing the room lacks (the room
+  // had them already): that copy makes no update, and the mark would otherwise stay for good.
+  const stored = owner !== null && storedUnsynced(owner, pageId);
+  entry.marked = stored;
   const follow = () => {
-    const pending = room.pending.get() && !room.ended.get();
-    markUnsynced(pageId, { pending, atRisk: room.status.get() !== 'synced' });
+    // A stale room (closed with 4410, Plan 8) is as an ended one: its copy is dropped, its edits doomed.
+    const ended = !!room.ended.get() || !!room.stale.get();
+    const own = room.pending.get() && !ended;
+    if (own) {
+      entry.marked = true;
+      entry.settled = false;
+    }
+    // A mark stays until the copy is loaded and, once nothing waits, read again with nothing new.
+    const pending = own || (entry.marked && !entry.settled && !ended);
+    // Only the room's own edits are at risk: a copy not loaded or read again yet stays on the device with its mark.
+    markUnsynced(pageId, { pending, atRisk: own && room.status.get() !== 'synced' });
+    if (!own && !ended && entry.loaded && !entry.settled && entry.marked) void settle(pageId, entry);
     closeIfDone(pageId, entry);
   };
+  entry.follow = follow;
   // Until the device's copy is in the document nothing is known about its edits: the room stays.
   void room.loaded
     .catch(() => undefined)
@@ -43,11 +89,12 @@ export function acquireRoom(pageId: string): Room {
       entry.loaded = true;
       follow();
     });
-  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow)];
+  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow), room.stale.subscribe(follow)];
   entry.off = () => {
     for (const off of offs) off();
   };
   live.set(pageId, entry);
+  if (stored) follow();
   return room;
 }
 
@@ -57,13 +104,47 @@ export function releaseRoom(pageId: string) {
   if (!entry || --entry.users > 0) return;
   // Nobody shows it: this browser's cursor leaves the page.
   entry.room.provider.awareness.setLocalState(null);
+  // Another tab may have written the copy since it was last read: read again before it goes.
+  entry.settled = false;
   closeIfDone(pageId, entry);
 }
 
-/** Nobody shows it, the device's copy is loaded and nothing waits to be delivered (or it ended): it closes. */
+/**
+ * Nobody shows it, the device's copy is loaded and nothing waits to be delivered (or it ended): it
+ * closes, once the copy was read again with nothing new (`settle`; the read starts here when due).
+ */
 function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
-  if (entry.room.ended.get() || (entry.loaded && !entry.room.pending.get())) close(pageId, entry);
+  // A stale room (the room closed it with 4410) has nothing left to deliver: its edits are doomed.
+  if (entry.room.ended.get() || entry.room.stale.get()) return close(pageId, entry);
+  if (!entry.loaded || entry.room.pending.get()) return;
+  if (entry.settled || entry.keep) close(pageId, entry);
+  else void settle(pageId, entry);
+}
+
+/**
+ * Reads the copy again into the room's document (P6-R75). Anything new (another tab's edits written
+ * since) makes the document unsynced: the room sends it, and `follow` reads again once the room
+ * confirmed it. Nothing new, with every edit confirmed: settled, so the mark clears and an unused
+ * room closes. A read that fails keeps the copy and its mark (the next start sends what it holds).
+ */
+async function settle(pageId: string, entry: Live) {
+  if (entry.settling) return;
+  entry.settling = true;
+  try {
+    await entry.room.rereadLocal();
+  } catch {
+    entry.keep = true;
+  } finally {
+    entry.settling = false;
+  }
+  if (live.get(pageId) !== entry || entry.room.ended.get()) return;
+  if (entry.keep) return closeIfDone(pageId, entry);
+  // New edits the room can take (or typing meanwhile): pending again, and `follow` comes back once
+  // the room holds them. New ones it refuses (read-only) leave it settled: the copy is kept for them.
+  if (entry.room.pending.get()) return;
+  entry.settled = true;
+  entry.follow();
 }
 
 /**
@@ -97,13 +178,17 @@ function holdShared(name: string): { granted: Promise<void>; release: () => Prom
   };
 }
 
-function close(pageId: string, entry: Live) {
+function close(pageId: string, entry: Live, opts: { keep?: boolean } = {}) {
   live.delete(pageId);
   entry.off();
   // Edits the room refuses (read-only now) stay on the device: a later visit with the right to
-  // write sends them. Delivered ones, or an ended room's, need no copy.
-  const keepLocal = !entry.loaded || (entry.room.keepsLocal() && !entry.room.ended.get());
-  markUnsynced(pageId, { pending: false, atRisk: false });
+  // write sends them. Delivered ones (the copy read again and confirmed: `settled`), or an ended
+  // room's, need no copy. A copy not read again (or that could not be) stays, with its mark.
+  // A stale room's copy (4410, Plan 8) is dropped whatever it holds, and so is its mark.
+  const ended = !!entry.room.ended.get();
+  const stale = !!entry.room.stale.get();
+  const keepLocal = !stale && (opts.keep || entry.keep || !entry.loaded || (!ended && (entry.room.keepsLocal() || !entry.settled)));
+  if (stale || (!entry.keep && !opts.keep)) markUnsynced(pageId, { pending: false, atRisk: false });
   entry.room.destroy();
   const unlocked = entry.unlock();
   // A copy nobody needs goes, unless another tab still has it open.

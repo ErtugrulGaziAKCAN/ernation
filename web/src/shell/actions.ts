@@ -5,6 +5,7 @@ import { updateMe } from '../me';
 import { resolvedTheme, setTheme } from '../theme';
 import { toast } from '../ui/toast';
 import { startTypeAhead } from '../ui/type-ahead';
+import { moveNotice } from './dnd';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
 import { expandRow } from './sidebar-prefs';
@@ -103,13 +104,20 @@ export async function setIcon(id: string, icon: string | null) {
   await refreshTree();
 }
 
-export async function movePage(id: string, parent: ParentRef, after?: After) {
+/**
+ * Moves a page (or a database row, `wasRow`) under `parent`. Under a database a page becomes its
+ * row, and a row moved anywhere else becomes a page without its values (Plan 7 Task 4b): a toast
+ * says which. Open views hear of their rows from the Workspace DO.
+ */
+export async function movePage(id: string, parent: ParentRef, after?: After, opts: { wasRow?: boolean } = {}) {
   try {
-    await api.movePage(id, parent, after);
+    const page = await api.movePage(id, parent, after);
+    const notice = moveNotice(page.kind, opts.wasRow === true);
+    if (notice) toast(messages().move[notice]);
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /**
@@ -146,7 +154,7 @@ export async function trashPage(id: string) {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
 }
 
 /** Restore from the trash; false (with the server's message shown) when it did not happen. */
@@ -159,7 +167,7 @@ export async function restorePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 
@@ -173,7 +181,7 @@ export async function purgePage(id: string): Promise<boolean> {
   } catch (e) {
     fail(e);
   }
-  await refreshTree();
+  await refreshTree({ masking: true });
   return ok;
 }
 

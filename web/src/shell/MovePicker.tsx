@@ -1,5 +1,5 @@
 import { normalizeForSearch } from '@ernation/shared';
-import { FileText, Lock } from 'lucide-react';
+import { FileText, Lock, Table2 } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import type { ParentRef, TreePage } from '../api';
 import { useT } from '../i18n';
@@ -9,9 +9,11 @@ import { TeamspaceIcon } from './TeamspaceIcon';
 import { canEdit, canEditContent, isWithin, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
 
-// "Taşı": pick a new parent — a teamspace, the private section, or a page
-// (not the page itself, one below it, or its current parent). The editor's
-// page pickers (a block's "Taşı", "Sayfaya bağlantı") use the same list.
+// "Taşı": pick a new parent — a teamspace, the private section, a page or a
+// database (not the page itself, one below it, or its current parent). Into a
+// database the page becomes its row; a row picked to go anywhere else becomes a
+// page (Plan 7 Task 4b). The editor's page pickers (a block's "Taşı",
+// "Sayfaya bağlantı") use the same list.
 
 type Dest = { key: string; label: string; icon: ReactNode; parent: ParentRef };
 
@@ -26,7 +28,7 @@ export function MovePicker({ anchor, page, model, meId, onClose }: { anchor: Anc
     }));
     out.push({ key: 'private', label: m.sidebar.private, icon: <Lock size={16} />, parent: { kind: 'private', id: meId } });
     for (const p of model.byId.values()) {
-      if (p.kind !== 'page' || !canEdit(p) || p.id === page.parent_id || isWithin(model, p.id, page.id)) continue;
+      if ((p.kind !== 'page' && p.kind !== 'database') || !canEdit(p) || p.id === page.parent_id || isWithin(model, p.id, page.id)) continue;
       out.push(pageDest(p, m.untitled));
     }
     return out;
@@ -38,7 +40,7 @@ export function MovePicker({ anchor, page, model, meId, onClose }: { anchor: Anc
       label={m.move.title}
       placeholder={m.move.placeholder}
       onClose={onClose}
-      onPick={(d) => void movePage(page.id, d.parent)}
+      onPick={(d) => void movePage(page.id, d.parent, undefined, { wasRow: page.kind === 'row' })}
     />
   );
 }
@@ -62,7 +64,7 @@ export function TargetPicker({ anchor, model, meId, onPick, onClose }: { anchor:
 const pageDest = (p: TreePage, untitled: string): Dest => ({
   key: p.id,
   label: p.title || untitled,
-  icon: <PageIcon icon={p.icon} size={16} fallback={<FileText size={16} />} />,
+  icon: <PageIcon icon={p.icon} size={16} fallback={p.kind === 'database' ? <Table2 size={16} /> : <FileText size={16} />} />,
   parent: { kind: 'page', id: p.id },
 });
 

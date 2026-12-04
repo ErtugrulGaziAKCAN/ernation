@@ -1,5 +1,6 @@
 import { bytesEqual, fromBase64url, fromHex, hmacSha256, randomToken, sha256, toBase64url, toHex } from './crypto';
 import type { StatusUser } from './session';
+import { ownNameSql } from '../import/users';
 
 // The browser sends deriveClientKey(password, salt) (PBKDF2-SHA256, 600000
 // rounds, 32 bytes); the server stores only SHA-256 of that key, so the server
@@ -79,7 +80,7 @@ export async function checkLogin(db: D1Database, email: string, key: Uint8Array<
     db.prepare('INSERT OR IGNORE INTO login_attempts (email) VALUES (?1)').bind(email),
     db.prepare(ADMIT).bind(email, now),
     db.prepare('SELECT locked_until FROM login_attempts WHERE email = ?1').bind(email),
-    db.prepare('SELECT id, email, name, role, status, pw_hash FROM users WHERE email = ?1 AND disabled_at IS NULL').bind(email),
+    db.prepare(`SELECT u.id, u.email, ${ownNameSql('u')} AS name, u.role, u.status, u.pw_hash FROM users u WHERE u.email = ?1 AND u.disabled_at IS NULL`).bind(email),
   ]);
   const wait = (until: number) => Math.max(1, Math.ceil((until - now) / 1000));
   const counted = admitted?.results[0];

@@ -42,8 +42,13 @@ function staticImports(code: string): string[] {
 /** A relative or `@ernation/shared[/sub]` specifier's file (.ts, .tsx or an index); null for another package or a stylesheet. */
 function resolve(spec: string, from: URL): URL | null {
   if (spec === '@ernation/shared' || spec.startsWith('@ernation/shared/')) {
-    const target = SHARED_EXPORTS[`.${spec.slice('@ernation/shared'.length)}`];
-    return target ? new URL(target, SHARED) : null;
+    const sub = `.${spec.slice('@ernation/shared'.length)}`;
+    // An exact subpath, or a `./x/*` pattern (Plan 8's tools import `@ernation/shared/src/<file>` through `./src/*`).
+    const pattern = Object.keys(SHARED_EXPORTS).find((k) => k.endsWith('/*') && sub.startsWith(k.slice(0, -1)));
+    const target = SHARED_EXPORTS[sub] ?? (pattern ? SHARED_EXPORTS[pattern]!.replace('*', sub.slice(pattern.length - 1)) : undefined);
+    if (!target) return null;
+    const u = new URL(target, SHARED);
+    return existsSync(u) ? u : null;
   }
   if (!spec.startsWith('.')) return null;
   for (const ext of ['', '.ts', '.tsx', '/index.ts', '/index.tsx']) {
@@ -99,6 +104,7 @@ describe('the first load', () => {
     expect(resolve('@ernation/shared', SRC)?.href).toBe(new URL('src/index.ts', SHARED).href);
     expect(resolve('@ernation/shared/backup', SRC)?.href).toBe(new URL('src/backup/index.ts', SHARED).href);
     expect(resolve('@ernation/shared/src/index.ts', SRC)).toBeNull();
+    expect(resolve('@ernation/shared/src/backup/tables', SRC)?.href).toBe(new URL('src/backup/tables.ts', SHARED).href);
     // The backup subpath's own index is found from an entry that imports it.
     expect(backupPaths(new URL('tools/backup/src/nightly.ts', ROOT))).not.toEqual([]);
   });

@@ -11,6 +11,7 @@ import {
   MAX_TEXT_CHARS,
   NOTION_CURRENCIES,
   OPTION_COLORS,
+  PEOPLE_NOTIFY,
   PROPERTY_TYPES,
   ROLLUP_FUNCTIONS,
   STATUS_GROUPS,
@@ -18,6 +19,7 @@ import {
   type NumberConfig,
   type Option,
   type OptionColor,
+  type PeopleNotify,
   type PropertyDef,
   type PropertyType,
   type RelationConfig,
@@ -29,7 +31,17 @@ import {
 
 export const MAX_ID_CHARS = 64;
 export const MAX_DESCRIPTION_CHARS = 2000;
-export const UNIQUE_ID_PREFIX = /^[A-Z][A-Z0-9]{0,9}$/;
+/**
+ * A unique ID prefix (P7-R78, Notion's characters): capital ASCII letters, digits and hyphens, at
+ * most 10, a letter first and no hyphen last (`TCH-TST` → `TCH-TST-12`). A letter first (P7-R92)
+ * keeps dates and numbers (`2026-11-19`) from ever reading as a row's address.
+ */
+export const UNIQUE_ID_PREFIX = /^[A-Z](?:[A-Z0-9-]{0,8}[A-Z0-9])?$/;
+/**
+ * A row's address `PREFIX-n` in any case: the prefix as UNIQUE_ID_PREFIX allows it (case aside),
+ * the number after the last hyphen (a number holds none, so the split is unambiguous).
+ */
+export const ROW_ADDRESS = /^([A-Za-z](?:[A-Za-z0-9-]{0,8}[A-Za-z0-9])?)-(\d{1,15})$/;
 
 export type SchemaResult = { ok: true; schema: Schema } | { ok: false; code: ErrorCode; params?: ErrorParams };
 
@@ -221,7 +233,8 @@ function config(type: PropertyType, raw: unknown, targets: ReadonlyMap<string, S
     case 'last_edited_time':
       return dateConfig(c);
     case 'people':
-      return { limit: pick(c.limit, null, (v) => v === null || v === 1) };
+      // A missing `notify` is 'all' (F44): written out, so every validated schema names it.
+      return { limit: pick(c.limit, null, (v) => v === null || v === 1), notify: pick<PeopleNotify>(c.notify, 'all', (v) => (PEOPLE_NOTIFY as readonly unknown[]).includes(v)) };
     case 'relation':
       return relationConfig(c, targets);
     case 'formula':

@@ -2,6 +2,9 @@
 //   **b** *i* ~~s~~ (~s~ read too) `c` <u>u</u> <span color="red" bg="blue">x</span>
 //   [text](href) $latex$ <mention-user id="…">Name</mention-user> <mention-page id="…">Title</mention-page>
 //   <mention-date start="2026-11-30"/> <br>
+//   <hidden-page>Erişilemeyen sayfa</hidden-page>: a reference the reader cannot see (Plan 7 Task 4,
+//   P7-R12/F5, P7-R52), read back as a mention with id HIDDEN_REF; only a writer that holds the
+//   stored reference (shared/src/blocks/markdown-edit.ts) turns it back into what it stands for.
 // The tokenizer yields BlockNote's normal form: equal adjacent runs merge, a line break joins the run before it.
 // Input is untrusted (AIs, imports) and up to MAX_MARKDOWN_CHARS long, so every search for a closing
 // delimiter goes through `Scan`, which answers it from tables built once per string: linear time.
@@ -345,10 +348,19 @@ function linkTarget(href: string): string {
   return /[\s<>]/.test(href) ? `<${esc('<>\\')}>` : esc('()\\');
 }
 
+/**
+ * The id of a hidden reference's placeholder: a page mention, sub-page, page link, database or
+ * file block whose target the reader cannot see is written with it (`<hidden-page>`, `<page
+ * hidden>`, `<database hidden/>`, `<image hidden/>`…) and read back with it. Never stored.
+ */
+export const HIDDEN_REF = 'ernation:hidden';
+
 function mentionToMd(m: Mention): string {
   const { kind, id, date, label } = m.props;
+  if (kind === 'page' && id === HIDDEN_REF) return `<hidden-page>${escapeLabel(label)}</hidden-page>`;
   if (kind === 'date') return `<mention-date${attrs([['start', date], ['id', id || undefined], ['label', label || undefined]])}/>`;
-  return `<mention-${kind}${attrs([['id', id], ['date', date || undefined]])}>${escapeLabel(label)}</mention-${kind}>`;
+  // No id: a placeholder for a page the reader cannot see (a masked value, P7-R72/P7-R78).
+  return `<mention-${kind}${attrs([['id', id || undefined], ['date', date || undefined]])}>${escapeLabel(label)}</mention-${kind}>`;
 }
 
 export function inlineToMarkdown(items: InlineContent[], pipe = false): string {
@@ -598,6 +610,15 @@ function tokenize(s: string, state: State, out: InlineContent[], inLink: boolean
             content: undefined,
           });
           i = end + closing.length;
+          continue;
+        }
+      }
+      if (tag?.name === 'hidden-page' && !tag.selfClosing) {
+        const end = scan.indexOf('</hidden-page>', tag.end);
+        if (end >= 0) {
+          flush();
+          out.push({ type: 'mention', props: { kind: 'page', id: HIDDEN_REF, date: '', label: unescapeText(s.slice(tag.end, end)) }, content: undefined });
+          i = end + '</hidden-page>'.length;
           continue;
         }
       }

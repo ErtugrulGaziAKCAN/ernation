@@ -1,6 +1,6 @@
 import { Check, ChevronDown, FileText, KeyRound, MoreHorizontal, Power, PowerOff, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { api, type ManagedPerson, type PendingInvite, type Role, type Signup, type User } from '../api';
+import { api, type ImportedPerson, type ManagedPerson, type PendingInvite, type Role, type Signup, type User } from '../api';
 import { formatDate, useT } from '../i18n';
 import { navigate, pagePath } from '../router';
 import { reloadMe } from '../me';
@@ -21,7 +21,10 @@ import { PageIcon } from '../page/PageIcon';
 // and membership admins change roles (the server's rules: PATCH
 // /api/users/:id), disable or re-enable accounts, add people with an invite
 // link; the owner also makes password-reset links. Others see the lists
-// read-only (no disabled accounts, no invites).
+// read-only (no disabled accounts, no invites). Under Üyeler the owner also
+// sees "Taşımadan gelen kişiler": people of the Notion import without an
+// account, each with "Davet et" (an invite prefilled with the email it waits
+// for; joining with it takes the entry over).
 
 type Tab = PeopleTab;
 const date = (ms: number) => formatDate(ms, { dateStyle: 'medium' });
@@ -37,18 +40,20 @@ export function Members({ me }: { me: User }) {
     if (asked && tabs.includes(asked.tab)) setTab(asked.tab);
   }, [asked]);
   const [people, setPeople] = useState<ManagedPerson[] | null>(null);
+  const [imported, setImported] = useState<ImportedPerson[]>([]);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [signups, setSignups] = useState<Signup[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [dialog, setDialog] = useState<{ kind: 'invite' } | { kind: 'link'; title: string; text: string; url: string } | null>(null);
+  const [dialog, setDialog] = useState<{ kind: 'invite'; email?: string } | { kind: 'link'; title: string; text: string; url: string } | null>(null);
   const tabsId = useId();
 
   const load = useCallback(async () => {
     try {
       if (admin) {
         const [p, i, r] = await Promise.all([api.managedUsers(), api.invites(), api.signups()]);
-        setPeople(p);
+        setPeople(p.users);
+        setImported(p.placeholders ?? []);
         setInvites(i);
         setSignups(r);
       } else {
@@ -71,13 +76,13 @@ export function Members({ me }: { me: User }) {
       // with the new role (an owner who stepped down no longer reads the admin lists).
       if (ownRole) {
         reloadMe();
-        await refreshTree();
+        await refreshTree({ masking: true });
         return;
       }
     } catch (e) {
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
   };
 
   const { members, guests } = useMemo(() => splitPeople(filterPeople(people ?? [], query)), [people, query]);
@@ -134,6 +139,9 @@ export function Members({ me }: { me: User }) {
             onResetLink={(p, url) => setDialog({ kind: 'link', title: m.settings.resetLink, text: m.settings.resetReady(p.name), url })}
           />
         )}
+        {people && tab === 'members' && me.role === 'owner' && imported.length > 0 && (
+          <ImportedPeople rows={imported} onInvite={(email) => setDialog({ kind: 'invite', email })} />
+        )}
         {people && tab === 'guests' && (
           <PeopleTable rows={guests} me={me} empty={m.settings.noGuests} change={change} guests onResetLink={(p, url) => setDialog({ kind: 'link', title: m.settings.resetLink, text: m.settings.resetReady(p.name), url })} />
         )}
@@ -143,6 +151,7 @@ export function Members({ me }: { me: User }) {
       {dialog?.kind === 'invite' && (
         <InviteDialog
           me={me}
+          email={dialog.email}
           onClose={() => setDialog(null)}
           onCreated={() => void load()}
         />
@@ -394,11 +403,46 @@ function InviteTable({ rows, meRole, change }: { rows: PendingInvite[]; meRole: 
   );
 }
 
-/** "Üye ekle": email + role → a single-use invite link (7 days) with copy. */
-function InviteDialog({ me, onClose, onCreated }: { me: User; onClose: () => void; onCreated: () => void }) {
+/**
+ * "Taşımadan gelen kişiler" (owner only): the Notion import's people without an account. "Davet et"
+ * opens the invite with the email the entry waits for; a person without one cannot be invited here.
+ */
+function ImportedPeople({ rows, onInvite }: { rows: ImportedPerson[]; onInvite: (email: string) => void }) {
+  const m = useT();
+  return (
+    <section aria-label={m.settings.importedPeople} data-testid="imported-people">
+      <SettingsHeading>{m.settings.importedPeople}</SettingsHeading>
+      <p className="settings-row-hint">{m.settings.importedPeopleHint}</p>
+      <div className="settings-list" role="list" aria-label={m.settings.importedPeople}>
+        {rows.map((p) => (
+          <div key={p.id} className="settings-list-row" role="listitem" data-testid="imported-person" data-id={p.id}>
+            <Avatar id={p.id} name={p.name} />
+            <span className="settings-list-text">
+              <span className="settings-list-name">{p.name}</span>
+              <span className="settings-list-detail">{p.claim_email || m.settings.noImportedEmail}</span>
+            </span>
+            {p.claim_email && (
+              <button
+                type="button"
+                className="secondary-button small"
+                aria-label={m.settings.inviteImportedOf(p.name)}
+                onClick={() => onInvite(p.claim_email!)}
+              >
+                {m.settings.inviteImported}
+              </button>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** "Üye ekle": email + role → a single-use invite link (7 days) with copy; `email` prefills it ("Davet et"). */
+function InviteDialog({ me, email: initial, onClose, onCreated }: { me: User; email?: string; onClose: () => void; onCreated: () => void }) {
   const m = useT();
   const roles = roleChoices(me.role, 'member');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(initial ?? '');
   const [role, setRole] = useState<Role>('member');
   const [url, setUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);

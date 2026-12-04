@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 import { ASK_AFTER_MS, ASK_AGAIN_MS, covers, createStore, trackUnsynced, type RoomStatus } from '../src/editor/room';
 import { guardTabs } from '../src/shell/leave-guard';
 import { createTabsStore } from '../src/shell/tabs-store';
-import { hasUnsynced, markUnsynced, onBeforeUnload } from '../src/page/unsynced';
+import { allowReload, hasUnsynced, markUnsynced, onBeforeUnload } from '../src/page/unsynced';
 
 // Unsynced edits (F2): this browser's own updates wait until the room's state vector holds them;
 // the shell asks before leaving such a page and the window before closing.
@@ -144,6 +144,18 @@ describe('the shell side', () => {
     expect(e.preventDefault).toHaveBeenCalled();
     markUnsynced('p1', { pending: false, atRisk: true });
     expect(hasUnsynced()).toBe(false);
+  });
+
+  it('a stale reload bypasses the guard even while another page has at-risk edits (P8-R84 F3)', () => {
+    const e = { preventDefault: vi.fn(), returnValue: undefined as unknown } as unknown as BeforeUnloadEvent;
+    markUnsynced('x', { pending: true, atRisk: false });
+    markUnsynced('y', { pending: true, atRisk: true });
+    allowReload();
+    onBeforeUnload(e);
+    expect(e.preventDefault).not.toHaveBeenCalled();
+    allowReload(false);
+    markUnsynced('x', { pending: false, atRisk: false });
+    markUnsynced('y', { pending: false, atRisk: false });
   });
 
   it('in the desktop app it blocks the unload only when the shell shows its own Stay/Leave dialog (leaveGuard); an older shell closes normally (N1)', () => {

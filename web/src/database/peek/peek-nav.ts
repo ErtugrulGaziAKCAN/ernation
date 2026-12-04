@@ -197,6 +197,28 @@ export function loaded(store: Pick<DbStore, 'getState' | 'subscribe'>): Promise<
   });
 }
 
+/** How many times `nextRow` asks for the next page when the store drops its answer. */
+export const NEXT_PAGE_TRIES = 3;
+
+/**
+ * The row after `rowId` in the order the peek walks (null at the view's end). At the end of the rows
+ * held the next page loads first: one the table under the peek is loading already is waited for
+ * (`loadMore` returns at once then). A page whose answer the store dropped because a re-read
+ * replaced its rows meanwhile (the live socket's first `open` re-reads the first page right after
+ * the view loads; a notice does too: db-store's `loadMore` drops it, "the next one reads again") is
+ * asked for again, a few times at most, so a step pressed then still moves.
+ */
+export async function nextRow(store: Pick<DbStore, 'getState' | 'subscribe' | 'loadMore'>, rowId: string, tries = NEXT_PAGE_TRIES): Promise<string | null> {
+  const next = () => neighbours(rowOrder(store), rowId).next;
+  let to = next();
+  for (let i = 0; !to && i < tries && store.getState().hasMore && rowOrder(store).includes(rowId); i++) {
+    await store.loadMore();
+    await loaded(store);
+    to = next();
+  }
+  return to;
+}
+
 // --- the address ---------------------------------------------------------------------------------
 
 /** The address of `pageId` with the view `view` and the peek of `row` (none when null). */
@@ -262,4 +284,16 @@ export function savePeekWidth(px: number): void {
 export function peekWidth(saved: number | null, width: number): number {
   const want = saved ?? width / 2;
   return Math.round(Math.max(Math.min(MIN_PEEK, width), Math.min(want, width - 240)));
+}
+
+/**
+ * A side peek with the comments panel beside it (Plan 6 Task 5, review round 1): the peek gives up
+ * the panel's width when both would not fit in the page area (`area`), so the panel never starts
+ * off the left edge; when even then less than MIN_PEEK would be left, the panel goes inside the peek
+ * instead (over its right side, as in the center peek). Closed: the peek as it is.
+ */
+export function sidePeekBeside(width: number, area: number, open: boolean, panel: number): { width: number; inside: boolean } {
+  if (!open || width + panel <= area) return { width, inside: false };
+  if (area - panel < MIN_PEEK) return { width, inside: true };
+  return { width: area - panel, inside: false };
 }

@@ -4,7 +4,7 @@ import type { ParentRef } from '../api';
 import { useT } from '../i18n';
 import { createPage, duplicatePage, movePage, openPage, setFavorite, useCreatingPage } from './actions';
 import { dropOnPage, favoriteAfter, zoneAt, type Zone } from './dnd';
-import { DRAG_TYPE, endDrag, getDragged, setHint, startDrag, useDropHint } from './drag-state';
+import { DRAG_TYPE, endDrag, getDragged, getDraggedRowDb, setHint, startDrag, useDropHint } from './drag-state';
 import { RowMenu } from './RowMenu';
 import { expandedRows, toggleRow } from './sidebar-prefs';
 import { onTreeKey } from './tree-keys';
@@ -68,7 +68,9 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
     if (!acceptsDrag(e)) return;
     const dragged = getDragged()!;
     const zone = zoneFor(e);
-    const ok = favoritesRoot && zone !== 'inside' ? dragged !== id : dropOnPage(ctx.model, dragged, id, zone) !== null;
+    const rowDb = getDraggedRowDb();
+    // A row dragged out of a table is no favorite to reorder; it drops as a page does (Task 4b).
+    const ok = favoritesRoot && zone !== 'inside' ? rowDb === null && dragged !== id : dropOnPage(ctx.model, dragged, id, zone, rowDb) !== null;
     if (!ok) {
       setHint(null);
       return;
@@ -84,17 +86,19 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
     e.preventDefault();
     e.stopPropagation();
     const dragged = getDragged()!;
+    const rowDb = getDraggedRowDb();
     const zone = zoneFor(e);
     endDrag();
     // At the top of Favorites, before/after reorders the favorites (or stars the page there).
     if (favoritesRoot && zone !== 'inside') {
-      if (dragged !== id) void setFavorite(dragged, true, favoriteAfter(ctx.model.favorites, dragged, id, zone));
+      if (dragged !== id && rowDb === null) void setFavorite(dragged, true, favoriteAfter(ctx.model.favorites, dragged, id, zone));
       return;
     }
-    const target = dropOnPage(ctx.model, dragged, id, zone);
+    const target = dropOnPage(ctx.model, dragged, id, zone, rowDb);
     if (!target) return;
-    if (zone === 'inside') expandedRows.set((m) => ({ ...m, [expandKey]: true }));
-    void movePage(dragged, target.parent, target.after);
+    // Inside a database the page becomes a row: the sidebar shows no rows to open.
+    if (zone === 'inside' && page.kind !== 'database') expandedRows.set((m) => ({ ...m, [expandKey]: true }));
+    void movePage(dragged, target.parent, target.after, { wasRow: rowDb !== null });
   };
 
   const parentForNew: ParentRef = { kind: 'page', id };
@@ -195,6 +199,8 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           </button>
         </span>
         <span className="row-title">{title}</span>
+        {/* A page of the open Notion import (Plan 8): read-only until the move ends. */}
+        {page.imported && <span className="nav-badge" data-testid="import-badge">{m.sidebar.importing}</span>}
         <span className="row-actions">
           <button
             type="button"

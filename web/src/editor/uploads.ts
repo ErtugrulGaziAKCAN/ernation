@@ -23,13 +23,17 @@ export const panelUploads = new Set<string>();
 /** The per-file limit in MB, from the workspace settings in the tree. */
 export const maxFileMb = () => treeWorkspace()?.max_file_mb ?? DEFAULT_MAX_MB;
 
-/** Uploads `file` to `pageId`; resolves to its address, `/api/files/<page>/<file>`. */
-export async function uploadFile(pageId: string, file: File): Promise<string> {
+/**
+ * Uploads `file` to `pageId`; resolves to its address, `/api/files/<page>/<file>`. `forComment`:
+ * a comment's attachment (Plan 6 Task 4), which the `comment` level may upload (`for=comment`).
+ */
+export async function uploadFile(pageId: string, file: File, opts: { forComment?: boolean } = {}): Promise<string> {
   const max = maxFileMb();
   if (file.size > max * MB) throw new UploadError(errorText(new ApiError(413, '', 'file_too_large', { max })));
   let res: Response;
   try {
-    res = await fetch(`/api/files?page=${encodeURIComponent(pageId)}&name=${encodeURIComponent(file.name || 'dosya')}`, {
+    const purpose = opts.forComment ? '&for=comment' : '';
+    res = await fetch(`/api/files?page=${encodeURIComponent(pageId)}${purpose}&name=${encodeURIComponent(file.name || 'dosya')}`, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': file.type || 'application/octet-stream' },

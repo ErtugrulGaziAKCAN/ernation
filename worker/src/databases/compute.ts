@@ -4,6 +4,8 @@ import {
   FORMULA_STEP_BUDGET,
   inlineText,
   newEvalCtx,
+  pageRefsOf,
+  refsOfHref,
   parseDateValue,
   rollup,
   zonedValue,
@@ -16,7 +18,7 @@ import {
   type Schema,
   type TypeEnv,
 } from '@ernation/shared';
-import { emailEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
+import { emailEntry, refEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 
 // Formulas and rollups at write time (spec §4, §5; Plan 4 Task 6), inside the Workspace DO. A
 // write hands `recompute` the rows whose values changed; it evaluates every formula and rollup of
@@ -123,6 +125,32 @@ function sameTouched(a: Map<string, Set<string>>, b: Map<string, Set<string>> | 
 }
 
 /** The page ids a computed value holds (lists flattened). */
+/** A link's own origin (the DO knows no workspace origin: every absolute link may name a page here; fail-closed). */
+function hrefOrigin(href: string): string {
+  try {
+    const u = new URL(href);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The pages a stored value of `prop` names by reference, as touched entries (P7-R103): a rich text's
+ * page mentions and links, a url, the files' addresses. What a formula or rollup reading the value
+ * would show of a page its reader may not see (a mention's label, an address with its id).
+ */
+function refsIn(prop: PropertyDef, value: unknown, out: Set<string>): void {
+  const add = (href: unknown) => {
+    if (typeof href === 'string' && href !== '') for (const id of refsOfHref(href, hrefOrigin(href))) out.add(refEntry(id));
+  };
+  if (prop.type === 'rich_text' && Array.isArray(value)) {
+    for (const id of pageRefsOf(value, '')) out.add(refEntry(id));
+    for (const i of value) if (i && typeof i === 'object' && (i as { type?: unknown }).type === 'link') add((i as { href?: unknown }).href);
+  } else if (prop.type === 'url') add(value);
+  else if (prop.type === 'files' && Array.isArray(value)) for (const f of value) if (f && typeof f === 'object') add((f as { url?: unknown }).url);
+}
+
 function pagesIn(c: Computed | undefined, out: Set<string>): void {
   if (!c) return;
   if (c.t === 'page') out.add(c.v);
@@ -191,6 +219,15 @@ export class Computer {
     return this.planSet().plans.get(key(db, prop))?.volatile ?? false;
   }
 
+  /**
+   * Whether a formula or rollup of cached database `db` reads computed values of rows of `db` itself
+   * through a relation (a self relation): the import's settle then passes over its rows again after
+   * a pass changed values (import/settle.ts).
+   */
+  readsOwnRows(db: string): boolean {
+    return (this.planSet().byDb.get(db) ?? []).some((p) => p.paths.some((path) => path.some((h) => h.db === db)) && p.reads.some((r) => r.startsWith(`${db}\u0000`)));
+  }
+
   /** The volatile formulas of a cached database (recomputed at read with the reader's clock and zone). */
   volatileProps(db: string): Set<string> {
     return new Set((this.planSet().byDb.get(db) ?? []).filter((p) => p.volatile && !p.fixed).map((p) => p.prop.id));
@@ -233,8 +270,9 @@ export class Computer {
    * The computed values of `row` (a cached row, or one outside the cache such as a row in the trash)
    * evaluated now, with what each one read; `only`: just these properties. Stores nothing.
    */
-  evaluate(db: string, row: CachedRow, opts: { now: number; tz: string; only?: ReadonlySet<string> }): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
-    const run = new Run(this, this.store, new Map([[row.id, { db, row }]]), opts.now, opts.tz);
+  evaluate(db: string, row: CachedRow, opts: { now: number; tz: string; only?: ReadonlySet<string>; cut?: Set<string> }): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
+    // `cut` (the import's settle): collects the values the call's budget cut, so the row is computed again later instead of stored too_complex.
+    const run = new Run(this, this.store, new Map([[row.id, { db, row }]]), opts.now, opts.tz, undefined, opts.cut);
     return run.evalRow(db, row, opts.only);
   }
 
@@ -551,6 +589,7 @@ class Run {
         touched.add(id);
         if (target.type === 'formula') readComputed(id, target.id);
         values.push(this.rollupValue(target, at.row, touched));
+        refsIn(target, at.row.values[target.id], touched);
       }
       const v = rollup(prop.config.function, target, values, { tz: this.tz });
       pagesIn(v, touched);
@@ -591,6 +630,7 @@ class Run {
           }
           const def = this.store.get(db)?.schema.properties.find((p) => p.id === pid);
           const v = def ? this.storedValue(def, row) : EMPTY;
+          if (def) refsIn(def, row.values[pid], touched);
           pagesIn(v, touched);
           return v;
         }
@@ -604,7 +644,10 @@ class Run {
           v = this.computedOf(at.row)[pid] ?? EMPTY;
           readComputed(r.id, pid);
           for (const t of this.touchedOf(r.id, pid)) touched.add(t);
-        } else v = this.storedValue(def, at.row);
+        } else {
+          v = this.storedValue(def, at.row);
+          refsIn(def, at.row.values[pid], touched);
+        }
         pagesIn(v, touched);
         return v;
       },

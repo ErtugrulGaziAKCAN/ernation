@@ -2,20 +2,31 @@ import { atLeast, LEVELS, type Level } from '@ernation/shared';
 import { rankOnPageSql } from '../acl/acl';
 
 /** The header the Worker route sets on the upgrade it forwards to a page room. */
+/**
+ * The epoch a socket's document was loaded under, as the client said it in the connect URL (`epoch=`,
+ * or `new` for an empty document): the Worker route checks its shape and forwards it here; the room
+ * compares it with `meta.rooms_epoch` (P8-R83).
+ */
+export const EPOCH_HEADER = 'x-ern-epoch';
 export const IDENTITY_HEADER = 'x-ern-identity';
 
 /**
  * Who a room connection belongs to, set by the Worker route (`x-ern-identity`) and kept as the
  * connection's state: `write` is the content-write right, `credential` the SHA-256 of the
  * session or access token that proved it (rechecked while the socket is open), `checkedAt`
- * when the access was last read from D1.
+ * when the access was last read from D1. `comments` false: an access token without
+ * `read_comments` (Plan 7 Task 1, P7-R51): the room sends it no `threads` content. A token's
+ * capabilities never change, so the flag holds for the connection's life.
  */
 export type RoomIdentity = {
   uid: string;
   name: string;
   write: boolean;
+  comments: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
+  /** The agent connection of a token's socket (`t:…`): its body mentions use that connection's budget (P7-C1). */
+  via?: string;
 };
 
 /**
@@ -49,30 +60,44 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   if (typeof o.uid !== 'string' || typeof o.name !== 'string' || typeof o.write !== 'boolean'
     || typeof o.checkedAt !== 'number' || !cred || typeof cred !== 'object'
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
-  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  if (o.comments !== undefined && typeof o.comments !== 'boolean') return null;
+  // A connection stored before the flag existed was a session's or an all-capability token's.
+  return {
+    uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt,
+    ...(typeof o.via === 'string' && o.via !== '' ? { via: o.via } : {}),
+  };
 }
 
-/** The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now. */
+/**
+ * The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now.
+ * `me.w` says whether the credential may write page bodies at all: an access token only with
+ * its `update_content` capability (Plan 7 Task 1), the web session always.
+ */
 const CREDENTIAL_USER = {
-  session: `SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id
+  session: `SELECT u.id, 1 AS w FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ?2 AND s.expires_at > ?3 AND u.disabled_at IS NULL AND u.status = 'active'`,
-  token: `SELECT u.id FROM api_tokens t JOIN users u ON u.id = t.user_id
+  // A malformed list holds nothing (as parseCapabilities): json_each never reads it, so the batch cannot fail on it.
+  token: `SELECT u.id, CASE WHEN json_valid(t.capabilities) THEN EXISTS (SELECT 1 FROM json_each(t.capabilities) WHERE value = 'update_content') ELSE 0 END AS w
+    FROM api_tokens t JOIN users u ON u.id = t.user_id
     WHERE t.token_hash = ?2 AND t.revoked_at IS NULL AND u.disabled_at IS NULL AND u.status = 'active'`,
 } as const;
 
-export type RoomAccess = { level: Level; trashed: boolean; template: boolean };
+/** `contentWrite`: the credential may write page bodies (a token needs `update_content`); the level still decides. */
+export type RoomAccess = { level: Level; trashed: boolean; template: boolean; contentWrite: boolean };
 
 /** One credential's recheck statement: its user (`me`) joined to page ?1. */
 function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
+  // A token never sees template content (P7-R68): no level there, so its connection closes as on a lost page.
+  const rank = credential.kind === 'token' ? `CASE WHEN p.template = 1 OR p.under_template = 1 THEN 0 ELSE ${rankOnPageSql('p', 'me.id')} END` : rankOnPageSql('p', 'me.id');
   const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template FROM pages p, me WHERE p.id = ?1`;
+    SELECT ${rank} AS r, p.trashed_at, (p.template OR p.under_template) AS template, me.w FROM pages p, me WHERE p.id = ?1`;
   // D1 refuses parameters a statement does not use: only the session form reads ?3.
   return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
 }
 
 function accessOf(res: D1Result | undefined): RoomAccess | null {
-  const row = res?.results[0] as { r: number; trashed_at: number | null; template?: number } | undefined;
-  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null, template: row.template === 1 } : null;
+  const row = res?.results[0] as { r: number; trashed_at: number | null; template?: number; w: number } | undefined;
+  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null, template: row.template === 1, contentWrite: row.w === 1 } : null;
 }
 
 /**

@@ -1,5 +1,6 @@
 // Measures first vs warm request CPU of the bundle in Node (fresh process each run).
 import { build } from 'esbuild';
+import { wasmModules } from '../bench/wasm-node.mjs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -8,7 +9,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const out = mkdtempSync(join(tmpdir(), 'ern-first-'));
 await build({ entryPoints: [join(here, '../src/index.ts')], bundle: true, platform: 'node', format: 'esm', outfile: join(out, 'w.mjs'), loader: { '.md': 'text' }, logLevel: 'error',
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
-  plugins: [{ name: 'shim', setup(b) { b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' })); b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {} export class DurableObject {} export const env = {};', loader: 'js' })); } }] });
+  plugins: [wasmModules, { name: 'shim', setup(b) { b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' })); b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {} export class DurableObject {} export const env = {};', loader: 'js' })); } }] });
 const w = (await import(pathToFileURL(join(out, 'w.mjs')).href)).default;
 const ctx = { waitUntil() {}, passThroughOnException() {} };
 const env = {};

@@ -3,7 +3,7 @@
 // Input is untrusted. The output is always a document BlockNote accepts: layout and tables are
 // normalised, nesting stops at MAX_DEPTH (deeper lines become siblings at the last level), an
 // unclosed container is read as text from its opening line, and the work is linear in the input.
-import { closersOutsideCode, markdownToInline, parseTag, unescapeText } from './markdown-inline';
+import { closersOutsideCode, HIDDEN_REF, markdownToInline, parseTag, unescapeText } from './markdown-inline';
 import { BLOCK_SPECS, MAX_DEPTH, MAX_TABLE_SPAN, type BlockType } from './spec';
 import type { Block, InlineContent, TableCell, TableContent } from './types';
 
@@ -450,17 +450,19 @@ function parseBlock(p: Parser, line: Line, level: number): Block | Block[] | nul
       const b = mk(p, 'callout', { ...(tag.attrs.icon !== undefined && { icon: tag.attrs.icon }), ...(bg !== undefined && { backgroundColor: bg }) }, markdownToInline(innerOf(t, tag.end, 'callout')));
       return kids(b);
     }
+    // `hidden`: the placeholder of a reference the reader cannot see (markdown-inline.ts HIDDEN_REF).
+    const hidden = tag?.attrs.hidden !== undefined;
     if (tag && (MEDIA.has(name!) || name === 'bookmark')) {
       p.i++;
-      return kids(mediaBlock(p, name as BlockType, tag.attrs));
+      return kids(hidden ? mk(p, name as BlockType, { url: HIDDEN_REF }) : mediaBlock(p, name as BlockType, tag.attrs));
     }
     if (tag && name === 'database') {
       p.i++;
-      return kids(mk(p, 'database', { databaseId: tag.attrs.id ?? '', linkId: tag.attrs.link ?? '' }));
+      return kids(mk(p, 'database', hidden ? { databaseId: HIDDEN_REF, linkId: '' } : { databaseId: tag.attrs.id ?? '', linkId: tag.attrs.link ?? '' }));
     }
     if (tag && (name === 'page-link' || name === 'page')) {
       p.i++;
-      const b = mk(p, name === 'page' ? 'subpage' : 'pageLink', { pageId: tag.attrs.id ?? '', label: unescapeText(innerOf(t, tag.end, name)) });
+      const b = mk(p, name === 'page' ? 'subpage' : 'pageLink', { pageId: hidden ? HIDDEN_REF : (tag.attrs.id ?? ''), label: unescapeText(innerOf(t, tag.end, name)) });
       return kids(b);
     }
   }

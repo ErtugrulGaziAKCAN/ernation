@@ -25,6 +25,11 @@ export const TITLES = {
   trashedPage: 'Çöpteki Not',
   trashedChild: 'Çöpteki Alt Not',
   buttonPage: 'Toplantı şablonu',
+  commentsRoot: 'Yorumlu sayfa',
+  commentsPanel: 'Yorum paneli',
+  commentsOrphan: 'Yeniden yazılan sayfa',
+  commentsDb: 'Yorumlu görevler',
+  commentsRow: 'Yorumlu görev',
   tasks: 'Görevler',
   projects: 'Projeler',
   emptyDb: 'Boş Tablo',
@@ -47,12 +52,16 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  backlinkTarget: 'Bağlı Not',
+  backlinkSource: 'Bağlantı Kaynağı',
   meetingNotes: 'Toplantı notları',
   secretPlan: 'Gizli plan',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
 export type PageKey = keyof typeof TITLES;
+/** The titles of a cell's comment pages (Seed.commentsPages, Seed.commentsScratches). */
+export const COMMENT_TITLES = { page: 'Yorumlu sayfa', scratch: 'Çözülecek yorumlar' } as const;
 
 /** The body of a menus page: a heading, a line to select, a line to paste on and one to type on. */
 export const MENUS_BODY = ['# Haftalık plan', 'Toplantı notları burada duruyor.', 'Bağlantı yapıştırılacak satır:', 'Yazma satırı:'].join('\n\n');
@@ -81,6 +90,31 @@ export type Seed = {
   trashedChild: string;
   /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
   buttonPage: string;
+  /** Plan 6 Task 4: "Yorumlu sayfa", the parent of the cells' comment pages below; shared with the guest (view). Opened by no screen. */
+  commentsRoot: string;
+  /**
+   * Plan 6 Task 4, by matrix cell id (each cell comments on its own pages, seed.setup.ts): "Yorumlu
+   * sayfa" under commentsRoot: an open inline thread on "toplantı" (the owner's comment, the
+   * member's reply, the member's 👍 on the first comment) and an image with a block thread; the
+   * guest may view it. Changed by no screen.
+   */
+  commentsPages: Record<string, string>;
+  /** Plan 6 Task 4, by matrix cell id: "Çözülecek yorumlar" under commentsRoot, one line; comment-thread-resolved adds a thread to it and resolves it (the only screen that opens it). */
+  commentsScratches: Record<string, string>;
+  /**
+   * Plan 6 Task 5: "Yorum paneli" (inline comments beside the text, the default): open text threads
+   * on "toplantı" and "Karar" (a member's reply), a resolved one on "çözüldü", a page discussion (a
+   * member's reply). "Yeniden yazılan sayfa": a text thread whose text an agent replaced (it has
+   * lost its context). "Yorumlu görevler" and its row "Yorumlu görev": a thread on its Durum and a
+   * page discussion. Changed by no screen. (The cells' "Yorumlu sayfa" and "Çözülecek yorumlar" use
+   * "Yalnız simge": their badge, bubble and floating thread screens look the same at every size.)
+   */
+  commentsPanel: string;
+  commentsOrphan: string;
+  commentsDb: string;
+  commentsRow: string;
+  /** The Durum property of "Yorumlu görevler". */
+  commentsDurum: string;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
   tasks: string;
   projects: string;
@@ -148,6 +182,13 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 6: "Bağlı Not" (backlinks expanded) and "Bağlantı Kaynağı", whose body mentions it,
+   * both under Ekip Planı (no subpage block). Ekip Planı itself has one backlink in a popover (Tüm
+   * Bloklar' page link). Changed by no screen.
+   */
+  backlinkTarget: string;
+  backlinkSource: string;
   /**
    * Plan 6 Task 2 (search): "Toplantı notları" in Genel, whose body holds "bütçe kararı", and the
    * owner's private "Gizli plan" with the same words (the member never finds it). Changed by no screen.

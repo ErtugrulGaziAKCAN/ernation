@@ -63,8 +63,8 @@ test('Ayarlar opens from the sidebar as a window with a list on the left; arrows
   const win = settings(owner);
   await expect(win).toBeVisible();
   const nav = win.getByRole('tablist', { name: 'Ayarlar bölümleri' });
-  // The owner also gets Çalışma alanı > Genel (workspace name and icon).
-  await expect(nav.getByRole('tab')).toHaveText(['Hesabım', 'Tercihler', 'Bağlantılar', 'Genel', 'Kişiler', "Teamspace'ler"]);
+  // The owner also gets Çalışma alanı > Genel (workspace name and icon) and Notion'dan taşıma (Plan 8 Task 1).
+  await expect(nav.getByRole('tab')).toHaveText(['Hesabım', 'Tercihler', 'Bağlantılar', 'Genel', 'Kişiler', "Teamspace'ler", "Notion'dan taşıma"]);
   await expect(nav.getByRole('tab', { name: 'Hesabım' })).toHaveAttribute('aria-selected', 'true');
   await expect(win.getByTestId('settings-account')).toBeVisible();
   await nav.getByRole('tab', { name: 'Hesabım' }).focus();
@@ -72,6 +72,9 @@ test('Ayarlar opens from the sidebar as a window with a list on the left; arrows
   await expect(nav.getByRole('tab', { name: 'Tercihler' })).toBeFocused();
   await expect(win.getByTestId('settings-preferences')).toBeVisible();
   await owner.keyboard.press('End');
+  await expect(nav.getByRole('tab', { name: "Notion'dan taşıma" })).toHaveAttribute('aria-selected', 'true');
+  await expect(win.getByTestId('settings-import')).toBeVisible();
+  await owner.keyboard.press('ArrowUp');
   await expect(nav.getByRole('tab', { name: "Teamspace'ler" })).toHaveAttribute('aria-selected', 'true');
   await expect(win.locator('[data-testid="settings-teamspace"][data-name="Genel"]')).toBeVisible();
   await owner.keyboard.press('Escape');

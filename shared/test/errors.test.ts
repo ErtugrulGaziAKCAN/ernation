@@ -26,19 +26,21 @@ describe('the error table', () => {
     expect(GOOGLE_REFUSALS).toContain('google-hata');
   });
 
-  it('has only codes the Worker answers with (passed to fail, errorBody, refuse or an ErrorCode parameter, or returned by the database model)', () => {
+  it('has only codes the Worker answers with (passed to fail, notionErrorResponse, errorBody, refuse or an ErrorCode parameter, or returned by the database model)', () => {
     // Read as text: the Worker's call sites, not any occurrence of the string. `refuse` is the page
     // room's restore refusal (worker/src/rooms/page-room.ts); the restore route answers its code with `fail`.
     const sources = import.meta.glob<string>('../../worker/src/**/*.ts', { query: '?raw', import: 'default', eager: true });
     expect(Object.keys(sources).length).toBeGreaterThan(10);
     const used = new Set<string>();
-    const call = /\b(?:fail\(\s*\d+\s*,|errorBody\(|refuse\(|optional\([^,()]+,[^,()]+,)\s*([^)]*)/g;
+    // `notionErrorResponse(status, code)` is the /v1 door's answer (worker/src/v1/errors.ts, Plan 7).
+    const call = /\b(?:fail\(\s*\d+\s*,|notionErrorResponse\(\s*\d+\s*,|errorBody\(|refuse\(|optional\([^,()]+,[^,()]+,)\s*([^)]*)/g;
     for (const text of Object.values(sources)) {
       for (const m of text.matchAll(call)) for (const c of m[1]!.matchAll(/'([a-z][a-z0-9_]*)'/g)) used.add(c[1]!);
     }
-    // The shared database and view models (shared/src/database, shared/src/views) return codes that the Worker passes on
-    // as a value (`fail(status, r.code)`), so they never appear there as literals: count its refusals.
-    const model = import.meta.glob<string>(['../src/database/**/*.ts', '../src/views/**/*.ts'], { query: '?raw', import: 'default', eager: true });
+    // The shared database, view and Notion models (shared/src/database, shared/src/views, shared/src/notion) and the body
+    // edit planner (shared/src/blocks/markdown-edit.ts, Plan 7 Task 4) return codes that the Worker passes on as a value
+    // (`fail(status, r.code)`), so they never appear there as literals: count its refusals.
+    const model = import.meta.glob<string>(['../src/database/**/*.ts', '../src/views/**/*.ts', '../src/notion/**/*.ts', '../src/blocks/markdown-edit.ts'], { query: '?raw', import: 'default', eager: true });
     expect(Object.keys(model).length).toBeGreaterThan(3);
     for (const text of Object.values(model)) {
       for (const m of text.matchAll(/\brefuse\(\s*'([a-z][a-z0-9_]*)'|\bcode: '([a-z][a-z0-9_]*)'/g)) used.add((m[1] ?? m[2])!);

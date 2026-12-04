@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_FILTER_GROUPS, runQuery, validateQuery, type Filter, type QueryCtx } from '../src/query';
+import { MAX_FILTER_GROUPS, runQuery, validateQuery, type Filter, type QueryCtx, type QueryRow } from '../src/query';
 import { MAX_TEXT_CHARS, type FType, type Schema } from '../src/database';
 import { FLAT_SCHEMA, HIDDEN_PAGE, ids, nums, qctx, QUERY_ROWS } from './fixtures/query-rows';
 
@@ -142,6 +142,67 @@ describe('date conditions', () => {
     expect(keep({ property: 'teslim01', condition: 'next_month' })).toEqual([1, 3, 5, 7]);
     expect(keep({ property: 'teslim01', condition: 'this_year' })).toEqual([1, 2, 3, 4, 5, 7]);
     expect(keep({ property: 'teslim01', condition: 'is_empty' })).toEqual([8, 9, 10, 11, 12]);
+  });
+});
+
+describe('instant precision (P7-R10/F3)', () => {
+  // Two rows edited five minutes apart; R1's date value is 10:00 Istanbul (07:00Z), R2's 10:10 UTC
+  // (a floating time reads as UTC), R3's a day.
+  const base = QUERY_ROWS[0]!;
+  const rows: QueryRow[] = [
+    { ...base, id: 'i1', edited_at: Date.parse('2026-12-01T10:00:00Z'), values: { teslim01: { start: '2026-12-01T10:00', end: null, tz: 'Europe/Istanbul' } } },
+    { ...base, id: 'i2', edited_at: Date.parse('2026-12-01T10:05:00Z'), values: { teslim01: { start: '2026-12-01T10:10', end: null, tz: null } } },
+    { ...base, id: 'i3', edited_at: Date.parse('2026-12-02T10:05:00Z'), values: { teslim01: { start: '2026-12-01', end: null, tz: null } } },
+  ];
+  const kept = (filter: unknown, ctx: QueryCtx = qctx()) => {
+    const v = validateQuery(FLAT_SCHEMA, { filter });
+    if (!v.ok) throw new Error(`filter refused: ${JSON.stringify(v)}`);
+    return runQuery(FLAT_SCHEMA, rows, v.query, ctx).entries.map((e) => e.row.id).sort();
+  };
+  const edited = (condition: string, value: unknown) => kept({ timestamp: 'last_edited_time', condition, value });
+
+  it('a timestamp filter with a time compares instants', () => {
+    expect(edited('on_or_after', '2026-12-01T10:03:00.000Z')).toEqual(['i2', 'i3']);
+    expect(edited('before', '2026-12-01T10:03:00.000Z')).toEqual(['i1']);
+    expect(edited('on_or_before', '2026-12-01T10:05:00.000Z')).toEqual(['i1', 'i2']);
+    expect(edited('after', '2026-12-01T10:05:00.000Z')).toEqual(['i3']);
+    expect(edited('equals', '2026-12-01T13:05:00+03:00')).toEqual(['i2']);
+    expect(edited('between', { start: '2026-12-01T09:59:00Z', end: '2026-12-01T10:01:00Z' })).toEqual(['i1']);
+    expect(kept({ timestamp: 'created_time', condition: 'on_or_after', value: '2026-11-02T09:00:00.000Z' })).toEqual(['i1', 'i2', 'i3']);
+  });
+
+  it('a timed date property value compares instants', () => {
+    const due = (condition: string, value: unknown) => kept({ property: 'teslim01', condition, value });
+    // 10:00 Istanbul is 07:00Z.
+    expect(due('before', '2026-12-01T07:30:00Z')).toEqual(['i1']);
+    expect(due('after', '2026-12-01T07:00:00Z')).toEqual(['i2']);
+    expect(due('on_or_after', '2026-12-01T10:10:00Z')).toEqual(['i2', 'i3']);
+    // A day value (i3) against an instant: the instant's day in the viewer's zone.
+    expect(due('equals', '2026-12-01T07:00:00.000Z')).toEqual(['i1', 'i3']);
+    expect(due('equals', '2026-12-01T20:00:00Z')).toEqual(['i3']);
+    expect(due('equals', '2026-12-01T22:00:00Z')).toEqual([]);
+  });
+
+  it('a date-only value keeps day semantics', () => {
+    expect(edited('on_or_after', '2026-12-01')).toEqual(['i1', 'i2', 'i3']);
+    expect(edited('equals', '2026-12-01')).toEqual(['i1', 'i2']);
+    expect(kept({ property: 'teslim01', condition: 'equals', value: '2026-12-01' })).toEqual(['i1', 'i2', 'i3']);
+    expect(kept({ property: 'teslim01', condition: 'after', value: '2026-11-30' })).toEqual(['i1', 'i2', 'i3']);
+  });
+
+  it('a time without a zone is UTC, with or without seconds, and fractions past milliseconds are read (as Notion reads them)', () => {
+    expect(edited('after', '2026-12-01T10:03:00')).toEqual(['i2', 'i3']);
+    expect(edited('after', '2026-12-01T10:03')).toEqual(['i2', 'i3']);
+    expect(edited('before', '2026-12-01T10:03')).toEqual(['i1']);
+    expect(kept({ property: 'teslim01', condition: 'equals', value: '2026-12-01T07:00' })).toEqual(['i1', 'i3']);
+    expect(edited('on_or_before', '2026-12-01T10:05:00.000999+00:00')).toEqual(['i1', 'i2']);
+    expect(edited('before', '2026-12-01T10:05:00.123456Z')).toEqual(['i1', 'i2']);
+  });
+
+  it('refuses a zone out of range and dates or times that do not exist', () => {
+    for (const value of ['2026-12-01T10:00:00+25:00', '2026-02-30T10:00:00Z', '2026-12-01T24:00:00Z', '2026-12-01T10:00:60']) {
+      expect(validateQuery(FLAT_SCHEMA, { filter: { timestamp: 'last_edited_time', condition: 'after', value } }), value).toMatchObject({ ok: false, code: 'invalid_filter' });
+    }
   });
 });
 

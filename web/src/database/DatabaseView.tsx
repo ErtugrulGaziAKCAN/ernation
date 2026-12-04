@@ -33,6 +33,7 @@ import { viewLabel } from './views/ViewTabs';
 import { ExportDialog } from '../io/ExportDialog';
 import { currentUser } from '../me';
 import './database.css';
+import { DatabaseDescription } from './DatabaseDescription';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
@@ -159,6 +160,9 @@ export function DatabaseView({
   const peekSource = useMemo((): PeekSource => ({ store, mode: () => store.getState().view?.open_in ?? 'side', root: () => viewRoot.current }), [store]);
   useEffect(() => registerPeekSource(peekSource), [peekSource]);
   const state = useDbState(store);
+  // People cells name the people the reader may not list (placeholders of the Notion import, people
+  // who left) from the answer's `people`; the pickers keep `ctx.users` (the listable set) only.
+  const viewCtx = useMemo((): CellCtx => ({ ...ctx, names: state.people }), [ctx, state.people]);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
   const shownView = state.view?.id ?? null;
   useLayoutEffect(() => {
@@ -318,6 +322,18 @@ export function DatabaseView({
     <DraftContext.Provider value={store.beginDraft}>
       <div ref={viewRoot} className={`db-view${embedded ? ' db-embedded' : ''}`} data-testid="database-view" data-database={embedded ? db : undefined}>
         {embedded && <EmbedHead db={db} title={title} viewName={link && state.view ? viewLabel(m, state.view) : null} />}
+        {/* Its description under the title (P7-R78): on the database's own page, and under an inline
+            database's title when it has one (P7-R92 F8); `edit`, unlocked and live edits it. */}
+        {(!embedded || !link) && (
+          <DatabaseDescription
+            db={db}
+            value={info.description}
+            canEdit={canEditSchema}
+            schemaVersion={info.schema_version}
+            offerAdd={!embedded}
+            onStale={() => void store.refresh({ schema: true })}
+          />
+        )}
         <Toolbar
           store={store}
           state={state}
@@ -366,7 +382,7 @@ export function DatabaseView({
         {version ? (
           <DatabasePreview version={version} />
         ) : state.view?.type === 'chart' ? (
-          <ChartView store={store} state={state} schema={info.schema} canEdit={canEditViews} ctx={ctx} />
+          <ChartView store={store} state={state} schema={info.schema} canEdit={canEditViews} ctx={viewCtx} />
         ) : state.view?.type === 'gallery' ? (
           <Gallery
             key={state.view.id}
@@ -375,7 +391,7 @@ export function DatabaseView({
             schema={info.schema}
             store={store}
             state={state}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             canEditView={canEditViews}
@@ -398,21 +414,21 @@ export function DatabaseView({
             state={state}
             schema={info.schema}
             properties={properties}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             canEditView={canEditViews}
             onOpenRow={openRow}
           />
         ) : state.view?.type === 'list' ? (
-          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={ctx} writable={live} canAddRows={canAddRows} onOpenRow={openRow} />
+          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={viewCtx} writable={live} canAddRows={canAddRows} onOpenRow={openRow} />
         ) : state.view?.type === 'calendar' ? (
           <CalendarView
             key={state.view.id}
             store={store}
             state={state}
             schema={info.schema}
-            ctx={ctx}
+            ctx={viewCtx}
             canEditView={canEditViews}
             canAddRows={canAddRows}
             writable={live}
@@ -422,7 +438,7 @@ export function DatabaseView({
           />
         ) : state.view?.type === 'form' ? (
           live ? (
-            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={ctx} />
+            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={viewCtx} />
           ) : null
         ) : (
           <Table
@@ -431,7 +447,7 @@ export function DatabaseView({
             schema={info.schema}
             store={store}
             state={state}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             edit={edit}

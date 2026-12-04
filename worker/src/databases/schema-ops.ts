@@ -31,6 +31,7 @@ import {
   TEMPLATE_TODAY,
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { guardWritable } from '../import/lock';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
@@ -70,7 +71,7 @@ const UNTITLED = 'Adsız';
 
 /** The HTTP status of a schema refusal (Task 1's codes). */
 export function schemaStatus(code: ErrorCode): number {
-  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked' || code === 'conversion_restricted' || code === 'schema_conflict') return 409;
+  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked' || code === 'conversion_restricted' || code === 'schema_conflict' || code === 'import_locked') return 409;
   if (code === 'property_not_found' || code === 'page_not_found') return 404;
   if (code === 'forbidden') return 403;
   return 400;
@@ -140,6 +141,8 @@ type Work = {
   title: string;
   trashed: boolean;
   locked: boolean;
+  /** The open Notion import run that made it (Plan 8 F6): its schema is read-only, a two-way partner included. */
+  import_run: string | null;
   /** The caller's rank on it (0 for databases read only as dependants). */
   r: number;
   version: number;
@@ -153,7 +156,10 @@ type Work = {
   touched: Set<string>;
 };
 
-type DbRead = { id: string; schema: string; views: string; layout: string | null; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
+type DbRead = {
+  id: string; schema: string; views: string; layout: string | null; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number;
+  import_run: string | null;
+};
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
 type RowRead = PageRowOut & { search_props?: string | null };
@@ -176,7 +182,7 @@ function workOf(d: DbRead): Work {
   const views = parse<View[]>(d.views, []);
   const layout = normalizeLayout(schema, parse<Record<string, unknown>>(d.layout ?? '{}', {}));
   return {
-    id: d.id, title: d.title, trashed: d.trashed_at !== null, locked: !!d.locked, r: d.r, version: d.version,
+    id: d.id, title: d.title, trashed: d.trashed_at !== null, locked: !!d.locked, import_run: d.import_run ?? null, r: d.r, version: d.version,
     before: { schema: JSON.stringify(schema), views: JSON.stringify(Array.isArray(views) ? views : []), layout: JSON.stringify(layout), layoutText: d.layout ?? '{}' },
     schema, views: Array.isArray(views) ? views : [], layout, touched: new Set(),
   };
@@ -276,7 +282,7 @@ export async function updateSchema(
   for (const t of newTargets) if (!UUID.test(t)) return refuse(404, 'page_not_found');
 
   const dbCols = (rank: string) =>
-    `d.page_id AS id, d.schema, d.views, d.layout, d.version, p.title, p.trashed_at, p.locked, ${rank} AS r`;
+    `d.page_id AS id, d.schema, d.views, d.layout, d.version, p.title, p.trashed_at, p.locked, p.import_run, ${rank} AS r`;
   const extra: D1PreparedStatement[] = [
     d1.prepare(`SELECT ${dbCols('0')}, d.uid_prefix, d.schema_version FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1`).bind(dbId),
     // Its relation targets and the new ones, with the caller's rank on each.
@@ -364,6 +370,8 @@ export async function updateSchema(
   if (!access || access.level === 'none' || access.page.trashed_at !== null) return refuse(404, 'page_not_found');
   const self = res[0]?.results[0] as DbRead | undefined;
   if (access.page.kind !== 'database' || !self) return refuse(400, 'not_a_database');
+  const locked = guardWritable(cache, [dbId], [], [access.page]);
+  if (locked) return locked;
   if (rankOf(access.level) < EDIT) return refuse(403, 'forbidden');
   if (access.page.locked) return refuse(409, 'page_locked');
   // Built on another schema (P4-R81, P4-R82: `schema_version`, which only a schema change moves):
@@ -521,6 +529,9 @@ export async function updateSchema(
   // of every schema change (P4-R83 I4). One the caller cannot see answers as one they only view,
   // whatever its lock (no oracle); its id is already in A's own schema.
   const others = written.filter((w) => w !== A);
+  // A database of the open import run is never changed by another's ops (Plan 8 F6: a partner, a repair, a rename).
+  const othersLocked = guardWritable(cache, others.map((w) => w.id), [], others);
+  if (othersLocked) return othersLocked;
   for (const w of others) if (w.r < EDIT) return refuse(403, 'forbidden');
   for (const w of others) if (w.locked) return refuse(409, 'page_locked');
 
@@ -805,12 +816,19 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       const name = freeName(A.schema, p.name);
       const config = { ...(p.config ?? {}) } as Record<string, unknown>;
       let partner: { target: Work; name: string } | null = null;
+      // A self relation named a partner: a second property of this database (P7-R78), made once
+      // this one is in place so the two names are checked against each other. Its own name names
+      // itself (a self-partner, as Notion's synced_property_name reads it back).
+      let selfPartner: string | null = null;
+      // A partner name only names a partner being made.
+      if (p.partner_name !== undefined && !(p.type === 'relation' && p.two_way === true)) stop('invalid_request');
       if (p.type === 'relation') {
         const target = relationTarget(ctx, config.target);
         config.partner = null;
         if (p.two_way) {
-          if (target === A) config.partner = id;
-          else partner = { target, name: partnerName(ctx, target, p.partner_name) };
+          if (target !== A) partner = { target, name: partnerName(ctx, target, p.partner_name) };
+          else if (p.partner_name === undefined || cleanName(p.partner_name) === name) config.partner = id;
+          else selfPartner = p.partner_name;
         }
       }
       if (p.type === 'unique_id') ctx.plan.numberRows = true;
@@ -821,6 +839,7 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
         const pid = addPartner(ctx, partner.target, partner.name, id);
         if (def.type === 'relation') def.config.partner = pid;
       }
+      if (selfPartner !== null && def.type === 'relation') def.config.partner = addSelfPartner(ctx, selfPartner, id);
       return;
     }
     case 'update': {
@@ -936,6 +955,7 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
 
 /** The other database a two-way partner changes in: `edit` on it (else forbidden), unlocked (else page_locked); P4-R83 I4. */
 function editableTarget(target: Work): void {
+  if (guardWritable(null, [], [], [target])) stop('import_locked');
   if (target.r < EDIT) stop('forbidden');
   if (target.locked) stop('page_locked');
 }
@@ -956,6 +976,22 @@ function addPartner(ctx: Ctx, target: Work, name: string, source: string): strin
 }
 
 /**
+ * Makes the separate partner of A's self relation `source`, named `wanted` (P7-R78: Notion's
+ * "Bağımlı Olduğu" ↔ "Bunu Bekleyen"): a relation of A to A, no limit, after A's other properties;
+ * its id. Its name is checked as any property name of A (taken → property_name_taken).
+ */
+function addSelfPartner(ctx: Ctx, wanted: string, source: string): string {
+  const { A } = ctx;
+  if (A.schema.properties.length >= 500) stop('property_limit', { max: 500 });
+  const name = freeName(A.schema, wanted);
+  const id = randomId();
+  A.schema.properties.push({ id, name, type: 'relation', config: { target: A.id, partner: source, limit: null } });
+  A.touched.add(id);
+  ctx.opTouched.add(id);
+  return id;
+}
+
+/**
  * Switches relation `prop` of A two-way (`on`) or one-way (Task 9b). The target needs what `add`
  * asks of it, with `add`'s answers: one the caller cannot see (or, switching on, one in the trash)
  * is not found whatever its state, so the answer never tells whether the relation was two-way (its
@@ -963,7 +999,8 @@ function addPartner(ctx: Ctx, target: Work, name: string, source: string): strin
  * on it (else forbidden) and unlocked (else page_locked), as P4-R83 I4 asks. Already so: nothing,
  * but a partner name for a partner already there is refused (it only names a partner being made).
  * On: the partner is made as `add` makes it (`partnerName`, `addPartner`: named after this
- * database, numbered when taken, or `wanted`; a self relation is its own partner) and takes the
+ * database, numbered when taken, or `wanted`; a self relation is its own partner, or with `wanted`
+ * a second property of this database, `addSelfPartner`) and takes the
  * stored links after the ops (`partnerValues`). Off: the partner property goes with its values, as in Notion (re-enabling
  * rebuilds it from this side's links, which stay); a self relation that is its own partner keeps
  * its values, now one-way.
@@ -974,11 +1011,18 @@ function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, wanted: string | un
   const target = prop.config.target === A.id ? A : ctx.work.get(prop.config.target);
   if (!target || target.r === 0 || (on && target.trashed)) return stop('page_not_found');
   if (on === (prop.config.partner !== null)) {
-    if (on && wanted !== undefined) stop('invalid_request');
+    // A partner name only names a partner being made, or the one it has (a read written back, P7-R92 F2).
+    if (on && wanted !== undefined && cleanName(wanted) !== partnerOf(ctx, A, prop)?.prop.name && !(prop.config.partner === prop.id && cleanName(wanted) === prop.name)) stop('invalid_request');
     return;
   }
   if (on) {
-    const partner = target === A ? prop.id : addPartner(ctx, target, partnerName(ctx, target, wanted), prop.id);
+    // A self relation is its own partner, or with a name a second property of A (P7-R78).
+    const partner =
+      target !== A
+        ? addPartner(ctx, target, partnerName(ctx, target, wanted), prop.id)
+        : wanted === undefined || cleanName(wanted) === prop.name
+          ? prop.id
+          : addSelfPartner(ctx, wanted, prop.id);
     prop.config = { ...prop.config, partner };
     ctx.plan.fills.add(prop.id);
   } else {

@@ -1,4 +1,4 @@
-import { isObj, type FullView, type InlineContent, type PropertyDef } from '@ernation/shared';
+import { INACCESSIBLE_PAGE, isObj, type FullView, type InlineContent, type PropertyDef } from '@ernation/shared';
 import { myAclsSql } from '../acl/acl';
 import { isRow } from '../databases/cache';
 import { exportRankSql, notTemplateSql } from './export';
@@ -10,8 +10,8 @@ export function exportable<R extends { template?: true }>(rows: R[]): R[] {
   return rows.filter(isRow);
 }
 
-/** "Erişilemeyen sayfa" in the export's language (the DO writes CSV cells itself). */
-export const INACCESSIBLE = { tr: 'Erişilemeyen sayfa', en: 'Inaccessible page' } as const;
+/** "Erişilemeyen sayfa" in the export's language (the DO writes CSV cells itself): the shared label (Plan 7 Task 2). */
+export const INACCESSIBLE = INACCESSIBLE_PAGE;
 
 /** The ids of the pages a rich text value mentions. */
 export function pageMentions(v: unknown): string[] {
