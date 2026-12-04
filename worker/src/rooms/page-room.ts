@@ -1,6 +1,8 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
-  type Block,
+  applyBlockEdits, blockRefs, blocksToMarkdown, copyFragment, editRefIds, exportBlocks, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP, hasPlaceholder, hasSubpageBlock,
+  markdownToBlocks, maskedMarkdown, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem,
+  swapRefBlocks, writeBlocks,
+  type Block, type ContentEdit, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
@@ -9,13 +11,17 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { visibleIdsStmt } from '../acl/acl';
+import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
+import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
+import { VISIBLE_SQL } from '../export/export';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
 const CHUNK = 1_048_576;
@@ -26,6 +32,11 @@ const CHUNK = 1_048_576;
  * a version restore can bring the page back.
  */
 export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
+
+/** The agents' share of a room (P7-R70): their content edits may use this much of its CPU… */
+export const ROOM_AGENT_BUDGET_MS = 2_000;
+/** …in this window; past it they get 429 `room_busy` with Retry-After. People's edits are never counted or refused. */
+export const ROOM_AGENT_WINDOW_MS = 10_000;
 
 /** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
 const SEED = 'seed';
@@ -48,6 +59,8 @@ const MAX_TRIES = 3;
 const TOO_BIG = /TOOBIG|too big/i;
 
 type Due = { flushed: boolean; snapshot: boolean };
+/** `force`: copy whenever the content changed; `snapshot`: snapshot now; `quiet`: the copy notifies no mention (a restore). */
+type RunOpts = { force?: boolean; snapshot?: boolean; quiet?: boolean };
 /**
  * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
  * failure: the alarm retries it with a backoff, `copyBackoff`, until it lands), `refused` (D1 can
@@ -79,12 +92,21 @@ export type WriteContentRequest = {
    * page); such blocks are dropped from what is written, never created.
    */
   foreignRefs?: string[];
+  /**
+   * Template content (a database template applied to a row, Plan 6 Task 6): the forced D1 copy
+   * notifies none of the mentions it brings, as a template used through "Yeni" (copied D1-side) does not.
+   */
+  quiet?: boolean;
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
   blocks?: unknown[];
   /** The user the write is attributed to. */
   actor: string;
+  /** An agent's write (an access token or an AI connection): it counts against the room's agent budget (P7-R70). */
+  agent?: boolean;
+  /** The agent connection the write came through (`t:…` / `o:…`): its mentions use that connection's budget (P7-C1, P7-R86). */
+  via?: string;
   /** Refuse with `page_conflict` when the content changed after this time (ms). */
   ifUnchangedSince?: number;
 };
@@ -92,26 +114,20 @@ export type WriteContentRequest = {
 export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
-  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
+  | { ok: false; code: 'room_busy'; retryAfter: number }
+  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' | 'hidden_placeholder_in_body' };
 
-/**
- * `blocks` without the ref blocks (`database` blocks with no `linkId`) of databases in `ids`, at
- * any depth (F13: an agent's write never creates the block of a database that is not a child of
- * the page); their children move up in their place.
- */
-function withoutRefs(blocks: Block[], ids: ReadonlySet<string>): Block[] {
-  const out: Block[] = [];
-  for (const b of blocks) {
-    const children = withoutRefs(b.children ?? [], ids);
-    if (b.type === 'database' && !b.props.linkId && ids.has(String(b.props.databaseId))) out.push(...children);
-    else out.push({ ...b, children });
-  }
-  return out;
-}
+export type { EditContentOptions, EditContentResult } from './edit-plan';
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
   if (origin && typeof origin === 'object' && 'uid' in origin && typeof origin.uid === 'string') return origin.uid;
+  return null;
+}
+
+/** The agent connection in a transaction origin (`{ uid, via }`: a token's or an AI's server-side write, P7-C1), else null. */
+function originVia(origin: unknown): string | null {
+  if (origin && typeof origin === 'object' && 'via' in origin && typeof origin.via === 'string') return origin.via;
   return null;
 }
 
@@ -217,25 +233,6 @@ const refuse = (code: RestoreRefusal): never => {
   throw new Refused(code);
 };
 
-/** Every block id in `blocks` and below. */
-function idsOf(blocks: Block[], into = new Set<string>()): Set<string> {
-  const stack = [...blocks];
-  while (stack.length > 0) {
-    const b = stack.pop()!;
-    into.add(b.id);
-    stack.push(...b.children);
-  }
-  return into;
-}
-
-/** `added` with new ids for blocks whose id the page already has (BlockNote ids are unique per document). */
-function freshIds(added: Block[], existing: Block[]): Block[] {
-  const taken = idsOf(existing);
-  if (taken.size === 0) return added;
-  const renew = (b: Block): Block => ({ ...b, id: taken.has(b.id) ? crypto.randomUUID() : b.id, children: b.children.map(renew) });
-  return added.map(renew);
-}
-
 /**
  * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
  * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
@@ -253,6 +250,8 @@ export class PageRoom extends YServer {
   recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
+  /** The agent connection of the socket whose message is applied (a token's, P7-C1), else null. */
+  editorVia: string | null = null;
   /** The in-memory cap of the document (tests set a small one). */
   maxDocBytes: number = ROOM_MAX_DOC_BYTES;
   /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
@@ -300,6 +299,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
+    // What the last landed D1 copy held of the body's references (rooms/refs.ts); none: unknown (a baseline).
+    sql.exec('CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -312,6 +313,9 @@ export class PageRoom extends YServer {
         at += c.data.byteLength;
       }
       Y.applyUpdate(this.document, state, LOAD);
+      // The body as the fragment it is, once (Plan 6 Task 4, M8): the first `getXmlFragment` makes a
+      // new instance of a loaded share, so every later walk up to the root reaches this one.
+      this.document.getXmlFragment(FRAGMENT);
       this.docBytes = state.byteLength;
       this.grownBytes = 0;
       // Nothing pending may survive a load: Yjs would send it to every client in the room's state,
@@ -348,6 +352,9 @@ export class PageRoom extends YServer {
       const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
       if (blocks === null) throw new TypeError('not blocks');
       writeBlocks(this.document, blocks, 'replace', SEED);
+      // The seed's mentions were there before this room (a copy, a template): they notify nobody. Its
+      // links are written by the first copy (`pages: []`), as a copy made D1-side may lack them.
+      this.saveRefs({ pages: [], users: blockRefs(blocks, this.name).users.map((u) => `${u.block}:${u.user}`) });
     } catch (e) {
       this.warnOnce('ROOM_SEED_REJECTED', errorKind(e));
       writeBlocks(this.document, [], 'replace', SEED);
@@ -376,6 +383,8 @@ export class PageRoom extends YServer {
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
       if (origin === THREAD_OP) return;
       const uid = this.editor ?? originUid(origin);
+      // Who wrote, with the agent connection it came through: their mentions use its budget (P7-C1).
+      const via = this.editor !== null ? this.editorVia : originVia(origin);
       const now = Date.now();
       const c = this.clock;
       c.d1Dirty = true;
@@ -383,6 +392,8 @@ export class PageRoom extends YServer {
       if (uid !== null) {
         c.lastEditBy = uid;
         if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
+        const writer = writerKey(uid, via);
+        if (!c.flushActors.includes(writer)) c.flushActors.push(writer);
       }
       c.snapFirstAt ??= now;
     });
@@ -759,10 +770,12 @@ export class PageRoom extends YServer {
       }
     }
     this.editor = connectionUid(connection);
+    this.editorVia = identityOf(connection)?.via ?? null;
     try {
       super.handleMessage(connection, message);
     } finally {
       this.editor = null;
+      this.editorVia = null;
     }
     // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
     // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
@@ -904,18 +917,18 @@ export class PageRoom extends YServer {
    * big sets the "too large" state. A failed snapshot is retried one flush interval later and
    * given up after the third failure in a row. Public for tests and later tasks.
    */
-  async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+  async runDue(now: number, opts: RunOpts = {}): Promise<Due> {
     const { flushed, snapshot } = await this.queueRun(now, opts);
     return { flushed, snapshot };
   }
 
-  private queueRun(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private queueRun(now: number, opts: RunOpts): Promise<Run> {
     const run = this.running.then(() => this.runDueNow(now, opts));
     this.running = run.catch(() => {});
     return run;
   }
 
-  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private async runDueNow(now: number, opts: RunOpts): Promise<Run> {
     if (this.purged) return NOTHING;
     if (this.localDirty) this.saveLocal();
     const c = this.clock;
@@ -939,13 +952,18 @@ export class PageRoom extends YServer {
       c.d1Dirty = false;
       c.flushedAt = now;
       const covered = this.updates;
-      const statements = c.seedRejected ? null : this.d1Copy(db);
-      if (statements === null) {
+      // The editors of this window: back into the clock unless the copy lands (F19).
+      const actors = c.flushActors;
+      c.flushActors = [];
+      const prevRefs = this.refState();
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true);
+      if (out === null) {
         tooLarge = true;
         copy = 'refused';
       } else {
         try {
-          await db.batch(statements);
+          await db.batch(out.statements);
+          if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -972,6 +990,7 @@ export class PageRoom extends YServer {
           }
         }
       }
+      if (!flushed) c.flushActors = [...new Set([...actors, ...c.flushActors])];
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -1036,11 +1055,15 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
+   * when `quiet`) ride in the same batch; `refs` is what to store once it landed.
    */
-  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean): { statements: D1PreparedStatement[]; refs: RefState } | null {
     let statements: D1PreparedStatement[];
+    let blocks: Block[];
     try {
-      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+      blocks = readBlocks(this.document);
+      statements = flushStatements(db, this.name, blocks, this.clock);
     } catch (e) {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return null;
@@ -1049,7 +1072,19 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    return statements;
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
+    return { statements: [...statements, ...refs.statements], refs: refs.next };
+  }
+
+  /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
+  private refState(): RefState {
+    const row = this.ctx.storage.sql.exec<{ json: string }>('SELECT json FROM refs WHERE id = 1').toArray()[0];
+    return row ? (JSON.parse(row.json) as RefState) : null;
+  }
+
+  private saveRefs(refs: RefState): void {
+    if (refs === null) this.ctx.storage.sql.exec('DELETE FROM refs');
+    else this.ctx.storage.sql.exec('INSERT INTO refs (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(refs));
   }
 
   /**
@@ -1092,10 +1127,25 @@ export class PageRoom extends YServer {
     await this.setName(req.pageId);
     if (this.purged) return { ok: false, code: 'page_not_found' };
     if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+    if (req.agent === true) {
+      const busy = this.agentBusy();
+      if (busy !== null) return { ok: false, code: 'room_busy', retryAfter: busy };
+      const at = this.budgetNow();
+      const t0 = performance.now();
+      try {
+        return await this.writeContentNow(req);
+      } finally {
+        this.chargeAgent(at, performance.now() - t0, { mode: 'replace', markdown: req.markdown ?? '' });
+      }
+    }
+    return this.writeContentNow(req);
+  }
+
+  private async writeContentNow(req: WriteContentRequest): Promise<WriteContentResult> {
     if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
       return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
     }
-    const origin = { uid: req.actor };
+    const origin = { uid: req.actor, ...(req.via ? { via: req.via } : {}) };
     let apply: () => void;
     if (req.mode === 'swap_ref') {
       const ref = req.ref;
@@ -1144,6 +1194,8 @@ export class PageRoom extends YServer {
         blocks = parseBlocks(req.blocks);
       } else blocks = null;
       if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+      // A hidden reference's placeholder (a masked read's) stands for nothing here: never stored (P7-R63).
+      if (hasPlaceholder(blocks)) return { ok: false, code: 'hidden_placeholder_in_body' };
       if (Array.isArray(req.foreignRefs) && req.foreignRefs.length > 0) blocks = withoutRefs(blocks, new Set(req.foreignRefs));
       let current: Block[] = [];
       if (req.mode === 'append') {
@@ -1166,7 +1218,7 @@ export class PageRoom extends YServer {
       apply();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
-      const { copy } = await this.queueRun(Date.now(), { force: true });
+      const { copy } = await this.queueRun(Date.now(), { force: true, quiet: req.quiet === true });
       if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
       if (copy === 'refused') {
         if (this.updates === mark) undo.undo();
@@ -1176,6 +1228,160 @@ export class PageRoom extends YServer {
       // success only if that copy landed and covered the write (it may have failed or been refused).
       if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return { ok: false, code: 'content_save_retry' };
       return { ok: true, editedAt };
+    } finally {
+      undo.destroy();
+    }
+  }
+
+  /**
+   * An edit of the body from outside an open editor that leaves the rest of it alone (Plan 7 Task
+   * 4, P7-R24/F17; MCP update-page, PATCH /v1/pages/:id/markdown): `insert` (new top-level blocks
+   * at an anchor), `update` (matched text spliced in place, so block ids, marks outside the range
+   * and comment marks stay) or `replace` (the whole body). In the room's run queue, as a restore:
+   * 1. what the writer `by` sees of the pages the body and the edit name is read from D1 once
+   *    (`visibleIdsStmt`): anchors and matches run on the body as they may see it, hidden
+   *    references come back only through their placeholders, and a new reference to a page they
+   *    cannot see is refused (`content_reference_changed`, markdown-edit.ts);
+   * 2. the refusals `writeContent` gives: a frozen room, `page_conflict` (with the current markdown
+   *    as the writer may see it), `content_too_large`, `invalid_content` (writeContent's block
+   *    validation: BlockNote's structure, Plan 6 button templates), `page_content_full`; an inline
+   *    database tag of a database in `foreignRefs` is dropped (F13);
+   * 3. one Yjs transaction with origin `{ uid }` (connected editors get it live; the `threads` map is
+   *    never touched) and the D1 copy at once, with `writeContent`'s answers when it fails.
+   * The caller uses a plain stub; the room names itself from `opts.pageId`.
+   */
+  async editContent(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
+    const own = this.ctx.id.name;
+    if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return editRefused(404, 'page_not_found');
+    await this.setName(opts.pageId);
+    const run = this.running.then(() => this.editNow(edit, by, opts));
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  private async editNow(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
+    if (this.purged) return editRefused(404, 'page_not_found');
+    if (this.clock.seedRejected) return editRefused(409, 'page_content_frozen');
+    // An agent's edit waits while agents' edits used the room's CPU budget (P7-R70); people never do.
+    const busy = by.agent ? this.agentBusy() : null;
+    if (busy !== null) return { ok: false, status: 429, code: 'room_busy', params: { seconds: busy }, retryAfter: busy };
+    const started = this.budgetNow();
+    // The synchronous stretches of the edit (not the D1 waits): what it cost the room's CPU, as far as the clock shows.
+    const meter = { from: performance.now(), ms: 0 };
+    try {
+      return await this.editPlanned(edit, by, opts, meter);
+    } finally {
+      if (by.agent) this.chargeAgent(started, meter.ms, edit);
+    }
+  }
+
+  /** The clock of the agents' edit budget (tests set a fake one). */
+  budgetNow: () => number = () => Date.now();
+  /** The room CPU an agent's edit is charged (tests set a fixed one): see `chargeAgent`. */
+  editCostMs: ((stateBytes: number, edit: ContentEdit) => number) | null = null;
+  /** Agents' edits in the budget window: when and how many ms each was charged. */
+  private agentEdits: { at: number; ms: number }[] = [];
+
+  /** Seconds until an agent's edit may run again, or null when it may run now (more than ROOM_AGENT_BUDGET_MS used in ROOM_AGENT_WINDOW_MS refuses it). */
+  private agentBusy(): number | null {
+    const now = this.budgetNow();
+    this.agentEdits = this.agentEdits.filter((e) => e.at + ROOM_AGENT_WINDOW_MS > now);
+    let used = this.agentEdits.reduce((n, e) => n + e.ms, 0);
+    if (used <= ROOM_AGENT_BUDGET_MS) return null;
+    // The time the window must move on for what is left to fit the budget again.
+    let until = now;
+    for (const e of this.agentEdits) {
+      if (used <= ROOM_AGENT_BUDGET_MS) break;
+      used -= e.ms;
+      until = e.at + ROOM_AGENT_WINDOW_MS;
+    }
+    return Math.max(1, Math.ceil((until - now) / 1000));
+  }
+
+  /**
+   * Charges an agent's edit: the CPU measured over its synchronous work where the clock moves (it
+   * does not inside a Worker or DO request), and at least the cost the room's size predicts from the
+   * room bench (worker/bench/room-cpu.mjs: about 40 ms per MB of Yjs state for a read, a plan, an
+   * apply and the D1 copy's statements).
+   */
+  private chargeAgent(at: number, measured: number, edit: ContentEdit): void {
+    const bytes = this.docBytes + this.grownBytes;
+    const predicted = this.editCostMs ? this.editCostMs(bytes, edit) : 5 + (40 * bytes) / 1_048_576;
+    this.agentEdits.push({ at, ms: Math.max(measured, predicted) });
+  }
+
+  private async editPlanned(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
+    const lap = () => {
+      const t = performance.now();
+      meter.ms += t - meter.from;
+      meter.from = t;
+    };
+    const markdown = edit.mode === 'update' ? null : edit.markdown;
+    if (typeof markdown === 'string' && markdown.length > MAX_MARKDOWN_CHARS) return editRefused(413, 'content_too_large', { max: MAX_MARKDOWN_CHARS });
+    let current: Block[];
+    try {
+      current = readBlocks(this.document);
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return editRefused(409, 'page_content_frozen');
+    }
+    const read = this.updates;
+    // 1. The writer's view: the pages the body and the edit name, one D1 read.
+    const ids = [...new Set([...refIdsOf(current, opts.origin), ...editRefIds(edit, opts.origin)])];
+    let seen = new Set<string>();
+    lap();
+    if (ids.length > 0) {
+      try {
+        // An agent (a token or AI connection) sees no template content (P7-R68): it is a missing page.
+        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string }>()).results.map((r) => r.id));
+      } catch (e) {
+        this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
+        return editRefused(503, 'content_save_retry');
+      }
+    }
+    meter.from = performance.now();
+    // A page named only after the read (someone typed it meanwhile) reads as hidden: fail closed.
+    const view: RefView = { visible: (id) => seen.has(id), origin: opts.origin, lang: opts.lang === 'en' ? 'en' : 'tr' };
+    if (this.purged) return editRefused(404, 'page_not_found');
+    // 2. From here on nothing awaits until the transaction: the document as it is now (read again
+    // only when someone wrote while D1 answered).
+    if (this.updates !== read) {
+      try {
+        current = readBlocks(this.document);
+      } catch (e) {
+        this.warnOnce('ROOM_INVALID', errorKind(e));
+        return editRefused(409, 'page_content_frozen');
+      }
+    }
+    if (opts.ifUnchangedSince !== undefined && this.clock.lastEditAt > opts.ifUnchangedSince) {
+      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
+    }
+    const plan = planContentEdit(current, edit, view, opts.foreignRefs);
+    lap();
+    if (!plan.ok) {
+      // A refusal over the references comes with the body as the writer may see it: a stale read (D1 trails the room) merges into it (P7-R67).
+      if (plan.code === 'content_reference_changed') return { ...plan, params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
+      return plan;
+    }
+    const { ops, result, warnings } = plan;
+    if (ops !== null && ops.every((op) => op.op === 'insert' && op.blocks.length === 0)) return { ok: true, edited_at: this.clock.lastEditAt, warnings };
+    // 3. One transaction, then D1 at once.
+    const origin = { uid: by.id, ...(by.connection ? { via: by.connection } : {}) };
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    try {
+      if (ops !== null) applyBlockEdits(this.document, ops, origin);
+      else writeBlocks(this.document, result, 'replace', origin);
+      lap();
+      const mark = this.updates;
+      const editedAt = this.clock.lastEditAt;
+      const { copy } = await this.runDueNow(Date.now(), { force: true });
+      if (copy === 'retrying') return editRefused(503, 'content_save_retry');
+      if (copy === 'refused') {
+        if (this.updates === mark) undo.undo();
+        return editRefused(413, 'page_content_full');
+      }
+      if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return editRefused(503, 'content_save_retry');
+      return { ok: true, edited_at: editedAt, warnings };
     } finally {
       undo.destroy();
     }
@@ -1274,7 +1480,11 @@ export class PageRoom extends YServer {
     const before = Y.encodeStateAsUpdate(this.document);
     const frozen = c.seedRejected;
     const clockBefore = Y.getState(this.document.store, this.document.clientID);
-    copyFragment(old, this.document, origin);
+    // The restored marks follow the threads as they are now, in the same transaction (N5).
+    this.document.transact(() => {
+      copyFragment(old, this.document, origin);
+      reconcileMarks(this.document);
+    }, origin);
     old.destroy();
     const mark = this.updates;
     const editedAt = c.lastEditAt;
@@ -1303,7 +1513,10 @@ export class PageRoom extends YServer {
       // the version of step 1) and refuse.
       const back = new Y.Doc();
       Y.applyUpdate(back, before);
-      copyFragment(back, this.document, origin);
+      this.document.transact(() => {
+        copyFragment(back, this.document, origin);
+        reconcileMarks(this.document);
+      }, origin);
       back.destroy();
       this.saveLocal();
       refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');
@@ -1320,8 +1533,8 @@ export class PageRoom extends YServer {
       c.seedRejected = false;
       this.thaw();
     }
-    // 4. D1 at once.
-    const { copy } = await this.runDueNow(Date.now(), { force: true });
+    // 4. D1 at once. The restored text's mentions are old: they notify nobody (its links are written).
+    const { copy } = await this.runDueNow(Date.now(), { force: true, quiet: true });
     if (copy === 'retrying') refuse('content_save_retry');
     if (copy === 'refused') refuse('page_content_full');
     return { editedAt, state };
@@ -1423,6 +1636,7 @@ export class PageRoom extends YServer {
       full_width: meta.full_width === true,
       comments_top: meta.comments_top === 'off' ? 'off' : 'show',
       comments_inline: meta.comments_inline === 'minimal' ? 'minimal' : 'margin',
+      backlinks: meta.backlinks === 'expanded' || meta.backlinks === 'off' ? meta.backlinks : 'popover',
     });
     this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
     this.broadcastCustomMessage(message);
@@ -1471,6 +1685,42 @@ export class PageRoom extends YServer {
     if (this.loaded) this.ctx.abort(ROOM_RESET);
     this.purged = false;
   }
+
+  /**
+   * Version `vid` of page `pageId` as markdown for reader `uid` (MCP get-version, Plan 7 Task 7):
+   * a reference to a page they cannot see says only "Erişilemeyen sayfa" / "Inaccessible page"
+   * (`lang`), with no id, title or address (exportBlocks, Plan 6 F1); pages and files they see are
+   * absolute addresses on `origin`. Read in this object (the Yjs decode of a large version would not
+   * fit a Worker's 10 ms); it uses neither the room's document nor its name, so a plain stub
+   * (`roomStub`) calls it without loading the room. Two D1 calls (the version, the visible ids).
+   */
+  async versionMarkdown(pageId: string, vid: string, uid: string, origin: string, lang: 'tr' | 'en'): Promise<{ ok: true; markdown: string; at: number } | { ok: false; code: 'version_not_found' }> {
+    const db = this.roomEnv.DB;
+    const row = await db.prepare(`SELECT snapshot, at FROM history WHERE id = ?1 AND page_id = ?2 AND format = 'yjs'`).bind(vid, pageId)
+      .first<{ snapshot: ArrayBuffer | number[]; at: number }>();
+    if (!row) return { ok: false, code: 'version_not_found' };
+    const old = new Y.Doc();
+    let blocks: Block[];
+    try {
+      Y.applyUpdate(old, await gunzip(blobBytes(row.snapshot)));
+      blocks = readBlocks(old);
+    } catch (e) {
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      return { ok: false, code: 'version_not_found' };
+    } finally {
+      old.destroy();
+    }
+    const ids = refIds(blocks);
+    let seen = new Set<string>();
+    if (ids.length > 0) {
+      const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ids), uid).first<{ j: string }>();
+      seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
+    }
+    const shown = exportBlocks(blocks, {
+      origin, visible: (id) => seen.has(id), pagePath: () => null, databasePath: () => null, filePath: () => null, inaccessible: INACCESSIBLE_PAGE[lang],
+    });
+    return { ok: true, markdown: blocksToMarkdown(shown), at: row.at };
+  }
 }
 
 /** The error a reset room's purge call answers with once its storage is empty (PageRoom.purge `reset`). */
@@ -1486,6 +1736,8 @@ export type PageMeta = {
   cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
   /** Page comment options (Plan 6 Task 3, F39): the discussion above the body, inline comments in the margin or minimal. */
   comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+  /** How the page shows its backlinks (Plan 6 Task 6, F39). */
+  backlinks?: 'expanded' | 'popover' | 'off';
 };
 
 /**

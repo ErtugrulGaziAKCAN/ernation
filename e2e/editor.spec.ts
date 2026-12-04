@@ -204,6 +204,47 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await third.close();
 });
 
+test('two tabs of one browser on a page: one types offline and closes; the other leaving the page sends those edits, never deletes them (P6-R75)', async () => {
+  const id = await newPage('İki sekme');
+  const roomHas = async (text: string) =>
+    (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content.includes(text);
+  // Tab A and tab B share the page's device copy (one IndexedDB database per account and page).
+  const a = await memberCtx.newPage();
+  watch(a, 'member');
+  const b = await memberCtx.newPage();
+  watch(b, 'member');
+  await open(a, id);
+  await open(b, id);
+  await typeAtEnd(a, 'Önce.');
+  await expect.poll(() => roomHas('Önce.')).toBe(true);
+  await expect(bodyOf(b)).toContainText('Önce.');
+  // B types offline and its window closes (the browser asks; the edit stays in the device copy).
+  await memberCtx.setOffline(true);
+  await expect(b.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(b, ' B çevrimdışı yazdı.');
+  await b.waitForTimeout(500);
+  const asked = new Promise<string>((resolve) => b.once('dialog', (d) => (resolve(d.type()), void d.accept())));
+  const closed = b.waitForEvent('close');
+  await b.close({ runBeforeUnload: true });
+  expect(await asked).toBe('beforeunload');
+  await closed;
+  // Back online, A (which never had B's edit in its document) leaves the page inside the app: its
+  // room reads the copy again before it goes, so B's edit reaches the room instead of being deleted.
+  await memberCtx.setOffline(false);
+  await expect(a.getByTestId('room-reconnecting')).toHaveCount(0, { timeout: 15_000 });
+  await a.keyboard.press('Control+KeyT');
+  await expect(editorOf(a)).toHaveCount(0);
+  await expect.poll(() => roomHas('B çevrimdışı yazdı.'), { timeout: 15_000 }).toBe(true);
+  // Delivered: the copy is gone and nothing is marked unsynced.
+  await expect
+    .poll(() => a.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id), { timeout: 10_000 })
+    .toEqual([]);
+  await expect
+    .poll(() => a.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.'))), { timeout: 10_000 })
+    .toEqual([]);
+  await a.close();
+});
+
 test('Style Serif and Small text apply for both people without reload', async () => {
   const id = await newPage('Stilli sayfa');
   await open(owner, id);

@@ -38,6 +38,12 @@ function writeMarker(uid: string, ids: Set<string>) {
   }
 }
 
+/**
+ * Whether account `uid`'s marker names page `pageId`: a window closed before the room confirmed
+ * that page's edits, so its local copy may hold some (live-rooms.ts takes the mark over).
+ */
+export const storedUnsynced = (uid: string, pageId: string) => readMarker(uid).has(pageId);
+
 /** The signed-in account (its marker and local copies). */
 export function setUnsyncedOwner(uid: string | null) {
   owner = uid;
@@ -62,6 +68,21 @@ export function markUnsynced(pageId: string, state: { pending: boolean; atRisk: 
   version++;
   for (const l of [...listeners]) l();
 }
+
+/**
+ * The window goes away (closed, reloaded): the pages this tab still holds marks for are written to
+ * the marker again. The mark is one per page for every tab of the browser, and another tab done with
+ * the same page (its room confirmed and read the shared copy again) may have cleared it after this
+ * tab marked it; this tab's later edits in that copy would then be deleted unsent at the next start.
+ */
+export function onPageHide() {
+  if (!owner || marked.size === 0) return;
+  const marker = readMarker(owner);
+  const before = marker.size;
+  for (const id of marked) marker.add(id);
+  if (marker.size !== before) writeMarker(owner, marker);
+}
+if (typeof window !== 'undefined') window.addEventListener('pagehide', onPageHide);
 
 /** Whether page `pageId` (or any page, without one) has unsynced edits while its room is not connected. */
 export const hasUnsynced = (pageId?: string | null) => (pageId ? pages.has(pageId) : pages.size > 0);

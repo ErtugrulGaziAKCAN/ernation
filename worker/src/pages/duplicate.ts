@@ -57,9 +57,10 @@ import { teamspaceWriteSql, templateRoomOfParentStmt, UNDER_TEMPLATE_SQL } from 
 /**
  * Pages (rows included) one duplicate copies at most: the largest measured count whose writes stay
  * at or under 10,000 D1 rows with a body to rewrite and a file on every page (P4-R21, P4-R73 I4;
- * spec §12, worker/test/page-duplicate.test.ts).
+ * spec §12, worker/test/page-duplicate.test.ts). 700 since Plan 7 Task 6 (P7-R85): each copied page
+ * also enters pages_recent (0031), and 750 pages wrote 10,501 rows.
  */
-export const DUPLICATE_MAX_PAGES = 750;
+export const DUPLICATE_MAX_PAGES = 700;
 /** Files on a full shard a duplicate streams to another shard at most (each is a Files read and write; P4-R12, P4-R73 I5). */
 export const DUPLICATE_MAX_STREAMED_FILES = 5;
 /** Body bytes (every copied body column, UTF-8) one duplicate adds to D1 at most (P4-R73 I4). */
@@ -709,6 +710,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
         return [p.id, e];
       });
       const out = [...chunks(entries)].map((chunk) => d1.prepare(copyPagesSql(mark)).bind(chunk, by.id, now));
+      for (const chunk of chunks(entries)) out.push(d1.prepare(copyLinksSql(mark)).bind(chunk));
       for (const chunk of chunks(copies.map((c) => [c.from, { id: c.id, schema: JSON.stringify(c.schema) }] as [string, unknown]))) {
         out.push(
           d1.prepare(
@@ -790,7 +792,7 @@ export function copyValues(
  * templates stay templates; every other page is 0 (a row's own duplicate is rows.ts `commit`'s).
  */
 export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, locked, title, search_title, search_body,
-    search_props, icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width, comments_top, comments_inline,
+    search_props, icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width, comments_top, comments_inline, backlinks,
     created_by, created_at, edited_by, edited_at, content_edited_at, content_edited_by, under_row, unique_num, props_edited_at, dbv, template, under_template)
   SELECT j.value ->> '$.id', j.value ->> '$.parent', s.parent_kind, s.kind, s.space_kind, s.space_id, j.value ->> '$.acl', s.perm_custom, 0,
     COALESCE(j.value ->> '$.title', s.title), CASE WHEN json_type(j.value, '$.title') IS NULL THEN s.search_title ELSE j.value ->> '$.st' END, s.search_body,
@@ -798,11 +800,18 @@ export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id
     CASE WHEN json_type(j.value, '$.icon') IS NULL THEN s.icon ELSE j.value ->> '$.icon' END,
     CASE WHEN json_type(j.value, '$.cover') IS NULL THEN s.cover ELSE j.value ->> '$.cover' END,
     COALESCE(j.value ->> '$.pos', s.position), CASE WHEN s.kind = 'row' THEN j.value ->> '$.props' END, NULL,
-    s.content_json, s.content_md, s.content_text, s.font, s.small_text, s.full_width, s.comments_top, s.comments_inline,
+    s.content_json, s.content_md, s.content_text, s.font, s.small_text, s.full_width, s.comments_top, s.comments_inline, s.backlinks,
     ?2, ?3, ?2, ?3, CASE WHEN s.content_json IS NOT NULL THEN ?3 END, CASE WHEN s.content_json IS NOT NULL THEN ?2 END,
     s.under_row, s.unique_num, CASE WHEN s.kind = 'row' THEN ?3 END, CASE WHEN s.kind = 'row' THEN 1 ELSE 0 END, s.template,
     COALESCE(j.value ->> '$.ut', 0)
   FROM json_each(?1) j JOIN pages s ON s.id = j.key WHERE ${where}`;
+
+/**
+ * The copies' backlinks (Plan 6 Task 6): each copy links where its source does (the body is copied
+ * as it is; mentions keep naming the same pages). ?1 is copyPagesSql's JSON object (source → `{ id }`).
+ */
+export const copyLinksSql = (where: string) =>
+  `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.value ->> '$.id', l.to_id FROM json_each(?1) j JOIN page_links l ON l.from_id = j.key WHERE ${where}`;
 
 /**
  * What Workspace.duplicatePages answers (JSON): the copy, and where it is; `rewrite_incomplete`
@@ -852,9 +861,9 @@ export async function duplicatePages(
   if (root.kind === 'row') return { row: true };
   const locked = guardWritable(store, [], [], [root]);
   if (locked) return locked;
+  // A copy inside a template's tree is template content (P6-R68): for an agent no such page (P7-R68).
+  if (root.under_tpl && by.connection) return refuse(404, 'page_not_found');
   if (!root.can) return refuse(403, 'forbidden');
-  // A copy inside a template's tree is template content (P6-R68): never an agent's.
-  if (root.under_tpl && by.connection) return refuse(403, 'account_session_required');
   if (opts.after != null && root.prev === null) return refuse(400, 'invalid_position');
   const sub = (subRes?.results ?? []) as SubRow[];
   if (sub.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -960,6 +969,7 @@ export async function duplicatePages(
     ).bind(JSON.stringify({ [rootId]: rootEntry[1] }), by.id, now, rootId),
   ];
   for (const chunk of chunks(entries.filter(([id]) => id !== rootId))) stmts.push(d1.prepare(insert(MARK)).bind(chunk, by.id, now));
+  for (const chunk of chunks(entries)) stmts.push(d1.prepare(copyLinksSql(MARK)).bind(chunk));
   if (dbIds.length) {
     const dbs = dbIds.map((id) => [id, { id: map.get(id)!, schema: JSON.stringify(copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!)) }] as [string, unknown]);
     for (const chunk of chunks(dbs)) {

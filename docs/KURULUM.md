@@ -61,7 +61,10 @@ Değerleri komut sorduğunda kendi terminalinize yapıştırın:
 npx wrangler secret put GOOGLE_CLIENT_ID --config worker/wrangler.jsonc
 npx wrangler secret put GOOGLE_CLIENT_SECRET --config worker/wrangler.jsonc
 npx wrangler secret put BOOTSTRAP_SECRET --config worker/wrangler.jsonc   # uzun, rastgele bir değer; yalnız ilk sahip daveti için
+npx wrangler secret put FILE_URL_SECRET --config worker/wrangler.jsonc    # en az 32 karakter, rastgele; imzalı dosya adreslerinin anahtarı
 ```
+
+`FILE_URL_SECRET`, AI araçlarının ve `/v1`'in verdiği bir saatlik imzalı dosya adreslerini (`/api/files/…?exp=…&sig=…`, kimliksiz indirilebilir) imzalar. Tanımlı değilken üretim adresi imzalı adres vermez ve hiçbirini kabul etmez (`get-file-download-urls`, `create-attachment` ve `/v1` dosya nesneleri 503 `file_urls_unavailable` döner); yalnız geliştirme adresleri (`localhost`, `*.localhost`, `*.test`) depodaki geliştirme anahtarını kullanır. Değeri değiştirmek verilmiş bütün imzalı adresleri hemen geçersiz kılar.
 
 ## 4. İlk dağıtım ve çalışma alanı sahibi
 

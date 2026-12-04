@@ -6,7 +6,7 @@ import type { AuthUser } from '../src/auth/session';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { runTool } from '../src/mcp/tools';
-import { searchAclSql } from '../src/search/search';
+import { listRecent, searchAclSql, searchPages } from '../src/search/search';
 import { flushStatements } from '../src/rooms/flush';
 import type { RoomClock } from '../src/rooms/schedule';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
@@ -372,6 +372,27 @@ describe('filters, sorts and paging', () => {
     expect(idsOf(await find(member, { q: 'kavanoz', in: [root], sort: 'edited_desc' }))).toEqual([grandchild, child, root]);
   });
 
+  it("kinds ['database'] returns only databases (every path: best, filtered, sorted, in), and listRecent lists the visible ones newest first", async () => {
+    const ts = await createTeamspace(owner, 'Tür alanı', 'open');
+    const root = await insertPage({ title: 'Türlü kök', createdBy: owner.id, teamspace: ts });
+    const page = await insertPage({ title: 'Türlü sayfa', createdBy: owner.id, parent: root });
+    const { id: db } = await newDb(owner, 'Türlü tablo', [], [[member, 'view']], { parent: root });
+    const [row] = await rows(owner, db, [{ title: 'Türlü satır' }]);
+    const hiddenDb = (await newDb(owner, 'Türlü gizli tablo', [])).id;
+    const me: AuthUser = { id: member.id, email: 'm@search.test', name: 'M', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'session' };
+    const ids = async (input: Record<string, unknown>) => (JSON.parse(await searchPages(e.DB, me, { q: 'turlu', ...input }, 'rest', ORIGIN)) as SearchResult).results.map((r) => r.id);
+    expect(new Set(await ids({}))).toEqual(new Set([root, page, db, row!.id]));
+    expect(await ids({ kinds: ['database'] })).toEqual([db]);
+    expect(await ids({ kinds: ['database'], created_by: [owner.id] })).toEqual([db]);
+    expect(await ids({ kinds: ['database'], sort: 'edited_desc' })).toEqual([db]);
+    expect(await ids({ kinds: ['database'], in: [root] })).toEqual([db]);
+    expect(new Set(await ids({ kinds: ['page', 'row'] }))).toEqual(new Set([root, page, row!.id]));
+    const recent = JSON.parse(await listRecent(e.DB, me, { kinds: ['database'], limit: 50 })) as { results: { id: string; kind: string }[] };
+    expect(recent.results.every((r) => r.kind === 'database')).toBe(true);
+    expect(recent.results.map((r) => r.id)).toContain(db);
+    expect(recent.results.map((r) => r.id)).not.toContain(hiddenDb);
+  });
+
   it('an in id the member cannot see answers like an unknown id: no results, no error', async () => {
     const hidden = await insertPage({ title: 'Kapalı kök', createdBy: owner.id, teamspace: kapali });
     await insertPage({ title: 'Kapalı fıstıklı alt', createdBy: owner.id, parent: hidden });
@@ -637,11 +658,12 @@ describe('search text writes (F11, migration 0022 triggers)', () => {
     expect((await find(owner, { q: 'metin', title_only: true })).results).toEqual([]);
   });
 
-  it('the D1 copy of a body still writes 3 rows', async () => {
+  // 4 since Plan 7 Task 6: the edit time moves the page in pages_recent (P7-R80; 3 before).
+  it('the D1 copy of a body writes 4 rows', async () => {
     const id = await insertPage({ title: 'Kopya ölçümü', createdBy: owner.id, teamspace: genel });
     const c = countingDb(e.DB);
     await c.db.batch(flushStatements(c.db, id, [para(t('gövde'))], { lastEditAt: Date.now(), lastEditBy: owner.id } as RoomClock));
-    expect(c.rowsWritten()).toBe(3);
+    expect(c.rowsWritten()).toBe(4);
   });
 });
 
@@ -682,7 +704,8 @@ describe('MCP search on the shared module (F16)', () => {
     void [c, priv];
     for (const [who, role] of [[member, 'member'], [owner, 'owner']] as const) {
       for (const [query, limit] of [['aycicegi', undefined], ['ayçiçeği', 5], ['aycicegi seri 1', undefined], ['ayc', 20], ['tablo aycicegi', undefined]] as const) {
-        const out = await runTool({ db: e.DB, me: me(who, role), origin: ORIGIN, env: e, waitUntil: () => {} }, 'search', { query, ...(limit ? { limit } : {}) });
+        // Plan 7 Task 6 widened the tool (bodies and row values by default): title_only keeps this golden.
+        const out = await runTool({ db: e.DB, me: me(who, role), origin: ORIGIN, env: e, waitUntil: () => {} }, 'search', { query, title_only: true, ...(limit ? { limit } : {}) });
         expect(out.isError, out.content[0]!.text).toBe(false);
         expect(JSON.parse(out.content[0]!.text), `${who === owner ? 'owner' : 'member'} ${query}`).toEqual(await before(who, query, limit));
       }

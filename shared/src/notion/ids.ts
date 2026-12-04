@@ -129,10 +129,14 @@ export function ownPathOf(href: string, origin: string): string | null {
   return file ? `/api/files/${file.ids[0]}/${file.ids[1]}` : null;
 }
 
+/** Query parameters whose ids name no page: `v`, a database view the address shows (Plan 5). */
+const NOT_PAGE_PARAMS: ReadonlySet<string> = new Set(['v']);
+
 /**
  * Every page or row of this workspace an address names, however spelled: a page (`/p/<id>`), the
- * page an uploaded file belongs to (`/api/files/<page>/…`) and a peeked row (`?peek=<row>`, the
- * address the app shows while a row is open over its database). A reader must see all of them
+ * page an uploaded file belongs to (`/api/files/<page>/…`), a peeked row (`?peek=<row>`, the
+ * address the app shows while a row is open over its database) and any other id in its query
+ * (P7-R71: every id a link carries counts), except a view's (`?v=`). A reader must see all of them
  * for the address to be shown or written (P7-R12/F5, P7-R52).
  */
 export function refsOfHref(href: string, origin: string): string[] {
@@ -143,7 +147,8 @@ export function refsOfHref(href: string, origin: string): string[] {
     const path = decodedPath(url);
     const page = OWN_PAGE_PATH.exec(path)?.[1];
     const file = OWN_FILE_PATH.exec(path)?.[1];
-    for (const id of [page, file, ...url.searchParams.getAll('peek')]) {
+    const query = [...url.searchParams].filter(([k]) => !NOT_PAGE_PARAMS.has(k)).map(([, v]) => v);
+    for (const id of [page, file, ...query]) {
       const u = uuidOf(id);
       if (u) out.add(u);
     }
@@ -153,3 +158,17 @@ export function refsOfHref(href: string, origin: string): string[] {
 
 /** Whether an address names a page or row (refsOfHref) the reader cannot see. */
 export const unseenHref = (href: string, origin: string, visible: (id: string) => boolean): boolean => refsOfHref(href, origin).some((id) => !visible(id));
+
+/**
+ * A media block's address while it names a staged upload (`{ type: 'file_upload', file_upload: { id } }`
+ * in Notion's block input, P7-R39/F32): `file_upload:<id>`. The block converter writes it; the Worker
+ * attaches the upload to the page and puts the file's own address in its place before the write
+ * (worker/src/v1/file-uploads.ts `resolveBlockUploads`), so no block is ever stored with one.
+ */
+export const fileUploadAddress = (id: string): string => `file_upload:${id}`;
+
+/** The upload id of a `file_upload:<id>` address (fileUploadAddress), lower-case; null for anything else. */
+export function uploadOfAddress(url: unknown): string | null {
+  if (typeof url !== 'string' || !url.startsWith('file_upload:')) return null;
+  return uuidOf(url.slice('file_upload:'.length));
+}

@@ -86,3 +86,35 @@
     padding: 0 24px;
   }
 }
+
+/* The row's comments panel (Plan 6 Task 5, F27): left of a side peek (over the page behind it); over
+   the right of a center peek, whose page moves aside. Empty while the panel is closed. */
+.peek-comments-host:empty {
+  display: none;
+}
+.peek-side .peek-comments-host {
+  position: absolute;
+  top: 0;
+  right: 100%;
+  bottom: 0;
+  z-index: 2;
+}
+.peek-center .peek-comments-host {
+  position: absolute;
+  top: var(--peek-header-height);
+  right: 0;
+  bottom: 0;
+}
+.peek-center[data-comments='open'] .peek-body {
+  margin-right: var(--comments-panel-width);
+}
+.peek-side[data-comments='inside'] .peek-comments-host {
+  top: var(--peek-header-height);
+  right: 0;
+}
+.peek-side[data-comments='inside'] .peek-body {
+  margin-right: var(--comments-panel-width);
+}
+.peek-comments-host > .comments-panel {
+  height: 100%;
+}

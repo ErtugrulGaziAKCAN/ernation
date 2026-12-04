@@ -25,6 +25,8 @@ export type RoomIdentity = {
   comments: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
+  /** The agent connection of a token's socket (`t:…`): its body mentions use that connection's budget (P7-C1). */
+  via?: string;
 };
 
 /**
@@ -60,7 +62,10 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
   if (o.comments !== undefined && typeof o.comments !== 'boolean') return null;
   // A connection stored before the flag existed was a session's or an all-capability token's.
-  return { uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  return {
+    uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt,
+    ...(typeof o.via === 'string' && o.via !== '' ? { via: o.via } : {}),
+  };
 }
 
 /**
@@ -82,8 +87,10 @@ export type RoomAccess = { level: Level; trashed: boolean; template: boolean; co
 
 /** One credential's recheck statement: its user (`me`) joined to page ?1. */
 function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
+  // A token never sees template content (P7-R68): no level there, so its connection closes as on a lost page.
+  const rank = credential.kind === 'token' ? `CASE WHEN p.template = 1 OR p.under_template = 1 THEN 0 ELSE ${rankOnPageSql('p', 'me.id')} END` : rankOnPageSql('p', 'me.id');
   const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template, me.w FROM pages p, me WHERE p.id = ?1`;
+    SELECT ${rank} AS r, p.trashed_at, (p.template OR p.under_template) AS template, me.w FROM pages p, me WHERE p.id = ?1`;
   // D1 refuses parameters a statement does not use: only the session form reads ?3.
   return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
 }

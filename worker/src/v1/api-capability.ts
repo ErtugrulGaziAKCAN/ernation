@@ -3,9 +3,12 @@ import type { Capability } from '@ernation/shared';
 // The capabilities an access token needs on ErNation's own REST API (`/api/*`; P7-R18/F11, P7-R51,
 // spec §7). requireUser refuses a token that lacks one with 403 `capability_missing {capability}`.
 // Web sessions and OAuth connections hold every capability (OAuth is refused on /api anyway:
-// `connector_only`). The routes' own rules still apply on top: thread writes, templates' content,
-// export, import and the Inbox need the web session (F26, P6-R68), so a capability never opens
-// what the session rule closes.
+// `connector_only`). The routes' own rules still apply on top: templates' content, export, import
+// and the Inbox need the web session (F26, P6-R68), so a capability never opens what the session
+// rule closes. Thread writes are open to tokens holding `insert_comments` (Plan 7 Task 6, P7-R19).
+//
+// The /v1 routes have their rows here too (Plan 7 Task 6 onward): a /v1 route reads its caller
+// through `v1Caller` (door.ts), which asks for exactly its row's capabilities.
 //
 // Every mounted /api route has its own row below (worker/test/api-capability.test.ts reads the
 // app's route list and fails on a route without one), so a new route never falls silently to a
@@ -54,7 +57,7 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/teamspaces/:id/join', WRITE],
   ['POST', '/api/teamspaces/:id/members', WRITE],
   ['DELETE', '/api/teamspaces/:id/members/:userId', WRITE],
-  // Comment threads (writes need the web session, F26).
+  // Comment threads (token writes need insert_comments, P7-R19).
   ['GET', '/api/pages/:id/threads/*', READ_COMMENTS],
   [WRITES, '/api/pages/:id/threads/*', WRITE_COMMENTS],
   // Pages: reads.
@@ -129,6 +132,12 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/inbox/count', READ],
   ['POST', '/api/inbox/read', WRITE],
   ['POST', '/api/inbox/archive', WRITE],
+  // The Notion-shaped API (/v1, Plan 7). Task 6: search, comments.
+  ['POST', '/v1/search', READ],
+  ['GET', '/v1/comments', ['read_comments']],
+  ['POST', '/v1/comments', WRITE_COMMENTS],
+  ['PATCH', '/v1/comments/:id', WRITE_COMMENTS],
+  ['DELETE', '/v1/comments/:id', WRITE_COMMENTS],
   // The Notion import (Plan 8 Task 1): runs and keys need the owner's web session (an access token
   // gets 403 import_session_required after these rows); the data routes take only an import key,
   // never a token (401 import_key_invalid), so their rows never open them to one.

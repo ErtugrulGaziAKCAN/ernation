@@ -20,7 +20,7 @@ import type { Schema } from '../database/types';
 import { dateKind, isScriptUrl } from '../database/values';
 import { instantOf, isoPoint } from '../database/dates';
 import { utcMinute } from '../database/display';
-import { ownAddress, ownPathOf, unseenHref, uuidOf, workspaceHost } from './ids';
+import { ownAddress, ownPathOf, refsOfHref, unseenHref, uuidOf, workspaceHost } from './ids';
 import { bad, Invalid } from './util';
 
 export const MAX_TEXT_OBJECT_CHARS = 2000;
@@ -72,6 +72,12 @@ export type NotionCtx = {
   formulaTypes?: ReadonlyMap<string, FType>;
   schema?: Schema;
   schemaOf?(dbId: string): Schema | null;
+  /**
+   * The signed, hour-long address of an uploaded file (`/api/files/<page>/<file>`, P7-R76), as the
+   * Worker signed it before building the object (worker/src/files/signed.ts `signFileUrls`); a file
+   * it has none for is given as its plain address.
+   */
+  signedFile?(path: string): { url: string; expiry_time: string } | undefined;
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };
@@ -120,6 +126,19 @@ function textObjects(text: string, annotations: NotionAnnotations, url: string |
   }));
 }
 
+/**
+ * Whether a link's text names its own target: the address itself, the id of a page it names
+ * (dashed or not, any case) or another address of one. A reader who cannot see the target never
+ * reads such text: its placeholder shows the inaccessible-page label instead (P7-R65).
+ */
+export function revealsTarget(text: string, href: string, origin: string): boolean {
+  const ids = refsOfHref(href, origin);
+  const t = text.toLowerCase();
+  if (href.trim() !== '' && t.includes(href.trim().toLowerCase())) return true;
+  if (ids.some((id) => t.includes(id) || t.includes(id.replace(/-/g, '')))) return true;
+  return t.split(/\s+/).some((tok) => tok !== '' && refsOfHref(tok, origin).some((id) => ids.includes(id)));
+}
+
 /** Inline content as Notion rich text, complete (long runs split, never cut short). */
 export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichText[] {
   const origin = ctx.origin.replace(/\/+$/, '');
@@ -134,7 +153,12 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
         // A page, a file of a page or a peeked row the reader cannot see: never named.
         if (unseenHref(i.href, origin, ctx.visible)) {
           // Only its text, never the page (Plan 6 F1); every run of it carries the same placeholder.
+          // Text that names the page itself reads as the inaccessible-page label (P7-R65).
           const n = hidden++;
+          if (revealsTarget(i.content.map((c) => c.text).join(''), i.href, origin)) {
+            out.push(...textObjects(INACCESSIBLE_PAGE[ctx.lang], PLAIN, null, n));
+            break;
+          }
           const runs = i.content.length ? i.content : [{ type: 'text', text: '', styles: {} } as StyledText];
           for (const c of runs) out.push(...textObjects(c.text, annotationsOf(c.styles), null, n));
           break;
@@ -296,8 +320,8 @@ export function fromRichText(input: unknown, opts: RichTextOptions = {}): RichTe
   }
 }
 
-/** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it. */
-type StoredRef = { item: InlineContent; mention: boolean; text: string };
+/** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it (`labelled`: the inaccessible-page label). */
+type StoredRef = { item: InlineContent; labelled: boolean; text: string };
 
 /** Who writes: whether they see page `id`, and the workspace's origin (which `/p/` links are its pages). */
 export type MergeCtx = { visible(id: string): boolean; origin: string };
@@ -307,15 +331,63 @@ function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
   const out: StoredRef[] = [];
   for (const i of stored as InlineContent[]) {
     if (!isObj(i)) continue;
-    if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
+    if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, labelled: true, text: '' });
     else if (i.type === 'link' && typeof i.href === 'string') {
-      if (unseenHref(i.href, ctx.origin, ctx.visible)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
+      if (!unseenHref(i.href, ctx.origin, ctx.visible)) continue;
+      const text = (i.content ?? []).map((c) => c.text).join('');
+      out.push({ item: i, labelled: revealsTarget(text, i.href, ctx.origin), text });
     }
   }
   return out;
 }
 
 export type MergeResult = { ok: true; inline: InlineContent[] } | { ok: false; code: 'hidden_reference_changed' };
+
+/**
+ * The pages and rows inline content names by reference: page mentions (with an id) and the pages a
+ * link of this workspace names (refsOfHref). What a reader must see for the reference to be shown.
+ */
+export function pageRefsOf(value: unknown, origin: string): string[] {
+  if (!Array.isArray(value)) return [];
+  const out = new Set<string>();
+  for (const i of value as InlineContent[]) {
+    if (!isObj(i)) continue;
+    if (i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && typeof i.props.id === 'string' && i.props.id !== '') out.add(i.props.id);
+    else if (i.type === 'link' && typeof i.href === 'string') for (const id of refsOfHref(i.href, origin)) out.add(id);
+  }
+  return [...out];
+}
+
+/**
+ * Inline content as an agent reads it (MCP, P7-R72): a page mention of a page the reader cannot
+ * see, or a link naming one, becomes an id-less page mention, `<mention-page>Label</mention-page>`
+ * in markdown: a mention's label is the inaccessible label of `lang`, a link's its text. A hidden
+ * page, a template and a missing page read alike. `agentMergeHiddenRefs` takes them back.
+ */
+export function maskAgentInline(value: InlineContent[], visible: (id: string) => boolean, origin: string, lang: 'tr' | 'en'): InlineContent[] {
+  return value.map((i): InlineContent => {
+    if (i.type === 'mention' && i.props.kind === 'page' && !visible(i.props.id)) {
+      return { type: 'mention', props: { kind: 'page', id: '', date: '', label: INACCESSIBLE_PAGE[lang] }, content: undefined } as InlineContent;
+    }
+    if (i.type === 'link' && unseenHref(i.href, origin, visible)) {
+      return { type: 'mention', props: { kind: 'page', id: '', date: '', label: i.content.map((c) => c.text).join('') }, content: undefined } as InlineContent;
+    }
+    return i;
+  });
+}
+
+/**
+ * An agent's written inline content (markdown, P7-R72) over the `stored` value: its id-less page
+ * mentions are the placeholders `maskAgentInline` wrote, in order; mergeHiddenRefs puts the stored
+ * hidden references back in their place and refuses any other change to them.
+ */
+export function agentMergeHiddenRefs(stored: unknown, incoming: readonly InlineContent[], ctx: MergeCtx): MergeResult {
+  let n = 0;
+  const marked: RichInline[] = incoming.map((i) =>
+    i.type === 'mention' && i.props.kind === 'page' && i.props.id === '' ? ({ type: 'hidden', n: n++, text: { type: 'text', text: i.props.label, styles: {} } } satisfies HiddenRef) : i,
+  );
+  return mergeHiddenRefs(stored, marked, ctx);
+}
 
 /** Whether a written item is a new reference to a page or row the writer cannot see (a page mention, or a link naming one: refsOfHref). */
 function unseenTarget(i: InlineContent, ctx: MergeCtx): boolean {
@@ -351,7 +423,7 @@ export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[]
     if (i.n !== next || !ref) return refused;
     let text = i.text.text;
     while (at + 1 < incoming.length && (incoming[at + 1] as HiddenRef).type === 'hidden' && (incoming[at + 1] as HiddenRef).n === i.n) text += (incoming[++at] as HiddenRef).text.text;
-    if (ref.mention ? !LABELS.has(text) : text !== ref.text) return refused;
+    if (ref.labelled ? !LABELS.has(text) : text !== ref.text) return refused;
     out.push(ref.item);
     next++;
   }

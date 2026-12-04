@@ -411,6 +411,40 @@ export const tr = {
     title: 'Gelen Kutusu',
     empty: 'Gelen kutunuz boş',
     emptyHint: 'Bahsetmeler, yorumlar ve yanıtlar burada görünür.',
+    archive: 'Arşiv',
+    unreadOnly: 'Yalnız okunmamış',
+    markAllRead: 'Tümünü okundu say',
+    archiveRead: 'Okunanları arşivle',
+    archiveAll: 'Tümünü arşivle',
+    show: 'Göster',
+    markRead: 'Okundu say',
+    markUnread: 'Okunmadı say',
+    archiveItem: 'Arşivle',
+    unarchive: 'Arşivden çıkar',
+    reply: 'Yanıtla…',
+    resolve: 'Çöz',
+    resolved: 'Çözüldü',
+    archiveEmpty: 'Arşiv boş',
+    /** The "⋯" button's accessible name (ours). */
+    options: 'Gelen Kutusu seçenekleri',
+    /** The kinds to show (the "⋯" menu's "Göster" part). */
+    kinds: { mention: 'Bahsetmeler', comments: 'Yorumlar ve yanıtlar', assigned: 'Atamalar', share: 'Paylaşımlar' },
+    lines: {
+      mention: (actor: string) => `${actor} sizden bahsetti`,
+      comment: (actor: string) => `${actor} yorum yaptı`,
+      reply: (actor: string) => `${actor} yanıtladı`,
+      assigned: (actor: string, property: string) => `${actor} sizi “${property}” alanına ekledi`,
+      share: (actor: string) => `${actor} sizinle bir sayfa paylaştı`,
+    },
+    /** The badge's meaning, joined to the sidebar row's name: "Gelen Kutusu, 3 okunmamış". */
+    unread: (n: number | string) => `${n} okunmamış`,
+    many: '99+',
+    /** An actor whose account is gone (ours). */
+    someone: 'Biri',
+    /** A refused read or archive: the item is back as it was (ours). */
+    failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
+    /** The reply box's send button (ours). */
+    send: 'Gönder',
   },
   home: {
     title: 'Ana sayfa',
@@ -434,6 +468,9 @@ export const tr = {
     history: 'Geçmiş',
     versionHistory: 'Sürüm geçmişi',
     duplicate: 'Çoğalt',
+    customize: 'Sayfayı özelleştir',
+    comments: 'Yorumlar',
+    openComments: (n: number) => `${n} açık yorum`,
   },
   /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
   presence: {
@@ -1019,6 +1056,9 @@ export const tr = {
       /** The property header's button. */
       open: (name: string) => `Alanı düzenle: ${name}`,
       search: 'Alan türü ara',
+      /** A people property's notification setting (Plan 6 Task 6, F44). */
+      notify: 'Bildirim',
+      notifyChoices: { all: 'Kullanıcılar ve gruplar', users: 'Yalnız kullanıcılar', none: 'Yok' },
     },
     options: {
       title: 'Seçenekler',
@@ -1685,6 +1725,14 @@ export const tr = {
     inaccessible: 'Erişilemeyen sayfa',
   },
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
+  /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
+  backlinks: {
+    count: (n: number) => `${n} geri bağlantı`,
+    title: 'Geri bağlantılar',
+    modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
+    showAll: 'Tümünü göster',
+    close: 'Kapat',
+  },
   templates: {
     newRow: 'Yeni',
     more: 'Şablonlar ve boş sayfa',
@@ -1710,6 +1758,74 @@ export const tr = {
     meHint: 'Şablonu kullanan kişi',
     todayHint: 'Şablonun kullanıldığı gün',
     startWith: 'Bir şablonla başlayın',
+  },
+  /** Comments in the editor (Plan 6 Task 4): inline and block comments, the composer, reactions. */
+  comments: {
+    comment: 'Yorum',
+    addReaction: 'Tepki ekle',
+    newComment: 'Yorum ekle…',
+    reply: 'Yanıtla…',
+    send: 'Gönder',
+    cancel: 'İptal',
+    deleteConfirm: 'Bu yorum silinsin mi?',
+    discardConfirm: 'Yazdığınız yorum silinsin mi?',
+    edit: 'Düzenle',
+    delete: 'Sil',
+    resolve: 'Çöz',
+    reopen: 'Yeniden aç',
+    deleteThread: 'Diziyi sil',
+    copyLink: 'Yorum bağlantısını kopyala',
+    linkCopied: 'Yorum bağlantısı kopyalandı',
+    threadMenu: 'Dizi işlemleri',
+    moreActions: 'Diğer işlemler',
+    edited: 'düzenlendi',
+    deleted: 'Bu yorum silindi',
+    resolvedBy: (name: string) => `${name} çözdü`,
+    count: (n: number) => `${n} yorum`,
+    contextDeleted: 'Yorumlanan metin silindi',
+    moreReplies: (n: number) => `${n} yanıt daha`,
+    reactedBy: 'Tepki verenler',
+    reaction: (emoji: string, n: number) => `${emoji} tepkisi, ${n} kişi`,
+    attach: 'Dosya ekle',
+    uploading: 'Yükleniyor…',
+    hiddenPerson: 'Erişilemeyen kişi',
+    someone: 'Bir kişi',
+    keep: 'Vazgeç',
+    deleteThreadConfirm: 'Bu yorum dizisi silinsin mi?',
+    notPlaced: 'Yorum eklenemedi.',
+    posted: 'Yorum gönderildi',
+    deletedNotice: 'Yorum silindi',
+    threadDeleted: 'Yorum dizisi silindi',
+    reopened: 'Yorum yeniden açıldı',
+    commentOn: (label: string) => `Yorum: ${label}`,
+    countOn: (n: number, label: string) => `${n} yorum: ${label}`,
+  },
+  /** The comments panel, the page discussion and property comments (Plan 6 Task 5, web/src/comments). */
+  commentsPanel: {
+    title: 'Yorumlar',
+    status: 'Yorum durumu',
+    open: 'Açık',
+    resolved: 'Çözülmüş',
+    person: 'Kişi',
+    everyone: 'Herkes',
+    contextDeleted: 'Bağlamı silinmiş',
+    noOpen: 'Bu sayfada açık yorum yok',
+    noResolved: 'Çözülmüş yorum yok',
+    close: 'Paneli kapat',
+    discussion: 'Sayfa tartışması',
+    addComment: 'Yorum ekle…',
+    add: 'Yorum ekle',
+    propertyCount: (n: number) => `${n} yorum`,
+    onProperty: (label: string, name: string) => `${label}: ${name}`,
+  },
+  /** "⋯ › Sayfayı özelleştir" (web/src/page/CustomizePage.tsx): the page's comment options (Plan 6 Task 5). */
+  customize: {
+    discussions: 'Sayfa tartışmaları',
+    show: 'Göster',
+    off: 'Kapalı',
+    inline: 'Satır içi yorumlar',
+    margin: 'Metnin yanında',
+    minimal: 'Yalnız simge',
   },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
   desktopUpdate: {

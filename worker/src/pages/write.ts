@@ -12,6 +12,7 @@ import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
 import { requireNotImported } from '../import/lock';
+import { pageDetailWithBacklinksSql } from './backlinks';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
 // as few D1 round trips as it can (one when no position has to be computed
@@ -93,6 +94,16 @@ export function pageIcon(v: unknown): string | null {
   return iconOf(v);
 }
 
+/** A page cover value, or null (removes it); 400 invalid_cover otherwise (callers that check a write before making it, Plan 7 P7-R64; the Notion import checks its covers with it). */
+export function pageCover(v: unknown): string | null {
+  return coverOf(v);
+}
+
+/** A page title as a write keeps it; 400 invalid_title / title_too_long otherwise (as pageCover). */
+export function pageTitle(v: unknown): string {
+  return cleanTitle(v);
+}
+
 function iconOf(v: unknown): string | null {
   if (v === null) return null;
   if (typeof v !== 'string') fail(400, 'invalid_icon');
@@ -101,11 +112,6 @@ function iconOf(v: unknown): string | null {
     return ok ? v : fail(400, 'invalid_icon');
   }
   return optional(v, MAX_ICON, 'invalid_icon');
-}
-
-/** A page cover value, or null (removes it); 400 invalid_cover otherwise (the Notion import checks its covers with it). */
-export function pageCover(v: unknown): string | null {
-  return coverOf(v);
 }
 
 /** A cover value, or null (removes it); 400 invalid_cover otherwise. */
@@ -170,13 +176,14 @@ const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: 
 
 /**
  * A database template's own columns and body, and every page under it (P6-R68), are the
- * database's to change (Plan 6 Task 8, P6-R65 I1, F26): `edit` on it (403 forbidden below) and the web session (403 account_session_required for
- * an access token or an AI connection). Any other page passes.
+ * database's to change (Plan 6 Task 8, P6-R65 I1, F26): `edit` on it (403 forbidden below) and the
+ * web session. For an access token or an AI connection template content does not exist (P7-R68:
+ * 404 page_not_found, as `pageAccess` already answers). Any other page passes.
  */
 export function requireTemplateWrite(me: AuthUser, access: PageAccess): void {
   if (!access.page.template && !access.page.under_template) return;
+  if (isAgent(me)) fail(404, 'page_not_found');
   if (!atLeast(access.level, 'edit')) fail(403, 'forbidden');
-  if (isAgent(me)) fail(403, 'account_session_required');
 }
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
@@ -394,18 +401,20 @@ export async function createPages(
 /** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */
 export type PageMetaOut = {
   cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
-  comments_top: 'show' | 'off'; comments_inline: 'margin' | 'minimal'; at: number;
+  comments_top: 'show' | 'off'; comments_inline: 'margin' | 'minimal'; backlinks: 'expanded' | 'popover' | 'off'; at: number;
 };
 
 const FONTS = new Set(['default', 'serif', 'mono']);
 /** Page comment options (Plan 6 Task 3, F39): their allowed values. */
 const COMMENT_OPTIONS = { comments_top: new Set(['show', 'off']), comments_inline: new Set(['margin', 'minimal']) } as const;
+/** How a page shows its backlinks (Plan 6 Task 6, F39). */
+const BACKLINK_MODES = new Set(['expanded', 'popover', 'off']);
 /** The PATCH fields an open editor is told about (PageRoom.pageMeta). */
-const META_KEYS = ['cover', 'locked', 'font', 'small_text', 'full_width', 'comments_top', 'comments_inline'] as const;
+const META_KEYS = ['cover', 'locked', 'font', 'small_text', 'full_width', 'comments_top', 'comments_inline', 'backlinks'] as const;
 
 /**
  * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?, comments_top?,
- * comments_inline?}: `edit`
+ * comments_inline?, backlinks?}: `edit`
  * (a database's `locked` needs `full`, P5-R71);
  * a locked page takes only unlocking and the view options (with or without other fields). One D1
  * call. The view options are not in the tree: a body of only those writes no `changes` row and
@@ -450,6 +459,10 @@ export async function patchPage(
     if (typeof body[key] !== 'string' || !COMMENT_OPTIONS[key].has(body[key])) fail(400, 'invalid_request');
     set(`${key} = $1`, body[key]);
   }
+  if (body.backlinks !== undefined) {
+    if (typeof body.backlinks !== 'string' || !BACKLINK_MODES.has(body.backlinks)) fail(400, 'invalid_request');
+    set('backlinks = $1', body.backlinks);
+  }
   if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
@@ -486,11 +499,12 @@ export async function patchPage(
   // A row's title, icon or lock: its database's open tables read it again.
   if (onRow && page.kind === 'row' && page.parent_id && (touches || body.locked !== undefined)) onRow(page.parent_id);
   if (onMeta && META_KEYS.some((k) => body[k] !== undefined)) {
-    const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
+    // The answer's `backlinks` is `{ mode }` (pageDetailJson); the editors are told the mode.
+    const out = (JSON.parse(text) as { page: (Omit<PageMetaOut, 'backlinks'> & { backlinks: { mode: PageMetaOut['backlinks'] } }) | null }).page;
     if (out) {
       onMeta({
         cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width,
-        comments_top: out.comments_top, comments_inline: out.comments_inline, at: params[2] as number,
+        comments_top: out.comments_top, comments_inline: out.comments_inline, backlinks: out.backlinks.mode, at: params[2] as number,
       });
     }
   }
@@ -499,11 +513,11 @@ export async function patchPage(
 
 /**
  * GET /api/pages/:id: the page with its cover, lock, view options and the body's own edit time
- * (pageDetailJson). `view`; a trashed page stays readable (its `trashed_at` says so, and the
- * editor stays read-only). One D1 batch.
+ * (pageDetailJson), and its backlinks (`{ mode, count, first }`, pages/backlinks.ts, F35). `view`;
+ * a trashed page stays readable (its `trashed_at` says so, and the editor stays read-only). One D1 batch.
  */
 export async function pageDetail(db: D1Database, me: AuthUser, id: string): Promise<string> {
-  const { access, extra } = await pageAccess(db, me, id, [pageDetailSelect(db, id, me.id)]);
+  const { access, extra } = await pageAccess(db, me, id, [db.prepare(pageDetailWithBacklinksSql()).bind(id, me.id)]);
   checkLevel(access, 'view');
   return pageBody(extra[0]);
 }
@@ -694,7 +708,8 @@ export async function movePage(
   // Nothing moves out of a page of the open import run (Plan 8 F6) …
   requireNotImported({ import_run: page.parent_import_run });
   if (page.kind === 'row') fail(400, 'rows_not_supported');
-  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(403, 'account_session_required');
+  // Into a template's tree: no such target for a token caller (P7-R68).
+  if (parent.kind === 'page' && (extra[0]?.results[0] as PageTarget | undefined)?.under_tpl && isAgent(me)) fail(404, 'page_not_found');
   if (room.length) {
     const moving = (extra[5]?.results[0] as { n: number } | undefined)?.n ?? 1;
     checkTemplateRoom(extra[4], moving, (extra[6]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);
@@ -892,6 +907,65 @@ export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: strin
   return { ok: true };
 }
 
+/** Favorites one MCP update-favorites call may add and remove, each. */
+export const MAX_FAVORITE_CHANGES = 20;
+
+/** SQL true while page ?<p> is a live page caller ?1 sees and no template or template content (MCP's rule, P7-R57). */
+const agentVisibleSql = (p: string) =>
+  `EXISTS (SELECT 1 FROM pages v WHERE v.id = ${p} AND v.trashed_at IS NULL AND v.template = 0 AND v.under_template = 0 AND ${rankOnPageSql('v', '?1')} > 0)`;
+
+/**
+ * The caller's favorites as MCP list-favorites gives them (Plan 7 Task 7): live pages they see, in
+ * their sidebar order; a favorite of a page they no longer see (or a template) is left out, as one
+ * that does not exist. One D1 call.
+ */
+export async function listFavorites(db: D1Database, me: AuthUser, limit = 200): Promise<{ id: string; title: string; icon: string | null; kind: string }[]> {
+  const r = await db.prepare(
+    `SELECT p.id, p.title, p.icon, p.kind FROM favorites f JOIN pages p ON p.id = f.page_id
+     WHERE f.user_id = ?1 AND ${agentVisibleSql('p.id')} ORDER BY f.position, p.id LIMIT ?2`,
+  ).bind(me.id, limit).all<{ id: string; title: string; icon: string | null; kind: string }>();
+  return r.results;
+}
+
+/**
+ * MCP update-favorites (Plan 7 Task 7): adds pages at the end of the caller's favorites (one already
+ * there stays where it is) and removes others, as PUT and DELETE /api/favorites/:pageId do, in two
+ * D1 calls. Every page added must be live and visible to the caller and no template (else 404
+ * page_not_found and nothing is written, P7-R64); removing one that is not a favorite changes
+ * nothing. One change row per favorite added or removed.
+ */
+export async function updateFavorites(db: D1Database, me: AuthUser, add: string[], remove: string[]): Promise<void> {
+  const adds = [...new Set(add)];
+  const removes = [...new Set(remove)].filter((id) => UUID.test(id) && !adds.includes(id));
+  if (adds.length > MAX_FAVORITE_CHANGES || removes.length > MAX_FAVORITE_CHANGES) fail(400, 'invalid_request');
+  if (adds.some((id) => !UUID.test(id))) fail(404, 'page_not_found');
+  const [state, slot] = await db.batch([
+    db.prepare(
+      `SELECT j.value AS id, ${agentVisibleSql('j.value')} AS ok, EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = j.value) AS fav
+       FROM json_each(?2) j`,
+    ).bind(me.id, JSON.stringify(adds)),
+    favoriteSlotStmt(db, me.id, '', undefined),
+  ]);
+  const rows = (state?.results ?? []) as { id: string; ok: number; fav: number }[];
+  if (rows.length !== adds.length || rows.some((r) => !r.ok)) fail(404, 'page_not_found');
+  const fresh = rows.filter((r) => !r.fav).map((r) => r.id);
+  if (fresh.length === 0 && removes.length === 0) return;
+  const keys = fresh.length ? positionsFrom(slot, fresh.length) : [];
+  const now = Date.now();
+  const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
+  await db.batch([
+    ...fresh.flatMap((id, i) => [
+      changeRows(db, me, now, [[id, 'favorite', `u:${me.id}`]], `${agentVisibleSql('?2')} AND NOT ${isFavorite}`, [me.id, id]),
+      db.prepare(`INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${agentVisibleSql('?2')} ON CONFLICT (user_id, page_id) DO NOTHING`).bind(me.id, id, keys[i]),
+    ]),
+    ...removes.flatMap((id) => [
+      changeRows(db, me, now, [[id, 'favorite', `u:${me.id}`]], isFavorite, [me.id, id]),
+      db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, id),
+    ]),
+    bumpSeq(db),
+  ]);
+}
+
 export const TRASH_DAYS = 30;
 
 /** A database row a purge deleted: its id and its database (for the relation cleanup, Workspace `purgedRows`). */
@@ -903,7 +977,7 @@ export type PurgedRow = { id: string; db: string };
  * asks of the Workspace DO); then their room storage and file chunks are queued in
  * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
  * database schemas (with their tombstones, `purged_rows`), the linked views they host or show
- * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, history and
+ * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, their links both ways (`page_links`), history and
  * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
@@ -921,6 +995,8 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
     s(`DELETE FROM comment_threads WHERE page_id IN (${set})`),
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
+    // Backlinks both ways (F37): what the pages linked to, and links to them from pages that stay.
+    s(`DELETE FROM page_links WHERE from_id IN (${set}) OR to_id IN (${set})`),
     s(`DELETE FROM history WHERE page_id IN (${set})`),
     // The files' bytes leave the quota (the total and each shard's) now; their chunks go with the room purge (drainRoomPurges).
     s(

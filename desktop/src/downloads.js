@@ -1,7 +1,8 @@
 'use strict';
 
 // Files a page hands over (Plan 5 Task 7: a chart's "PNG olarak indir" / "SVG olarak indir", a
-// blob: link with `download`; the PDF viewer's own Save button). Electron emits `will-download` on
+// blob: link with `download`; the PDF viewer's own Save button; Plan 6 Task 9's export: a ZIP, a
+// CSV or a Markdown file). Electron emits `will-download` on
 // the session. A window's download gets Electron's own Save dialog (`setSaveDialogOptions`): over
 // that window (the main one or a file window), without blocking the main process. The PDF viewer
 // runs in a guest page with no window of its own, so its download is stopped, asked about over
@@ -13,6 +14,9 @@ const path = require('node:path');
 const FILTERS = {
   png: [{ name: 'PNG', extensions: ['png'] }],
   svg: [{ name: 'SVG', extensions: ['svg'] }],
+  zip: [{ name: 'ZIP', extensions: ['zip'] }],
+  csv: [{ name: 'CSV', extensions: ['csv'] }],
+  md: [{ name: 'Markdown', extensions: ['md'] }],
 };
 
 /** The Save dialog's options for `filename` (only its last part: a name never leaves the folder). */

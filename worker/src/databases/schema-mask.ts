@@ -1,4 +1,4 @@
-import type { PropertyDef, Schema } from '@ernation/shared';
+import { toNotionProperty, type PropertyDef, type Schema } from '@ernation/shared';
 
 /**
  * `schema` as a reader who cannot see the databases in `hidden` may see it (P4-R62 M4, P4-R83 m1):
@@ -17,4 +17,23 @@ export function hideTargets(schema: Schema, hidden: (db: string) => boolean): Sc
       return p;
     }),
   };
+}
+
+/** A database a schema's relations point at, as the reader may know it: its data source id, and its schema only when they can see it. */
+export type RelatedDb = { ds: string; schema: Schema | null };
+
+/**
+ * A data source's `properties` in Notion's shape (Plan 7 Task 3, P7-R12/F5), keyed by name: the
+ * schema passes `hideTargets` first, so a relation to a database the reader cannot see (absent from
+ * `related` or without its schema) names neither that database nor its data source, and a rollup
+ * over it no property of it. `self` is the database itself (a self relation).
+ */
+export function notionProperties(schema: Schema, self: { id: string; ds: string }, related: ReadonlyMap<string, RelatedDb>): Record<string, unknown> {
+  const masked = hideTargets(schema, (db) => db !== self.id && !related.get(db)?.schema);
+  const ctx = {
+    dataSourceOf: (db: string) => (db === self.id ? self.ds : related.get(db)?.ds ?? db),
+    schema: masked,
+    schemaOf: (db: string) => (db === self.id ? masked : related.get(db)?.schema ?? null),
+  };
+  return Object.fromEntries(masked.properties.map((p) => [p.name, toNotionProperty(p, ctx)]));
 }

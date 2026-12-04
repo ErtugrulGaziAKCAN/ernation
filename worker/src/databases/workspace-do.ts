@@ -1,15 +1,17 @@
 import { DurableObject } from 'cloudflare:workers';
 import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/shared';
+import { templateFreeSql, UUID } from '../acl/acl';
+import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
 import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
-import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
@@ -18,12 +20,12 @@ import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
 import { placeDatabase } from './placement';
 import { setLayout } from './layout';
 import { applyTemplate, createFromTemplate, createTemplate, listTemplates, setDefaultTemplate, writeTemplateValues } from './templates';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
   gzipText,
@@ -137,6 +139,8 @@ export class Workspace extends DurableObject {
     // Form submissions of the last hour, per person, with the D1 rows each wrote (forms.ts, F11).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS form_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
     ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
+    // After a deploy whose migration started the backfill again, the first wake starts it (Task 6 review m7).
+    if ((env as unknown as Env).BACKFILL_AUTOSTART !== 'off') ctx.waitUntil(this.kickBackfill().catch((e) => console.error('BACKFILL_KICK_FAILED', e)));
   }
 
   /**
@@ -240,6 +244,8 @@ export class Workspace extends DurableObject {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
+    const env = this.env as unknown as Env;
+    ctx.signFiles = (origin, paths) => (fileSigningKey(env, origin) === null ? Promise.resolve(null) : signFileUrls(env, origin, paths));
     return ctx;
   }
 
@@ -285,7 +291,19 @@ export class Workspace extends DurableObject {
    * relation-cleanup retry, the next backfill step and the next due version (none: no alarm). The
    * DO's only alarm (F18): nothing else calls setAlarm.
    */
-  private async schedule(): Promise<void> {
+  private schedule(): Promise<void> {
+    // One at a time: the alarm handler calls this after its lock, so without the queue its read of
+    // the inputs could predate a locked writer's (a failed cleanup's retry time) while its write
+    // lands after that writer's setAlarm, deleting it. Queued, the last call always reads after the
+    // last write of an input (every writer calls schedule() after writing).
+    const run = this.scheduling.then(() => this.scheduleNow());
+    this.scheduling = run.catch(() => undefined);
+    return run;
+  }
+
+  private scheduling: Promise<unknown> = Promise.resolve();
+
+  private async scheduleNow(): Promise<void> {
     const times = [
       nextExpiry(this.ctx, this.liveMax),
       (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
@@ -324,6 +342,40 @@ export class Workspace extends DurableObject {
    * Runs `fn` after every call queued before it; a failure does not stop the calls after it. Each
    * call starts with a fresh formula budget (FORMULA_CALL_STEPS across all its rows, P4-R83).
    */
+  /**
+   * `lock` for a call that names pages by id (`ids`: the database, row or page it is about): a token
+   * caller (`noTemplatesFor`, P7-R88) naming a template or anything under one gets 404
+   * page_not_found, as for a missing page, before the call runs. Known from the cache for its
+   * databases and rows; any other id is asked in one D1 call (none for a session).
+   */
+  private async lockFor<T>(by: Caller, ids: (string | undefined)[], fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
+    if (noTemplatesFor(by)) {
+      const ask: string[] = [];
+      for (const id of ids) {
+        if (typeof id !== 'string' || !UUID.test(id)) continue;
+        const db = this.cache.get(id);
+        if (db) {
+          if (db.page.under_template) return refuse(404, 'page_not_found');
+          continue;
+        }
+        const found = this.cache.findRow(id);
+        if (found) {
+          if (found.row.template || found.db.page.under_template) return refuse(404, 'page_not_found');
+          continue;
+        }
+        ask.push(id);
+      }
+      if (ask.length > 0) {
+        const hit = await this.d1
+          .prepare(`SELECT 1 AS t FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND NOT ${templateFreeSql('p')} LIMIT 1`)
+          .bind(JSON.stringify(ask))
+          .first<{ t: number }>();
+        if (hit) return refuse(404, 'page_not_found');
+      }
+    }
+    return this.lock(fn);
+  }
+
   private lock<T>(fn: () => Promise<T>): Promise<T> {
     const call = () => {
       this.computer.beginCall(this.callSteps);
@@ -351,7 +403,7 @@ export class Workspace extends DurableObject {
    * `ifVersion`: the databases.schema_version the edit was built on; another answers 409 schema_conflict (P4-R81, P4-R82).
    */
   updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       let written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
@@ -406,7 +458,7 @@ export class Workspace extends DurableObject {
    * database's unchanged views_version (F8). Answers `{ views, views_version }` / `{ views, version }`.
    */
   updateViews(by: Caller, target: ViewsTarget, ops: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, ['db' in target ? target.db : undefined], async () => {
       const r = await updateViews(this.d1, this.cache, by, target, ops);
       if (!r.ok) return r;
       notify(this.ctx, r.value.db, 'views', r.value.views_version);
@@ -421,7 +473,7 @@ export class Workspace extends DurableObject {
    * `{"t":"views","db","v"}`. Answers `{ layout, views_version }`.
    */
   setLayout(by: Caller, dbId: string, layout: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const r = await setLayout(this.d1, this.cache, by, dbId, layout);
       if (!r.ok) return r;
       notify(this.ctx, dbId, 'views', r.value.views_version);
@@ -431,7 +483,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
-    return this.lock(() => createLinkedView(this.d1, by, input, this.cache));
+    return this.lockFor(by, [input.host, input.database], () => createLinkedView(this.d1, by, input, this.cache));
   }
 
   /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
@@ -444,7 +496,7 @@ export class Workspace extends DurableObject {
    * back; its ref block in the parent's body changes type through the parent's room.
    */
   inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
-    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline, this.cache));
+    return this.lockFor(by, [dbId], () => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline, this.cache));
   }
 
   /**
@@ -453,7 +505,7 @@ export class Workspace extends DurableObject {
    * `input`: Plan 5's rows, or a CSV's text cells `{ columns, cells }` (Plan 6 Task 10, ImportRowsInput).
    */
   importRows(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const limited = this.importRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -552,6 +604,19 @@ export class Workspace extends DurableObject {
   }
 
   /**
+   * Starts the backfill once per BACKFILL_KICK (the migration that last reset it): a DO storage read
+   * on every wake, a D1 read and the schedule only the first time after such a deploy, so baseline
+   * backlinks do not wait up to a day for the cron. Public for tests (worker tests turn the automatic
+   * call off, BACKFILL_AUTOSTART).
+   */
+  async kickBackfill(): Promise<{ started: boolean } | null> {
+    if ((await this.ctx.storage.get<string>(BACKFILL_KICK_KEY)) === BACKFILL_KICK) return null;
+    const out = await this.startBackfill();
+    await this.ctx.storage.put(BACKFILL_KICK_KEY, BACKFILL_KICK);
+    return out;
+  }
+
+  /**
    * One step of the search backfill (backfill.ts, F17), as the alarm runs it: `done` once
    * `meta.backfill` says so. Public for tests and for a manual run.
    */
@@ -606,7 +671,7 @@ export class Workspace extends DurableObject {
    * version's schema, views and the row titles the reader can see.
    */
   versionPreview(by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
-    return this.lock(() => versionPreview(this.rowsCtx(), by, dbId, vid));
+    return this.lockFor(by, [dbId], () => versionPreview(this.rowsCtx(), by, dbId, vid));
   }
 
   /**
@@ -614,7 +679,7 @@ export class Workspace extends DurableObject {
    * Worker checked the lock and the hourly limit): counts of rows restored, trashed, re-created and skipped.
    */
   restore(by: Caller, dbId: string, versionId: string): Promise<DbResult<RestoreCounts>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const sql = this.ctx.storage.sql;
       const keepCurrent = async (db: DbCache) => {
@@ -666,7 +731,7 @@ export class Workspace extends DurableObject {
    * row (`duplicateRow`). Answers `{ page }` and, for the Worker, where the copy is.
    */
   duplicatePages(by: Caller, rootId: string, opts: { title?: string; after?: string | null; database?: boolean } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rootId], async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -691,7 +756,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/databases/:id/rows/:rowId/duplicate (duplicate.ts `duplicateRow`): the row and its sub-items. */
   duplicateRow(by: Caller, dbId: string, rowId: string): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId, rowId], async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -716,7 +781,7 @@ export class Workspace extends DurableObject {
 
   /** GET /api/databases/:id/templates: the database's templates and its default (`view`). */
   listTemplates(by: Caller, dbId: string): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const r = await listTemplates(this.rowsCtx(), by, dbId);
       this.cache.trim(this.cache.component([dbId]));
       return r;
@@ -725,7 +790,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/databases/:id/templates { title?, from? } (`edit`): a new template, or a copy of one; a copy with sub-pages or files counts as a duplicate. */
   createTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
@@ -738,7 +803,7 @@ export class Workspace extends DurableObject {
 
   /** PUT /api/databases/:id/default-template { template, view? } (`edit`): the database's default, or one view's (a partial view update, F43). */
   setDefaultTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       let views: number | null = null;
       const r = await setDefaultTemplate(ctx, by, dbId, input, async (ops) => {
@@ -758,7 +823,7 @@ export class Workspace extends DurableObject {
    * files counts as one duplicate and its rows go to the hourly rows budget (F12); else none.
    */
   createFromTemplate(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createFromTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
@@ -774,7 +839,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/pages/:id/apply-template { template, tz } (`edit_content` on an empty row): the template's values, body, sub-pages and files. */
   applyTemplate(by: Caller, rowId: string, input: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await applyTemplate(ctx, this.env as unknown as Env, by, rowId, input, opts);
@@ -787,7 +852,7 @@ export class Workspace extends DurableObject {
 
   /** DELETE /api/pages/:id of a row (duplicate.ts `trashRow`): with its sub-items. */
   trashRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
       const r = await trashRow(ctx, by, rowId);
       if (!r.ok) return r;
@@ -798,7 +863,7 @@ export class Workspace extends DurableObject {
 
   /** POST /api/pages/:id/restore of a row (duplicate.ts `restoreRow`): with the sub-items trashed with it. */
   restoreRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
       const r = await restoreRow(ctx, by, rowId);
       if (!r.ok) return r;
@@ -831,9 +896,11 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
    * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
+   * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
   query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await queryRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
@@ -848,7 +915,7 @@ export class Workspace extends DurableObject {
    * `input`: `{ view?, link?, cursor?, stale_ok?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
    */
   exportCsv(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await exportRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
@@ -863,7 +930,7 @@ export class Workspace extends DurableObject {
    * /api/databases/:id/rows/read, only that database's rows (F19).
    */
   rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [opts.db], async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
@@ -873,9 +940,45 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+  /**
+   * GET /v1/pages/:id of a row (query.ts `notionPage`): Notion's page object as the reader sees it,
+   * built as a /v1 query's results are. The DO checks the reader's access to the row itself.
+   * `trashedAt`: the page's, from the Worker's access read.
+   */
+  notionPage(by: Caller, rowId: string, opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null }): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
+      const ctx = this.rowsCtx();
+      const r = await notionPage(ctx, by, rowId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * GET /v1/pages/:id/properties/:propId (query.ts `propertyItems`, Plan 7 Task 3): one property of a
+   * row as the reader sees it, Notion's property items (paged for title, rich_text, people and
+   * relation). The DO checks the reader's access to the row itself. `origin` and `lang`: the
+   * request's, for file addresses and the hidden-page label.
+   */
+  propertyItems(by: Caller, rowId: string, propId: string, opts: { cursor?: string; page_size?: number; origin?: string; lang?: 'tr' | 'en' }): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
+      const ctx = this.rowsCtx();
+      const r = await propertyItems(ctx, by, rowId, propId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`:
+   * MCP's names and values; `notion`: POST /v1/pages's stored values, checked by hiddenPlan (P7-R75).
+   */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite } = {}): Promise<DbResult<string>> {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
@@ -890,7 +993,7 @@ export class Workspace extends DurableObject {
    * as a new row, by anyone with `view` on the database, within the submitter's form limits.
    */
   submitForm(by: Caller, dbId: string, viewId: string, answers: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const limited = this.formRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
@@ -904,17 +1007,18 @@ export class Workspace extends DurableObject {
   }
 
   /**
-   * PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`); a
+   * PATCH /api/pages/:id/properties, MCP update-page (`agent`) and PATCH /v1/pages/:id (`notion`:
+   * stored values checked by hiddenPlan, P7-R75) (rows.ts `writeValues`); a
    * template's values go to templates.ts `writeTemplateValues`, only from the web session (`session`, F26).
    */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; session?: boolean } = {}): Promise<DbResult<string>> {
-    return this.lock(async () => {
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; session?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lockFor(by, [rowId], async () => {
       const ctx = this.rowsCtx();
       const { session, ...rest } = opts;
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
-          : Promise.resolve(refuse(403, 'account_session_required'));
+          : Promise.resolve(noTemplatesFor(by) ? refuse(404, 'page_not_found') : refuse(403, 'account_session_required'));
       // A template the cache knows goes straight to its writer: one read, not two (review M3).
       const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;
@@ -931,7 +1035,7 @@ export class Workspace extends DurableObject {
    * one `changed` notice per database moved.
    */
   moveRows(by: Caller, dbId: string, moves: unknown): Promise<DbResult<string>> {
-    return this.lock(async () => {
+    return this.lockFor(by, [dbId], async () => {
       const ctx = this.rowsCtx();
       const r = await moveRows(ctx, by, dbId, moves);
       this.cache.trim(this.cache.component([dbId]));

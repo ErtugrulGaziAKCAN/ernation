@@ -8,6 +8,12 @@ export interface Env {
   DB: D1Database;
   /** Worker secret; lets the very first owner invite be created while `users` is empty. */
   BOOTSTRAP_SECRET?: string;
+  /**
+   * Worker secret (`wrangler secret put FILE_URL_SECRET`, ≥ 32 characters): the key of the signed,
+   * hour-long file addresses tools and /v1 give out (files/signed.ts, P7-R76). Without it only a
+   * development host signs, with a development key.
+   */
+  FILE_URL_SECRET?: string;
   /** Google OAuth client (Worker secrets); Google sign-in is off while either is missing. */
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
@@ -28,6 +34,8 @@ export interface Env {
   ROOM_RECHECK_MS?: string;
   /** The workspace's IANA time zone for write-time formulas and rollups (wrangler.jsonc vars; Europe/Istanbul when unset or invalid). */
   WORKSPACE_TZ?: string;
+  /** 'off' (worker tests): the Workspace DO does not start the backfill by itself after a deploy (`kickBackfill`). */
+  BACKFILL_AUTOSTART?: string;
   /** How long a live database socket stays open before the Workspace DO closes it (ms; 3,600,000 when unset, P4-R43). */
   DB_LIVE_MAX_MS?: string;
   /**

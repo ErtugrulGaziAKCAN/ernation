@@ -1,5 +1,10 @@
 import {
+  agentMergeHiddenRefs,
   betweenRandom,
+  markdownToInline,
+  pageRefsOf,
+  refsOfHref,
+  type InlineContent,
   foldCase,
   fromAgentValue,
   isPositionKey,
@@ -18,10 +23,12 @@ import {
   type Schema,
   type ValueResult,
   isObj,
+  peopleNotify,
   usableTemplateValues,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
+import { noticeStatements, snippetOf, type Notice } from '../comments/notify';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
@@ -32,7 +39,8 @@ import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
 import { guardWritable, isImportLocked } from '../import/lock';
-import type { Caller } from './stub';
+import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
+import { noTemplatesFor, type Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
 // values, keep two-way relations symmetric and store formula and rollup results. Each call reads
@@ -75,13 +83,13 @@ const EDIT = rankOf('edit');
 
 /**
  * A database in a template's tree (an inline database under a template page, P6-R68): its rows are
- * template content, so writing them needs `edit` on it (403 forbidden) and the web session (403
- * account_session_required for an agent: its writes carry a connection). Null elsewhere.
+ * template content, so writing them needs `edit` on it (403 forbidden) and the web session. For an
+ * agent (its calls carry a connection) it does not exist: 404 page_not_found (P7-R68). Null elsewhere.
  */
 export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
   if (!db?.page.under_template) return null;
+  if (noTemplatesFor(by)) return refuse(404, 'page_not_found');
   if (rank < EDIT) return refuse(403, 'forbidden');
-  if (by.connection) return refuse(403, 'account_session_required');
   return null;
 }
 /** Account names are read again after this long (formulas' name()/email()). */
@@ -138,6 +146,15 @@ export type AgentPresenter = (
  */
 export type AgentWrite = { origin: string };
 
+/**
+ * A /v1 token write (Plan 7 Task 4's POST and PATCH /v1/pages): stored values by property id, which
+ * the Worker made with `fromNotionValue` (rich text already merged with the stored hidden references,
+ * P7-R52), checked here against the row's stored values by `hiddenPlan` in its `stored` form, so a
+ * masked url or file written back never deletes hidden data and a forged placeholder or a reference
+ * to a page the writer cannot see is refused (P7-R75). `origin`: the request's.
+ */
+export type NotionWrite = { origin: string };
+
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
   d1: D1Database;
@@ -159,6 +176,11 @@ export type RowsCtx = {
   present?: Presenter;
   /** The same for an agent's write (the DO sets it). */
   presentAgent?: AgentPresenter;
+  /**
+   * Signs file paths for a Notion-shaped answer (P7-R76; the DO sets it): their signed addresses, or
+   * null when `origin` may not sign (a production host without FILE_URL_SECRET, P7-R89).
+   */
+  signFiles?: (origin: string, paths: string[]) => Promise<Map<string, { url: string; expiry_time: string }> | null>;
 };
 
 /** The rows an agent's write answers with, as the writer may see them. */
@@ -426,6 +448,13 @@ export type Txn = {
    * the rows: `mark` is SQL true only when the batch's guard held (they must check it).
    */
   extra?: (mark: string) => D1PreparedStatement[];
+  /**
+   * People added to a people property (with `notify` other than 'none') are told: kind `assigned`
+   * (Plan 6 Task 6, F20). Set by the writers that notify (createRows but for imports, writeValues,
+   * moveRows; forms and templates through createRows); duplicates, restores, type changes and
+   * template values never set it.
+   */
+  assign?: boolean;
 };
 
 /** A working copy of a database's schema for one write: options a value creates join it once. */
@@ -798,7 +827,7 @@ export function createRows(
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; notion?: NotionWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number; seed?: RowSeed; quiet?: boolean } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -835,6 +864,18 @@ export function createRows(
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
+    if (opts.agent || opts.notion) {
+      // A new row has nothing hidden to keep: a placeholder or a reference to a page the agent
+      // cannot see is refused (P7-R75), one lookup for every row of the call, none without a reference.
+      const plans = inputs.map((i) =>
+        opts.agent ? hiddenPlan(db.schema, null, idKeyed(db.schema, i.values ?? {}), opts.agent.origin, null) : hiddenPlan(db.schema, null, i.values ?? {}, opts.notion!.origin, null, 'stored'),
+      );
+      const seen = await seenPages(ctx, by, new Set(plans.flatMap((p) => [...p.ids])));
+      for (const p of plans) {
+        const r = p.apply(seen);
+        if (!r.ok) return r;
+      }
+    }
     let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz, by) : storedValue;
     if (opts.build) {
       const built = opts.build(db, refs, !!access.locked);
@@ -843,7 +884,8 @@ export function createRows(
     }
     const now = Date.now();
     const draft = new SchemaDraft(db);
-    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
+    // People the new rows name are told (F20), unless `quiet` (an import).
+    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}), assign: opts.quiet !== true };
     const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
     let nextNum = db.next_unique_id;
     // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
@@ -1024,12 +1066,127 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * older than the row's `props_edited_at`: 409 page_conflict with the current row (P4-R22).
  * Answers `{ row: RowOut }`.
  */
+/**
+ * An agent's written values against the hidden data they would replace (MCP, P7-R72, P7-R75).
+ * The agent read every reference to a page it cannot see (hidden, a template, missing) masked: a
+ * rich text's mention or link as an id-less `<mention-page>` placeholder, a url naming one as
+ * null, a file naming one left out. Written back:
+ * - rich text: each placeholder takes the stored reference back, in order (agentMergeHiddenRefs,
+ *   P7-R52's rule); a placeholder dropped, moved or forged is refused;
+ * - url: null (as read) keeps a stored url naming a hidden page; another value over it is refused;
+ * - files: the written list, with the stored files naming hidden pages put back at their places;
+ * - anywhere: a new reference to a page the agent cannot see is refused.
+ * A refusal is 409 hidden_reference_changed `{ property }` (P7-R52's code: a 400 would say the
+ * value is malformed, while it is the hidden data that would change), and nothing is written.
+ * `stored`: the row's values, or null for a new row (nothing hidden to keep, so any placeholder is
+ * forged). `self`: the row written (its own files need no lookup). `ids` / `apply`: the pages to
+ * look up first (none when no value names one), then the merged values or the refusal.
+ * `format: 'stored'` (a /v1 write, `NotionWrite`): rich text arrives as stored inline content that
+ * `fromNotionValue` already merged in the Worker; its references to pages the writer cannot see
+ * must then be exactly the stored ones, in order (none for a new row), and an id-less page mention
+ * (a placeholder that reached the store) is forged. url and files follow the same rules as above.
+ */
+function hiddenPlan(
+  schema: Schema,
+  stored: Record<string, unknown> | null,
+  input: Record<string, unknown>,
+  origin: string,
+  self: string | null,
+  format: 'agent' | 'stored' = 'agent',
+): { ids: Set<string>; apply: (seen: ReadonlySet<string>) => DbResult<Record<string, unknown>> } {
+  const ids = new Set<string>();
+  const add = (list: string[]) => {
+    for (const id of list) if (id !== self && UUID.test(id)) ids.add(id);
+  };
+  const hrefsOf = (v: unknown, p: PropertyDef): string[] =>
+    p.type === 'url' ? (typeof v === 'string' ? [v] : []) : Array.isArray(v) ? v.flatMap((f) => (isObj(f) && typeof f.url === 'string' ? [f.url] : [])) : [];
+  /** Per written property: its merged value, null to keep the written one, or the refusal. */
+  const steps: { id: string; run: (visible: (id: string) => boolean) => DbResult<unknown> | null }[] = [];
+  for (const p of schema.properties) {
+    if (!(p.id in input)) continue;
+    const v = input[p.id];
+    const old = stored?.[p.id] ?? null;
+    const refused = refuse(409, 'hidden_reference_changed', { property: p.name });
+    if (p.type === 'rich_text' && format === 'stored') {
+      const incoming = Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
+      if (incoming === null) continue;
+      add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
+      steps.push({
+        id: p.id,
+        run: (visible) => {
+          const placeholder = incoming.some((i) => isObj(i) && i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && !i.props.id);
+          // Each inline item naming a page the writer cannot see, as text: the written ones must be the stored ones.
+          const unseen = (list: unknown) =>
+            Array.isArray(list) ? list.filter((i) => isObj(i) && pageRefsOf([i], origin).some((id) => id !== self && !visible(id))).map((i) => JSON.stringify(i)) : [];
+          const was = unseen(old);
+          const now = unseen(incoming);
+          return placeholder || was.length !== now.length || was.some((x, k) => x !== now[k]) ? refused : null;
+        },
+      });
+      continue;
+    }
+    if (p.type === 'rich_text') {
+      const incoming = typeof v === 'string' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
+      if (incoming === null) continue;
+      add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
+      steps.push({
+        id: p.id,
+        run: (visible) => {
+          const merged = agentMergeHiddenRefs(old, incoming, { visible, origin });
+          return merged.ok ? ok(merged.inline) : refused;
+        },
+      });
+    } else if (p.type === 'url' || p.type === 'files') {
+      for (const h of [...hrefsOf(old, p), ...hrefsOf(v, p)]) add(refsOfHref(h, origin));
+      steps.push({
+        id: p.id,
+        run: (visible) => {
+          const unseen = (h: string) => refsOfHref(h, origin).some((id) => id !== self && !visible(id));
+          if (hrefsOf(v, p).some(unseen)) return refused;
+          if (p.type === 'url') {
+            if (typeof old !== 'string' || !unseen(old)) return null;
+            return v === null || v === old ? ok(old) : refused;
+          }
+          const kept = Array.isArray(old) ? old.flatMap((f, at) => (isObj(f) && typeof f.url === 'string' && unseen(f.url) ? [{ f, at }] : [])) : [];
+          if (kept.length === 0) return null;
+          const list = Array.isArray(v) ? [...v] : [];
+          for (const { f, at } of kept) list.splice(Math.min(at, list.length), 0, f);
+          return ok(list);
+        },
+      });
+    }
+  }
+  return {
+    ids,
+    apply: (seen) => {
+      const visible = (id: string) => id === self || seen.has(id);
+      const out = { ...input };
+      for (const { id, run } of steps) {
+        const r = run(visible);
+        if (r === null) continue;
+        if (!r.ok) return r;
+        out[id] = r.value;
+      }
+      return ok(out);
+    },
+  };
+}
+
+/** The pages of `ids` the agent `by` sees, template content left out (P7-R68): one D1 call, none for no ids. */
+async function seenPages(ctx: RowsCtx, by: Caller, ids: ReadonlySet<string>): Promise<Set<string>> {
+  const seen = new Set<string>();
+  if (ids.size === 0) return seen;
+  const r = await ctx.d1.prepare(VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
+  for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
+  return seen;
+}
+
 export function writeValues(
   ctx: RowsCtx,
   by: Caller,
   rowId: string,
   raw: unknown,
-  opts: { ifUnchangedSince?: number; agent?: AgentWrite; template?: () => Promise<DbResult<string>> } = {},
+  opts: { ifUnchangedSince?: number; agent?: AgentWrite; notion?: NotionWrite; template?: () => Promise<DbResult<string>> } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
@@ -1075,10 +1232,16 @@ export function writeValues(
     }
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
-    const input = agent ? idKeyed(db.schema, raw) : raw;
+    let input = agent ? idKeyed(db.schema, raw) : raw;
+    if (agent || opts.notion) {
+      const plan = agent ? hiddenPlan(db.schema, row.values, input, agent.origin, rowId) : hiddenPlan(db.schema, row.values, input, opts.notion!.origin, rowId, 'stored');
+      const kept = plan.apply(await seenPages(ctx, by, plan.ids));
+      if (!kept.ok) return kept;
+      input = kept.value;
+    }
     const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz, by) : storedValue);
     const now = Date.now();
-    const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
+    const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
     const titleChanged = applied.title !== row.title;
     if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: await shownRow(row, db) }));
@@ -1374,11 +1537,23 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   for (const [id, next] of txn.uid) {
     stmts.push(stmt(`UPDATE databases SET next_unique_id = ?5 WHERE page_id = ?6 AND next_unique_id = ?7 AND ${MARK}`, next, id, store.get(id)!.next_unique_id));
   }
-  if (txn.extra) {
-    // Ids the mark names are the DO's own UUIDs (checked): inlined, so the extra statements bind only their own values.
+  // The mark for statements that bind only their own values. Its ids are the DO's own UUIDs (checked): inlined.
+  const inlineMark = () => {
     if (!UUID.test(mainId) || !UUID.test(nonce)) throw new Error('commit: mark ids');
-    stmts.push(...txn.extra(`EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`));
+    return `EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`;
+  };
+  if (txn.extra) stmts.push(...txn.extra(inlineMark()));
+  // A row that starts with another page's body (a duplicate, a template's use) links where it does (Task 6).
+  const copied = [...txn.staged.values()].filter((s) => s.insert && s.from).map((s) => [s.row.id, s.from] as const);
+  if (copied.length) {
+    stmts.push(
+      d1.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.key, l.to_id FROM json_each(?1) j JOIN page_links l ON l.from_id = j.value WHERE ${inlineMark()}`)
+        .bind(JSON.stringify(Object.fromEntries(copied))),
+    );
   }
+  // After the grants (`extra`): a person granted and assigned in one write is notified.
+  const assigned = txn.assign ? assignedNotices(store, txn) : [];
+  if (assigned.length) stmts.push(...noticeStatements(d1, 'assigned', assigned, txn.now, inlineMark()));
   const versionsAt = stmts.length;
   stmts.push(d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
   const pagesAt = stmts.length;
@@ -1417,6 +1592,34 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   }
   applyTouched(store, rec.touched);
   return ok({ pages: (txn.pages ?? []).map((_, i) => (out[pagesAt + i]?.results[0] as { j: string } | undefined)?.j ?? 'null') });
+}
+
+/**
+ * The people each staged row gains in a people property that notifies (`notify` not 'none', F44):
+ * one `assigned` notice per row and person (the first such property), by the writer, with the
+ * row's title as the snippet. A new row gains everyone it names; a written row those its cached
+ * values lacked. Rows in the trash, and the writer themself (recipientsSql), get nothing.
+ */
+function assignedNotices(store: DbCacheStore, txn: Txn): Notice[] {
+  const out: Notice[] = [];
+  const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  for (const s of txn.staged.values()) {
+    if (s.trashed) continue;
+    const schema = txn.schemas.get(s.db) ?? store.get(s.db)?.schema;
+    if (!schema) continue;
+    const before = s.insert ? undefined : store.get(s.db)?.rows.get(s.row.id);
+    const told = new Set<string>();
+    for (const p of schema.properties) {
+      if (p.type !== 'people' || peopleNotify(p.config) === 'none') continue;
+      const had = new Set(ids(before?.values[p.id]));
+      for (const user of ids(s.row.values[p.id])) {
+        if (had.has(user) || told.has(user)) continue;
+        told.add(user);
+        out.push({ user, page: s.row.id, actor: txn.by.id, property: p.id, snippet: snippetOf(s.row.title), via: txn.by.connection?.id ?? null });
+      }
+    }
+  }
+  return out;
 }
 
 function applyTouched(store: DbCacheStore, touched: Map<string, Map<string, Set<string>>>): void {

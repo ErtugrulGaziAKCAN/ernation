@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { focusAfterArrow, loaded, neighbours, peekKeys, peekOrder, peekStep, registerPeekSource, rowOrder, setDrawnOrder, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
+import { focusAfterArrow, loaded, neighbours, NEXT_PAGE_TRIES, nextRow, peekKeys, peekOrder, peekStep, registerPeekSource, rowOrder, setDrawnOrder, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
+import { sidePeekBeside } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
 // and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers
@@ -48,6 +49,44 @@ describe('peek navigation', () => {
     expect(done).toBe(true);
     expect(listeners.size).toBe(0);
     await loaded(store);
+  });
+
+  it('nextRow asks again for a next page whose answer a re-read dropped (the socket\u2019s first open, CI 46868474550)', async () => {
+    const ids = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => ({ id: `r${from + i}` }));
+    let state = { rows: ids(1, 100), hasMore: true, loadingMore: false };
+    const listeners = new Set<() => void>();
+    const emit = () => [...listeners].forEach((l) => l());
+    // Every answer is dropped (as db-store's loadMore does when a re-read moved its epoch) until `keep`.
+    let calls = 0;
+    let keepFrom = 2;
+    const store = {
+      getState: () => state as never,
+      subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)),
+      loadMore: async () => {
+        calls++;
+        state = { ...state, loadingMore: true };
+        emit();
+        await Promise.resolve();
+        state = { ...state, loadingMore: false, rows: calls >= keepFrom ? ids(1, 200) : state.rows };
+        emit();
+      },
+    };
+    expect(await nextRow(store, 'r100')).toBe('r101');
+    expect(calls).toBe(2);
+    // A row with a next one held: no page is read.
+    expect(await nextRow(store, 'r150')).toBe('r151');
+    expect(calls).toBe(2);
+    // Answers dropped every time: it gives up after a few tries, at the same row.
+    state = { rows: ids(1, 100), hasMore: true, loadingMore: false };
+    calls = 0;
+    keepFrom = Infinity;
+    expect(await nextRow(store, 'r100')).toBeNull();
+    expect(calls).toBe(NEXT_PAGE_TRIES);
+    // At the view's end nothing is read.
+    state = { rows: ids(1, 100), hasMore: false, loadingMore: false };
+    calls = 0;
+    expect(await nextRow(store, 'r100')).toBeNull();
+    expect(calls).toBe(0);
   });
 
   it('focusAfterArrow: lost focus goes to the panel; a render while the next page loads keeps watching (re-review N1)', () => {
@@ -133,5 +172,18 @@ describe('the view a peek moves through (Plan 5 Task 10, N3)', () => {
     expect(sourceOf('r1')).toBe(second);
     offs[1]!();
     setPeekOpener(null);
+  });
+});
+
+describe('sidePeekBeside (Plan 6 Task 5 review round 1, finding 5)', () => {
+  it('keeps the comments panel inside the page area: a wide peek narrows, a narrow area takes the panel inside', () => {
+    // Closed: the peek keeps its width.
+    expect(sidePeekBeside(1200, 1200, false, 400)).toEqual({ width: 1200, inside: false });
+    // 1,440 px window, 1,200 px area, a 1,200 px peek: the panel's 400 px come off the peek.
+    expect(sidePeekBeside(1200, 1200, true, 400)).toEqual({ width: 800, inside: false });
+    // Room for both: nothing changes.
+    expect(sidePeekBeside(600, 1200, true, 400)).toEqual({ width: 600, inside: false });
+    // Less than MIN_PEEK left beside a 400 px panel: the panel goes inside the peek (as in the center peek).
+    expect(sidePeekBeside(700, 800, true, 400)).toEqual({ width: 700, inside: true });
   });
 });

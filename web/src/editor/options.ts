@@ -3,7 +3,9 @@ import { withCollaboration, YjsVersioningExtension, type CollaborationUser } fro
 import { multiColumnDropCursor } from '@blocknote/xl-multi-column';
 import type * as Y from 'yjs';
 import { messages, type Locale } from '../i18n';
-import { createExtension } from '@blocknote/core';
+import { createExtension, type User } from '@blocknote/core';
+import { CommentsExtension, type ThreadStore } from '@blocknote/core/comments';
+import { commentSchema } from '../comments/comment-schema';
 import { Plugin } from 'prosemirror-state';
 import { editorHost } from './actions';
 import { carryPastedFiles } from './carry-files';
@@ -63,7 +65,8 @@ const altDragCopies = createExtension({
 // (Task 7: editor-keys.ts, selection.ts, markdown-rules.ts), paste (paste.ts), file uploads of the
 // media blocks (Task 9: uploads.ts), the room's Yjs document and its version history (Task 10:
 // BlockNote's Yjs versioning with our storage, history/storage.ts, and block-level comparison,
-// history/diff.ts).
+// history/diff.ts), and the comments (Plan 6 Task 4: BlockNote's comments over the room's threads,
+// comments/thread-store.ts, with our comment schema, comments/comment-schema.ts).
 
 type Provider = Parameters<typeof withCollaboration>[0]['collaboration']['provider'];
 
@@ -79,6 +82,8 @@ export function editorOptions(args: {
   uploadFile?: (file: File) => Promise<string>;
   /** The page's version history (history/storage.ts); without it the editor has none. */
   history?: VersionStorage<Uint8Array>;
+  /** Comments (Plan 6 Task 4): the page's thread store and the authors' names (comments/thread-store.ts); without them the editor has none. */
+  comments?: { threadStore: ThreadStore; resolveUsers: (ids: string[]) => Promise<User[]> };
 }) {
   return withCollaboration({
     schema: editorSchema,
@@ -89,6 +94,7 @@ export function editorOptions(args: {
     extensions: [
       listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, carryPastedFiles(), ...markdownShortcuts,
       ...(args.history ? [YjsVersioningExtension({ storage: args.history, scrollToFirstChange: false }), blockDiffExtension(() => messages().history)] : []),
+      ...(args.comments ? [CommentsExtension({ threadStore: args.comments.threadStore, resolveUsers: args.comments.resolveUsers, schema: commentSchema })] : []),
     ],
     pasteHandler: pasteHandler((editor, pasted) => editorHost(editor)?.openPastedUrl(pasted)),
     ...(args.uploadFile ? { uploadFile: args.uploadFile } : {}),

@@ -62,6 +62,8 @@ rooms.get('/:id', async (c) => {
     comments: me.via !== 'token' || hasCapability(me, 'read_comments'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
+    // A token's socket writes as its connection: its body mentions use that connection's budget (P7-C1).
+    ...(me.connection ? { via: me.connection.id } : {}),
   };
   const res = await (await room(c.env, pageId)).fetch(forwarded(c.req.raw, identity));
   if (res.status !== 101 || !res.webSocket) return res;

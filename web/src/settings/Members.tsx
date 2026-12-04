@@ -76,13 +76,13 @@ export function Members({ me }: { me: User }) {
       // with the new role (an owner who stepped down no longer reads the admin lists).
       if (ownRole) {
         reloadMe();
-        await refreshTree();
+        await refreshTree({ masking: true });
         return;
       }
     } catch (e) {
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
   };
 
   const { members, guests } = useMemo(() => splitPeople(filterPeople(people ?? [], query)), [people, query]);

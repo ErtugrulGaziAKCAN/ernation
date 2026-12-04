@@ -734,7 +734,9 @@ describe('cost (spec §12)', () => {
     expect(again.read).toBeLessThan(250);
     // About 12–13 rows written a record: the page row, its index entries and FTS rows, its import_items row and index entry.
     expect(r.written / 13).toBeLessThan(14);
-    expect(p.written / 13).toBeLessThan(15);
+    // A page also writes Plan 7's `pages_recent` index entry (P7-R80, P7-R84: one more row per page write;
+    // rows are not in it): about 15 a page since the Plan 7 merge.
+    expect(p.written / 13).toBeLessThan(16);
   });
 });
 
@@ -1121,5 +1123,33 @@ describe('review round 2 (P8-R85)', () => {
     const p = await probed(() => batch([pageRec(uuid(), { kind: 'teamspace', id: TS })]));
     expect(p.out.applied).toBe(1);
     expect(p.read).toBeLessThan(300);
+  });
+});
+
+// Plan 7's template rule (P7-R68, P7-R88) is a token caller's: an access token's or an AI
+// connection's (`callerOf` marks them `noTemplates`). The import key is neither: its routes take no
+// AuthUser and `Workspace.importBatch` runs under the plain lock, so a run's content that reads as
+// template content (here a database stamped under a template) still takes the import's own writes.
+describe('the import key is no token caller (Plan 7 + Plan 8 merge)', () => {
+  it('a batch and the values read reach a run database marked as template content', async () => {
+    const mark = async (v: 0 | 1) => {
+      await e.DB.prepare('UPDATE pages SET under_template = ? WHERE id = ?').bind(v, NOTLAR).run();
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        const d = w.cache.get(NOTLAR);
+        if (d) d.page.under_template = v;
+      });
+    };
+    await mark(1);
+    try {
+      const id = uuid();
+      const a = await batch([rowRec(id, NOTLAR, 'Şablon altındaki not')]);
+      expect(statusOf(a, id)?.status, JSON.stringify(a.results)).toBe('applied');
+      expect((await pageRow(id))?.import_run).toBe(run);
+      const values = await SELF.fetch(`${ORIGIN}/api/import/values/${NOTLAR}`, { headers: { authorization: `Bearer ${key}` } });
+      expect(values.status, await values.clone().text()).toBe(200);
+      expect(((await values.json()) as { rows: { id: string }[] }).rows.map((r) => r.id)).toContain(id);
+    } finally {
+      await mark(0);
+    }
   });
 });
