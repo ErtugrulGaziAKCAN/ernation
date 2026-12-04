@@ -422,6 +422,15 @@ describe('computed values over references to hidden pages (P7-R103)', () => {
     const mcp = JSON.stringify(await mcpOk(token, 'query', { database: db }));
     expect(mcp).not.toContain('Gizli plan');
     expect(mcp).not.toContain(secret);
+    // MCP SQL mode (Plan 7 Task 8): its tables mask the cells and restrict the formulas alike; the writer's show them.
+    const all = (who: string) => mcpOk(who, 'query', { mode: 'sql', data_sources: [`collection://${db}`], query: `SELECT * FROM "collection://${db}"` });
+    const sqlText = JSON.stringify(await all(token));
+    expect(sqlText).toContain('Satır');
+    expect(sqlText).not.toContain('Gizli plan');
+    expect(sqlText).not.toContain(secret);
+    const mine = JSON.stringify(await all(await mintToken(ali)));
+    expect(mine).toContain('Gizli plan');
+    expect(mine).toContain(secret);
   });
 
   it('D1 cost: a response whose computed values read no page reference makes no extra call; one that does makes one', async () => {

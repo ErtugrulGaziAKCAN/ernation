@@ -22,6 +22,10 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build -w web
+      # Both Worker scripts build as wrangler deploys them (the SQL runner is its own script, ernation-sql;
+      # P7-R110): dry runs, nothing reaches Cloudflare. Workers Builds deploys ernation-sql first (docs/KURULUM.md §5).
+      - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation-sql" --config worker/wrangler.sql.jsonc
+      - run: npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/ernation" --config worker/wrangler.jsonc
   desktop:
     runs-on: ubuntu-latest
     steps:

@@ -5,7 +5,7 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "test": "vitest run",
+    "test": "node scripts/sql-meter.mjs --check && vitest run",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
@@ -16,6 +16,7 @@
     "hono": "4.13.18",
     "lib0": "0.2.120",
     "partyserver": "0.5.10",
+    "sql.js": "1.16.0",
     "y-partyserver": "2.2.0",
     "y-protocols": "1.0.7",
     "yjs": "13.6.33",

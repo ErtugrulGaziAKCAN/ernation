@@ -218,6 +218,13 @@ export const en: Messages = {
     not_a_page: 'This is a database, not a page.',
     workspace_parent: 'In ErNation a page lives in a teamspace or under a page; to move it to a teamspace use the app or the MCP move-pages tool.',
     page_content_full: 'The page is full: its content can be at most 1.8 MB.',
+    sql_invalid: 'The SQL query is invalid: {message}',
+    sql_read_only: 'SQL mode only reads.',
+    sql_timeout: 'The SQL query took too long.',
+    sql_too_many_tables: 'At most {max} data sources in one query.',
+    sql_too_large: 'An SQL value, the tables or the answer is too large (at most {max} bytes); narrow the query.',
+    sql_busy: 'Too many SQL queries are running at once; try again in {seconds} s.',
+    sql_unavailable: 'SQL mode is unavailable right now (an update is under way); try again shortly.',
     content_save_retry: 'The content was saved but couldn’t be written to the database; try again in a moment.',
 
     // Version history

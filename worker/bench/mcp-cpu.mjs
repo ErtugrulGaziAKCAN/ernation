@@ -11,6 +11,7 @@
 //
 // Usage: node worker/bench/mcp-cpu.mjs [--runs 30] [--only <part of a request's name>]
 import { build } from 'esbuild';
+import { wasmModules } from './wasm-node.mjs';
 import { readdirSync, readFileSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -33,7 +34,7 @@ await build({
   loader: { '.md': 'text' },
   logLevel: 'error',
   banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
-  plugins: [{
+  plugins: [wasmModules, {
     name: 'cloudflare-workers-shim',
     setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));
@@ -149,6 +150,8 @@ const workspaceStub = {
   writeValues: async () => ({ ok: true, value: dbAnswers.written }),
   duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
+  // Plan 7 Task 8: MCP query mode sql; the DO builds the tables and its SqlRunner runs the statement.
+  sql: async () => ({ ok: true, value: dbAnswers.sql }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
 // The Files object (Plan 7 Task 7, create-attachment): the bytes stream to it; it runs on its own budget.
@@ -477,6 +480,11 @@ const scenarios = [
       : { type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: `Yeni paragraf ${i} ${'metin '.repeat(25)}` }, annotations: { bold: i % 2 === 0 } }] } })) }),
   })],
   ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
+  // Plan 7 Task 8: SQL mode over two data sources: one D1 read (both sources' access) and one DO call.
+  ['query mode sql over 2 data sources (100 rows; DO stubbed)', () => mcp('tools/call', {
+    name: 'query',
+    arguments: { mode: 'sql', data_sources: [`collection://${gorevler}`, `collection://${projeler}`], query: `SELECT g."Ad", count(*) FROM "collection://${gorevler}" g, json_each(g."Proje") j JOIN "collection://${projeler}" p ON p.url = j.value WHERE g."Durum" = ? GROUP BY 1`, params: ['Sürüyor'] },
+  })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   // Plan 7 Task 7 review (F3, P7-R81): create-attachment at its 1 MB data_base64 cap (a 1.4 MB JSON-RPC body; P7-R89).
   // The request text is built once, outside the measured call (the client's work, not the Worker's).

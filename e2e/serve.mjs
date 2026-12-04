@@ -13,6 +13,8 @@ const state = process.env.E2E_STATE ? join(root, process.env.E2E_STATE) : join(r
 const persist = join(state, 'wrangler');
 const vars = join(state, '.dev.vars');
 const config = join(root, 'worker', 'wrangler.jsonc');
+// MCP query mode sql runs in its own Worker (ernation-sql, Plan 7 Task 8): started in the same `wrangler dev`.
+const sqlConfig = join(root, 'worker', 'wrangler.sql.jsonc');
 const port = process.env.E2E_PORT ?? '8799';
 const wrangler = join(root, 'node_modules', '.bin', 'wrangler');
 
@@ -42,7 +44,7 @@ if (migrate.status !== 0) process.exit(migrate.status ?? 1);
 
 const dev = spawn(
   wrangler,
-  ['dev', '--config', config, '--port', port, '--persist-to', persist, '--env-file', vars, '--show-interactive-dev-session=false'],
+  ['dev', '--config', config, '--config', sqlConfig, '--port', port, '--persist-to', persist, '--env-file', vars, '--show-interactive-dev-session=false'],
   { cwd: root, stdio: 'inherit', env: { ...process.env, CI: '1' } },
 );
 const stop = () => dev.kill('SIGTERM');

@@ -1,7 +1,7 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { createWatch, OWNER, SHOTS, sidebar, signInViaUi } from './helpers';
+import { apiIn, createWatch, OWNER, SHOTS, sidebar, signInViaUi } from './helpers';
 
 // Plan 7 Task 1: a new access token's capabilities (Settings › Bağlantılar, Notion's grouping)
 // and what they let the token do on /api and /v1.
@@ -83,6 +83,36 @@ test('Yetenekler: a read-only token is listed as "Salt okunur", reads through /v
   await expect(win.locator('[data-testid="token-row"][data-label="Atlas okuyucu"]')).toHaveCount(0);
   expect((await owner.request.get('/api/changes', { headers: bearer })).status()).toBe(401);
   await owner.keyboard.press('Escape');
+  expect(errors).toEqual([]);
+  expect(unexpected()).toEqual([]);
+});
+
+test('MCP query mode sql answers through the ernation-sql Worker (Plan 7 Task 8): a count and a sum over a new database', async () => {
+  const me = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
+  const made = await apiIn<{ page: { id: string }; database: { schema: { properties: { id: string; name: string }[] } } }>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'private', id: me },
+    title: 'SQL sayımı',
+    properties: [{ name: 'Puan', type: 'number' }],
+  });
+  const db = made.page.id;
+  const puan = made.database.schema.properties.find((p) => p.name === 'Puan')!.id;
+  await apiIn(owner, 'POST', `/api/databases/${db}/rows`, { rows: [{ title: 'Bir', values: { [puan]: 3 } }, { title: 'İki', values: { [puan]: 4 } }] });
+  const { token, id: tokenId } = await apiIn<{ token: string; id: string }>(owner, 'POST', '/api/tokens', { label: 'SQL ajanı' });
+  const res = await owner.request.post('/mcp', {
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'mcp-protocol-version': '2025-06-18' },
+    data: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'query', arguments: { mode: 'sql', data_sources: [`collection://${db}`], query: `SELECT count(*), sum("Puan") FROM "collection://${db}"` } },
+    },
+  });
+  expect(res.status()).toBe(200);
+  const body = await res.text();
+  const result = JSON.parse(body.includes('data: ') ? body.split('data: ').pop()! : body).result as { content: { text: string }[]; isError?: boolean };
+  expect(result.isError ?? false, body).toBe(false);
+  expect(JSON.parse(result.content[0]!.text)).toMatchObject({ rows: [[2, 7]], has_more: false });
+  await apiIn(owner, 'DELETE', `/api/tokens/${tokenId}`);
   expect(errors).toEqual([]);
   expect(unexpected()).toEqual([]);
 });
