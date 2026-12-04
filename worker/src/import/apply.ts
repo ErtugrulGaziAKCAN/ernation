@@ -44,6 +44,7 @@ import {
   type Level,
   type PropertyDef,
   type Schema,
+  type ThreadRecord,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { customizeSql, rankOnPageSql } from '../acl/acl';
@@ -53,6 +54,8 @@ import { refuse } from '../databases/result';
 import { formulaTypes } from '../databases/schema-ops';
 import { pageCover, pageIcon } from '../pages/write';
 import { rowFits } from '../rooms/flush';
+import type { ThreadImportOp, ThreadImportResult } from '../comments/thread-ops';
+import type { ImportContentResult } from '../rooms/page-room';
 
 // The Notion import's writer (Plan 8 Task 3, spec §11): the import records of one batch, applied by
 // the Workspace DO (`Workspace.importBatch`) in one D1 read batch and one D1 write batch. Pure
@@ -90,8 +93,16 @@ import { rowFits } from '../rooms/flush';
 //   Workspace lock: `parseLines`), `search_title`, rows' `search_props` (the search index: `search_acl`
 //   is generated from the ACL), the body's baseline `page_links` (no notification; Task 3b, P8-R79);
 //   only when the page row is new. A database keeps Notion's data source id in Plan 7's
-//   `databases.data_source_id` (NULL when it is the database's own id). A changed body of an existing page goes through its room (`PageRoom.importContent`, Task 4):
-//   until that exists, such a record is refused with `import_step_pending` and nothing of it is written.
+//   `databases.data_source_id` (NULL when it is the database's own id). A changed body of an
+//   existing page or row goes through its room (`PageRoom.importContent`, Task 4: D1 first, no
+//   snapshot, its threads kept) after the write batch; its item (the hash) is stored only once the
+//   room wrote it, so a record whose room call failed is sent again.
+// - Comment threads (Task 4, F17) go only through the page's room (`threadOp` mode `import`): one
+//   call per page with that page's threads of the batch, after the write batch (a page and its
+//   threads may share a batch) and after the page's body. Authors are people the import mapped (or
+//   the run's owner), mentions people of the workspace (placeholders included). Their items are
+//   stored once the room wrote them. A room's retry answer or a failed call is `deferred`; any other
+//   refusal refuses the record.
 // - Rows: values are checked as a normal write checks them (`normalizeValue`): an option given by
 //   name resolves to its id, an unknown option name refuses the whole batch (400, naming the record
 //   and property: P8-R82); people are people the import mapped or placeholders; `unique_num` is
@@ -400,6 +411,13 @@ function referenced(lines: ImportLine[]) {
       case 'trash':
         pages.add(r.id);
         break;
+      case 'thread':
+        pages.add(r.page);
+        for (const c of r.comments) {
+          users.add(c.author);
+          for (const m of blockRefs(c.body).users) users.add(m.user);
+        }
+        break;
     }
   }
   return { pages, dbs, teamspaces, users, hosts, links, prefixes, keys, numbers, sources };
@@ -455,6 +473,9 @@ type Move = {
   trashed: number | null;
 };
 
+/** A changed body for its room: the record's key, kind and hash (its item once written), the blocks, Notion's editor and time. */
+type RoomBody = { key: string; kind: 'page' | 'row'; id: string; hash: string; blocks: Block[]; by: string; at: number };
+
 type Plan = {
   teamspacesNew: { id: string; name: string; icon: string | null; access: string; is_default: number }[];
   teamspacesChanged: { id: string; name: string; icon: string | null; access: string }[];
@@ -475,6 +496,10 @@ type Plan = {
   links: { id: string; host: string; block: string; db: string; views: string }[];
   /** Plan 6's `page_links` of new pages' and rows' bodies: [from, to]. */
   pageLinks: [string, string][];
+  /** Changed bodies of existing pages and rows: through their rooms after the write batch (Task 4). */
+  bodies: RoomBody[];
+  /** Comment threads: through their pages' rooms after the bodies (Task 4). */
+  threads: { key: string; record: ThreadRecord }[];
   favorites: { u: string; p: string; o: string; key: string }[];
   trash: string[];
   items: [string, string, string, string][];
@@ -487,7 +512,7 @@ type Plan = {
 
 const emptyPlan = (): Plan => ({
   teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], moves: [], dbsNew: [], dbsChanged: [], bump: new Set(),
-  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], pageLinks: [], bodies: [], threads: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
   shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
 });
 
@@ -515,7 +540,7 @@ class Batch {
   private readonly hostLinks = new Map<string, Set<string>>();
   /** `db:n` → the row holding unique number n in database db (D1 and this batch). */
   private readonly numbers = new Map<string, string>();
-  /** Pages whose body changed although they exist: refused until Task 4's room path (`import_step_pending`). */
+  /** Pages and rows whose body changed although they exist: their body goes through the room (`plan.bodies`). */
   bodyChanged = new Set<string>();
   /** Estimated statements of the batch (its records'; a move or an own-ACL share adds its set when planned: P8-R85). */
   estimate = 0;
@@ -841,7 +866,29 @@ class Batch {
         return this.favorite(key, r);
       case 'trash':
         return this.trash(key, r);
+      case 'thread':
+        return this.thread(key, r);
     }
+  }
+
+  /**
+   * A Notion discussion (Task 4, F17): on a page or row of the run (else deferred / forbidden), its
+   * authors people the import mapped from Notion or the run's owner, its mentions people of the
+   * workspace (Notion's: placeholders and people who left included). Written by the page's room
+   * after the write batch; its item once the room wrote it.
+   */
+  private thread(key: string, r: ThreadRecord): Outcome {
+    const it = this.item(key, 'thread', r.hash);
+    if ('done' in it) return it.done;
+    const page = this.runNode(r.page);
+    if ('status' in page) return page;
+    if (page.kind === 'database') return invalid('page');
+    for (const c of r.comments) {
+      if (!(c.author === this.owner || this.notionPerson(c.author))) return invalid('author');
+      for (const m of blockRefs(c.body).users) if (!this.user(m.user)) return invalid('mention');
+    }
+    this.plan.threads.push({ key, record: r });
+    return APPLIED;
   }
 
   /**
@@ -967,7 +1014,6 @@ class Batch {
   private changedPage(key: string, r: ImportPage | ImportDatabase, target: Node, db: { schema: Schema; views: FullView[] } | null, body: BodyColumns | null | undefined): Outcome {
     // A new body too large for one D1 row is refused like a new page's (P8-R85), never stored as seen.
     if (r.kind === 'page' && !body) return invalid('content_too_large');
-    if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
     const where = this.parentOf(r.parent);
     if ('status' in where) return where;
     let move: Move | null = null;
@@ -992,7 +1038,9 @@ class Batch {
       if (move.trashed !== null) target.trashed = move.trashed;
     }
     if (r.kind === 'database') this.databaseChanged(r, db!);
-    this.noteItem(key, r.kind, r.id, r.hash);
+    // A changed body goes through the room; the item waits for it (Task 4).
+    if (r.kind === 'page' && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: r.content ?? [], by: r.edited_by, at: r.edited_at });
+    else this.noteItem(key, r.kind, r.id, r.hash);
     return APPLIED;
   }
 
@@ -1071,7 +1119,6 @@ class Batch {
     const rowCols = { props, sp: searchPropsText(db.schema, values.values) || null, n: r.unique_num, pe: r.edited_at };
     if (!body) return invalid('content_too_large');
     if (target) {
-      if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
       // A row in the trash stays there: the cache takes it as trashed (P8-R85).
       const cols = {
         ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY, this.trashedAt(target)),
@@ -1094,7 +1141,8 @@ class Batch {
       this.numbers.set(`${r.db}:${r.unique_num}`, r.id);
       this.plan.counters.set(r.db, Math.max(this.plan.counters.get(r.db) ?? 0, r.unique_num + 1));
     }
-    this.noteItem(key, 'row', r.id, r.hash);
+    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: r.content ?? [], by: r.edited_by, at: r.edited_at });
+    else this.noteItem(key, 'row', r.id, r.hash);
     return APPLIED;
   }
 
@@ -1596,6 +1644,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
                     THEN EXISTS (SELECT 1 FROM pages t WHERE t.id = (j.value ->> '$[2]') AND t.import_run = ?2)
                   WHEN (j.value ->> '$[1]') = 'favorite'
                     THEN EXISTS (SELECT 1 FROM favorites f WHERE f.user_id = substr(j.value ->> '$[0]', 10, 36) AND f.page_id = (j.value ->> '$[2]'))
+                  WHEN (j.value ->> '$[1]') = 'thread'
+                    THEN EXISTS (SELECT 1 FROM comment_threads t WHERE t.id = (j.value ->> '$[2]'))
                   ELSE 1 END
        ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at
          WHERE import_items.run_id = excluded.run_id AND import_items.kind = excluded.kind`,
@@ -1631,6 +1681,86 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   return { stmts: out, versionsAt, favoritesAt };
 }
 
+// --- the rooms (Task 4) ------------------------------------------------------------------------------
+
+/** How the DO reaches a page's room: its body (`PageRoom.importContent`) and its threads (`threadOp` mode `import`). */
+export type ImportRooms = {
+  content(page: string, blocks: Block[], by: string, at: number): Promise<ImportContentResult>;
+  threads(page: string, op: ThreadImportOp): Promise<ThreadImportResult>;
+};
+
+/** Room answers that mean "try again" (the record is `deferred`, the CLI resends it). */
+const RETRY: ReadonlySet<string> = new Set(['content_save_retry', 'comment_save_retry']);
+
+/**
+ * The room half of a batch, after its write batch: every changed body (each page's room once, in
+ * parallel), then each page's threads in one call (in parallel; a page whose body call failed gets
+ * its threads `deferred`, their anchors may be in that body). A record the room wrote gets its item
+ * (returned, written by the caller); a retry answer or a failed call is `deferred`; another refusal
+ * refuses the record with the room's code. Room calls are counted.
+ */
+async function roomWrites(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[]): Promise<{ calls: number; items: [string, string, string, string][] }> {
+  const items: [string, string, string, string][] = [];
+  const set = (key: string, status: ImportStatus, code?: string, params?: ErrorParams) => {
+    const r = results.find((x) => x.id === key);
+    if (!r) return;
+    r.status = status;
+    if (status === 'refused' && code) Object.assign(r, { code: code as ErrorCode, ...(params ? { params } : {}) });
+  };
+  const outcome = (key: string, code: string, params?: ErrorParams) => (RETRY.has(code) ? set(key, 'deferred') : set(key, 'refused', code, params));
+  let calls = 0;
+  const failed = new Set<string>();
+  await Promise.all(plan.bodies.map(async (b) => {
+    calls++;
+    let r: ImportContentResult;
+    try {
+      r = await rooms.content(b.id, b.blocks, b.by, b.at);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page: b.id, error: String(e) }));
+      r = { ok: false, code: 'content_save_retry' };
+    }
+    if (r.ok) items.push([b.key, b.kind, b.id, b.hash]);
+    else {
+      failed.add(b.id);
+      outcome(b.key, r.code);
+    }
+  }));
+  const byPage = new Map<string, { key: string; record: ThreadRecord }[]>();
+  for (const t of plan.threads) {
+    let list = byPage.get(t.record.page);
+    if (!list) byPage.set(t.record.page, (list = []));
+    list.push(t);
+  }
+  await Promise.all([...byPage].map(async ([page, list]) => {
+    if (failed.has(page)) {
+      for (const t of list) set(t.key, 'deferred');
+      return;
+    }
+    calls++;
+    const op: ThreadImportOp = {
+      op: 'import', run, threads: list.map(({ record: r }) => ({ id: r.id, anchor: r.anchor, resolved_at: r.resolved_at, comments: r.comments })),
+    };
+    let r: ThreadImportResult;
+    try {
+      r = await rooms.threads(page, op);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'IMPORT_ROOM_FAILED', page, error: String(e) }));
+      r = { ok: false, status: 503, code: 'comment_save_retry' };
+    }
+    if (!r.ok) {
+      for (const t of list) outcome(t.key, r.code, r.params);
+      return;
+    }
+    for (const t of list) {
+      const got = r.imported.find((x) => x.id === t.record.id);
+      if (got?.ok) items.push([t.key, 'thread', t.record.id, t.record.hash]);
+      else if (got) outcome(t.key, got.code, got.params);
+      else set(t.key, 'deferred');
+    }
+  }));
+  return { calls, items };
+}
+
 // --- the call ----------------------------------------------------------------------------------------
 
 /**
@@ -1643,7 +1773,7 @@ export async function applyImport(
   d1: D1Database,
   run: string,
   lines: ImportLine[],
-  opts: { started: number; takeBytes: number; now?: number; fault?: string | null },
+  opts: { started: number; takeBytes: number; now?: number; fault?: string | null; rooms?: ImportRooms },
 ): Promise<{ ok: true; answer: ImportAnswer; news: CacheNews } | ReturnType<typeof refuse>> {
   const now = opts.now ?? Date.now();
   let subrequests = 1;
@@ -1730,6 +1860,30 @@ export async function applyImport(
         const r = results.find((x) => x.id === f.key);
         if (r) r.status = 'skipped';
       }
+    }
+  }
+  // Task 4: changed bodies, then comment threads, through their rooms; then the items of what they wrote.
+  if (opts.rooms && (state.plan.bodies.length > 0 || state.plan.threads.length > 0)) {
+    const rooms = await roomWrites(opts.rooms, run, state.plan, results);
+    subrequests += rooms.calls;
+    if (rooms.items.length > 0) {
+      subrequests++;
+      const { stmts: itemStmts } = writeStatements(d1, run, now, { id: state.owner }, { ...emptyPlan(), items: rooms.items });
+      try {
+        for (const r of await d1.batch(itemStmts)) rowsWritten += r.meta.rows_written ?? 0;
+      } catch (e) {
+        // The rooms wrote; without their items the CLI sends them again, and a resend is idempotent (never a 500, P8-R82).
+        console.error(JSON.stringify({ event: 'IMPORT_ROOM_ITEMS_FAILED', error: String(e) }));
+        for (const [key] of rooms.items) {
+          const r = results.find((x) => x.id === key);
+          if (r) r.status = 'deferred';
+        }
+      }
+    }
+  } else if (state.plan.bodies.length > 0 || state.plan.threads.length > 0) {
+    for (const k of [...state.plan.bodies.map((b) => b.key), ...state.plan.threads.map((t) => t.key)]) {
+      const r = results.find((x) => x.id === k);
+      if (r) Object.assign(r, { status: 'deferred' });
     }
   }
   const count = (s: ImportStatus) => results.filter((r) => r.status === s).length;

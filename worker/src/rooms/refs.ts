@@ -93,3 +93,19 @@ export function refStatements(
 /** True when `next` differs from `prev` (the room then stores it once its copy landed). */
 export const refStateChanged = (prev: RefState, next: RefState): boolean =>
   prev === null || next === null || !sameList(prev.pages, next.pages) || !sameList(prev.users, next.users);
+
+/**
+ * The links of a body the Notion import wrote (PageRoom.importContent, Plan 8 Task 4): the page's
+ * `page_links` become `pages` (sorted ids), while the page exists. Targets are not checked: an
+ * imported body names only pages the run imports, and a target loaded in a later batch is linked
+ * once it lands (as import/apply.ts writes new bodies' links). No notification.
+ */
+export function importLinkStatements(db: D1Database, pageId: string, pages: string[]): D1PreparedStatement[] {
+  const list = JSON.stringify(pages);
+  return [
+    db.prepare(`DELETE FROM page_links WHERE from_id = ?1 AND to_id NOT IN (SELECT value FROM json_each(?2))`).bind(pageId, list),
+    ...(pages.length
+      ? [db.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT ?1, value FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`).bind(pageId, list)]
+      : []),
+  ];
+}

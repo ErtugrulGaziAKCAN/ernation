@@ -405,6 +405,8 @@ export function reconcileSets(store: DbCacheStore, computer: Computer, ensured: 
   for (const id of comp) {
     const db = store.get(id);
     if (!db) continue;
+    // The open import run's databases are computed by its settle (P8-R80): no catch-up before it.
+    if (isImportLocked(db.page)) continue;
     const read = ensured.changed.get(id);
     if (!ensured.fresh.has(id)) {
       if (read && read.size > 0) changed.set(id, read);
@@ -1375,6 +1377,8 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
   for (const id of comp) {
     const db = store.get(id);
     if (!db) continue;
+    // An open import run's database: its settle records what it reflects (P8-R80), never a catch-up of another.
+    if (isImportLocked(db.page)) continue;
     if (!computer.hasComputed([id])) {
       if (bumped.has(id)) syncs.set(id, db.synced.targets);
       continue;

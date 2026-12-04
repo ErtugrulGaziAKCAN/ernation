@@ -49,6 +49,26 @@ function viaSql(by: ThreadActor): string {
 
 export type ThreadOpResult = { ok: true; thread: ThreadData } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
 
+/**
+ * The Notion import's threads of one page (Plan 8 Task 4, F17: threads only through threadOp): mode
+ * `import`, sent by the Workspace DO for the import key, never by a REST route. Notion's discussion
+ * and comment ids, authors and times are kept; `run`: the open import run the page belongs to (the
+ * writes hold only while the page is that run's and the run is open).
+ */
+export type ThreadImportOp = {
+  op: 'import';
+  run: string;
+  threads: {
+    id: string;
+    anchor: { kind: 'page' } | { kind: 'block'; block: string };
+    resolved_at: number | null;
+    comments: { id: string; author: string; body: unknown; created_at: number; edited_at: number | null }[];
+  }[];
+};
+/** Per thread of a ThreadImportOp: written (D1 and the map), or why not. */
+export type ThreadImportItem = { id: string; ok: true } | { id: string; ok: false; status: number; code: ErrorCode; params?: ErrorParams };
+export type ThreadImportResult = { ok: true; imported: ThreadImportItem[] } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
+
 /** What the room gives an op: its document, D1, its page, and how to apply a thread transaction. */
 export type ThreadRoom = {
   doc: Y.Doc;
@@ -451,7 +471,10 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
         before = prev.ok ? (prev as Extract<typeof prev, { ok: true }>).mentions : null;
       }
       params[2] = commentId;
-      params[4] = JSON.stringify(body.mentions);
+      // Only mentions the edit adds must be people the writer may mention; those the comment already
+      // had stay (Plan 8 Task 2 review M7: an imported comment that mentions a placeholder, or a
+      // person who left, stays editable). Unknown before (the map lacks the comment): all are new.
+      params[4] = JSON.stringify(before === null ? body.mentions : body.mentions.filter((m) => !before!.includes(m)));
       params[6] = body.json;
       params[7] = body.text;
       const ok = `EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND page_id = ?1 AND author_id = ?4
@@ -695,7 +718,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  * the map, and its comment mark leaves the body). Comments missing in the map are inserted in D1's order, deleted ones removed or
  * marked, reactions and the resolve state copied; `edited`'s body is copied when it differs.
  */
-function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string } = {}): void {
+function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string; bodies?: boolean } = {}): void {
   // The body's marks change first: an editor applies this transaction's body change before it reads
   // the threads (Yjs calls the deep observers in the order the types changed), so it finds every
   // mark already as BlockNote would set it and writes nothing to the body itself (I4).
@@ -740,7 +763,7 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
         yc.set('deletedAt', c.deletedAt.getTime());
         yc.set('body', undefined);
       }
-    } else if (opts.edited === c.id && !same(yc.get('body'), c.body)) {
+    } else if ((opts.bodies === true || opts.edited === c.id) && !same(yc.get('body'), c.body)) {
       yc.set('body', c.body);
       yc.set('updatedAt', c.updatedAt.getTime());
       yc.set('metadata', c.metadata);
@@ -829,4 +852,193 @@ export function reconcileMarks(doc: Y.Doc): void {
       }
     }
   }
+}
+
+// ---- The Notion import (Plan 8 Task 4) -------------------------------------------------------------
+
+/** One imported thread, checked against the room's document, with its comments' stored forms. */
+type ImportPlan = {
+  id: string;
+  anchor: 'page' | 'block';
+  block: string | null;
+  resolvedAt: number | null;
+  comments: { id: string; author: string; json: string; text: string; created_at: number; edited_at: number | null }[];
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+type ImportFailure = Extract<ThreadImportItem, { ok: false }>;
+
+/**
+ * The import's threads of one page (`ThreadImportOp`, F17): each thread is checked against Plan 6's
+ * caps and the room's document (MAX_THREADS_PER_PAGE, MAX_COMMENTS_PER_THREAD, comment bodies, the
+ * 1 MB threads map, a block anchor present in the body), then one D1 batch upserts the threads and
+ * comments that passed (Notion's ids, authors and times; no notification, no `inbox_seq`: the
+ * import tells nobody) while the page is the open run's, and reads them back; then one Yjs
+ * transaction makes the map match D1 for each (idempotent: a resend writes nothing new and repairs
+ * the map). D1 first: a failed batch answers `comment_save_retry` and leaves the map alone. Mentions
+ * are not checked against who may be mentioned (they are Notion's: placeholders and people who left
+ * included); the Workspace DO checked they are people. Only the DO calls it, at level `full`.
+ */
+export async function runThreadImport(room: ThreadRoom, op: ThreadImportOp, by: ThreadActor, now = Date.now()): Promise<ThreadImportResult> {
+  const { doc, db, pageId } = room;
+  if (by.level !== 'full' || typeof op.run !== 'string' || !UUID.test(op.run) || !Array.isArray(op.threads)) {
+    return { ok: false, status: 403, code: 'forbidden' };
+  }
+  const map = doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  let mapBytes = threadsMapBytes(doc);
+  let count = map.size;
+  const results: ThreadImportItem[] = [];
+  const plans: ImportPlan[] = [];
+  const fail = (id: string, status: number, code: ErrorCode, params?: ErrorParams) => results.push({ id, ok: false, status, code, ...(params ? { params } : {}) });
+  for (const t of op.threads) {
+    const id = typeof t?.id === 'string' && UUID.test(t.id) ? t.id : null;
+    if (id === null) return { ok: false, status: 400, code: 'invalid_request' };
+    if (!Array.isArray(t.comments) || t.comments.length === 0) {
+      fail(id, 400, 'invalid_comment');
+      continue;
+    }
+    if (t.comments.length > MAX_COMMENTS_PER_THREAD) {
+      fail(id, 409, 'thread_full', { max: MAX_COMMENTS_PER_THREAD });
+      continue;
+    }
+    const block = t.anchor?.kind === 'block' ? t.anchor.block : null;
+    if (t.anchor?.kind !== 'page' && !(t.anchor?.kind === 'block' && typeof block === 'string' && ID.test(block))) {
+      fail(id, 400, 'comment_anchor_invalid');
+      continue;
+    }
+    if (block !== null && !blockElement(doc, block)) {
+      fail(id, 400, 'comment_anchor_invalid');
+      continue;
+    }
+    const yThread = map.get(id);
+    if (!yThread && count >= MAX_THREADS_PER_PAGE) {
+      fail(id, 409, 'thread_limit', { max: MAX_THREADS_PER_PAGE });
+      continue;
+    }
+    const known = new Map(((yThread?.get('comments') as Y.Array<Y.Map<unknown>> | undefined)?.toArray() ?? []).map((c) => [c.get('id') as string, c]));
+    const comments: ImportPlan['comments'] = [];
+    let adds = yThread ? 0 : ENTRY_BYTES;
+    let bad: ImportFailure | null = null;
+    for (const c of t.comments) {
+      const cid = typeof c?.id === 'string' && UUID.test(c.id) ? c.id : null;
+      const time = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+      if (cid === null || typeof c.author !== 'string' || !UUID.test(c.author) || !time(c.created_at) || !(c.edited_at === null || time(c.edited_at))) {
+        bad = { id, ok: false, status: 400, code: 'invalid_request' };
+        break;
+      }
+      const r = validateCommentBody(c.body, { allowEmpty: true });
+      if (!r.ok) {
+        bad = r.code === 'comment_too_large' ? { id, ok: false, status: 413, code: 'comment_too_large', params: r.params } : { id, ok: false, status: 400, code: 'invalid_comment' };
+        break;
+      }
+      const ok = r as Extract<typeof r, { ok: true }>;
+      const json = JSON.stringify(ok.blocks);
+      const had = known.get(cid);
+      adds += had ? json.length - JSON.stringify(had.get('body') ?? null).length : json.length + ENTRY_BYTES;
+      comments.push({ id: cid, author: c.author, json, text: ok.text, created_at: c.created_at, edited_at: c.edited_at });
+    }
+    if (bad) {
+      results.push(bad);
+      continue;
+    }
+    // The threads budget (F22): the map stays within MAX_THREADS_MAP_BYTES, as every thread write keeps it.
+    if (adds > 0 && mapBytes + adds > MAX_THREADS_MAP_BYTES) {
+      fail(id, 413, 'comments_full');
+      continue;
+    }
+    mapBytes += Math.max(0, adds);
+    if (!yThread) count++;
+    const first = comments.reduce((a, c) => (c.created_at < a.created_at ? c : a), comments[0]!);
+    const last = Math.max(...comments.map((c) => c.edited_at ?? c.created_at), t.resolved_at ?? 0);
+    plans.push({
+      id, anchor: block === null ? 'page' : 'block', block, resolvedAt: t.resolved_at ?? null, comments, createdBy: first.author, createdAt: first.created_at, updatedAt: last,
+    });
+  }
+  if (plans.length === 0) return { ok: true, imported: results };
+
+  // ?1 page, ?2 run, ?3 the threads (JSON), ?4 the comments (JSON). The page must be the open run's.
+  const OWN = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?2 AND kind <> 'database')
+    AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'open')`;
+  const threadsJson = JSON.stringify(plans.map((p) => ({ id: p.id, a: p.anchor, b: p.block, r: p.resolvedAt, cb: p.createdBy, ca: p.createdAt, u: p.updatedAt })));
+  const commentParts: string[] = [];
+  {
+    // Comment bodies in parameters of at most ~900 KB (D1: 2 MB a bound value; a thread's bodies can reach 3 MB).
+    let part: string[] = [];
+    let size = 2;
+    for (const p of plans) {
+      for (const c of p.comments) {
+        const item = JSON.stringify({ id: c.id, t: p.id, a: c.author, j: c.json, x: c.text, ca: c.created_at, e: c.edited_at });
+        const n = new TextEncoder().encode(item).byteLength;
+        if (part.length > 0 && size + n + 1 > 900_000) {
+          commentParts.push(`[${part.join(',')}]`);
+          part = [];
+          size = 2;
+        }
+        part.push(item);
+        size += n + 1;
+      }
+    }
+    if (part.length > 0) commentParts.push(`[${part.join(',')}]`);
+  }
+  const f = (k: string) => `(j.value ->> '$.${k}')`;
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(
+      `INSERT INTO comment_threads (id, page_id, anchor, block_id, property_id, quote, reaction_only, created_by, created_at, updated_at, resolved_at, resolved_by)
+       SELECT ${f('id')}, ?1, ${f('a')}, ${f('b')}, NULL, NULL, 0, ${f('cb')}, ${f('ca')}, ${f('u')}, ${f('r')}, NULL FROM json_each(?3) j WHERE ${OWN}
+       ON CONFLICT (id) DO UPDATE SET anchor = excluded.anchor, block_id = excluded.block_id, resolved_at = excluded.resolved_at,
+         created_by = excluded.created_by, created_at = excluded.created_at, updated_at = MAX(comment_threads.updated_at, excluded.updated_at), deleted_at = NULL
+       WHERE comment_threads.page_id = excluded.page_id
+         AND (comment_threads.anchor IS NOT excluded.anchor OR comment_threads.block_id IS NOT excluded.block_id OR comment_threads.resolved_at IS NOT excluded.resolved_at
+           OR comment_threads.created_by IS NOT excluded.created_by OR comment_threads.created_at IS NOT excluded.created_at
+           OR comment_threads.updated_at < excluded.updated_at OR comment_threads.deleted_at IS NOT NULL)`,
+    ).bind(pageId, op.run, threadsJson),
+    ...commentParts.map((part) =>
+      db.prepare(
+        `INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at, edited_at)
+         SELECT ${f('id')}, ?1, t.id, t.block_id, ${f('a')}, ${f('j')}, ${f('x')}, '[]', ${f('ca')}, ${f('e')}
+         FROM json_each(?3) j JOIN comment_threads t ON t.id = ${f('t')} AND t.page_id = ?1 WHERE ${OWN}
+         ON CONFLICT (id) DO UPDATE SET body = excluded.body, body_text = excluded.body_text, edited_at = excluded.edited_at, author_id = excluded.author_id,
+           created_at = excluded.created_at, block_id = excluded.block_id, deleted_at = NULL
+         WHERE comments.thread_id = excluded.thread_id AND comments.page_id = excluded.page_id
+           AND (comments.body IS NOT excluded.body OR comments.edited_at IS NOT excluded.edited_at OR comments.author_id IS NOT excluded.author_id
+             OR comments.created_at IS NOT excluded.created_at OR comments.block_id IS NOT excluded.block_id OR comments.deleted_at IS NOT NULL)`,
+      ).bind(pageId, op.run, part),
+    ),
+    ...plans.map((p) => db.prepare(threadJsonSql('?2', '?1')).bind(pageId, p.id)),
+  ];
+  let res: D1Result[];
+  try {
+    res = await db.batch(stmts);
+  } catch (e) {
+    console.warn('ROOM_THREAD_IMPORT_FAILED', pageId, e instanceof Error ? e.name : typeof e);
+    return { ok: false, status: 503, code: 'comment_save_retry' };
+  }
+  const read = res.slice(res.length - plans.length);
+  const held: [ImportPlan, Stored][] = [];
+  plans.forEach((p, i) => {
+    const st = threadFromJson((read[i]?.results[0] as { j?: string } | undefined)?.j);
+    // Held: D1 has the thread on this page with every comment as sent (a thread or comment id of
+    // another page or thread is never taken over: those writes changed nothing).
+    const ok = !!st && p.comments.every((c) => {
+      const got = st.comments.find((x) => x.id === c.id);
+      return !!got && !got.deletedAt && got.userId === c.author && JSON.stringify(got.body) === c.json;
+    });
+    if (!ok) {
+      // The page left the run (closed, or not imported) or an id belongs elsewhere.
+      fail(p.id, st ? 409 : 404, st ? 'import_target_exists' : 'page_not_found');
+      return;
+    }
+    held.push([p, st!]);
+  });
+  try {
+    if (held.length > 0) room.apply(() => { for (const [p, st] of held) reconcile(map, p.id, st, now, { bodies: true }); });
+  } catch (e) {
+    // D1 holds the threads: a resend applies what is missing here (F23).
+    console.error('ROOM_THREAD_APPLY_FAILED', pageId, e instanceof Error ? e.name : typeof e);
+    return { ok: false, status: 503, code: 'comment_save_retry' };
+  }
+  for (const [p] of held) results.push({ id: p.id, ok: true });
+  return { ok: true, imported: results };
 }

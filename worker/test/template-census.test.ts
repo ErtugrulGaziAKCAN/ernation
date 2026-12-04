@@ -250,12 +250,14 @@ const DO_ROUTES: Record<string, string[] | string> = {
   // Plan 8: the Notion import. Its key is no token caller (no AuthUser, no Caller): the template rule never applies to it.
   importBatch: 'POST /api/import/batch: the import key’s writer of the run’s records (no Caller, the plain lock)',
   importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
+  importSettle: 'POST /api/import/settle/:dbId: the import key only (a token gets 401 import_key_invalid)',
+  importValues: 'GET /api/import/values/:dbId: the import key only (a token gets 401 import_key_invalid)',
 };
 /** The DO's private helpers (TypeScript `private`, still on the prototype at run time): no caller outside the DO. */
 const DO_PRIVATE = new Set([
   'lock', 'lockFor', 'importRefusal', 'formRefusal', 'noteForm', 'duplicateRefusal', 'noteDuplicate', 'countingCtx', 'recomputeAfter', 'rowsCtx',
   'dependantTypes', 'announce', 'noteWrites', 'schedule', 'markPending', 'rearmPending', 'backfillStep', 'snapshotsDue', 'copyOpts', 'afterWrite',
-  'afterBypass', 'runCleanup', 'scheduleNow', 'learnImport',
+  'afterBypass', 'runCleanup', 'scheduleNow', 'learnImport', 'importRooms',
 ]);
 
 const MCP: Record<string, Case[]> = {

@@ -162,6 +162,7 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/settle/:dbId': 'the import key’s own (run items only, F7)',
   'POST /api/import/users': 'the import key’s own (the people map: users rows, not imported content)',
   'POST /api/import/batch': 'the import key’s own: the one writer of imported content (Workspace.importBatch), records scoped to the run (F7)',
+  'POST /api/import/file': 'the import key’s own (Task 4): a file of a page of the run (run items only, F7), never a session or token',
   'POST /auth/desktop/cancel': 'sign-in',
   'POST /auth/desktop/redeem': 'sign-in',
   'POST /auth/join': 'sign-in',
@@ -266,6 +267,10 @@ describe('the route census', () => {
       touched: 'the system: recompute after a bypass write',
       importClose: 'the import’s close',
       importBatch: 'the import key’s own writer of imported content (Task 3): the one write path that skips the lock',
+      // Plan 8 Task 4: the import key's settle (computed values of the run's rows) and its read-back.
+      importSettle: 'the import key’s own: computed values of the run’s rows only (guarded by import_run and the open run)',
+      importValues: 'a read (the import key’s read-back, F31)',
+      importRooms: 'private (the import’s room calls, inside importBatch)',
       // Inside the class only (`private`): every one runs within a public method above.
       importRefusal: 'private', formRefusal: 'private', noteForm: 'private', duplicateRefusal: 'private', noteDuplicate: 'private',
       countingCtx: 'private', recomputeAfter: 'private', d1: 'private', rowsCtx: 'private', liveMax: 'private', dependantTypes: 'private',
@@ -346,6 +351,10 @@ describe('the route census', () => {
       // Plan 7 Task 4: anchor / match / whole-body edits of tokens and AI connections.
       editContent: ['PATCH /v1/pages/:id/markdown'],
     };
+    /** Room writes only the import key reaches (Workspace.importBatch, which skips the lock: Plan 8 Tasks 3–4), with the reason. */
+    const importOnly: Record<string, string> = {
+      importContent: 'POST /api/import/batch: a changed body of the run’s page (the import key is its only writer, F42)',
+    };
     const others: Record<string, string> = {
       constructor: 'the class', roomEnv: 'its bindings', onLoad: 'loading its state', seed: 'loading its state', listen: 'sockets',
       isReadOnly: 'the socket write right (checkRoomAccess)', wouldOverflow: 'size checks', refuseFull: 'size checks', tooLarge: 'size checks',
@@ -362,7 +371,7 @@ describe('the route census', () => {
       agentBusy: 'the agent edit budget (P7-R70)', chargeAgent: 'the agent edit budget (P7-R70)',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
-    expect(names.filter((m) => !(m in writes) && !(m in others)), 'PageRoom methods the census does not know').toEqual([]);
+    expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);
     const fired = new Set(Object.keys(WRITES));
     for (const [m, entries] of Object.entries(writes)) for (const entry of entries) expect(fired.has(entry), `${m} via ${entry}`).toBe(true);
   });

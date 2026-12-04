@@ -312,7 +312,6 @@ export const en: Messages = {
     import_open: 'An import is already open.',
     import_closed: 'The import is finished; it can’t be opened again.',
     import_locked: 'This content is being moved from Notion; it is read-only until the move is finished.',
-    import_step_pending: 'This import step is not available in this version yet.',
     import_target_exists: 'A page with this id was made in ErNation; the import does not change it.',
     import_target_purged: 'This id was deleted for good in ErNation; the import does not create it again.',
     import_parent_forbidden: 'This record’s parent does not belong to this import.',

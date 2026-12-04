@@ -5,7 +5,10 @@ import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
-import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
+import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
+import { roomStub } from '../rooms/page-room';
+import { SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
+import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
@@ -120,6 +123,9 @@ export class Workspace extends DurableObject {
   importTakeBytes = IMPORT_TAKE_BYTES;
   /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
   importFault: string | null = null;
+  /** Formula steps and rows one settle step may take (SETTLE_STEPS, SETTLE_ROWS: F16; tests lower them). */
+  settleSteps = SETTLE_STEPS;
+  settleRows = SETTLE_ROWS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -1174,11 +1180,54 @@ export class Workspace extends DurableObject {
     const tooLarge = batchRefusal(lines);
     if (tooLarge) return tooLarge;
     return this.lock(async () => {
-      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault });
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault, rooms: this.importRooms() });
       if (!r.ok) return r;
       this.learnImport(runId, r.news);
       return ok(JSON.stringify(r.answer));
     });
+  }
+
+  /**
+   * POST /api/import/settle/:dbId (Plan 8 Task 4, import/settle.ts): one settle step of the run's
+   * database `dbId`: its formulas and rollups row by row through the engine `reconcile` uses, at most
+   * `settleSteps` formula steps, `settleRows` rows or SETTLE_WALL_MS, resumed from `cursor`. Answers
+   * `{ done, cursor, rows_written, steps_used, wall_ms, problems }` as JSON. Under the plain lock (the
+   * import key is no token caller); the cache takes the computed values in place.
+   */
+  importSettle(runId: string, dbId: string, cursor: string | null): Promise<DbResult<string>> {
+    const started = Date.now();
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await settleStep(ctx, runId, dbId, cursor, { steps: this.settleSteps, rows: this.settleRows, started });
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * GET /api/import/values/:dbId (Plan 8 Task 4, F31): one page of the run's database `dbId`'s rows
+   * for the verify report, with volatile formulas computed at `at` in `tz` when `at` is given.
+   */
+  importValues(runId: string, dbId: string, opts: { cursor: string; at: number | null; tz: string | null }): Promise<DbResult<string>> {
+    void runId;
+    return this.lock(async () => {
+      const r = await valuesPage(this.rowsCtx(), dbId, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * The rooms of the import's pages (Task 4): a changed body (`PageRoom.importContent`) and a page's
+   * threads (`threadOp` mode `import`, at level `full` as the run's owner: the import key is no
+   * person and no token, so no connection, no notification budget), each one call on a plain stub.
+   */
+  private importRooms(): ImportRooms {
+    const env = this.env as unknown as Env;
+    return {
+      content: (page, blocks, by, at) => roomStub(env, page).importContent(blocks, { id: by }, { pageId: page, editedAt: at }),
+      threads: async (page, op) => (await roomStub(env, page).threadOp(op, { id: SYSTEM.id, name: '', level: 'full' }, page)) as ThreadImportResult,
+    };
   }
 
   /**

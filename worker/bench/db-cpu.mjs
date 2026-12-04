@@ -149,7 +149,7 @@ const state = {
   getWebSockets: () => [],
   acceptWebSocket: () => {},
 };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM: { idFromName: (n) => n, get: () => ({}) }, WORKSPACE_TZ: 'Europe/Istanbul' };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM: { idFromName: (n) => n, get: () => ({}) }, WORKSPACE_TZ: 'Europe/Istanbul', BACKFILL_AUTOSTART: 'off' };
 const inst = new Workspace(state, env);
 env.WORKSPACE = { idFromName: (n) => n, get: () => inst };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
@@ -559,4 +559,49 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const wb = median(samples.map((s) => s.ms));
 report('Worker: POST /api/import/batch, 1.9 MB body (DO stubbed)', samples, `estimate on Workers ${(wb + samples[0].d1).toFixed(1)} ms`);
+// Settle (Plan 8 Task 4): one step of Workspace.importSettle over an imported database. 1,000 rows
+// with a light formula (`prop("Puan") * 2`) and a rollup through a relation (the first step computes
+// and writes every row; the same step again computes and writes nothing), and 70 rows of a formula
+// of ~78,000 steps (the step stops at the 5 M step cap).
+const settleDb = crypto.randomUUID();
+const heavyDb = crypto.randomUUID();
+const dbRecord = (id, title, properties) => ({
+  kind: 'database', ...metaOf(id, title), parent: { kind: 'teamspace', id: importTs }, acl: 'inherit', data_source_id: id, inline: false,
+  schema: { properties: [{ id: 'title', type: 'title', name: 'Ad' }, ...properties], sub_items: null }, views: [{ id: crypto.randomUUID(), name: '', type: 'table' }],
+  uid_prefix: null, next_unique_id: 1, content: null,
+});
+const heavyExpr = 'repeat("a", 5000).split("").map(current + "b" + "c" + "d" + "e" + "f" + "g" + "h").length()';
+ok(await inst.importBatch(runId, streamOf(ndjson([
+  dbRecord(settleDb, 'Yerleşim', [{ id: 'puan', type: 'number', name: 'Puan' }, { id: 'iki', type: 'formula', name: 'İki kat', config: { expression: 'prop("Puan") * 2' } }]),
+  dbRecord(heavyDb, 'Ağır', [{ id: 'f', type: 'formula', name: 'F', config: { expression: heavyExpr } }]),
+]))), 'settle setup');
+ok(await inst.importBatch(runId, streamOf(ndjson([{ kind: 'schemas', id: `schemas:${[settleDb, importDb].sort()[0]}`, hash: hex64(), schemas: [
+  { db: settleDb, views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], schema: { sub_items: null, properties: [
+    { id: 'title', type: 'title', name: 'Ad' }, { id: 'puan', type: 'number', name: 'Puan' }, { id: 'iki', type: 'formula', name: 'İki kat', config: { expression: 'prop("Puan") * 2' } },
+    { id: 'gorev', type: 'relation', name: 'Görev', config: { target: importDb } }, { id: 'say', type: 'rollup', name: 'Say', config: { relation: 'gorev', target: 'puan', function: 'sum' } },
+  ] } },
+  { db: importDb, views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], schema: JSON.parse(sql.prepare('SELECT schema FROM databases WHERE page_id = ?').get(importDb).schema) },
+] }]))), 'settle schemas');
+const someTasks = sql.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' LIMIT 3`).all(importDb).map((r) => r.id);
+for (let b = 0; b < 1000 / 10; b++) {
+  ok(await inst.importBatch(runId, streamOf(ndjson(Array.from({ length: 10 }, (_, i) => ({
+    kind: 'row', ...metaOf(crypto.randomUUID(), `Satır ${b * 10 + i}`, i), db: settleDb, unique_num: null, props: { puan: b * 10 + i, gorev: someTasks }, content: null,
+  }))))), 'settle rows');
+}
+for (let b = 0; b < 7; b++) {
+  ok(await inst.importBatch(runId, streamOf(ndjson(Array.from({ length: 10 }, (_, i) => ({ kind: 'row', ...metaOf(crypto.randomUUID(), `Ağır ${i}`, i), db: heavyDb, unique_num: null, props: {}, content: null }))))), 'heavy rows');
+}
+const settleRun = async (db) => {
+  const r = await inst.importSettle(runId, db, null);
+  return r;
+};
+samples = [await measure(() => settleRun(settleDb))];
+const firstSettle = JSON.parse(samples[0].r.value);
+for (let i = 1; i < RUNS; i++) samples.push(await measure(() => settleRun(settleDb)));
+report('DO: settle step, 1,000 rows (formula + rollup), first = computes and writes all', samples,
+  `${firstSettle.done ? 'done' : 'not done'}, ${firstSettle.steps_used} steps; again: ${JSON.parse(samples[1].r.value).rows_written} written`);
+samples = [];
+let heavyAnswer = null;
+for (let i = 0; i < RUNS; i++) samples.push(await measure(async () => { const r = await settleRun(heavyDb); heavyAnswer = JSON.parse(r.value); return r; }));
+report('DO: settle step at the 5 M step cap (rows of ~78,000 steps)', samples, `${heavyAnswer.steps_used} steps, done ${heavyAnswer.done}`);
 console.table(rows);

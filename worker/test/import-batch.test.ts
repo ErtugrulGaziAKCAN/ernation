@@ -448,14 +448,15 @@ describe('share deltas, favorites and bodies', () => {
     expect(JSON.stringify(tree.favorites)).toContain(page);
   });
 
-  it('a changed body of a page that exists waits for the room path (Task 4) and writes nothing', async () => {
+  it('a changed body of a page that exists goes through its room (Task 4: no import_step_pending)', async () => {
     const page = uuid();
     const rec = pageRec(page, { kind: 'teamspace', id: TS }, { title: 'Gövde' });
     await batch([rec]);
-    const before = await pageRow(page);
     const a = await batch([{ ...rec, title: 'Gövde 2', content: [paragraph('Yeni gövde')], hash: h() }]);
-    expect(statusOf(a, page)).toMatchObject({ status: 'refused', code: 'import_step_pending' });
-    expect(await pageRow(page)).toEqual(before);
+    expect(statusOf(a, page)).toMatchObject({ status: 'applied' });
+    expect(a.subrequests).toBeGreaterThanOrEqual(4); // read, compare, write, the room, the item
+    expect(await pageRow(page)).toMatchObject({ title: 'Gövde 2' });
+    expect(JSON.parse((await pageRow(page))!.content_json)[0].content[0].text).toBe('Yeni gövde');
     // The same body with a changed title is an ordinary update.
     const b = await batch([{ ...rec, title: 'Gövde 3', hash: h() }]);
     expect(statusOf(b, page)?.status).toBe('applied');
@@ -1028,7 +1029,7 @@ describe('review round 2 (P8-R85)', () => {
       const second = await probed(() => post(ndjson(grown)));
       expect(second.out.status).toBe(200);
       expect(second.maxParam).toBeLessThanOrEqual(1_000_000);
-      expect(((await second.out.json()) as Answer).results.every((r) => r.code === 'import_step_pending')).toBe(true);
+      expect(((await second.out.json()) as Answer).results.every((r) => r.status === 'applied' || r.status === 'deferred')).toBe(true);
     });
   });
 

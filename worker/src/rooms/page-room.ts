@@ -12,12 +12,12 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { visibleIdsStmt } from '../acl/acl';
-import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, runThreadImport, runThreadOp, type ThreadActor, type ThreadImportOp, type ThreadImportResult, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
-import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
+import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
@@ -44,6 +44,8 @@ const SEED = 'seed';
 const LOAD = Symbol('load');
 /** Transaction origin of the room's own comment-thread writes (threadOp): no content edit. */
 const THREAD_OP = Symbol('threads');
+/** Transaction origin of the Notion import's body (importContent): D1 holds it already, no version (F42). */
+const IMPORT = Symbol('import');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
@@ -110,6 +112,9 @@ export type WriteContentRequest = {
   /** Refuse with `page_conflict` when the content changed after this time (ms). */
   ifUnchangedSince?: number;
 };
+
+/** What PageRoom.importContent answers (Plan 8 Task 4). */
+export type ImportContentResult = { ok: true } | { ok: false; code: 'page_not_found' | 'page_content_frozen' | 'invalid_content' | 'content_too_large' | 'content_save_retry' };
 
 export type WriteContentResult =
   | { ok: true; editedAt: number }
@@ -381,7 +386,8 @@ export class PageRoom extends YServer {
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
-      if (origin === THREAD_OP) return;
+      // Nor is the import's body (importContent): D1 holds it already and it is no version (F42).
+      if (origin === THREAD_OP || origin === IMPORT) return;
       const uid = this.editor ?? originUid(origin);
       // Who wrote, with the agent connection it came through: their mentions use its budget (P7-C1).
       const via = this.editor !== null ? this.editorVia : originVia(origin);
@@ -1394,21 +1400,76 @@ export class PageRoom extends YServer {
    * Worker checked the caller's level on the live page (`by.level`). Like `writeContent`, the
    * caller uses a plain stub and the room names itself from `pageId`.
    */
-  async threadOp(op: ThreadOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult> {
+  async threadOp(op: ThreadOp | ThreadImportOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult | ThreadImportResult> {
     const own = this.ctx.id.name;
     if (typeof pageId !== 'string' || (own !== undefined && own !== pageId)) return { ok: false, status: 404, code: 'page_not_found' };
     await this.setName(pageId);
-    const run = this.running.then(async (): Promise<ThreadOpResult> => {
+    const run = this.running.then(async (): Promise<ThreadOpResult | ThreadImportResult> => {
       if (this.purged) return { ok: false, status: 404, code: 'page_not_found' };
-      return runThreadOp({
+      const room = {
         doc: this.document,
         db: this.roomEnv.DB,
         pageId: this.name,
-        apply: (fn) => {
+        apply: (fn: () => void) => {
           this.document.transact(fn, THREAD_OP);
           if (this.localDirty) this.saveLocal();
         },
-      }, op, by);
+      };
+      // Mode `import` (Plan 8 Task 4): the Notion import's threads of this page, from the Workspace DO.
+      return op.op === 'import' ? runThreadImport(room, op, by) : runThreadOp(room, op, by);
+    });
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * The Notion import's body of this page (Plan 8 Task 4, F37, F42): the import key is the page's
+   * only writer while its run is open, so neither the page lock nor the `import_run` lock applies.
+   * The room seeds from D1 when cold (onLoad), then, in its run queue:
+   * 1. the blocks are checked as `writeContent` checks them (`invalid_content`, `content_too_large`);
+   * 2. D1 first: one batch writes the page's copy (`flushStatements`, its edit time and author the
+   *    record's: Notion's) and its links (`page_links`, no notification); a failure answers
+   *    `content_save_retry` and the document is untouched;
+   * 3. one Yjs transaction replaces the body (`writeBlocks` mode `replace`; the `threads` map is
+   *    another root and stays), which open editors get as an update. It is no content edit: no D1 copy
+   *    is due after it and no version snapshot is scheduled (F42). The room's state is stored at once.
+   * `opts.pageId`: the room's name (the caller uses a plain stub, as for `writeContent`).
+   */
+  async importContent(blocks: Block[], by: { id: string }, opts: { pageId: string; editedAt?: number }): Promise<ImportContentResult> {
+    const own = this.ctx.id.name;
+    if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return { ok: false, code: 'page_not_found' };
+    await this.setName(opts.pageId);
+    const run = this.running.then(async (): Promise<ImportContentResult> => {
+      if (this.purged) return { ok: false, code: 'page_not_found' };
+      if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+      const parsed = Array.isArray(blocks) ? parseBlocks(blocks) : null;
+      if (parsed === null || structureProblem(parsed) !== null) return { ok: false, code: 'invalid_content' };
+      // What the document will hold: an empty body is one empty paragraph (writeBlocks), so D1 gets the same.
+      const list = parsed.length > 0 ? parsed : (parseBlocks([{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }]) ?? []);
+      const at = typeof opts.editedAt === 'number' && Number.isSafeInteger(opts.editedAt) && opts.editedAt >= 0 ? opts.editedAt : Date.now();
+      const db = this.roomEnv.DB;
+      const copy = flushStatements(db, this.name, list, { ...this.clock, lastEditAt: at, lastEditBy: by.id });
+      if (copy.length === 0) return { ok: false, code: 'content_too_large' };
+      const refs = blockRefs(list, this.name);
+      const pages = [...refs.pages].sort();
+      let written: D1Result[];
+      try {
+        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages)]);
+      } catch (e) {
+        this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
+        return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
+      }
+      if ((written[0]?.meta.changes ?? 0) === 0) return { ok: false, code: 'page_not_found' };
+      writeBlocks(this.document, list, 'replace', IMPORT);
+      const c = this.clock;
+      if (at >= c.lastEditAt) {
+        c.lastEditAt = at;
+        c.lastEditBy = by.id;
+      }
+      // The body's links and mentions are what D1 now holds: the next copy notifies none of them.
+      this.saveRefs({ pages, users: refs.users.map((u) => `${u.block}:${u.user}`) });
+      this.saveLocal();
+      return { ok: true };
     });
     this.running = run.catch(() => {});
     return run;
