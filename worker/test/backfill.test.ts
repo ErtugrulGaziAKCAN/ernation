@@ -586,7 +586,8 @@ describe('the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2)', () =
     await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key IN ('backfill', 'block_index_backfill')`).run();
     await e.DB.prepare(`DELETE FROM meta WHERE key = ?`).bind(BLOCK_INDEX_DAY_KEY).run();
     // Both other passes done: the daily cron still starts the job, since databases wait for a place.
-    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: true });
+    // Writes are counted from the start: the alarm startBackfill sets may run the first step before
+    // the direct call does (under load), and either one's writes count.
     const counted = await runInDurableObject(ws(), async (inst: Workspace) => {
       inst.backfillStepMs = 3_600_000;
       const holderEnv = inst as unknown as { env: Env };
@@ -594,6 +595,7 @@ describe('the parent_block pass (Plan 7 Task 9c, P7-R111; review round 2)', () =
       const c = countingDb(real.DB);
       holderEnv.env = { ...real, DB: c.db };
       try {
+        expect(await inst.startBackfill()).toEqual({ started: true });
         await inst.backfill();
       } finally {
         holderEnv.env = real;
