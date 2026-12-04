@@ -11,3 +11,7 @@ CREATE TABLE import_files (
   done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)), at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (page_id, source_key)
 ) WITHOUT ROWID;
+-- P8-R94: the digest of the Notion body a page or row item was last imported with (the record's
+-- `content` as sent, before any block id was renamed at import). A delta decides whether the body
+-- changed by it, never by D1's body (which may hold renamed block ids). NULL for other kinds.
+ALTER TABLE import_items ADD COLUMN body TEXT;

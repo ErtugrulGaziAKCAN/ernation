@@ -150,6 +150,8 @@ export type ImportLine = {
   links?: string[];
   /** The body's container block ids (Plan 7 `containerIds`: what `block_index` holds), made before the lock. */
   containers?: string[];
+  /** The digest of the body as the record sends it (`import_items.body`, P8-R94), made before the lock. */
+  bodyHash?: string;
 };
 
 /** What the DO's cache learns from a batch (it is updated in place, never reconciled; F9). */
@@ -284,6 +286,7 @@ export function parseLines(lines: Uint8Array[]): ImportLine[] {
         line.body = bodyColumns(r.content);
         line.links = r.content ? [...blockRefs(r.content, r.id).pages].sort() : [];
         line.containers = r.content ? containerIds(r.content) : [];
+        line.bodyHash = bodyDigest(r.content);
       }
       return line;
     }
@@ -320,7 +323,8 @@ function bodyColumns(content: Block[] | null): BodyColumns | null {
 
 // --- the read ----------------------------------------------------------------------------------------
 
-type ItemRow = { source_id: string; kind: string; target_id: string; hash: string; run_id: string };
+/** `body`: the digest of the body the item was last imported with (P8-R94); null for other kinds and items written before it. */
+type ItemRow = { source_id: string; kind: string; target_id: string; hash: string; run_id: string; body?: string | null };
 type PageRead = {
   id: string; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_kind: string; space_kind: 'teamspace' | 'private'; space_id: string;
   acl_id: string; perm_custom: number; under_row: number; import_run: string | null; trashed_at: number | null;
@@ -360,6 +364,15 @@ export function remapBlockId(page: string, id: string): string {
 /** Blocks with the ids of `map` renamed (the rest as they are). */
 function renameBlocks(blocks: Block[], map: ReadonlyMap<string, string>): Block[] {
   return blocks.map((b) => ({ ...b, id: map.get(b.id) ?? b.id, children: renameBlocks(b.children ?? [], map) }) as Block);
+}
+
+/**
+ * The digest of a body as Notion's record sends it (P8-R94): what `import_items.body` keeps, so a delta
+ * finds a changed body by its source, never by D1's body (block ids renamed at import, P8-R93).
+ */
+export function bodyDigest(content: Block[] | null): string {
+  const bytes = sha256.digest(new TextEncoder().encode(JSON.stringify(content ?? [])));
+  return [...bytes.slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function referenced(lines: ImportLine[]) {
@@ -456,7 +469,7 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
   const pages = ids([...ref.pages, ...ref.teamspaces]);
   return d1.batch([
     d1.prepare(`SELECT created_by, state FROM import_runs WHERE id = ?1`).bind(run),
-    d1.prepare(`SELECT source_id, kind, target_id, hash, run_id FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.keys)),
+    d1.prepare(`SELECT source_id, kind, target_id, hash, run_id, body FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(ids(ref.keys)),
     // `+run_id`: driven by import_items_run_kind the planner would read every item of the run (a trap that grows with the load).
     d1.prepare(`SELECT DISTINCT target_id, kind FROM import_items WHERE +run_id = ?2 AND target_id IN (SELECT value FROM json_each(?1))`).bind(pages, run),
     d1.prepare(
@@ -501,7 +514,7 @@ type Move = {
 };
 
 /** A changed body for its room: the record's key, kind and hash (its item once written), the blocks, Notion's editor and time. */
-type RoomBody = { key: string; kind: 'page' | 'row'; id: string; hash: string; blocks: Block[]; by: string; at: number };
+type RoomBody = { key: string; kind: 'page' | 'row'; id: string; hash: string; blocks: Block[]; by: string; at: number; body: string | null };
 
 type Plan = {
   teamspacesNew: { id: string; name: string; icon: string | null; access: string; is_default: number }[];
@@ -531,7 +544,8 @@ type Plan = {
   threads: { key: string; record: ThreadRecord }[];
   favorites: { u: string; p: string; o: string; key: string }[];
   trash: string[];
-  items: [string, string, string, string][];
+  /** [key, kind, target, hash, body digest (P8-R94) or null]. */
+  items: [string, string, string, string, string | null][];
   creates: string[];
   rowDbs: Set<string>;
   acl: [string, string][];
@@ -573,6 +587,8 @@ class Batch {
   private readonly numbers = new Map<string, string>();
   /** Pages and rows whose body changed although they exist: their body goes through the room (`plan.bodies`). */
   bodyChanged = new Set<string>();
+  /** Each page or row line's source body digest by key (P8-R94: stored with its item). */
+  bodyHashes = new Map<string, string>();
   /** Estimated statements of the batch (its records'; a move or an own-ACL share adds its set when planned: P8-R85). */
   estimate = 0;
   /** A move's new parent → its ancestors in D1 (the second read), so a cycle at any depth is found (P8-R85). */
@@ -729,13 +745,28 @@ class Batch {
     return s;
   }
 
-  /** Records whose page exists and whose hash changed (their bodies are compared in a second read). */
+  /**
+   * Records whose page exists, whose hash changed and whose item keeps no body digest (written before
+   * P8-R94): their bodies are compared with D1's in a second read. Items with a digest are judged by it
+   * (`bodyChangedBySource`), never by D1's body, which may hold block ids renamed at import (P8-R93).
+   */
   changedBodies(lines: ImportLine[]): Record<string, string | null> {
     const out: Record<string, string | null> = {};
     for (const { key, record: r, body } of lines) {
       if (!r || (r.kind !== 'page' && r.kind !== 'row') || !body) continue;
       const item = this.items.get(key);
-      if (item && item.hash !== r.hash && this.nodes.has(r.id)) out[r.id] = body.cj;
+      if (item && item.hash !== r.hash && (item.body ?? null) === null && this.nodes.has(r.id)) out[r.id] = body.cj;
+    }
+    return out;
+  }
+
+  /** Records whose page exists, whose hash changed and whose body differs from the source digest the item keeps (P8-R94). */
+  bodyChangedBySource(lines: ImportLine[]): string[] {
+    const out: string[] = [];
+    for (const { key, record: r, bodyHash } of lines) {
+      if (!r || (r.kind !== 'page' && r.kind !== 'row') || bodyHash === undefined) continue;
+      const item = this.items.get(key);
+      if (item && item.hash !== r.hash && typeof item.body === 'string' && item.body !== bodyHash && this.nodes.has(r.id)) out.push(r.id);
     }
     return out;
   }
@@ -784,8 +815,8 @@ class Batch {
     return { existing };
   }
 
-  private noteItem(key: string, kind: string, target: string, hash: string): void {
-    this.plan.items.push([key, kind, target, hash]);
+  private noteItem(key: string, kind: string, target: string, hash: string, body: string | null = null): void {
+    this.plan.items.push([key, kind, target, hash, body]);
     this.items.set(key, { source_id: key, kind, target_id: target, hash, run_id: this.run });
   }
 
@@ -1089,7 +1120,7 @@ class Batch {
       this.bumpDb(r.id);
       this.noteSource(r);
     }
-    this.noteItem(key, r.kind, r.id, r.hash);
+    this.noteItem(key, r.kind, r.id, r.hash, r.kind === 'page' ? (this.bodyHashes.get(key) ?? null) : null);
     return APPLIED;
   }
 
@@ -1128,9 +1159,9 @@ class Batch {
     if (r.kind === 'page' && this.bodyChanged.has(r.id)) {
       const made = this.imported(r.id, r.content, containers, body!);
       if (!made) return invalid('content_too_large');
-      this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at });
+      this.plan.bodies.push({ key, kind: 'page', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at, body: this.bodyHashes.get(key) ?? null });
     }
-    else this.noteItem(key, r.kind, r.id, r.hash);
+    else this.noteItem(key, r.kind, r.id, r.hash, r.kind === 'page' ? (this.bodyHashes.get(key) ?? null) : null);
     return APPLIED;
   }
 
@@ -1234,8 +1265,8 @@ class Batch {
       this.numbers.set(`${r.db}:${r.unique_num}`, r.id);
       this.plan.counters.set(r.db, Math.max(this.plan.counters.get(r.db) ?? 0, r.unique_num + 1));
     }
-    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at });
-    else this.noteItem(key, 'row', r.id, r.hash);
+    if (target && this.bodyChanged.has(r.id)) this.plan.bodies.push({ key, kind: 'row', id: r.id, hash: r.hash, blocks: made.blocks ?? [], by: r.edited_by, at: r.edited_at, body: this.bodyHashes.get(key) ?? null });
+    else this.noteItem(key, 'row', r.id, r.hash, this.bodyHashes.get(key) ?? null);
     return APPLIED;
   }
 
@@ -1742,8 +1773,8 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   // when it was written (P8-R82), and a key never changes kind (F8).
   if (plan.items.length) {
     add(
-      `INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
-       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', j.value ->> '$[3]', ?2, ?3 FROM json_each(?1) j WHERE ${open}
+      `INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at, body)
+       SELECT j.value ->> '$[0]', j.value ->> '$[1]', j.value ->> '$[2]', j.value ->> '$[3]', ?2, ?3, j.value ->> '$[4]' FROM json_each(?1) j WHERE ${open}
          AND CASE WHEN (j.value ->> '$[1]') IN ('page', 'database', 'row', 'data_source', 'trash')
                     THEN EXISTS (SELECT 1 FROM pages t WHERE t.id = (j.value ->> '$[2]') AND t.import_run = ?2)
                   WHEN (j.value ->> '$[1]') = 'favorite'
@@ -1751,7 +1782,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
                   WHEN (j.value ->> '$[1]') = 'thread'
                     THEN EXISTS (SELECT 1 FROM comment_threads t WHERE t.id = (j.value ->> '$[2]'))
                   ELSE 1 END
-       ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at
+       ON CONFLICT (source_id) DO UPDATE SET hash = excluded.hash, target_id = excluded.target_id, at = excluded.at, body = COALESCE(excluded.body, import_items.body)
          WHERE import_items.run_id = excluded.run_id AND import_items.kind = excluded.kind`,
       plan.items, now,
     );
@@ -1811,8 +1842,8 @@ const RETRY: ReadonlySet<string> = new Set(['content_save_retry', 'comment_save_
  * the batch is in); a retry answer or a failed call makes the record `deferred`, another refusal
  * refuses it with the room's code: both are in `failed`, and the batch is planned again without them.
  */
-async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): Promise<{ calls: number; items: [string, string, string, string][]; failed: Map<string, Outcome>; rows: number }> {
-  const items: [string, string, string, string][] = [];
+async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): Promise<{ calls: number; items: [string, string, string, string, string | null][]; failed: Map<string, Outcome>; rows: number }> {
+  const items: [string, string, string, string, string | null][] = [];
   const failed = new Map<string, Outcome>();
   let rows = 0;
   await Promise.all(bodies.map(async (b) => {
@@ -1824,7 +1855,7 @@ async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): 
       r = { ok: false, code: 'content_save_retry' };
     }
     if (r.ok) {
-      items.push([b.key, b.kind, b.id, b.hash]);
+      items.push([b.key, b.kind, b.id, b.hash, b.body]);
       rows += r.rows_written ?? 0;
     } else failed.set(b.key, RETRY.has(r.code) ? DEFERRED : refused({ code: r.code as ErrorCode }));
   }));
@@ -1838,8 +1869,8 @@ async function roomBodies(rooms: ImportRooms, run: string, bodies: RoomBody[]): 
  * body). A thread the room wrote gives its item; a retry answer or a failed call is `deferred`; another
  * refusal refuses the record with the room's code.
  */
-async function roomThreads(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[], failed: ReadonlySet<string>): Promise<{ calls: number; items: [string, string, string, string][]; rows: number }> {
-  const items: [string, string, string, string][] = [];
+async function roomThreads(rooms: ImportRooms, run: string, plan: Plan, results: ImportResult[], failed: ReadonlySet<string>): Promise<{ calls: number; items: [string, string, string, string, string | null][]; rows: number }> {
+  const items: [string, string, string, string, string | null][] = [];
   let rows = 0;
   const set = (key: string, status: ImportStatus, code?: string, params?: ErrorParams) => {
     const r = results.find((x) => x.id === key);
@@ -1878,7 +1909,7 @@ async function roomThreads(rooms: ImportRooms, run: string, plan: Plan, results:
     rows += r.rows_written ?? 0;
     for (const t of list) {
       const got = r.imported.find((x) => x.id === t.record.id);
-      if (got?.ok) items.push([t.key, 'thread', t.record.id, t.record.hash]);
+      if (got?.ok) items.push([t.key, 'thread', t.record.id, t.record.hash, null]);
       else if (got) outcome(t.key, got.code, got.params);
       else set(t.key, 'deferred');
     }
@@ -1950,6 +1981,9 @@ export async function applyImport(
     }
     // A body D1 holds but its room may not (a room call that failed after its D1 write): the room again (P8-R92 F1).
     for (const id of state.roomPending(lines)) state.bodyChanged.add(id);
+    // A body whose Notion source changed, by the digest its item keeps (P8-R94), not by D1's body.
+    for (const l of lines) if (l.bodyHash !== undefined) state.bodyHashes.set(l.key, l.bodyHash);
+    for (const id of state.bodyChangedBySource(lines)) state.bodyChanged.add(id);
     const results: ImportResult[] = [];
     let taken = 0;
     let takenBytes = 0;
@@ -1993,7 +2027,7 @@ export async function applyImport(
   if (!('state' in planned)) return planned;
   // Changed bodies go to their rooms before the write batch (P8-R92 F8): a body the room does not take
   // takes its record's other columns with it (the batch is planned again without the record).
-  const roomItems: [string, string, string, string][] = [];
+  const roomItems: [string, string, string, string, string | null][] = [];
   /** D1 rows the rooms wrote (their own batches): counted in the answer's `rows_written` (P8-R92 F4). */
   let roomRows = 0;
   const failedPages = new Set<string>();

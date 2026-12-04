@@ -373,6 +373,44 @@ describe('bodies and threads through the page room', () => {
     expect(await children(fresh)).toContain('Notion çocuğu');
   });
 
+  it('a remapped page sent again with its body unchanged (a title-only delta) costs no room call and no body write (P8-R94)', async () => {
+    const X = uuid();
+    const item = (id: string, text: string) => ({ id, type: 'bulletListItem', props: {}, content: [{ type: 'text', text, styles: {} }], children: [paragraph('Çocuk')] });
+    const ordinary = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: TS }, title: 'İlk sahip' }))).page.id as string;
+    await e.DB.prepare('INSERT INTO block_index (block_id, page_id) VALUES (?1, ?2) ON CONFLICT (block_id) DO NOTHING').bind(X, ordinary).run();
+    const page = uuid();
+    const rec = pageRec(page, { title: 'Yeniden adlandırılan', content: [item(X, 'Madde')] });
+    expect((await batch([rec])).applied).toBe(1);
+    expect(JSON.parse((await one('SELECT content_json FROM pages WHERE id = ?', page))!.content_json)[0].id).toBe(remapBlockId(page, X));
+    const before = (await one('SELECT content_edited_at, content_json FROM pages WHERE id = ?', page))!;
+    // Count the Workspace DO's room calls and its D1 writes to the page's body columns.
+    const calls = { rooms: 0 };
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as { env: Env };
+      self.env = { ...self.env, PAGE_ROOM: new Proxy(e.PAGE_ROOM, { get: (t, k) => {
+        if (k === 'get') return (id: DurableObjectId) => (calls.rooms++, t.get(id));
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      } }) as typeof e.PAGE_ROOM };
+    });
+    try {
+      const again = await batch([{ ...rec, title: 'Yalnız başlık değişti', hash: h() }]);
+      expect(statusOf(again, page)?.status, JSON.stringify(again.results)).toBe('applied');
+      expect(calls.rooms).toBe(0);
+      const after = (await one('SELECT title, content_edited_at, content_json FROM pages WHERE id = ?', page))!;
+      expect(after.title).toBe('Yalnız başlık değişti');
+      expect(after.content_edited_at).toBe(before.content_edited_at);
+      expect(after.content_json).toBe(before.content_json);
+      // A real body change still goes through the room, with the same new block id.
+      const changed = await batch([{ ...rec, title: 'Yalnız başlık değişti', content: [item(X, 'Madde değişti')], hash: h() }]);
+      expect(statusOf(changed, page)?.status).toBe('applied');
+      expect(calls.rooms).toBe(1);
+      expect(JSON.parse((await one('SELECT content_json FROM pages WHERE id = ?', page))!.content_json)[0].id).toBe(remapBlockId(page, X));
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => void ((w as unknown as { env: Env }).env = { ...(w as unknown as { env: Env }).env, PAGE_ROOM: e.PAGE_ROOM }));
+    }
+  });
+
   it('a comment over Plan 6’s caps is refused (the CLI cuts first)', async () => {
     const page = uuid();
     await batch([pageRec(page, { title: 'Uzun yorum' })]);
