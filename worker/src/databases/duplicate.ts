@@ -23,7 +23,7 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Scope } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
 import { guardWritable, importCapSql } from '../import/lock';
@@ -129,14 +129,17 @@ export async function duplicateRow(
     }
   }
   acls.delete(db.page.acl_id);
-  const ranks = acls.size ? ranksOf(acls, (await d1.batch([aclRanksStatement(d1, by, [...acls])]))[0]) : new Map<string, number>();
-  ranks.set(db.page.acl_id, dbAccess.r);
-  const sees = (acl: string) => (ranks.get(acl) ?? 0) > 0;
+  // A row is seen through its ACL or the caller's grant on it; rows under the database's own ACL
+  // (the caller's rank on it is `dbAccess.r`) need no lookup, so a database without other ACLs asks nothing.
+  const asked: Scope = { acls: [...acls], dbs: [db.id] };
+  const ranks = acls.size ? ranksOf(asked, (await d1.batch([aclRanksStatement(d1, by, asked.acls, asked.dbs)]))[0]) : ranksOf({ acls: [], dbs: [] }, undefined);
+  ranks.acls.set(db.page.acl_id, dbAccess.r);
+  const sees = (row: { id: string; acl_id: string }) => Math.max(ranks.acls.get(row.acl_id) ?? 0, ranks.grants.get(row.id) ?? 0) > 0;
   const visibleRow = (id: string) => {
     const f = store.findRow(id);
-    return f !== null && sees(f.row.acl_id);
+    return f !== null && sees(f.row);
   };
-  const subtree = db.schema.sub_items ? subItems(db, rowId, (r) => sees(r.acl_id)) : [];
+  const subtree = db.schema.sub_items ? subItems(db, rowId, (r) => sees(r)) : [];
   const rows = [rowId, ...subtree];
   const limits = opts.limits;
   if (rows.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -355,7 +358,8 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
       aclRanksStatement(d1, by, acls),
       d1.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' AND locked = 1 AND trashed_at IS NULL`).bind(dbId),
     ]);
-    const ranks = ranksOf(acls, rankRes);
+    // ACL-only, no grants asked (`dbs` empty): a row grant never trashes (R10/F5).
+    const ranks = ranksOf({ acls, dbs: [] }, rankRes).acls;
     const locked = new Set(((lockedRes?.results ?? []) as { id: string }[]).map((r) => r.id));
     // One the caller may not trash (below edit_content, or locked below full) stays, and so does
     // everything under it in the tree (P4-R73 M3: its own restore could not reach them otherwise).

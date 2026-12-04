@@ -49,6 +49,7 @@ import {
   knownRanks,
   present,
   prefetchMirrors,
+  ranksOf,
   read,
   reconcileSets,
   refStatements,
@@ -62,6 +63,7 @@ import {
   type Refs,
   type RowsCtx,
   type Txn,
+  type Vouch,
 } from './rows';
 import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
@@ -433,7 +435,8 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
     const row = db?.rows.get(tplId);
     if (!db || !row || isRow(row)) return refuse(404, 'page_not_found');
     const refs = refsOf(res);
-    const vouched = { acl: row.acl_id, rank: access.r };
+    // A template row carries no grant (R22/F17): its rank is the ACL's, vouched by page so one form serves every row subject.
+    const vouched: Vouch = { kind: 'page', id: row.id, acl: row.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
     const people = { asked: refIds, listable: refs.users };
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
@@ -654,7 +657,7 @@ export function applyTemplate(
       }
     }
     const after = ctx.store.get(dbId)?.rows.get(rowId) ?? staged;
-    const [shown] = await present(ctx, by, ctx.store.get(dbId) ?? db, [after], { acl: row.acl_id, rank: access.r }, knownRanks(new Map(), refs), { asked: refIds, listable: refs.users });
+    const [shown] = await present(ctx, by, ctx.store.get(dbId) ?? db, [after], { kind: 'page', id: row.id, acl: row.acl_id, rank: access.r }, knownRanks(ranksOf({ acls: [], dbs: [] }, undefined), refs), { asked: refIds, listable: refs.users });
     return ok({ text: JSON.stringify({ row: shown }), counted: plan.counted, databases: plan.databases });
   });
 }

@@ -538,22 +538,34 @@ export function emailsReadOf(store: DbCacheStore, rows: Iterable<CachedRow>, ove
 }
 
 /**
- * The ACLs a reader's view of `rows` depends on: each row's own, and those of the rows it relates
- * to or whose values its computed values read.
+ * What a reader's view of `rows` depends on (Plan 5b Task 4): `acls` are the ACLs of each row, of
+ * the rows it relates to and of those whose values its computed values read; `dbs` are the cached
+ * databases that hold those rows, where the reader's row grants are looked up (a grant only ever
+ * raises the row it is on, so it is keyed by page, never by ACL).
  */
-export function aclsOf(store: DbCacheStore, schema: Schema, rows: Iterable<CachedRow>, overrides?: ReadonlyMap<string, { touched: Map<string, Set<string>> }>): Set<string> {
-  const out = new Set<string>();
+export type Scope = { acls: string[]; dbs: string[] };
+
+/** `home`: the database of rows the cache does not hold (a trashed row's evaluation), when the caller knows it. */
+export function scopeOf(store: DbCacheStore, schema: Schema, rows: Iterable<CachedRow>, overrides?: ReadonlyMap<string, { touched: Map<string, Set<string>> }>, home?: string): Scope {
+  const acls = new Set<string>();
+  const dbs = new Set<string>();
   const rels = schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
   const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
   const add = (id: string) => {
     const f = store.findRow(id);
-    if (f) out.add(f.row.acl_id);
+    if (f) {
+      acls.add(f.row.acl_id);
+      dbs.add(f.db.id);
+    }
   };
   for (const r of rows) {
-    out.add(r.acl_id);
+    acls.add(r.acl_id);
+    const own = store.findRow(r.id);
+    if (own) dbs.add(own.db.id);
+    else if (home !== undefined) dbs.add(home);
     for (const p of rels) for (const id of strings(r.values[p])) add(id);
     for (const set of store.touched.get(r.id)?.values() ?? []) for (const id of set) add(id);
     for (const set of overrides?.get(r.id)?.touched.values() ?? []) for (const id of set) add(id);
   }
-  return out;
+  return { acls: [...acls], dbs: [...dbs] };
 }

@@ -370,6 +370,18 @@ export const rankOf = (l: Level) => LEVELS.indexOf(l);
 export type RowGrantScope = 'all' | 'none' | { databases: string };
 
 /**
+ * The `('r:' || row, rank)` entries of user `uid`'s row grants that apply (`rowGrantAppliesSql`),
+ * alone: `myAclsSql`'s row-grant arm, for a reader that asks only for grants (a warm read that has
+ * every ACL rank it needs reads no other arm). `databases`: an SQL expression of a JSON array of
+ * database ids to limit them to, or null for every database. Columns `acl_id`, `r`.
+ */
+export function rowGrantEntriesSql(uid: string, databases: string | null): string {
+  return `SELECT 'r:' || ra.page_id AS acl_id, ${rankSql('ra.level')} AS r FROM row_access ra JOIN pages rp ON rp.id = ra.page_id
+    WHERE ra.user_id = ${uid} AND ra.database_id = rp.parent_id${databases === null ? '' : ` AND ra.database_id IN (SELECT value FROM json_each(${databases}))`}
+      AND ${rowGrantAppliesSql('rp')} AND ${enabledSql(uid)}`;
+}
+
+/**
  * The ACLs whose pages user `uid` (SQL expression) can see, each with the
  * caller's rank on it: `SELECT acl_id, r`. Their own private section and the
  * c: ACLs of their own private pages are `full`; any other ACL needs a grant
@@ -387,14 +399,7 @@ export type RowGrantScope = 'all' | 'none' | { databases: string };
  * in the scoped databases (its `row_access_user` entry, the row page, its teamspace).
  */
 export function myAclsSql(uid: string, rows: RowGrantScope = 'all'): string {
-  const grants =
-    rows === 'none'
-      ? ''
-      : `
-    UNION ALL
-    SELECT 'r:' || ra.page_id, ${rankSql('ra.level')} FROM row_access ra JOIN pages rp ON rp.id = ra.page_id
-    WHERE ra.user_id = ${uid} AND ra.database_id = rp.parent_id${typeof rows === 'object' ? ` AND ra.database_id IN (SELECT value FROM json_each(${rows.databases}))` : ''}
-      AND ${rowGrantAppliesSql('rp')} AND ${enabledSql(uid)}`;
+  const grants = rows === 'none' ? '' : `\n    UNION ALL\n    ${rowGrantEntriesSql(uid, typeof rows === 'object' ? rows.databases : null)}`;
   return `SELECT acl_id, MAX(r) AS r FROM (
     SELECT 'p:' || ${uid} AS acl_id, 5 AS r
     UNION ALL

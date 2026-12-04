@@ -62,13 +62,13 @@ import {
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
 import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
-import { aclsOf, emailReadOf, refReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { emailReadOf, refReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, scopeOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut, type Scope } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
 import { hideTargets } from './schema-mask';
 import { isZone } from './compute';
-import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
+import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_SQL, USERS_TTL_MS, type Known, type KnownPeople, type RowOut, type RowsCtx, type Vouch } from './rows';
 import type { ActorView } from './schema-ops';
 import { noTemplatesFor, type Caller } from './stub';
 
@@ -117,11 +117,20 @@ const stop = (result: ReturnType<typeof refuse>): never => {
 // --- visibility ------------------------------------------------------------------------------------
 
 /**
- * The reader's rank on each ACL a read depends on (0: cannot see), and whether they may list each
- * person whose email a shown value read (P4-R67; list-users' set).
+ * The reader's rank on each ACL a read depends on (0: cannot see), their row grants and vouched page
+ * ranks by page, and whether they may list each person whose email a shown value read (P4-R67;
+ * list-users' set). A row's rank is `rankOfPage`: the higher of its ACL's rank, the reader's grant on
+ * that row and the rank an access check gave that page; a grant raises its own row only, never the
+ * ACL's other rows (Plan 5b Task 4).
  */
 export class Visibility {
   private readonly ranks = new Map<string, number>();
+  /** The reader's row grants, by row id: only for the databases in `dbsKnown` (any other counts as "no grant": fail-closed). */
+  private readonly grants = new Map<string, number>();
+  /** The rank an access check gave a page (a subject row's, with its own grant), by page id. */
+  private readonly pages = new Map<string, number>();
+  /** The databases whose grants of the reader were looked up. */
+  private readonly dbsKnown = new Set<string>();
   /** Person id → may the reader list them; a person never asked about counts as not listable. */
   private readonly people = new Map<string, boolean>();
   /** Every person the reader may list, when the read has the whole set (an agent's): nothing is then asked. */
@@ -163,32 +172,49 @@ export class Visibility {
     return this.noTemplates && !!db?.page.under_template;
   }
 
-  /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
-  vouch(acl: string, rank: number): void {
-    this.ranks.set(acl, rank);
+  /**
+   * The rank an access check already gave: an ACL's (a database page's access, or a referenced
+   * page's `ar`), or a page's (a subject row's, which includes its own grant and counts for it alone).
+   */
+  vouch(v: Vouch): void {
+    if (v.kind === 'acl') this.ranks.set(v.acl, v.rank);
+    else this.pages.set(v.id, Math.max(this.pages.get(v.id) ?? 0, v.rank));
   }
 
-  rank(acl: string): number {
+  private rank(acl: string): number {
     return this.ranks.get(acl) ?? 0;
   }
 
-  /** The ACLs not looked up yet. */
-  missing(acls: Iterable<string>): string[] {
-    return [...new Set(acls)].filter((a) => !this.ranks.has(a));
+  /**
+   * The reader's rank on a page: the higher of its ACL's, their grant on it and the rank vouched
+   * for it. (Named so it does not clash with acl.ts's `rankOf`, a level's index.)
+   */
+  rankOfPage(page: { id: string; acl_id: string }): number {
+    return Math.max(this.ranks.get(page.acl_id) ?? 0, this.grants.get(page.id) ?? 0, this.pages.get(page.id) ?? 0);
   }
 
-  /** The reader's rank on `acls` (one row per ACL they can see), from `myAclsSql`. */
-  statement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
-    return aclRanksStatement(d1, by, acls);
+  /** The ACLs and databases' grants not looked up yet. */
+  missing(scope: Scope): Scope {
+    return { acls: [...new Set(scope.acls)].filter((a) => !this.ranks.has(a)), dbs: [...new Set(scope.dbs)].filter((d) => !this.dbsKnown.has(d)) };
   }
 
-  take(asked: string[], result: D1Result | undefined): void {
-    this.know(ranksOf(asked, result));
+  /** The reader's rank on `scope`'s ACLs and their grants in its databases (one row per ACL they can see, and per grant), from `myAclsSql`. */
+  statement(d1: D1Database, by: Caller, scope: Scope): D1PreparedStatement {
+    return aclRanksStatement(d1, by, scope.acls, scope.dbs);
   }
 
-  /** Ranks read elsewhere (a write's read batch); ranks already known stay. */
-  know(ranks: ReadonlyMap<string, number>): void {
-    for (const [acl, r] of ranks) if (!this.ranks.has(acl)) this.ranks.set(acl, r);
+  take(asked: Scope, result: D1Result | undefined): void {
+    const r = ranksOf(asked, result);
+    for (const [a, rank] of r.acls) if (!this.ranks.has(a)) this.ranks.set(a, rank);
+    for (const [id, rank] of r.grants) this.grants.set(id, rank);
+    for (const d of r.dbs) this.dbsKnown.add(d);
+  }
+
+  /** Ranks read elsewhere (a write's read batch); ACL ranks already known stay. */
+  know(k: Known): void {
+    for (const [acl, r] of k.acls) if (!this.ranks.has(acl)) this.ranks.set(acl, r);
+    for (const [id, r] of k.pages) this.pages.set(id, Math.max(this.pages.get(id) ?? 0, r));
+    for (const d of k.dbs) this.dbsKnown.add(d);
   }
 
   /** The reader's whole listable set (an agent's read has it anyway). */
@@ -217,16 +243,17 @@ export class Visibility {
   }
 
   /**
-   * Looks up the ACLs and the people not known yet: one D1 call for both, none when every one is
+   * Looks up the ACLs (and the reader's grants in the databases) and the people not known yet: one D1 call for both, none when every one is
    * known (a warm read's batch already asked about them).
    */
-  async load(d1: D1Database, by: Caller, acls: Iterable<string>, people: Iterable<string> = []): Promise<void> {
-    const need = this.missing(acls);
+  async load(d1: D1Database, by: Caller, scope: Scope, people: Iterable<string> = []): Promise<void> {
+    const need = this.missing(scope);
+    const asked = need.acls.length > 0 || need.dbs.length > 0;
     const who = this.missingPeople(people);
-    if (need.length === 0 && who.length === 0) return;
-    const res = await d1.batch([...(need.length ? [this.statement(d1, by, need)] : []), ...(who.length ? [this.peopleStatement(d1, by, who)] : [])]);
-    if (need.length) this.take(need, res[0]);
-    if (who.length) this.takePeople(who, res[need.length ? 1 : 0]);
+    if (!asked && who.length === 0) return;
+    const res = await d1.batch([...(asked ? [this.statement(d1, by, need)] : []), ...(who.length ? [this.peopleStatement(d1, by, who)] : [])]);
+    if (asked) this.take(need, res[0]);
+    if (who.length) this.takePeople(who, res[asked ? 1 : 0]);
   }
 
   /** Names people from the active accounts the DO holds (a member's or admin's listable set; never a guest's). */
@@ -280,18 +307,20 @@ export class Visibility {
   /** A live row of a cached database the reader can see (a template is no row: neither seen nor counted, F10). */
   visible(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) > 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rankOfPage(f.row) > 0;
   }
 
   /**
    * Everything this read knows of its reader, as text (MCP SQL mode's table key, P7-R96): the ranks
-   * of every ACL asked, which people they may list, the email and template rules. Two reads with
+   * of every ACL asked and their grants and page ranks, which people they may list, the email and template rules. Two reads with
    * the same fingerprint over the same database versions mask alike.
    */
   fingerprint(): string {
     const sorted = <T,>(m: Iterable<T>) => [...m].sort();
     return JSON.stringify([
       sorted([...this.ranks].map(([a, r]) => `${a}=${r}`)),
+      sorted([...this.grants].map(([id, r]) => `${id}=${r}`)),
+      sorted([...this.pages].map(([id, r]) => `${id}=${r}`)),
       sorted([...this.people].map(([id, ok]) => `${id}=${ok ? 1 : 0}`)),
       this.everyone ? sorted(this.everyone) : null,
       this.named ? sorted(this.named) : null,
@@ -303,9 +332,15 @@ export class Visibility {
   /** A live row the reader cannot see: counted as hidden, never named (template content for an agent is neither). */
   hidden(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) <= 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rankOfPage(f.row) <= 0;
   }
 }
+
+/** `scope` without ACL `acl` (a rank the caller's own check will vouch). */
+const withoutAcl = (scope: Scope, acl: string): Scope => ({ acls: scope.acls.filter((a) => a !== acl), dbs: scope.dbs });
+
+/** The union of scopes. */
+const mergeScopes = (list: Scope[]): Scope => ({ acls: [...new Set(list.flatMap((x) => x.acls))], dbs: [...new Set(list.flatMap((x) => x.dbs))] });
 
 /** Read-time computed values of a row (volatile formulas, or every value of a row outside the cache) and what each read. */
 type Override = { computed: Record<string, Computed>; touched: Map<string, Set<string>> };
@@ -533,7 +568,7 @@ function agentGroupKey(prop: PropertyDef | undefined, kind: KeyKind, key: string
 /** Page id → title of every cached row of `dbs` the reader can see (relation sorts, groups and agent values read titles); templates are none. */
 function titlesOf(store: DbCacheStore, vis: Visibility, dbs: Iterable<string>): Map<string, string> {
   const out = new Map<string, string>();
-  for (const id of dbs) for (const r of store.get(id)?.rows.values() ?? []) if (isRow(r) && vis.rank(r.acl_id) > 0) out.set(r.id, r.title);
+  for (const id of dbs) for (const r of store.get(id)?.rows.values() ?? []) if (isRow(r) && vis.rankOfPage(r) > 0) out.set(r.id, r.title);
   return out;
 }
 
@@ -550,7 +585,7 @@ function targetsOf(schema: Schema): string[] {
 function schemaFor(store: DbCacheStore, vis: Visibility, schema: Schema): Schema {
   return hideTargets(schema, (db) => {
     const d = store.get(db);
-    return d === undefined || vis.rank(d.page.acl_id) <= 0 || vis.templateHidden(d);
+    return d === undefined || vis.rankOfPage({ id: d.id, acl_id: d.page.acl_id }) <= 0 || vis.templateHidden(d);
   });
 }
 
@@ -560,26 +595,26 @@ export async function presentRows(
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
+  vouched: Vouch,
   schema: Schema,
-  known: ReadonlyMap<string, number>,
+  known: Known,
   people: KnownPeople,
 ): Promise<RowOut[]> {
   ctx.computer.touchAll(ctx.store.component([db.id]));
   const vis = new Visibility(ctx.store, by);
-  vis.vouch(vouched.acl, vouched.rank);
+  vis.vouch(vouched);
   vis.know(known);
   vis.knowPeople(people);
   // On a warm cache the write's read batch looked every rank, and every person whose email the
   // answer's values read, up (P4-R62 M5, P4-R67); only a row, an ACL or an email read new to the
   // DO can still need this lookup (a cold write, already a third D1 call).
-  await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows), emailsReadOf(ctx.store, rows));
+  await vis.load(ctx.d1, by, scopeOf(ctx.store, schema, rows, undefined, db.id), emailsReadOf(ctx.store, rows));
   // One lookup for the pages the answer's values and computed values name (P7-R103).
   const cells = ctx.raw ? [] : referencedPages(schema, rows, ctx.origin ?? '', richTextKeep(schema, null), (ctx.origin ?? '') === '');
   await primeRefs(ctx, by, vis, schema, rows, undefined, cells);
   const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
   const textMask = ctx.raw ? undefined : await textMaskOf(ctx, by, vis, schema, shown.map((s) => s.row), ctx.origin ?? '', 'tr');
-  return shown.map((s, i) => idsRow(db, s, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, textMask));
+  return shown.map((s, i) => idsRow(db, s, levelOf(vis.rankOfPage(rows[i]!)), schema, null, textMask));
 }
 
 /** The rows an agent's write answers with, as the writer sees them (RowsCtx.presentAgent). */
@@ -588,24 +623,25 @@ export async function presentAgentRows(
   by: Caller,
   db: DbCache,
   rows: CachedRow[],
-  vouched: { acl: string; rank: number },
+  vouched: Vouch,
   schema: Schema,
-  known: ReadonlyMap<string, number>,
+  known: Known,
   origin: string,
   listable: ReadonlySet<string> | null,
 ): Promise<Record<string, unknown>[]> {
   const comp = ctx.store.component([db.id]);
   ctx.computer.touchAll(comp);
   const vis = new Visibility(ctx.store, by);
-  vis.vouch(vouched.acl, vouched.rank);
+  vis.vouch(vouched);
   vis.know(known);
   // As presentRows: on a warm cache the write's read batch looked every rank up, and the account
   // names (people as emails) came with it. Only a cold write can need this lookup (P4-R62 M5).
   const stale = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
-  const need = vis.missing(aclsOf(ctx.store, schema, rows));
+  const need = vis.missing(scopeOf(ctx.store, schema, rows, undefined, db.id));
+  const asked = need.acls.length > 0 || need.dbs.length > 0;
   const stmts = [
     ...(stale ? [ctx.d1.prepare(USERS_SQL)] : []),
-    ...(need.length ? [vis.statement(ctx.d1, by, need)] : []),
+    ...(asked ? [vis.statement(ctx.d1, by, need)] : []),
     ...(listable ? [] : [listableStatement(ctx.d1, by)]),
   ];
   let people = listable;
@@ -613,7 +649,7 @@ export async function presentAgentRows(
     const res = await ctx.d1.batch(stmts);
     let at = 0;
     if (stale) setUsers(ctx, res[at++]);
-    if (need.length) vis.take(need, res[at++]);
+    if (asked) vis.take(need, res[at++]);
     if (!people) people = listableOf(ctx, res[at++]);
   }
   // The whole listable set: the emails values read need no lookup (P4-R67).
@@ -624,7 +660,7 @@ export async function presentAgentRows(
   // Pages its text, url and files values name that the writer cannot see read as missing (P7-R72): one lookup, only when a value names one.
   const visible = await referenceVisibility(ctx, by, vis, referencedPages(schema, shown.map((s) => s.row), origin));
   const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()), visible };
-  return shown.map((s, i) => agentRow(db, s, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, actx));
+  return shown.map((s, i) => agentRow(db, s, levelOf(vis.rankOfPage(rows[i]!)), schema, null, actx));
 }
 
 /** Whom an agent read shows as an email: the listable people, or no one for a caller without `read_user_email` (P7-R51; everyone reads as `{ id, name }`). */
@@ -649,7 +685,7 @@ function listableOf(ctx: RowsCtx, r: D1Result | undefined): Set<string> {
 /**
  * The statements of one read batch (`load` sends them, or a caller adds them to its own batch): the
  * relation edges when the DO has not read them yet, the account names when they are older than
- * USERS_TTL_MS, the reader's rank on `acls`, which of `people` (whose emails cached values read,
+ * USERS_TTL_MS, the reader's rank on the ACLs of `scope` and their grants in its databases, which of `people` (whose emails cached values read,
  * P4-R67) the reader may list, and the catch-up of the databases linked to `seed`. `finish` takes
  * their results, then reads whatever else the component of `seed` and `more` needs (rows.ts `complete`).
  */
@@ -658,20 +694,21 @@ function readBatch(
   by: Caller,
   seed: string[],
   vis: Visibility,
-  opts: { acls?: Iterable<string>; people?: Iterable<string> } = {},
+  opts: { scope?: Scope; people?: Iterable<string> } = {},
 ): { stmts: D1PreparedStatement[]; finish(res: D1Result[], more?: string[]): Promise<{ ensured: Ensured; comp: Set<string> }> } {
   const { store, d1 } = ctx;
   const needEdges = !store.hasEdges();
   const comp = needEdges ? new Set(seed) : store.component(seed);
   const ens = store.ensureStatements([...comp]);
   const users = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
-  const asked = vis.missing(opts.acls ?? []);
+  const need = vis.missing(opts.scope ?? { acls: [], dbs: [] });
+  const asked = need.acls.length > 0 || need.dbs.length > 0;
   const who = vis.missingPeople(opts.people ?? []);
   return {
     stmts: [
       ...(needEdges ? [store.edgesStatement(d1)] : []),
       ...(users ? [d1.prepare(USERS_SQL)] : []),
-      ...(asked.length ? [vis.statement(d1, by, asked)] : []),
+      ...(asked ? [vis.statement(d1, by, need)] : []),
       ...(who.length ? [vis.peopleStatement(d1, by, who)] : []),
       ...ens.stmts,
     ],
@@ -679,7 +716,7 @@ function readBatch(
       let at = 0;
       if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
       if (users) setUsers(ctx, res[at++]);
-      if (asked.length) vis.take(asked, res[at++]);
+      if (asked) vis.take(need, res[at++]);
       if (who.length) vis.takePeople(who, res[at++]);
       const ensured = ens.apply(res.slice(at));
       const full = await complete(ctx, ensured, comp, [...seed, ...more]);
@@ -697,7 +734,7 @@ async function load(
   by: Caller,
   seed: string[],
   vis: Visibility,
-  opts: { pre?: D1PreparedStatement[]; acls?: Iterable<string>; people?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
+  opts: { pre?: D1PreparedStatement[]; scope?: Scope; people?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
 ): Promise<{ pre: D1Result[]; ensured: Ensured; comp: Set<string> }> {
   const pre = opts.pre ?? [];
   const batch = readBatch(ctx, by, seed, vis, opts);
@@ -720,18 +757,22 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
   const vis = new Visibility(store, by);
   let batch: ReturnType<typeof readBatch> | null = null;
   /** Every row ACL of the cached databases linked to this one (P4-R70: what a conversion into options may reach). */
-  const linkedAcls = () => [...store.component([dbId])].flatMap((id) => [...(store.get(id)?.rows.values() ?? [])].map((r) => r.acl_id));
+  const linkedScope = (): Scope => {
+    const ids = [...store.component([dbId])];
+    return { acls: ids.flatMap((id) => [...(store.get(id)?.rows.values() ?? [])].map((r) => r.acl_id)), dbs: ids };
+  };
   return {
     stmts(retyped, options) {
       const db = store.get(dbId);
       const computed = (id: string) => db?.schema.properties.some((p) => p.id === id && (p.type === 'formula' || p.type === 'rollup'));
       if (!db || !retyped.some(computed)) return [];
-      const acls = [...aclsOf(store, db.schema, db.rows.values()), ...(options ? linkedAcls() : [])];
-      batch = readBatch(ctx, by, [dbId], vis, { acls, people: emailsReadOf(store, db.rows.values()) });
+      const own = scopeOf(store, db.schema, db.rows.values(), undefined, dbId);
+      const linked = options ? linkedScope() : { acls: [], dbs: [] };
+      batch = readBatch(ctx, by, [dbId], vis, { scope: { acls: [...own.acls, ...linked.acls], dbs: [...own.dbs, ...linked.dbs] }, people: emailsReadOf(store, db.rows.values()) });
       return batch.stmts;
     },
     async values(res, props, rows, own, options) {
-      vis.vouch(own.acl, own.rank);
+      vis.vouch({ kind: 'acl', acl: own.acl, rank: own.rank });
       const { ensured, comp } = batch ? await batch.finish(res) : await load(ctx, by, [dbId], vis);
       await catchUp(ctx, ensured, comp, SYSTEM);
       computer.touchAll(comp);
@@ -754,12 +795,14 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
       });
       // Into options: the databases each property's dependency paths reach, from the schemas (never a value).
       const reached = new Map([...options].map((p) => [p, computer.reach(dbId, p)] as const));
-      const reachedAcls = [...reached.values()].flatMap((r) => [...r.dbs].flatMap((d) => [...(store.get(d)?.rows.values() ?? [])].map((x) => x.acl_id)));
-      await vis.load(ctx.d1, by, [...aclsOf(store, db.schema, picked, overrides), ...reachedAcls], emailsReadOf(store, picked, overrides));
+      const reachedDbs = [...reached.values()].flatMap((r) => [...r.dbs]);
+      const reachedAcls = reachedDbs.flatMap((d) => [...(store.get(d)?.rows.values() ?? [])].map((x) => x.acl_id));
+      const pickedScope = scopeOf(store, db.schema, picked, overrides, dbId);
+      await vis.load(ctx.d1, by, { acls: [...pickedScope.acls, ...reachedAcls], dbs: [...pickedScope.dbs, ...reachedDbs] }, emailsReadOf(store, picked, overrides));
       for (const [p, r] of reached) {
         const seesAll = [...r.dbs].every((d) => {
           const target = store.get(d);
-          return target !== undefined && [...target.rows.values()].every((x) => vis.rank(x.acl_id) > 0);
+          return target !== undefined && [...target.rows.values()].every((x) => vis.rankOfPage(x) > 0);
         });
         reach.set(p, { seesAll, emails: r.emails });
       }
@@ -1133,7 +1176,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
   // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
   const before = store.get(dbId);
-  const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
+  const known: Scope = before ? withoutAcl(scopeOf(store, before.schema, before.rows.values(), undefined, dbId), before.page.acl_id) : { acls: [], dbs: [] };
   // So do the people whose emails those rows' values read (P4-R67), and those the rows name (the
   // answer names, by name, the ones the reader may not list, F29), unless the reader is an agent,
   // which reads its whole listable set.
@@ -1147,7 +1190,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
   // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
   const pre = [...named.stmts, ...linkStmt, ...(agent ? [listableStatement(ctx.d1, by)] : [])];
-  const loaded = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre });
+  const loaded = await load(ctx, by, [dbId], vis, { scope: known, people: knownPeople, pre });
   const { ensured, comp } = loaded;
   const values = named.read(loaded.pre);
   let linkViews: unknown;
@@ -1169,7 +1212,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   if ((agent || common.format === 'notion' || noTemplatesFor(by)) && db.page.under_template) return refuse(404, 'page_not_found');
   await catchUp(ctx, ensured, comp, SYSTEM);
   computer.touchAll(comp);
-  vis.vouch(db.page.acl_id, rank);
+  vis.vouch({ kind: 'acl', acl: db.page.acl_id, rank });
 
   const types = computer.formulaTypes(dbId);
   const view = viewOf(db, input, linkViews, types);
@@ -1203,14 +1246,14 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   const overrides = new Map<string, Override>();
   if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
   const people = agent ? [] : personIdsOf(db.schema, candidates.map((r) => (overrides.has(r.id) ? { ...r, computed: { ...r.computed, ...overrides.get(r.id)!.computed } } : r)));
-  await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...vis.unnamed(people)]);
+  await vis.load(ctx.d1, by, scopeOf(store, db.schema, candidates, overrides, dbId), [...emailsReadOf(store, candidates, overrides), ...vis.unnamed(people)]);
 
   const shown = new Map<string, Shown>();
   const rows: QueryRow[] = [];
   // The pages the rows' computed values read by reference, looked up once (P7-R103; none: no call).
-  await primeRefs(ctx, by, vis, db.schema, candidates.filter((r) => vis.rank(r.acl_id) > 0), overrides);
+  await primeRefs(ctx, by, vis, db.schema, candidates.filter((r) => vis.rankOfPage(r) > 0), overrides);
   for (const r of candidates) {
-    if (vis.rank(r.acl_id) <= 0) continue;
+    if (vis.rankOfPage(r) <= 0) continue;
     const s = mask(vis, store, db.schema, r, overrides.get(r.id));
     shown.set(r.id, s);
     rows.push(s.row);
@@ -1305,7 +1348,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
         : list);
     const out = page.map((e: QueryEntry) => {
       const s = shown.get(e.row.id)!;
-      const level = levelOf(vis.rank(s.row.acl_id));
+      const level = levelOf(vis.rankOfPage(s.row));
       const row: Record<string, unknown> = common.format === 'agent' ? agentRow(db, s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project, textMask);
       if (e.group !== undefined) row.group = groupKey(e.group).key;
       if (e.sub_group !== undefined) row.sub_group = subKey(e.sub_group).key;
@@ -1526,11 +1569,11 @@ async function pickRows(
     ...(agent ? [listableStatement(d1, by)] : []),
   ];
   let listable: Set<string> | undefined;
-  const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
+  const knownScope = mergeScopes(cached.map(({ db, row }) => scopeOf(store, db.schema, [row], undefined, db.id)));
   const knownPeople = agent ? [] : emailsReadOf(store, cached.map((c) => c.row));
   let found: (PageRowOut & { parent_id: string | null; kind: string; under_template: number })[] = [];
   const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
-    pre, acls: knownAcls, people: knownPeople,
+    pre, scope: knownScope, people: knownPeople,
     more: (res) => {
       found = (res[0]?.results ?? []) as typeof found;
       if (agent) listable = listableOf(ctx, res[1]);
@@ -1569,6 +1612,7 @@ async function pickRows(
     picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: opts.tz }) });
   }
   const acls = new Set<string>();
+  const dbs = new Set<string>();
   const people = new Set<string>();
   // A member's or admin's listable set is the active accounts the DO holds; a guest's people are
   // asked, so the answer can name the ones they may not list (F29, as a query does; Plan 8).
@@ -1581,18 +1625,20 @@ async function pickRows(
       const acl = store.get(t)?.page.acl_id;
       if (acl) acls.add(acl);
     }
-    for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
+    const own = scopeOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined, p.db.id);
+    for (const a of own.acls) acls.add(a);
+    for (const d of own.dbs) dbs.add(d);
   }
-  await vis.load(d1, by, acls, people);
-  const visible = picked.filter((p) => vis.rank(p.row.acl_id) > 0);
+  await vis.load(d1, by, { acls: [...acls], dbs: [...dbs] }, people);
+  const visible = picked.filter((p) => vis.rankOfPage(p.row) > 0);
   if (visible.length === 0) {
     // A page the reader can see that is not a row: say so (an invisible one stays not found).
     if (notRow && opts.one) {
       const page = found.find((x) => x.kind !== 'row');
       // Template content is no page at all for an agent (P7-R68): not found, as a missing one.
       if (page && !(noTemplates && (page.template || page.under_template))) {
-        await vis.load(d1, by, [page.acl_id]);
-        if (vis.rank(page.acl_id) > 0) {
+        await vis.load(d1, by, { acls: [page.acl_id], dbs: [] });
+        if (vis.rankOfPage(page) > 0) {
           // `plain` (property items, review m7): a plain page is answered by its title.
           if (opts.plain && page.kind === 'page') return ok({ vis, comp, visible: [], listable, now, plain: page });
           return refuse(400, 'not_a_row');
@@ -1650,12 +1696,12 @@ export function readRows(
       ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
     };
     const out = picked.map(({ p, s }) => {
-      const level = levelOf(vis.rank(p.row.acl_id));
+      const level = levelOf(vis.rankOfPage(p.row));
       return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null, textMask);
     });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const schema = schemaFor(store, vis, db.schema);
-    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
+    const database = { id: db.id, title: vis.rankOfPage({ id: db.id, acl_id: db.page.acl_id }) > 0 ? db.page.title : null, schema, layout: db.layout };
     const shown = out as { values: Record<string, unknown> }[];
     const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
     // `people`: names of the people the rows name whom the reader may not list (placeholders of the
@@ -1821,7 +1867,7 @@ async function referenceVisibility(ctx: RowsCtx, by: Caller, vis: Visibility, re
   const { store } = ctx;
   const dbSeen = (id: string) => {
     const d = store.get(id);
-    return d !== undefined && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d);
+    return d !== undefined && vis.rankOfPage({ id: d.id, acl_id: d.page.acl_id }) > 0 && !vis.templateHidden(d);
   };
   const ask = [...refs].filter((id) => UUID.test(id) && !vis.visible(id) && !vis.hidden(id) && !store.get(id) && !vis.refKnown(id));
   if (ask.length > 0) {
@@ -1885,7 +1931,7 @@ async function notionCtxOf(
     formulaTypes: computer.formulaTypes(db.id),
     schemaOf: (id) => {
       const d = store.get(id);
-      return d && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null;
+      return d && vis.rankOfPage({ id: d.id, acl_id: d.page.acl_id }) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null;
     },
   };
 }
@@ -2027,7 +2073,7 @@ export function propertyItems(
         // Names only of people the reader may list (P4-R65): a member's or admin's set is the active
         // accounts the DO holds; a guest's is asked.
         if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
-        else await vis.load(ctx.d1, by, [], ids);
+        else await vis.load(ctx.d1, by, { acls: [], dbs: [] }, ids);
         items = ids.map((id) => item('people', notionUser(id, nctx)));
         break;
       }
@@ -2081,7 +2127,7 @@ export function notionPage(
     if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
     else {
       const people = db.schema.properties.filter((p) => p.type === 'people').flatMap((p) => strings(s.row.values[p.id]));
-      await vis.load(ctx.d1, by, [], [...people, s.row.created_by, s.row.edited_by]);
+      await vis.load(ctx.d1, by, { acls: [], dbs: [] }, [...people, s.row.created_by, s.row.edited_by]);
     }
     const trashedAt = opts.trashedAt ?? null;
     const signer = await fileSignerOf(ctx, origin, filePathsOf(db.schema, [s.row], null, true));
@@ -2145,7 +2191,7 @@ export function sqlSnapshot(ctx: RowsCtx, by: Caller, dbId: string, access: { le
     const seen = new Set([...asked].filter((id) => visible(id)));
     const linked = [...comp].map((id) => store.get(id)).filter((d): d is DbCache => d !== undefined);
     const dataSources = new Map(linked.map((d) => [d.id, d.data_source_id ?? d.id] as const));
-    const schemas = new Map(linked.map((d) => [d.id, vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null] as const));
+    const schemas = new Map(linked.map((d) => [d.id, vis.rankOfPage({ id: d.id, acl_id: d.page.acl_id }) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null] as const));
     const users = computer.users;
     const nctx: NotionCtx = {
       origin: common.origin, now, tz: common.tz, lang: common.locale,

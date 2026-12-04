@@ -13,7 +13,7 @@ import { aclRankSql, rankOnPageSql, rowGrantRankSql, UUID } from '../acl/acl';
 import { isRow, parentItemOf, type CachedRow } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import {
-  answerAcls,
+  answerScope,
   answerPeople,
   applyValues,
   catching,
@@ -153,10 +153,15 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
       )
       .bind(JSON.stringify(ids), by.id);
     // The ranks the answer needs and those of every row ACL (neighbour positions come only from rows the writer can see, M1).
-    const acls = cachedDb ? [...new Set([...answerAcls(ctx.store, cachedRows.map((row) => ({ row, schema: cachedDb.schema })), refIds, cachedDb.page.acl_id), ...rowAclsOf(cachedDb)])] : [];
-    const r = await read(ctx, by, dbId, [dbId], [access, ...refStatements(ctx.d1, by, refIds, undefined, undefined, people)], acls);
+    const answers = cachedDb ? answerScope(ctx.store, cachedRows.map((row) => ({ row, schema: cachedDb.schema })), refIds, cachedDb.page.acl_id) : { acls: [], dbs: [] };
+    // The writer's grants in this database matter only for rows under another ACL.
+    const rowAcls = cachedDb ? rowAclsOf(cachedDb) : [];
+    const scope = cachedDb ? { acls: [...new Set([...answers.acls, ...rowAcls])], dbs: [...new Set([...answers.dbs, ...(rowAcls.length ? [dbId] : [])])] } : answers;
+    const r = await read(ctx, by, dbId, [dbId], [access, ...refStatements(ctx.d1, by, refIds, undefined, undefined, people)], scope);
     const dbAccess = r.access;
     if (!dbAccess || dbAccess.r <= 0 || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
+    // As createRows: no row under another ACL, so the writer's grants add nothing in this database.
+    if (cachedDb && rowAcls.length === 0) r.ranks.dbs.add(dbId);
     if (dbAccess.kind !== 'database') return refuse(400, 'not_a_database');
     // Rows of the open import run's database (Plan 8 F6); their per-ACL ranks are not capped.
     const imported = guardWritable(ctx.store, [dbId], ids, [dbAccess]);
@@ -207,7 +212,7 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // Neighbours only among the rows the writer can see: a move's key never hints at a hidden row (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, r.ranks, { acl: db.page.acl_id, rank: dbAccess.r });
     // Templates are no neighbours: an anchor naming one is refused as an unknown row (F10).
-    const keys = new Map([...db.rows.values()].filter((row) => isRow(row) && (seen.get(row.acl_id) ?? 0) > 0).map((row) => [row.id, row.position]));
+    const keys = new Map([...db.rows.values()].filter((row) => isRow(row) && seen(row) > 0).map((row) => [row.id, row.position]));
     for (const m of moves) {
       const row: CachedRow | undefined = txn.staged.get(m.id)?.row ?? db.rows.get(m.id);
       if (!row) return refuse(404, 'page_not_found');
@@ -254,10 +259,13 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     if (!out.ok) return out;
     const after = ids.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
     // The answer is masked as the caller sees it: the read batch gave the rank on every moved row's ACL.
+    // The ACL ranks the neighbour lookup found join the answer's (ACL entries only: a grant is on a page).
     const known = knownRanks(r.ranks, refs);
-    for (const [a, rank] of seen) if (!known.has(a)) known.set(a, rank);
+    const acls = new Map(known.acls);
+    for (const [a, rank] of seen.acls) if (!acls.has(a)) acls.set(a, rank);
+    const knownAll = { ...known, acls };
     const asked: KnownPeople = { asked: [...refIds, ...people], listable: refs.users };
-    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, after, { acl: db.page.acl_id, rank: dbAccess.r }, known, asked, draft.schema);
+    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, after, { kind: 'acl', acl: db.page.acl_id, rank: dbAccess.r }, knownAll, asked, draft.schema);
     return ok(`{"rows":[${shown.map((x) => JSON.stringify(x)).join(',')}]}`);
   });
 }
