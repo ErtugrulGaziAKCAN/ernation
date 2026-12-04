@@ -99,15 +99,18 @@ const roomOf = (pageId: string) => e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId
 const roomTexts = (pageId: string) => runInDurableObject(roomOf(pageId), (inst: PageRoom) => docTexts(inst.document));
 
 /**
- * Swaps the room's D1 binding for one that calls `hook` before every `run()` of a statement whose
- * SQL matches `match` (it may throw, to fail that write, or change the document meanwhile).
+ * Swaps the room's D1 binding for one that calls `hook` before every write of a statement whose SQL
+ * matches `match` (it may throw, to fail that write, or change the document meanwhile). The room's
+ * writes are batches (`roomBatch`, Plan 9 Task 2), so a batch holding such a statement runs the hook once.
  */
+const STATEMENT_SQL = Symbol('sql');
 function hookRuns(inst: PageRoom, match: RegExp, hook: () => void | Promise<void>) {
   const holder = inst as unknown as { env: Env };
   const real = holder.env;
   const wrap = (st: D1PreparedStatement, sql: string): D1PreparedStatement =>
     new Proxy(st, {
       get(target, key) {
+        if (key === STATEMENT_SQL) return sql;
         if (key === 'bind') return (...v: unknown[]) => wrap(target.bind(...v), sql);
         if (key === 'run' && match.test(sql)) return async () => {
           await hook();
@@ -120,6 +123,12 @@ function hookRuns(inst: PageRoom, match: RegExp, hook: () => void | Promise<void
   const db = new Proxy(real.DB, {
     get(target, key) {
       if (key === 'prepare') return (sql: string) => wrap(target.prepare(sql), sql);
+      if (key === 'batch') {
+        return async (statements: D1PreparedStatement[]) => {
+          if (statements.some((st) => match.test(String((st as unknown as Record<symbol, unknown>)[STATEMENT_SQL] ?? '')))) await hook();
+          return target.batch(statements);
+        };
+      }
       const val = Reflect.get(target, key);
       return typeof val === 'function' ? val.bind(target) : val;
     },

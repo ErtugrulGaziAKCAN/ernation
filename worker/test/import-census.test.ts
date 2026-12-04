@@ -180,6 +180,9 @@ const NOT_CONTENT: Record<string, string> = {
   'POST /api/import/file': 'the import key’s own (Task 4): a file of a page of the run (run items only, F7), never a session or token',
   // Plan 9 (P9-R69/F14): the backup door takes only the backup key, never a session or token.
   'POST /api/backup/rows/:table/by-id': 'a read sent as POST (backup key only)',
+  'POST /api/backup/files/missing': 'a read sent as POST (backup key only)',
+  'POST /api/backup/workspace/reset': 'backup key only: resets the Workspace DO’s transient state after a rewind, writes no imported content',
+  'POST /api/backup/rooms/reset': 'backup key only: empties stored room state after a rewind, writes no imported content',
   'POST /api/backup/report': 'backup key only: a backup_runs row and the owners’ system Inbox items, never content (Plan 9 Task 3)',
   'POST /auth/desktop/cancel': 'sign-in',
   'POST /auth/desktop/redeem': 'sign-in',
@@ -286,7 +289,7 @@ describe('the route census', () => {
       startBackfill: 'the system: search backfill',
       backfill: 'the system: search backfill',
       purgedRows: 'the system: rows deleted for good leave relations',
-      dropCache: 'the room reset after a D1 restore: forgets the cache, writes nothing',
+      resetAfterRewind: 'the room reset after a D1 restore (or the backup key): forgets the cache and transient state, writes no imported content',
       forget: 'an import discard: forgets the databases it deleted, writes nothing',
       touched: 'the system: recompute after a bypass write',
       importClose: 'the import’s close',
@@ -300,7 +303,7 @@ describe('the route census', () => {
       countingCtx: 'private', recomputeAfter: 'private', d1: 'private', rowsCtx: 'private', liveMax: 'private', dependantTypes: 'private',
       announce: 'private', timing: 'private', noteWrites: 'private', schedule: 'private', lock: 'private', markPending: 'private',
       rearmPending: 'private', backfillStep: 'private', snapshotsDue: 'private', copyOpts: 'private', afterWrite: 'private',
-      afterBypass: 'private', runCleanup: 'private', learnImport: 'private',
+      afterBypass: 'private', runCleanup: 'private', learnImport: 'private', startBackfillLocked: 'private',
       // Plan 6 / Plan 7.
       kickBackfill: 'the system: search backfill', scheduleNow: 'private', lockFor: 'private (lock with the template rule, P7-R88)',
       notionPage: 'a read (GET /v1/pages/:id)', propertyItems: 'a read (GET /v1/pages/:id/properties/:propId)',
@@ -406,6 +409,11 @@ describe('the route census', () => {
       blockRead: 'a read (GET /v1/blocks/:id)', blockFiles: 'a read (signed file urls)', blockOpsNow: 'inside blockOps', blockOpsPlanned: 'inside blockOps',
       // Plan 7 Task 9c: where the body's databases sit (databases.parent_block), written with the D1 copy of what was accepted.
       placementState: 'its own stored placement state', savePlacements: 'its own stored placement state',
+      // Plan 9 Task 2: the epoch guard and the backup's room state (backup key only).
+      roomBatch: 'the one way the room writes D1: the epoch guard first (P9-R64)', roomRun: 'inside roomBatch', guardedDb: 'the comment ops’ D1: its batch is roomBatch',
+      endStale: 'the room ending itself after a failed epoch guard', noteLag: 'its own room_d1_lag row (not content)',
+      exportState: 'a read (the backup door’s room state)',
+      importState: 'POST /api/backup: restores a room’s state into an empty room (backup key only, Plan 9 restore)',
     };
     const names = Object.getOwnPropertyNames(PageRoom.prototype);
     expect(names.filter((m) => !(m in writes) && !(m in others) && !(m in importOnly)), 'PageRoom methods the census does not know').toEqual([]);

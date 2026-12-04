@@ -559,10 +559,13 @@ describe('PageRoom.writeContent (Task 4)', () => {
       const holder = inst as unknown as { env: Env };
       const real = holder.env;
       // A person's edit lands while the copy awaits D1, then D1 refuses the row.
+      let edited = false;
       holder.env = { ...real, DB: new Proxy(real.DB, {
         get(target, key) {
           if (key === 'batch') return async () => {
-            clientEdit(inst, ALI, (d) => writeBlocks(d, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Ali araya girdi.', styles: {} }], children: [] }], 'append'));
+            // Once: the room's `room_d1_lag` write after the refused copy goes through the same binding.
+            if (!edited) clientEdit(inst, ALI, (d) => writeBlocks(d, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Ali araya girdi.', styles: {} }], children: [] }], 'append'));
+            edited = true;
             throw new Error('D1_ERROR: string or blob too big: SQLITE_TOOBIG');
           };
           const v = Reflect.get(target, key);
@@ -701,11 +704,11 @@ describe('the container block index (Plan 7 Task 5, migration 0030)', () => {
       return { baseline, add, inside, removed };
     });
     console.log(`BLOCK_INDEX_FLUSH ${JSON.stringify(measured)}`);
-    // Each copy starts with the maintenance guard (P8-R101): one statement more than its writes.
-    expect(measured.inside.statements).toBe(2);
-    // The guard, the copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
-    expect(measured.add.statements).toBe(4);
-    expect(measured.removed.statements).toBe(3);
+    // Each copy starts with the epoch guard (Plan 9, P9-R64) and the maintenance guard (P8-R101): two statements more than its writes.
+    expect(measured.inside.statements).toBe(3);
+    // The two guards, the copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
+    expect(measured.add.statements).toBe(5);
+    expect(measured.removed.statements).toBe(4);
     // One row over the copy's own writes: an insert counts the row and its two indexes, a delete the row (measured).
     expect(measured.add.written - measured.inside.written).toBe(BLOCK_INDEX_INSERT_WRITES);
     expect(measured.removed.written - measured.inside.written).toBe(1);

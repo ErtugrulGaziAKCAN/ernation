@@ -1,3 +1,4 @@
+import { NEW_ROOMS_EPOCH_SQL } from '@ernation/shared/backup';
 import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
 
 // The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
@@ -219,7 +220,7 @@ export const bumpEpoch = (db: D1Database, guard = '1', guardBinds: unknown[] = [
  * The rooms epoch's runbook statement (docs/TASIMA.md §7.2): a fresh random 16-hex value, as
  * bumpRoomsEpoch sets it, for `wrangler d1 execute` after a D1 Time Travel restore.
  */
-export const ROOMS_EPOCH_SQL = `UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'`;
+export const ROOMS_EPOCH_SQL = `UPDATE meta SET value = ${NEW_ROOMS_EPOCH_SQL} WHERE key = 'rooms_epoch'`;
 
 /**
  * Moves the rooms epoch (`meta.rooms_epoch`, Plan 8 Task 5) to a fresh random 16-hex value, while

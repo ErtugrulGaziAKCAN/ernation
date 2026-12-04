@@ -3,3 +3,4 @@
 // nightly manifest's schema (zod).
 export * from './tables';
 export * from './manifest';
+export * from './epochs';
