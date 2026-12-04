@@ -1,5 +1,5 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, type PropertyDef, type Schema } from '@ernation/shared';
-import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, pageRankInSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { room } from '../rooms/page-room';
@@ -405,7 +405,9 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
   const [accessRes, withRes, dbRes] = await d1.batch([
     accessStatement(d1, by, rowId),
     d1.prepare(
-      `SELECT p.id, p.props, p.locked, COALESCE(v.r, 0) AS r FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id
+      // ACL-only ('none'): a row grant never restores a row (Task 2), so the rank of a sub-item is its ACL's.
+      `WITH v AS MATERIALIZED (${myAclsSql('?2', 'none')})
+       SELECT p.id, p.props, p.locked, ${pageRankInSql('p', 'v')} AS r FROM pages p
        WHERE p.parent_id = (SELECT parent_id FROM pages WHERE id = ?1) AND p.kind = 'row' AND p.id <> ?1
          AND p.trashed_at = (SELECT trashed_at FROM pages WHERE id = ?1)`,
     ).bind(rowId, by.id),

@@ -344,7 +344,8 @@ export async function updateSchema(
   if (intoOptions) {
     at.ranks = extra.length;
     extra.push(
-      d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
+      // The `r:` entries (the caller's row grants in this database) ride along for the DO (Task 4).
+      d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1', { databases: 'json_array(?2)' })}) WHERE substr(acl_id, 1, 2) = 'r:' OR acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
     );
     if (by.role === 'guest') {
       at.everyone = extra.length;

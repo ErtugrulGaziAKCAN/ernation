@@ -1,5 +1,5 @@
 import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
-import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, pageRankInSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { filesStub } from '../files/files-do';
@@ -274,8 +274,9 @@ function withoutDead(schema: Schema, values: Record<string, unknown>, dead: Read
 function rowRanksStatement(d1: D1Database, by: Caller, dbId: string, withProps = false): D1PreparedStatement {
   return d1
     .prepare(
-      `SELECT p.id, p.trashed_at, p.acl_id, p.locked, COALESCE(v.r, 0) AS r${withProps ? `, CASE WHEN p.trashed_at IS NOT NULL THEN p.props END AS props` : ''}
-       FROM pages p LEFT JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.parent_id = ?1 AND p.kind = 'row' AND p.template = 0`,
+      `WITH v AS MATERIALIZED (${myAclsSql('?2', { databases: 'json_array(?1)' })})
+       SELECT p.id, p.trashed_at, p.acl_id, p.locked, ${pageRankInSql('p', 'v')} AS r${withProps ? `, CASE WHEN p.trashed_at IS NOT NULL THEN p.props END AS props` : ''}
+       FROM pages p WHERE p.parent_id = ?1 AND p.kind = 'row' AND p.template = 0`,
     )
     .bind(dbId, by.id);
 }

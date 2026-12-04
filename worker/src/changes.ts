@@ -1,4 +1,4 @@
-import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
+import { myAclsSql, myPrincipalsSql, pageSeenSql, templateFreeSql } from './acl/acl';
 
 // The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
 // server/sync.js). Every write appends its rows in the batch that makes the
@@ -153,7 +153,7 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
   const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
   const moved = `${top} > ?2`;
-  const shown = `p.acl_id IN (SELECT acl_id FROM my_acl)`;
+  const shown = pageSeenSql('p', 'my_acl');
   // A row that left its database is logged as `left:<that database's id>` (pages/write.ts movePage,
   // P7-R97): every poll answers the kind `left`, never the id in it.
   const left = `substr(c.kind, 1, 5) = 'left:'`;
@@ -190,7 +190,7 @@ export async function changesBody(db: D1Database, userId: string, since: number,
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
        picked AS MATERIALIZED (
          ${picked}
-         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
+         WHERE c.seq > ?2 AND (c.acl_id IN (SELECT k FROM mine) OR 'r:' || c.page_id IN (SELECT acl_id FROM my_acl))${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
          ORDER BY c.seq LIMIT ?3)
      SELECT e.value AS epoch, ${top} AS top,
             CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,

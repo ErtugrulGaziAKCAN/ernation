@@ -12,7 +12,7 @@ import {
   type Block,
   type Schema,
 } from '@ernation/shared';
-import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, pageSeenSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { importCapSql } from '../import/lock';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import type { Env } from '../env';
@@ -190,8 +190,9 @@ type ShardRow = { shard: number; bytes: number; full_bytes: number | null };
 export function visibleFilesStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
   return d1
     .prepare(
-      `SELECT f.id, f.page_id, f.size, f.shard FROM files f JOIN pages fp ON fp.id = f.page_id JOIN (${myAclsSql('?2')}) v ON v.acl_id = fp.acl_id
-       WHERE f.id IN (SELECT value FROM json_each(?1))`,
+      `WITH v AS MATERIALIZED (${myAclsSql('?2')})
+       SELECT f.id, f.page_id, f.size, f.shard FROM files f JOIN pages fp ON fp.id = f.page_id
+       WHERE f.id IN (SELECT value FROM json_each(?1)) AND ${pageSeenSql('fp', 'v')}`,
     )
     .bind(JSON.stringify(ids), by.id);
 }
@@ -625,7 +626,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
        sub(id, depth) AS (
          SELECT ?1, 0
          UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
-         WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
+         WHERE +c.trashed_at IS NULL AND ${pageSeenSql('c', 'vis')})
        SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
          ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs,
          ${BODY_SQL}
@@ -662,9 +663,9 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
     `WITH RECURSIVE vis(acl_id, r) AS MATERIALIZED (${myAclsSql('?2')}),
      sub(id, depth) AS (
        SELECT c.id, 1 FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND +c.parent_kind = 'page' AND +c.trashed_at IS NULL
-         AND +c.acl_id IN (SELECT acl_id FROM vis)
+         AND ${pageSeenSql('c', 'vis')}
        UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
-       WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
+       WHERE +c.trashed_at IS NULL AND ${pageSeenSql('c', 'vis')})
      SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
        ${REWRITE_SQL('p')} AS rewrite, ${REFS_SQL('p')} AS refs, ${BODY_SQL}
      FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
@@ -964,7 +965,8 @@ export async function duplicatePages(
   const second = await d1.batch([
     d1.prepare(`SELECT page_id, schema, default_template FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds)),
     d1.prepare(
-      `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row'`,
+      `WITH v AS MATERIALIZED (${myAclsSql('?2')})
+       SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row' AND ${pageSeenSql('p', 'v')}`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
     // The linked views of the copied bodies (F16): each copy gets its own, with a new id.

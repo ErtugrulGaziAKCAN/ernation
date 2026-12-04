@@ -26,7 +26,7 @@ import {
   peopleNotify,
   usableTemplateValues,
 } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
 import { noticeStatements, snippetOf, type Notice } from '../comments/notify';
 import { pageIcon } from '../pages/write';
@@ -38,7 +38,7 @@ import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
-import { guardWritable, isImportLocked } from '../import/lock';
+import { guardWritable, importCapSql, isImportLocked } from '../import/lock';
 import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { noTemplatesFor, type Caller } from './stub';
 
@@ -276,7 +276,7 @@ function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string
   return [...out];
 }
 
-type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number };
+type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number; ar?: number };
 /** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
 /** `import_run`: the open Notion import run that made the page (Plan 8): read-only (`r` is capped at view). */
 type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
@@ -1003,7 +1003,7 @@ export function refStatements(
   people: string[] = [],
 ): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
-  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, p.template, ${rankOnPageSql('p', '?1')} AS r`;
+  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, p.template, ${rankOnPageSql('p', '?1')} AS r, ${importCapSql('p', aclRankSql('p', '?1'))} AS ar`;
   const pages = before
     ? d1.prepare(
         `SELECT ${cols} FROM pages p WHERE p.id IN (
