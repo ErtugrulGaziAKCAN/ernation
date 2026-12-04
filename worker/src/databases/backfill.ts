@@ -16,6 +16,13 @@ import { claimHeld, BLOCK_INDEX_DAY_CONTAINERS, BLOCK_INDEX_DAY_KEY, budgetCheck
 // `page_links` from `blockRefs` (F17): the links a body holds, never a notification, only while the
 // body is still the one read (a room copy written meanwhile keeps its own); links already there cost
 // no write.
+//
+// It shares the daily index budget of the block_index and parent_block passes (P7-R98 F7, final
+// review F6 / P7-R113: on a live database where Plan 6 and Plan 7 deploy close together, all three
+// passes run on the same day): a page with a body or values costs one unit (its row and its two FTS
+// rows, ~3 row writes, as a container) plus one per three links it writes; one with neither, none. A step takes whole pages in rid order while
+// they fit what today leaves, claims them, and writes them and the watermark only while its claim
+// held; past the budget it pauses until the next daily cron (a fresh day takes at least one page).
 
 /** When the next backfill step is due (DO storage): one more input to the Workspace DO's `schedule()`. */
 export const BACKFILL_AT_KEY = 'backfill_at';
@@ -50,6 +57,7 @@ function fits(json: string, mdChars: number, text: string, search: string): bool
 /** What one step did: the pages it read, whether the job is done, and (the block_index pass) the container rows it wrote at most. */
 export type BackfillStep = { done: boolean; pages: number; containers?: number };
 
+
 const parse = (text: string | null): unknown => {
   if (text === null) return null;
   try {
@@ -60,16 +68,18 @@ const parse = (text: string | null): unknown => {
 };
 
 /**
- * One step: one D1 read batch (the progress, the next pages up to `batchBytes` of bodies, the
- * schemas of their databases, the highest rid) and one write batch (the changed pages and the
- * progress). Rows' `search_props` are written under the DO's lock, which every value write takes;
- * a body is rewritten only while `content_edited_at` is still the one read (a room copy written
- * meanwhile already holds the new text).
+ * One step: one D1 read batch (the progress, the day's budget, the next pages up to `batchBytes` of
+ * bodies, the schemas of their databases, the highest rid) and one write batch (the claim, the
+ * changed pages, the progress, the claim's check). Rows' `search_props` are written under the DO's
+ * lock, which every value write takes; a body is rewritten only while `content_edited_at` is still
+ * the one read (a room copy written meanwhile already holds the new text). Within the day's budget
+ * (`cap`, shared with the index passes and the rooms' baselines): `paused` when it stopped short.
  */
-export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES): Promise<BackfillStep> {
+export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES, cap = BLOCK_INDEX_DAY_CONTAINERS): Promise<BackfillStep & { paused?: boolean }> {
   const after = `(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'backfill' AND value <> 'done')`;
-  const [progress, pages, schemas, top] = await d1.batch([
+  const [progress, budget, pages, schemas, top] = await d1.batch([
     d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`),
+    d1.prepare(`SELECT value FROM meta WHERE key = ?1`).bind(BLOCK_INDEX_DAY_KEY),
     // The window holds only rids and lengths (not the bodies); the bodies are read for the rows kept.
     d1.prepare(
       `WITH w AS (SELECT rid, SUM(len) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS run, row_number() OVER (ORDER BY rid) AS k
@@ -88,18 +98,32 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
   const read = (pages?.results ?? []) as PageRead[];
   const schemaOf = new Map(((schemas?.results ?? []) as { page_id: string; schema: string }[]).map((s) => [s.page_id, parse(s.schema) as Schema | null]));
   const highest = (top?.results[0] as { top: number | null } | undefined)?.top ?? 0;
+  const left = budgetLeft((budget?.results[0] as { value?: string } | undefined)?.value, cap);
+  const fresh = left === cap;
 
   const small: [string, unknown][] = [];
   /** Per page whose body links to pages: its content time when read and those pages. */
   const links: [string, unknown][] = [];
   const large: { id: string; v: { t: string; s: string; sp: string | null; ce: number | null } }[] = [];
+  let units = 0;
+  let taken = 0;
+  let stopped = false;
   for (const p of read) {
     const blocks = parse(p.json);
-    const text = Array.isArray(blocks) ? blocksToSearchText(blocks as Block[]) : '';
     const to = Array.isArray(blocks) ? blockRefs(blocks as Block[], p.id).pages : [];
-    if (to.length) links.push([p.id, { ce: p.ce, to }]);
     const schema = p.kind === 'row' && p.parent_id ? schemaOf.get(p.parent_id) : null;
     const values = schema ? parse(p.props) : null;
+    // Whole pages only, within today's budget; a fresh day always takes the first. A page with neither
+    // a body nor values (most rows) writes nothing and costs nothing.
+    const cost = (p.json !== null || values !== null ? 1 : 0) + Math.ceil(to.length / 3);
+    if (cost > 0 && units + cost > left && !(fresh && units === 0)) {
+      stopped = true;
+      break;
+    }
+    units += cost;
+    taken++;
+    const text = Array.isArray(blocks) ? blocksToSearchText(blocks as Block[]) : '';
+    if (to.length) links.push([p.id, { ce: p.ce, to }]);
     const sp = schema && values && typeof values === 'object' ? searchPropsText(schema, values as Record<string, unknown>) || null : null;
     const search = normalizeForSearch(text).slice(0, MAX_SEARCH_BODY);
     // A body that is not block JSON, or whose new copy would not fit its row, keeps its text (`ce` -1
@@ -114,8 +138,13 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
     if (v.t.length + v.s.length > CHUNK_JSON / 2) large.push({ id: p.id, v });
     else small.push([p.id, v]);
   }
-  const last = read.length ? read[read.length - 1]!.rid : null;
-  const done = last === null || last >= highest;
+  const last = taken ? read[taken - 1]!.rid : null;
+  if (stopped && last === null) return { done: false, pages: 0, paused: true };
+  const done = !stopped && (last === null || last >= highest);
+  // The claim on today's budget; every write below runs only while it holds (`held`, its nonce last).
+  const claim = units > 0 ? newClaim(units, cap) : null;
+  const held = (p: string) => (claim ? ` AND ${claimHeldSql(p)}` : '');
+  const nonce = claim ? [claim.nonce] : [];
   // Only rows whose columns change are written; a room copy written since the read keeps its body.
   const set = (v: (k: string) => string) => `content_text = CASE WHEN content_edited_at IS ${v('ce')} THEN ${v('t')} ELSE content_text END,
        search_body = CASE WHEN content_edited_at IS ${v('ce')} THEN ${v('s')} ELSE search_body END,
@@ -123,13 +152,13 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
   const changed = (v: (k: string) => string) =>
     `((content_edited_at IS ${v('ce')} AND (content_text IS NOT ${v('t')} OR search_body IS NOT ${v('s')})) OR search_props IS NOT ${v('sp')})`;
   const fromJson = (k: string) => `(j.value ->> '$.${k}')`;
-  const stmts: D1PreparedStatement[] = [];
+  const stmts: D1PreparedStatement[] = claim ? [budgetClaimStmt(d1, claim)] : [];
   for (const chunk of chunks(small)) {
-    stmts.push(d1.prepare(`UPDATE pages SET ${set(fromJson)} FROM json_each(?1) j WHERE pages.id = j.key AND ${changed(fromJson)}`).bind(chunk));
+    stmts.push(d1.prepare(`UPDATE pages SET ${set(fromJson)} FROM json_each(?1) j WHERE pages.id = j.key AND ${changed(fromJson)}${held('?2')}`).bind(chunk, ...nonce));
   }
   const bound: Record<string, string> = { t: '?2', s: '?3', sp: '?4', ce: '?5' };
   for (const { id, v } of large) {
-    stmts.push(d1.prepare(`UPDATE pages SET ${set((k) => bound[k]!)} WHERE id = ?1 AND ${changed((k) => bound[k]!)}`).bind(id, v.t, v.s, v.sp, v.ce));
+    stmts.push(d1.prepare(`UPDATE pages SET ${set((k) => bound[k]!)} WHERE id = ?1 AND ${changed((k) => bound[k]!)}${held('?6')}`).bind(id, v.t, v.s, v.sp, v.ce, ...nonce));
   }
   // The links a body holds, only while the body is the one read. Nothing removes links here: a page
   // whose body changed since its links were written has a newer content time (the room's copy wrote
@@ -140,14 +169,17 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
       d1.prepare(
         `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.key, t.value FROM json_each(?1) j, json_each(j.value, '$.to') t
          WHERE EXISTS (SELECT 1 FROM pages lp WHERE lp.id = j.key AND lp.content_edited_at IS (j.value ->> '$.ce'))
-           AND t.value IN (SELECT id FROM pages)`,
-      ).bind(chunk),
+           AND t.value IN (SELECT id FROM pages)${held('?2')}`,
+      ).bind(chunk, ...nonce),
     );
   }
   // The last rid done, or 'done' (a 'done' is never moved back here).
-  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
-  await d1.batch(stmts);
-  return { done, pages: read.length };
+  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'backfill' AND value <> 'done'${held('?2')}`).bind(done ? 'done' : String(last), ...nonce));
+  if (claim) stmts.push(budgetCheckStmt(d1, claim));
+  const results = await d1.batch(stmts);
+  // Rooms or another pass spent the budget between the read and the write: nothing was written.
+  if (claim && !claimHeld(results)) return { done: false, pages: 0, paused: true };
+  return { done, pages: taken, ...(stopped ? { paused: true } : {}) };
 }
 
 // ---------- the block_index pass (Plan 7 Task 5, P7-R25/F18) ----------
@@ -157,7 +189,8 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
 // copied since: their D1 body's container ids (`containerIds`), in `rid` order, BLOCK_INDEX_PAGES
 // pages (and at most BACKFILL_BATCH_BYTES of bodies) a step, from the DO's one alarm. Its own
 // watermark is `meta.block_index_backfill` (the last rid done, then 'done'); it runs once the search
-// pass is done (that pass finished in production before Plan 7, so it waits for nothing there).
+// pass is done. Plan 6 is not live before Plan 7 deploys (P7-R55), so on the first live days the
+// search pass runs first and all three passes share one daily budget (P7-R113).
 
 /** Pages one block_index step reads at most. */
 export const BLOCK_INDEX_PAGES = 200;
