@@ -294,15 +294,20 @@ for (const [name, q] of Object.entries({
   'LIKE on 1 MB per row': perRow("j LIKE '%b'"),
   'GLOB class of 1,990 on 1 MB': `SELECT ${big(999999, 'a')} GLOB '*[${'b'.repeat(1990)}]'`,
   'json_patch of 40,000 keys': "WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n) SELECT length(json_patch(j, j)) FROM o",
+  // Review round 2 (N1, N2): the re-review's override cases, once per row.
+  "replace(990 KB, 'a', '') per row": perRow("replace(j, 'a', '')"),
+  'trim of malformed 5-byte characters, set of lengths 5…200, per row': "WITH s(v) AS MATERIALIZED (SELECT (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)), o(j) AS MATERIALIZED (SELECT replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text))), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(trim(j, v)) FROM o, s, p",
+  'row of twelve 990 KB blobs (N3)': `WITH t(b) AS MATERIALIZED (SELECT randomblob(990000)) SELECT ${Array.from({ length: 12 }, () => 'b').join(', ')} FROM t`,
 })) {
   const xs = [];
   for (let i = 0; i < 5; i++) {
     const t0 = cpu();
     const a = JSON.parse(await runner.run([], [], q, []));
     xs.push((cpu() - t0) / 1000);
-    if (a.error?.code !== 'sql_timeout') throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
+    if (a.error?.code !== 'sql_timeout' && a.error?.code !== 'sql_too_large') throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
+    worst[name] = a.error.code;
   }
-  worst[name] = `${median(xs).toFixed(0)} ms (max ${Math.max(...xs).toFixed(0)})`;
+  worst[name] = `${median(xs).toFixed(0)} ms (max ${Math.max(...xs).toFixed(0)}; ${worst[name]})`;
 }
 // trim, instr and replace at the 1 MB cap answer (linear JS).
 const linear = {};
@@ -310,6 +315,8 @@ for (const [name, q] of Object.entries({
   "trim(1 MB, 1 MB set)": `SELECT length(trim(${big(999999, 'a')}, ${big(999990, 'b')} || 'a'))`,
   'instr(1 MB, 500 KB)': `SELECT instr(${big(999999, 'a')}, ${big(500000, 'a')} || 'b')`,
   'replace(1 MB, 500 KB)': `SELECT length(replace(${big(999999, 'a')}, ${big(500000, 'a')} || 'b', 'c'))`,
+  "replace(990 KB, 'a', '') (N2)": `SELECT length(replace(${big(990000, 'a')}, 'a', ''))`,
+  'trim of malformed characters, lengths 5…200 (N1)': "SELECT length(trim(replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text)), (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)))",
 })) {
   const xs = [];
   for (let i = 0; i < 5; i++) {

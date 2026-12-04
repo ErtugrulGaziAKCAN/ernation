@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Level, Schema } from '@ernation/shared';
 import { templateFreeSql, UUID } from '../acl/acl';
+import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
@@ -232,6 +233,8 @@ export class Workspace extends DurableObject {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
+    const env = this.env as unknown as Env;
+    ctx.signFiles = (origin, paths) => (fileSigningKey(env, origin) === null ? Promise.resolve(null) : signFileUrls(env, origin, paths));
     return ctx;
   }
 
@@ -362,10 +365,18 @@ export class Workspace extends DurableObject {
     return this.lock(fn);
   }
 
+  /** Calls running inside `lock` right now (0 or 1; tests check that SQL tables are built outside it, N7). */
+  locked = 0;
+
   private lock<T>(fn: () => Promise<T>): Promise<T> {
-    const call = () => {
+    const call = async () => {
       this.computer.beginCall(this.callSteps);
-      return fn();
+      this.locked++;
+      try {
+        return await fn();
+      } finally {
+        this.locked--;
+      }
     };
     const run = this.chain.then(call, call);
     this.chain = run.then(
@@ -897,6 +908,8 @@ export class Workspace extends DurableObject {
 
   /** Keys of the SQL tables sent to the callers' runners (sql.ts: the next call sends the key only). */
   readonly sqlSent = new SentKeys();
+  /** Called as each SQL table is built (tests: never inside `lock`, N7). */
+  onSqlBuild?: () => void;
 
   /**
    * MCP `query` mode `sql` (sql.ts, Plan 7 Task 8, P7-R32/F25; review round 1, P7-R96): `query` with
@@ -926,7 +939,12 @@ export class Workspace extends DurableObject {
       return ok(out);
     });
     if (!snapped.ok) return snapped;
-    return runSql(this.env as unknown as Env, by, snapped.value, this.sqlSent, query, params);
+    const ctx = this.rowsCtx();
+    return runSql(this.env as unknown as Env, by, snapped.value, this.sqlSent, query, params, {
+      origin: access.origin,
+      ...(ctx.signFiles ? { signFiles: ctx.signFiles } : {}),
+      built: () => this.onSqlBuild?.(),
+    });
   }
 
   /**

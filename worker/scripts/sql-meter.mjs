@@ -31,6 +31,9 @@ const DIR = join(here, '../src/databases');
 
 /** One fuel unit per loop iteration; a bulk copy or fill spends (bytes >> BULK_SHIFT) more. */
 export const BULK_SHIFT = 6;
+/** The WebAssembly memory in 64 KB pages: 6 MB to start, 16 MB at most (SQL mode's `sql.js heap`, P7-R106). */
+export const MEMORY_MIN = 96;
+export const MEMORY_MAX = 256;
 
 function readU32(b, p) {
   let r = 0, shift = 0, byte;
@@ -95,6 +98,15 @@ export function meter(input) {
     [n, q] = readU32(t, 0);
     for (let i = 0; i < n; i++) { let ti; [ti, q] = readU32(t, q); funcTypes.push(ti); }
   }
+  // The memory: SQL mode's runner sets its size (review round 2, N5): MEMORY_MIN pages to start
+  // (sql.js's stack and data fit in the first ~5.1 MB; it grows on demand), at most MEMORY_MAX
+  // (a growth past it fails, malloc answers NULL and SQLite `out of memory`).
+  const msec = sec(5);
+  {
+    let q = 0, n; [n, q] = readU32(msec.body, q);
+    if (n !== 1 || (msec.body[q] & ~1) !== 0) throw new Error('memory section');
+    msec.body = Buffer.from([0x01, 0x01, ...u32(MEMORY_MIN), ...u32(MEMORY_MAX)]);
+  }
   // The fuel global: appended to the Global section (mutable i32, starting at 2^31 - 1), exported as `fuel`.
   const gsec = sec(6);
   let definedGlobals = 0, gRest;
@@ -138,9 +150,11 @@ export function meter(input) {
             if (op === 0x03) { flush(r); body.push(...LOOP_FUEL); stats.loops++; }
             break;
           }
-          case 0x0c: case 0x0d: case 0x10: case 0x12: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
+          // Tail calls loop without a `loop` (unmetered): refused, as is anything this decoder does not know (review round 2, N6).
+          case 0x12: case 0x13: throw new Error(`tail call 0x${op.toString(16)} in function ${f}`);
+          case 0x0c: case 0x0d: case 0x10: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25: case 0x26: case 0xd2:
             r = skipLeb(c, r); break;
-          case 0x11: case 0x13: r = skipLeb(c, r); r = skipLeb(c, r); break;
+          case 0x11: r = skipLeb(c, r); r = skipLeb(c, r); break;
           case 0x0e: { let k; [k, r] = readU32(c, r); for (let i = 0; i <= k; i++) r = skipLeb(c, r); break; }
           case 0x1c: { let k; [k, r] = readU32(c, r); r += k; break; }
           case 0x3f: case 0x40: r++; break;
@@ -162,7 +176,12 @@ export function meter(input) {
             throw new Error('0xfc ' + sub);
           }
           default:
-            if (op >= 0x28 && op <= 0x3e) { r = skipLeb(c, r); r = skipLeb(c, r); break; }
+            if (op >= 0x28 && op <= 0x3e) {
+              // memarg: alignment, offset; bit 6 of the alignment names a memory (multi-memory): refused (N6).
+              let align; [align, r] = readU32(c, r);
+              if (align & 0x40) throw new Error(`multi-memory access in function ${f}`);
+              r = skipLeb(c, r); break;
+            }
             if (op <= 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x1a || op === 0x1b || (op >= 0x45 && op <= 0xc4) || op === 0xd1) break;
             throw new Error(`opcode 0x${op.toString(16)} in function ${f}`);
         }
@@ -229,6 +248,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { files, stats, input } = outputs((p) => readFileSync(join(root, p.replace(/^sql\.js\//, ''))));
   for (const [f, bytes] of Object.entries(files)) if (f.endsWith('.wasm')) new WebAssembly.Module(bytes); // valid
   if (process.argv.includes('--check')) {
+    // The decoder refuses what it cannot meter (N6): a tail call and a multi-memory access, in one-function modules.
+    const one = (body) => {
+      const code = [0x01, body.length + 2, 0x00, ...body, 0x0b];
+      return Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 6, 6, 1, 0x7f, 1, 0x41, 0, 0x0b, 7, 1, 0, 10, code.length, ...code]);
+    };
+    const refuses = (body) => { try { meter(one(body)); return false; } catch { return true; } };
+    if (!refuses([0x12, 0x00]) || !refuses([0x13, 0x00, 0x00]) || !refuses([0x41, 0x00, 0x28, 0x42, 0x00, 0x00, 0x1a]) || refuses([0x41, 0x00, 0x28, 0x02, 0x00, 0x1a])) {
+      console.log('the metering decoder accepts a tail call or a multi-memory access');
+      process.exit(1);
+    }
     const stale = Object.entries(files).filter(([f, bytes]) => Buffer.compare(readFileSync(join(DIR, f)), bytes) !== 0).map(([f]) => f);
     console.log(stale.length ? `stale: ${stale.join(', ')}; run node worker/scripts/sql-meter.mjs` : 'SQL mode files are up to date');
     process.exit(stale.length ? 1 : 0);

@@ -10,7 +10,8 @@ import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
-import { databaseObject, databaseRowStmt, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
+import type { FileSigner } from '../files/signed';
+import { databaseObject, databaseRowStmt, databaseSigner, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
 import { v1Json, v1User } from './door';
 
 // /v1/data_sources and /v1/pages/:id/properties/:propId (Plan 7 Task 3; spec §8). A database's one
@@ -50,8 +51,8 @@ function relatedOf(r: D1Result | undefined): Map<string, RelatedDb> {
 }
 
 /** Notion's data source object of a database's row and its related databases (also /v1/search's, Plan 7 Task 6). */
-export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>): Record<string, unknown> {
-  const db = databaseObject(c, row);
+export function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, signedFile?: FileSigner): Record<string, unknown> {
+  const db = databaseObject(c, row, signedFile);
   const ds = row.data_source_id ?? row.id;
   const schema = parseSchema(row.schema) ?? { properties: [], sub_items: null };
   return {
@@ -80,7 +81,7 @@ async function dataSourceAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): 
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id), relatedStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(dataSourceObject(c, row, relatedOf(extra[1])));
+  return c.json(dataSourceObject(c, row, relatedOf(extra[1]), await databaseSigner(c, row)));
 }
 
 export const v1DataSources = new Hono<AppEnv>();

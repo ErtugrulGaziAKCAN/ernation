@@ -2,7 +2,7 @@ import { expect, test, type Browser, type Page } from '@playwright/test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { axeFindings, domFindings, themeFindings, type Finding, type Note } from './checks';
-import { catalog, ellipsisFor, SCREENS, type Screen } from './screens';
+import { catalog, ellipsisFor, SCREENS, sweptAt, type Screen } from './screens';
 import { SEED_FILE, stateFile, type Seed } from './seed';
 import { CELLS, OUT, type Cell } from './matrix';
 import { sliceError, sliceScreens as screens, sliceTag, unknownScreens as unknown } from './select';
@@ -130,7 +130,7 @@ for (const cell of CELLS) {
     const results: ScreenResult[] = [];
     expect(screens.length, 'no screen to sweep').toBeGreaterThan(0);
     for (const screen of screens) {
-      results.push(await openScreen(browser, cell, screen, seed, shotDir));
+      if (sweptAt(screen, cell.width)) results.push(await openScreen(browser, cell, screen, seed, shotDir));
     }
     writeFileSync(join(OUT, 'results', `${cell.id}${sliceTag}.json`), JSON.stringify(results, null, 2));
     const failed = results.flatMap((r) => r.findings.map((f) => `${r.screen} [${f.check}] ${f.detail}`));

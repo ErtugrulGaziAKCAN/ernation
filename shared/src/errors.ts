@@ -177,6 +177,7 @@ export const ERRORS = {
   sql_read_only: 'SQL kipi yalnız okur.',
   sql_timeout: 'SQL sorgusu çok uzun sürdü.',
   sql_too_many_tables: 'Bir sorguda en çok {max} veri kaynağı.',
+  sql_too_large: 'SQL değeri, tabloları ya da yanıtı çok büyük (en çok {max} bayt); sorguyu daraltın.',
 
   // Version history
   version_not_found: 'Sürüm bulunamadı.',
@@ -253,6 +254,13 @@ export const ERRORS = {
   invalid_file: 'Dosya yüklenemedi.',
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
+
+  // Staged uploads (Plan 7 Task 7: POST /v1/file_uploads)
+  upload_not_found: 'Yükleme bulunamadı.',
+  upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
+  upload_not_ready: 'Dosya henüz gönderilmedi.',
+  file_urls_unavailable: 'Dosya indirme adresleri şu an verilemiyor: sunucuda imza anahtarı (FILE_URL_SECRET) tanımlı değil; çalışma alanı sahibine bildirin.',
+  upload_quota: 'Bekleyen yüklemeleriniz en çok {max} MB olabilir; önce onları ekleyin ya da bir saat bekleyin.',
 
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
   thread_not_found: 'Yorum dizisi bulunamadı.',

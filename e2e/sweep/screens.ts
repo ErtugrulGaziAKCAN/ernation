@@ -28,7 +28,12 @@ export type Screen = {
   ellipsis?: string[];
   /** Every control of the screen is disabled on purpose (it then must have no enabled one). */
   allDisabled?: true;
+  /** The window widths the screen exists at (a layout only a wide window has); every width when absent. */
+  widths?: number[];
 };
+
+/** Whether `screen` is visited in a cell `width` px wide. */
+export const sweptAt = (screen: Screen, width: number) => !screen.widths || screen.widths.includes(width);
 
 /** Long names in the shell are cut like Notion's, the full text in a tooltip and on the page. */
 export const SHELL_ELLIPSIS = [
@@ -134,6 +139,15 @@ async function commentsPage(page: Page, ctx: Ctx) {
   await cellCommentPage(page, ctx, 'page', 'Yorumlu toplantı');
   await expect(page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])').first()).toBeVisible();
   await expect(page.getByTestId('block-comment-badge')).toBeVisible();
+}
+
+/** A seeded page with its comments panel open from the topbar's "Yorumlar" (Plan 6 Task 5). */
+async function commentsPanelOf(page: Page, ctx: Ctx, key: PageKey, text: string) {
+  await editorPage(page, ctx.seed, key, text);
+  await page.getByTestId('topbar').getByTestId('comments-button').click();
+  const panel = page.getByTestId('comments-panel');
+  await expect(panel.getByTestId('comments-panel-thread').first()).toBeVisible();
+  return panel;
 }
 
 /** The history page with its version history open: both seeded versions listed. */
@@ -2142,6 +2156,95 @@ export const SCREENS: Screen[] = [
       await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
       await expect(thread.locator('.bn-thread-composer')).toHaveCount(0);
       await page.mouse.move(4, 4);
+    },
+  },
+  // ---- the comments panel, discussions, margin and property comments (Plan 6 Task 5) ----
+  { name: 'comments-panel-open', who: 'owner', open: async (page, ctx) => void (await commentsPanelOf(page, ctx, 'commentsPanel', 'Yorum paneli toplantı')) },
+  {
+    name: 'comments-panel-resolved',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await commentsPanelOf(page, ctx, 'commentsPanel', 'Yorum paneli toplantı');
+      await panel.getByTestId('comments-tab-resolved').click();
+      await expect(panel.getByTestId('comments-panel-thread')).toHaveCount(1);
+      await expect(panel.getByTestId('comments-panel-thread')).toContainText(ctx.m.comments.resolvedBy(OWNER.name));
+    },
+  },
+  {
+    name: 'comments-panel-orphan',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await commentsPanelOf(page, ctx, 'commentsOrphan', 'Metin bir ajan');
+      await expect(panel.getByTestId('comments-panel-orphans')).toContainText(ctx.m.commentsPanel.contextDeleted);
+      await expect(panel.getByTestId('comments-panel-quote')).toHaveText('“birazdan”');
+    },
+  },
+  {
+    name: 'page-discussion',
+    who: 'member',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      const discussion = page.getByTestId('page-discussion');
+      await expect(discussion.getByTestId('comment-thread')).toContainText('Gelecek hafta ben yazarım.');
+      await expect(discussion.getByTestId('page-discussion-add')).toBeVisible();
+    },
+  },
+  {
+    // The threads beside the text need a page area of 1,180 px and more.
+    name: 'comments-margin',
+    who: 'owner',
+    widths: [1920],
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      const margin = page.getByTestId('comment-margin');
+      await expect(margin.locator('.ern-margin-thread')).toHaveCount(2);
+      await expect(margin).toContainText('Paylaştım, teşekkürler.');
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'comments-minimal',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await expect(page.getByTestId('comment-bubble')).toHaveCount(1);
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'customize-page',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsPanel', 'Yorum paneli toplantı');
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+      await page.getByRole('menuitem', { name: ctx.m.topbar.customize }).click();
+      const dialog = page.getByRole('dialog', { name: ctx.m.topbar.customize });
+      await expect(dialog.getByTestId('customize-comments-top')).toHaveValue('show');
+      await expect(dialog.getByTestId('customize-comments-inline')).toHaveValue('margin');
+    },
+  },
+  {
+    name: 'row-property-comment',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'commentsRow', '');
+      const button = page.locator(`.row-prop[data-property="${ctx.seed.commentsDurum}"]`).getByTestId('property-comment-button');
+      await expect(button).toHaveText('1');
+      await button.click();
+      await expect(page.getByTestId('property-comment-popover').getByTestId('comment-thread')).toContainText('Durum hâlâ doğru mu?');
+    },
+  },
+  {
+    name: 'peek-comments',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await page.goto(`/p/${ctx.seed.commentsDb}?peek=${ctx.seed.commentsRow}`);
+      const peek = page.getByTestId('peek');
+      await expect(peek.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(peek.getByTestId('peek-comments')).toContainText('2');
+      await peek.getByTestId('peek-comments').click();
+      await expect(peek.getByTestId('comments-panel').getByTestId('comments-panel-thread')).toHaveCount(2);
+      await expect(peek.getByTestId('page-discussion')).toContainText('Bu görevi cuma bitirelim.');
     },
   },
   // ---- the button block (Plan 6 Task 11) ----

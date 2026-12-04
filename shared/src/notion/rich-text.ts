@@ -72,6 +72,12 @@ export type NotionCtx = {
   formulaTypes?: ReadonlyMap<string, FType>;
   schema?: Schema;
   schemaOf?(dbId: string): Schema | null;
+  /**
+   * The signed, hour-long address of an uploaded file (`/api/files/<page>/<file>`, P7-R76), as the
+   * Worker signed it before building the object (worker/src/files/signed.ts `signFileUrls`); a file
+   * it has none for is given as its plain address.
+   */
+  signedFile?(path: string): { url: string; expiry_time: string } | undefined;
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };

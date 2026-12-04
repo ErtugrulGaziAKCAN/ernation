@@ -901,6 +901,65 @@ export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: strin
   return { ok: true };
 }
 
+/** Favorites one MCP update-favorites call may add and remove, each. */
+export const MAX_FAVORITE_CHANGES = 20;
+
+/** SQL true while page ?<p> is a live page caller ?1 sees and no template or template content (MCP's rule, P7-R57). */
+const agentVisibleSql = (p: string) =>
+  `EXISTS (SELECT 1 FROM pages v WHERE v.id = ${p} AND v.trashed_at IS NULL AND v.template = 0 AND v.under_template = 0 AND ${rankOnPageSql('v', '?1')} > 0)`;
+
+/**
+ * The caller's favorites as MCP list-favorites gives them (Plan 7 Task 7): live pages they see, in
+ * their sidebar order; a favorite of a page they no longer see (or a template) is left out, as one
+ * that does not exist. One D1 call.
+ */
+export async function listFavorites(db: D1Database, me: AuthUser, limit = 200): Promise<{ id: string; title: string; icon: string | null; kind: string }[]> {
+  const r = await db.prepare(
+    `SELECT p.id, p.title, p.icon, p.kind FROM favorites f JOIN pages p ON p.id = f.page_id
+     WHERE f.user_id = ?1 AND ${agentVisibleSql('p.id')} ORDER BY f.position, p.id LIMIT ?2`,
+  ).bind(me.id, limit).all<{ id: string; title: string; icon: string | null; kind: string }>();
+  return r.results;
+}
+
+/**
+ * MCP update-favorites (Plan 7 Task 7): adds pages at the end of the caller's favorites (one already
+ * there stays where it is) and removes others, as PUT and DELETE /api/favorites/:pageId do, in two
+ * D1 calls. Every page added must be live and visible to the caller and no template (else 404
+ * page_not_found and nothing is written, P7-R64); removing one that is not a favorite changes
+ * nothing. One change row per favorite added or removed.
+ */
+export async function updateFavorites(db: D1Database, me: AuthUser, add: string[], remove: string[]): Promise<void> {
+  const adds = [...new Set(add)];
+  const removes = [...new Set(remove)].filter((id) => UUID.test(id) && !adds.includes(id));
+  if (adds.length > MAX_FAVORITE_CHANGES || removes.length > MAX_FAVORITE_CHANGES) fail(400, 'invalid_request');
+  if (adds.some((id) => !UUID.test(id))) fail(404, 'page_not_found');
+  const [state, slot] = await db.batch([
+    db.prepare(
+      `SELECT j.value AS id, ${agentVisibleSql('j.value')} AS ok, EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = j.value) AS fav
+       FROM json_each(?2) j`,
+    ).bind(me.id, JSON.stringify(adds)),
+    favoriteSlotStmt(db, me.id, '', undefined),
+  ]);
+  const rows = (state?.results ?? []) as { id: string; ok: number; fav: number }[];
+  if (rows.length !== adds.length || rows.some((r) => !r.ok)) fail(404, 'page_not_found');
+  const fresh = rows.filter((r) => !r.fav).map((r) => r.id);
+  if (fresh.length === 0 && removes.length === 0) return;
+  const keys = fresh.length ? positionsFrom(slot, fresh.length) : [];
+  const now = Date.now();
+  const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
+  await db.batch([
+    ...fresh.flatMap((id, i) => [
+      changeRows(db, me, now, [[id, 'favorite', `u:${me.id}`]], `${agentVisibleSql('?2')} AND NOT ${isFavorite}`, [me.id, id]),
+      db.prepare(`INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${agentVisibleSql('?2')} ON CONFLICT (user_id, page_id) DO NOTHING`).bind(me.id, id, keys[i]),
+    ]),
+    ...removes.flatMap((id) => [
+      changeRows(db, me, now, [[id, 'favorite', `u:${me.id}`]], isFavorite, [me.id, id]),
+      db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, id),
+    ]),
+    bumpSeq(db),
+  ]);
+}
+
 export const TRASH_DAYS = 30;
 
 /** A database row a purge deleted: its id and its database (for the relation cleanup, Workspace `purgedRows`). */

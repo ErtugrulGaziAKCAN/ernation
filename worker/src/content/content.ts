@@ -19,7 +19,8 @@ import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter }
 /** PUT /api/pages/:id/content takes at most this many bytes of JSON. */
 export const MAX_CONTENT_BODY = 1_048_576;
 
-export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number; foreignRefs?: string[]; agent?: boolean };
+/** `via`: the agent connection the write came through: its body mentions use that connection's budget (P7-C1). */
+export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number; foreignRefs?: string[]; agent?: boolean; via?: string };
 
 /**
  * The databases named by inline database tags (`<database id="…"/>`, no `link`) in ErNation
@@ -136,6 +137,7 @@ export async function writeRoomContent(env: Env, pageId: string, input: ContentI
     ...(input.ifUnchangedSince !== undefined ? { ifUnchangedSince: input.ifUnchangedSince } : {}),
     ...(input.foreignRefs?.length ? { foreignRefs: input.foreignRefs } : {}),
     ...(input.agent ? { agent: true } : {}),
+    ...(input.via ? { via: input.via } : {}),
   });
   if (!r.ok) refusal(r);
   return { edited_at: r.editedAt };
@@ -169,7 +171,7 @@ export async function writeContentWithPage(
   if (page.locked) fail(409, 'page_locked');
   const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const foreignRefs = refs.filter((id) => !children.has(id));
-  return { ...(await writeRoomContent(env, page.id, { ...checked, foreignRefs, agent: isAgent(me) }, me.id)), page, level };
+  return { ...(await writeRoomContent(env, page.id, { ...checked, foreignRefs, agent: isAgent(me), ...(me.connection ? { via: me.connection.id } : {}) }, me.id)), page, level };
 }
 
 /**

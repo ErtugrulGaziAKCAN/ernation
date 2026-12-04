@@ -253,6 +253,32 @@ describe('mentions in the body notify through the D1 copy', () => {
     expect((await noticesOn(page)).length).toBe(1);
   });
 
+  it('body mentions an agent writes through the room count against its connection\'s budget, not the person\'s (P7-C1, P7-R86)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view'], [cem, 'view']]);
+    const token = await mintToken(ali);
+    const via = `t:${(await e.DB.prepare('SELECT id FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(ali.id).first<string>('id'))!}`;
+    const hour = Date.now() - 1000;
+    const fill = (n: number, v: string | null) =>
+      e.DB.batch(Array.from({ length: n }, () =>
+        e.DB.prepare(`INSERT INTO notifications (id, user_id, kind, page_id, actor_id, snippet, created_at, via) VALUES (?1, ?2, 'mention', ?3, ?4, '', ?5, ?6)`)
+          .bind(crypto.randomUUID(), owner.id, page, ali.id, hour, v)));
+    // The filler counts in ali's budgets for the hour: removed at the end, so later tests start clean.
+    const cleanUp = () => e.DB.prepare('DELETE FROM notifications WHERE page_id = ? AND user_id = ?').bind(page, owner.id).run();
+    try {
+      // The person's browser budget used up: the agent's mention still notifies, as its connection.
+      await fill(NOTICES_PER_HOUR, null);
+      await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: `Ajan <mention-user id="${bea.id}">Bea</mention-user>` } });
+      const told = (await e.DB.prepare(`SELECT user_id, actor_id, via FROM notifications WHERE page_id = ? AND user_id <> ?`).bind(page, owner.id).all()).results;
+      expect(told).toEqual([{ user_id: bea.id, actor_id: ali.id, via }]);
+      // The connection's budget used up: its next mention notifies nobody.
+      await fill(NOTICES_PER_HOUR, via);
+      await mcpOk(token, 'update-page', { id: page, content: { mode: 'append', markdown: `Yine <mention-user id="${cem.id}">Cem</mention-user>` } });
+      expect((await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ? AND user_id = ?').bind(page, cem.id).first<number>('n'))).toBe(0);
+    } finally {
+      await cleanUp();
+    }
+  });
+
   it('a version restore notifies nobody of the mentions it brings back', async () => {
     const page = await pageFor([[ali, 'edit_content'], [bea, 'view'], [cem, 'view']]);
     await inRoom(page, async (inst) => {

@@ -14,6 +14,8 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
 import { createPages, movePage, pageCover, pageIcon, pageTitle, patchPage, requireTemplateWrite, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
+import { resolveFileUploads, resolveImageUpload } from './file-uploads';
 import { copyFits } from '../rooms/flush';
 import { sendPageMeta } from '../rooms/page-room';
 import { resolveDatabase } from './databases';
@@ -97,8 +99,8 @@ async function viewOf(db: D1Database, me: AuthUser, ids: string[]): Promise<{ se
 }
 
 /** A plain page's Notion context: it names no data source, and its parent page only when the caller sees it. */
-const plainCtx = (env: Env, origin: string, lang: 'tr' | 'en', visible: (id: string) => boolean): NotionCtx => ({
-  origin, now: Date.now(), tz: env.WORKSPACE_TZ ?? 'UTC', lang, dataSourceOf: (id) => id, visible,
+const plainCtx = (env: Env, origin: string, lang: 'tr' | 'en', visible: (id: string) => boolean, signedFile?: FileSigner): NotionCtx => ({
+  origin, now: Date.now(), tz: env.WORKSPACE_TZ ?? 'UTC', lang, dataSourceOf: (id) => id, visible, ...(signedFile ? { signedFile } : {}),
 });
 
 /**
@@ -111,7 +113,9 @@ async function pageObject(env: Env, me: AuthUser, m: MetaRow, origin: string, la
     id: m.id, parent_kind: m.parent_kind, parent_id: m.parent_id, space_kind: m.space_kind, icon: m.icon, cover: m.cover, locked: m.locked === 1,
     trashed_at: m.trashed_at, created_at: m.created_at, created_by: m.created_by, edited_at: m.edited_at, edited_by: m.edited_by, title: m.title,
   };
-  return JSON.stringify(toNotionPage({ meta }, null, plainCtx(env, origin, lang, (id) => id === m.parent_id && m.parent_seen === 1)));
+  // A file icon or cover is a signed address (P7-R76).
+  const signedFile = await fileSigner(env, origin, [imageFilePath(m.icon), imageFilePath(m.cover)]);
+  return JSON.stringify(toNotionPage({ meta }, null, plainCtx(env, origin, lang, (id) => id === m.parent_id && m.parent_seen === 1, signedFile)));
 }
 
 async function readPage(c: Context<AppEnv>, me: AuthUser, id: string): Promise<Response> {
@@ -127,17 +131,39 @@ v1Pages.get('/:id', async (c) => {
 // --- Notion inputs ------------------------------------------------------------------------------------
 
 /** A Notion icon or cover object → the page column's value (`url:`, `file:`, an emoji for icons); null removes it. */
-function imageIn(v: unknown, emoji: boolean, code: 'invalid_icon' | 'invalid_cover', origin: string): string | null {
-  if (v === null) return null;
+/** An icon or cover input: the page column's value, or a staged upload to attach first (Task 7). */
+type ImageInput = { value: string | null } | { upload: string };
+
+function imageIn(v: unknown, emoji: boolean, code: 'invalid_icon' | 'invalid_cover', origin: string): ImageInput {
+  if (v === null) return { value: null };
   if (!isObj(v)) return fail(400, code);
-  const type = v.type ?? (['emoji', 'external', 'file'] as const).find((k) => v[k] !== undefined);
-  if (type === 'emoji' && emoji && typeof v.emoji === 'string') return v.emoji;
+  const type = v.type ?? (['emoji', 'external', 'file', 'file_upload'] as const).find((k) => v[k] !== undefined);
+  if (type === 'emoji' && emoji && typeof v.emoji === 'string') return { value: v.emoji };
+  // A staged upload (POST /v1/file_uploads): attached to the page by `resolveImageUpload` before the write.
+  if (type === 'file_upload') {
+    const id = isObj(v.file_upload) ? uuidOf(v.file_upload.id) : null;
+    return id ? { upload: id } : fail(400, code);
+  }
   const inner = type === 'external' || type === 'file' ? v[type] : null;
   const url = isObj(inner) && typeof inner.url === 'string' ? inner.url : fail(400, code);
-  if (type === 'external') return `url:${url}`;
-  // A file read back from a page object: an uploaded file of this workspace, by its path.
-  const path = filePageOfHref(url, origin) !== null ? ownPathOf(url, origin) : null;
-  return path ? `file:${path.slice('/api/files/'.length)}` : fail(400, code);
+  if (type === 'external') return { value: `url:${url}` };
+  // A file read back from a page object: an uploaded file of this workspace, by its path (its signed
+  // address's expiry and signature dropped, P7-R76).
+  const bare = url.replace(/\?exp=\d+&sig=[A-Za-z0-9_-]+$/, '');
+  const path = filePageOfHref(bare, origin) !== null ? ownPathOf(bare, origin) : null;
+  return path ? { value: `file:${path.slice('/api/files/'.length)}` } : fail(400, code);
+}
+
+/** An icon or cover input's page column value (checked), or undefined for none or an upload. */
+const imageValue = (i: ImageInput | undefined, check: (v: unknown) => string | null): string | null | undefined => (i && 'value' in i ? check(i.value) : undefined);
+const imageUpload = (i: ImageInput | undefined): string | undefined => (i && 'upload' in i ? i.upload : undefined);
+
+/** Whether a stored-value input holds a staged upload (`{ name, file_upload }`, fromNotionValue's files item). */
+const holdsUpload = (v: unknown): boolean => Array.isArray(v) && v.some((f) => isObj(f) && typeof f.file_upload === 'string');
+
+/** Runs `undos` (attaches whose write did not land), newest first, never throwing. */
+async function undoAll(undos: (() => Promise<void>)[]): Promise<void> {
+  for (const u of undos.reverse()) await u().catch(() => undefined);
 }
 
 const TITLE: PropertyDef = { id: 'title', name: 'title', type: 'title', config: {} } as PropertyDef;
@@ -227,8 +253,14 @@ v1Pages.post('/', async (c) => {
   const dbParent = parent.database_id ?? parent.data_source_id;
   if ((pageParent === undefined) === (dbParent === undefined)) fail(400, 'invalid_parent');
   const properties = propertiesOf(body.properties);
-  const icon = body.icon === undefined ? undefined : pageIcon(imageIn(body.icon, true, 'invalid_icon', origin));
-  const cover = body.cover === undefined ? undefined : pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
+  const iconIn = body.icon === undefined ? undefined : imageIn(body.icon, true, 'invalid_icon', origin);
+  const coverIn = body.cover === undefined ? undefined : imageIn(body.cover, false, 'invalid_cover', origin);
+  const icon = imageValue(iconIn, pageIcon);
+  const cover = imageValue(coverIn, pageCover);
+  const iconUpload = imageUpload(iconIn);
+  const coverUpload = imageUpload(coverIn);
+  // Values naming staged uploads are written once the row exists and the uploads are attached to it.
+  let later: Record<string, unknown> = {};
   const markdown = typeof body.markdown === 'string' && body.markdown !== '' ? body.markdown : null;
   if (markdown !== null) await checkNewBody(db, me, markdown, origin);
   let id: string;
@@ -252,20 +284,44 @@ v1Pages.post('/', async (c) => {
     if (!schemaText) fail(400, 'not_a_database');
     if (!atLeast(level, 'edit_content')) fail(403, 'forbidden');
     // A cover is a page write (`edit`): known before the row exists.
-    if (cover !== undefined && !atLeast(level, 'edit')) fail(403, 'forbidden');
-    const { title, values } = await valuesIn(db, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
+    if ((cover !== undefined || coverUpload !== undefined) && !atLeast(level, 'edit')) fail(403, 'forbidden');
+    const { title, values: all } = await valuesIn(db, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
     if (title !== undefined) pageTitle(title);
+    const values = Object.fromEntries(Object.entries(all).filter(([, v]) => !holdsUpload(v)));
+    later = Object.fromEntries(Object.entries(all).filter(([, v]) => holdsUpload(v)));
     // hiddenPlan (P7-R75) in the DO: a new row keeps nothing hidden, so a placeholder or a reference
     // to a page the writer cannot see is refused (409 hidden_reference_changed) before the row exists.
     const text = unwrap(await workspace(c.env).createRows(callerOf(me), dbId, [{ title: title ?? '', ...(icon !== undefined ? { icon } : {}), values }], { pages: true, notion: { origin } }));
     id = (JSON.parse(text) as { rows: { id: string }[] }).rows[0]!.id;
   }
+  // Staged uploads (Task 7) attach to the new page, then their values are written; each attach
+  // whose write does not land is undone (`undo`: the upload is staged again).
+  const undos: (() => Promise<void>)[] = [];
   try {
-    if (cover !== undefined) await patchPage(db, me, id, { cover });
+    const images: Record<string, unknown> = cover !== undefined ? { cover } : {};
+    if (iconUpload !== undefined) {
+      const r = await resolveImageUpload(c.env, me, id, iconUpload);
+      undos.push(r.undo);
+      images.icon = r.value;
+    }
+    if (coverUpload !== undefined) {
+      const r = await resolveImageUpload(c.env, me, id, coverUpload);
+      undos.push(r.undo);
+      images.cover = r.value;
+    }
+    if (Object.keys(images).length > 0) await patchPage(db, me, id, images);
+    undos.length = 0;
+    if (Object.keys(later).length > 0) {
+      const r = await resolveFileUploads(c.env, me, id, later);
+      undos.push(r.undo);
+      unwrap(await workspace(c.env).writeValues(callerOf(me), id, r.values, { notion: { origin } }));
+      undos.length = 0;
+    }
     if (markdown !== null) await editContentWithPage(c.env, me, id, { mode: 'replace', markdown }, { origin, lang });
   } catch (e) {
-    // The checks above cover the refusals a body or cover can get; what remains (D1 or the room
-    // unreachable, a room busy with other agents' edits) takes the new page back to the trash.
+    // The checks above cover the refusals a body or cover can get; what remains (an upload refused,
+    // D1 or the room unreachable, a room busy with other agents' edits) takes the new page back to the trash.
+    await undoAll(undos);
     await trashPage(db, me, id, c.env).catch(() => undefined);
     throw e;
   }
@@ -313,8 +369,12 @@ v1Pages.patch('/:id', async (c) => {
   const trash = (body.in_trash ?? body.archived) as boolean | undefined;
   if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_request');
   const fields: Record<string, unknown> = {};
-  if (body.icon !== undefined) fields.icon = pageIcon(imageIn(body.icon, true, 'invalid_icon', origin));
-  if (body.cover !== undefined) fields.cover = pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
+  const iconIn = body.icon === undefined ? undefined : imageIn(body.icon, true, 'invalid_icon', origin);
+  const coverIn = body.cover === undefined ? undefined : imageIn(body.cover, false, 'invalid_cover', origin);
+  if (iconIn && 'value' in iconIn) fields.icon = pageIcon(iconIn.value);
+  if (coverIn && 'value' in coverIn) fields.cover = pageCover(coverIn.value);
+  const uploads = { icon: imageUpload(iconIn), cover: imageUpload(coverIn) };
+  const imageUploads = uploads.icon !== undefined || uploads.cover !== undefined;
 
   const { m, access } = await readAccess(db, me, id);
   const level = access.level;
@@ -332,7 +392,7 @@ v1Pages.patch('/:id', async (c) => {
       if (title !== undefined) fields.title = pageTitle(title);
     }
   }
-  const pageWrite = Object.keys(fields).length > 0 || body.is_locked !== undefined;
+  const pageWrite = Object.keys(fields).length > 0 || body.is_locked !== undefined || imageUploads;
   const restoring = trash === false && m.trashed_at !== null;
   const trashing = trash === true && m.trashed_at === null;
   if (pageWrite || rowWrite || restoring || trashing) {
@@ -343,20 +403,39 @@ v1Pages.patch('/:id', async (c) => {
     if (rowWrite && !atLeast(level, 'edit_content')) fail(403, 'forbidden');
     if ((restoring || trashing) && !atLeast(level, isRow ? 'edit_content' : 'full')) fail(403, 'forbidden');
     const unlocking = body.is_locked === false;
-    if (m.locked === 1 && !unlocking && (Object.keys(fields).length > 0 || rowWrite || ((restoring || trashing) && isRow && level !== 'full'))) fail(409, 'page_locked');
+    if (m.locked === 1 && !unlocking && (Object.keys(fields).length > 0 || imageUploads || rowWrite || ((restoring || trashing) && isRow && level !== 'full'))) fail(409, 'page_locked');
   }
 
   const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
   const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
   if (restoring) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
   const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
-  if (Object.keys(fields).length > 0 || body.is_locked === false) await patch({ ...fields, ...(body.is_locked === false ? { locked: false } : {}) });
-  if (rowWrite) {
-    // The title property writes the row page's title (rows.ts applyValues).
-    const values = { ...rowWrite.values, ...(rowWrite.title !== undefined && rowWrite.titleId ? { [rowWrite.titleId]: rowWrite.title } : {}) };
-    // hiddenPlan (P7-R75) in the DO, against the row's stored values: a masked url or file written
-    // back keeps the hidden one; a forged placeholder or a new hidden reference is refused, nothing written.
-    unwrap(await workspace(c.env).writeValues(callerOf(me), id, values, { ...(since !== undefined ? { ifUnchangedSince: since } : {}), notion: { origin } }));
+  // Staged uploads (Task 7) attach to the page just before the write that names them; an attach
+  // whose write does not land is undone (the upload is staged again).
+  const undos: (() => Promise<void>)[] = [];
+  try {
+    for (const key of ['icon', 'cover'] as const) {
+      const upload = uploads[key];
+      if (upload === undefined) continue;
+      const r = await resolveImageUpload(c.env, me, id, upload);
+      undos.push(r.undo);
+      fields[key] = r.value;
+    }
+    if (Object.keys(fields).length > 0 || body.is_locked === false) await patch({ ...fields, ...(body.is_locked === false ? { locked: false } : {}) });
+    undos.length = 0;
+    if (rowWrite) {
+      // The title property writes the row page's title (rows.ts applyValues).
+      const named = { ...rowWrite.values, ...(rowWrite.title !== undefined && rowWrite.titleId ? { [rowWrite.titleId]: rowWrite.title } : {}) };
+      const files = await resolveFileUploads(c.env, me, id, named);
+      undos.push(files.undo);
+      // hiddenPlan (P7-R75) in the DO, against the row's stored values: a masked url or file written
+      // back keeps the hidden one; a forged placeholder or a new hidden reference is refused, nothing written.
+      unwrap(await workspace(c.env).writeValues(callerOf(me), id, files.values, { ...(since !== undefined ? { ifUnchangedSince: since } : {}), notion: { origin } }));
+      undos.length = 0;
+    }
+  } catch (e) {
+    await undoAll(undos);
+    throw e;
   }
   if (body.is_locked === true) await patch({ locked: true });
   if (trashing) await trashPage(db, me, id, c.env);

@@ -5,6 +5,7 @@ import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { CHUNK_BYTES, filesStub, isStorageFull, type PutResult } from './files-do';
+import { verifyFileSignature } from './signed';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
 // of a page. D1 keeps the `files` row and the quota (meta `files_bytes`, `max_file_mb`); the
@@ -37,7 +38,7 @@ const pickShard = (size: string, prefer: string | null) => `pick(n) AS (SELECT C
     (SELECT COALESCE(MAX(shard), -1) + 1 FROM file_shards)))`;
 
 /** Adds the size of file ?1 (its row just reserved) to its shard's bytes. */
-const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
+export const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
   ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
 
 /** SQL true while `total` more bytes fit the workspace's file storage (meta.files_bytes against FILES_TOTAL_BYTES). */
@@ -79,7 +80,7 @@ export async function markShardFull(db: D1Database, shard: number): Promise<void
     console.error('FILES_SHARD_MARK_FAILED', shard, e instanceof Error ? e.name : typeof e);
   }
 }
-const MB = 1024 * 1024;
+export const MB = 1024 * 1024;
 const MAX_NAME = 255;
 
 export const files = new Hono<AppEnv>();
@@ -209,19 +210,36 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   // A database template's files are its body's (P6-R65 I1, P6-R68): `edit` and the web session, comments too.
   requireTemplateWrite(me, writable);
   const { page } = writable;
+  return c.json({ file: await addPageFile(c.env, me, page.id, { name, mime, size, body: c.req.raw.body }) }, 201);
+}
 
+/**
+ * A new file of page `pageId` (POST /api/files, MCP create-attachment): one D1 batch checks the
+ * per-file limit and the total and reserves the size (the `files` row, `files_bytes`, its shard);
+ * `body` then streams to `Files.put`; a failed stream gives the reservation back. The caller
+ * checked the page and the caller's level on it; a page trashed or deleted since is 404
+ * page_not_found (PR8-R1 d). Answers the file as POST /api/files does.
+ */
+export async function addPageFile(
+  env: Env,
+  me: { id: string },
+  pageId: string,
+  f: { name: string; mime: string; size: number; body: ReadableStream<Uint8Array> | null },
+): Promise<{ id: string; url: string; name: string; mime: string; size: number }> {
+  const { name, mime, size } = f;
+  const db = env.DB;
   const id = crypto.randomUUID();
   const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));
   // The file goes to the first shard whose reserved bytes leave room for it (shard 0 first).
   const [reserved, , , limits, placed, live] = await db.batch([
     db.prepare(
       reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: LIVE_PAGE, total: '?5', pick: { size: '?5', prefer: null }, maxFile: '?5' }),
-    ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now()),
+    ).bind(id, pageId, name, mime, size, chunks, me.id, Date.now()),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
     db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
     db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
-    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(page.id),
+    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(pageId),
   ]);
   if (!reserved!.meta.changes) {
     // The page was trashed or deleted since it was read (PR8-R1 d).
@@ -232,16 +250,21 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   }
 
   const shard = (placed!.results[0] as { shard: number }).shard;
-  await storeBytes(c.env, id, page.id, shard, c.req.raw.body, size);
-  await settle(c.env, id, page.id, size, shard);
-  return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name, mime, size } }, 201);
+  await storeBytes(env, id, pageId, shard, f.body, size);
+  await settle(env, id, pageId, size, shard);
+  return { id, url: `/api/files/${pageId}/${id}`, name, mime, size };
 }
 
-async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
+/**
+ * Streams `body` into file `id`'s chunks (tagged with page `pageId`) in shard `shard`; a failure gives
+ * the reservation back and refuses (400 invalid_file, 413 storage_full). `upTo`: the body may be
+ * shorter than `size` (Files.put); the bytes stored are returned.
+ */
+export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number, upTo = false): Promise<number> {
   const stub = filesStub(env, shard);
   let stored: PutResult;
   try {
-    stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size);
+    stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size, upTo ? { upTo } : {});
   } catch (e) {
     // The call itself failed (the object reports its own stream errors as `stream_error`): it may have written chunks.
     await Promise.allSettled([unreserve(env.DB, id, size), stub.deleteFile(id)]);
@@ -259,6 +282,7 @@ async function storeBytes(env: Env, id: string, pageId: string, shard: number, b
     }
     fail(400, 'invalid_file');
   }
+  return stored.bytes;
 }
 
 /**
@@ -295,7 +319,7 @@ async function settle(env: Env, id: string, pageId: string, size: number, shard:
  * Removes an upload's `files` row and gives its size back to `files_bytes` (only if the row was
  * still there). A failure is logged, never thrown: the daily `recountFilesBytes` repairs the sum.
  */
-async function unreserve(db: D1Database, id: string, size: number): Promise<void> {
+export async function unreserve(db: D1Database, id: string, size: number): Promise<void> {
   try {
     await db.batch([
       db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
@@ -351,15 +375,42 @@ export function fileName(raw: string | undefined): string | null {
  * is an `application/octet-stream` attachment, so an uploaded HTML page never runs on our origin.
  */
 files.get('/:pageId/:fileId', async (c) => {
-  const me = await requireUser(c);
   const { pageId, fileId } = c.req.param();
+  // A signed address (`?exp=&sig=`, files/signed.ts, P7-R76) is its own credential: no session or token.
+  if (c.req.query('sig') !== undefined) return signedDownload(c, pageId, fileId);
+  const me = await requireUser(c);
   const db = c.env.DB;
   const { access, extra } = await pageAccess(db, me, pageId, [
     db.prepare('SELECT name, mime, size, shard FROM files WHERE id = ?1 AND page_id = ?2').bind(fileId, pageId),
   ]);
   checkLevel(access, 'view');
-  const file = (extra[0]?.results[0] as { name: string; mime: string; size: number; shard: number } | undefined) ?? fail(404, 'file_not_found');
+  const file = (extra[0]?.results[0] as StoredFile | undefined) ?? fail(404, 'file_not_found');
+  return serveFile(c, fileId, file, servingHeaders(file.mime, file.name));
+});
+
+type StoredFile = { name: string; mime: string; size: number; shard: number };
+
+/**
+ * GET /api/files/<page>/<file>?exp=&sig=: the file for anyone holding a signed address, while the
+ * signature holds, the hour has not passed and the file is still that page's and the page is not in
+ * the trash (moved, purged, staged again or trashed: 404 file_not_found, as a wrong signature). Cached privately only until it expires.
+ * One D1 call.
+ */
+async function signedDownload(c: Context<AppEnv>, pageId: string, fileId: string): Promise<Response> {
+  const now = Date.now();
+  const exp = c.req.query('exp');
+  if (!(await verifyFileSignature(c.env, new URL(c.req.url).origin, pageId, fileId, exp, c.req.query('sig'), now))) fail(404, 'file_not_found');
+  const file = await c.env.DB.prepare(
+    'SELECT f.name, f.mime, f.size, f.shard FROM files f JOIN pages p ON p.id = f.page_id WHERE f.id = ?1 AND f.page_id = ?2 AND p.trashed_at IS NULL',
+  ).bind(fileId, pageId).first<StoredFile>();
+  if (!file) fail(404, 'file_not_found');
   const headers = servingHeaders(file.mime, file.name);
+  headers['cache-control'] = `private, max-age=${Math.max(0, Math.floor((Number(exp) - now) / 1000))}`;
+  return serveFile(c, fileId, file, headers);
+}
+
+/** The file's bytes (a HEAD: only its headers), with one `Range` as 206. */
+async function serveFile(c: Context<AppEnv>, fileId: string, file: StoredFile, headers: Record<string, string>): Promise<Response> {
   // HEAD (a file block's size): the row says it all; the Files object is not asked.
   if (c.req.method === 'HEAD') return new Response(null, { status: 200, headers: { ...headers, 'content-length': String(file.size) } });
   const range = byteRange(c.req.header('range'), file.size);
@@ -373,7 +424,21 @@ files.get('/:pageId/:fileId', async (c) => {
   headers['content-length'] = String(length);
   if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${file.size}`;
   return new Response(fixed.readable, { status: range ? 206 : 200, headers });
-});
+}
+
+const EXTENSION_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif', heic: 'image/heic',
+  pdf: 'application/pdf', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4',
+  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html', zip: 'application/zip',
+  doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+/** A file's media type by its name's extension; null when the extension is unknown. (`servingHeaders` still decides how it is served.) */
+export function typeOfName(name: string): string | null {
+  return EXTENSION_TYPES[/\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? ''] ?? null;
+}
 
 const INLINE_POLICY = "default-src 'none'; frame-ancestors 'self'";
 const SVG_POLICY = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
@@ -402,7 +467,7 @@ function attachment(name: string): string {
 }
 
 /** A media type without parameters, lower case; anything that is not `type/subtype` is application/octet-stream. */
-function cleanMime(v: string | undefined): string {
+export function cleanMime(v: string | undefined): string {
   const t = (v ?? '').split(';')[0]!.trim().toLowerCase();
   return /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/.test(t) ? t : 'application/octet-stream';
 }

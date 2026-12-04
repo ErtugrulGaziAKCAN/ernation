@@ -8,7 +8,7 @@ import * as Y from 'yjs';
 // right), the connection state the editor shows, and the room's own messages:
 // `readonly` / `writable` (the write right changed; a frozen room is read-only until a version
 // restore thaws it), `too_large` (the D1 copy stopped), `fits` (it is current again) and
-// `meta` (cover, lock or view options changed). Close code 4403 (no access any more) and
+// `meta` (cover, lock, view options or comment options changed). Close code 4403 (no access any more) and
 // 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
 // reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
 // them when the socket is back.
@@ -20,10 +20,18 @@ import * as Y from 'yjs';
 
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
-/** `backlinks`: how the page shows them (Plan 6 Task 6, F39); absent from an older room's message. */
-export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean; backlinks?: BacklinksMode };
+/**
+ * `backlinks`: how the page shows them (Plan 6 Task 6, F39); `comments_top` / `comments_inline`: the
+ * page's comment options (Plan 6 Task 5, F39). Each is absent from an older room's message.
+ */
+export type PageMeta = {
+  cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean; backlinks?: BacklinksMode;
+  comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+};
 export type BacklinksMode = 'expanded' | 'popover' | 'off';
 const BACKLINK_MODES: ReadonlySet<unknown> = new Set(['expanded', 'popover', 'off']);
+const COMMENTS_TOP: ReadonlySet<unknown> = new Set(['show', 'off']);
+const COMMENTS_INLINE: ReadonlySet<unknown> = new Set(['margin', 'minimal']);
 export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
@@ -139,7 +147,11 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
   if (typeof small_text !== 'boolean' || typeof full_width !== 'boolean') return null;
   const backlinks = BACKLINK_MODES.has(m.backlinks) ? { backlinks: m.backlinks as BacklinksMode } : {};
-  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width, ...backlinks };
+  const comments = {
+    ...(COMMENTS_TOP.has(m.comments_top) ? { comments_top: m.comments_top as 'show' | 'off' } : {}),
+    ...(COMMENTS_INLINE.has(m.comments_inline) ? { comments_inline: m.comments_inline as 'margin' | 'minimal' } : {}),
+  };
+  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width, ...backlinks, ...comments };
 }
 
 export type Room = {

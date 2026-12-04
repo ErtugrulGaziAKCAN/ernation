@@ -2,7 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runSql, SentKeys } from '../src/databases/sql';
-import { splitSql, SQL_MAX_ROWS, SQL_MAX_TABLE_BYTES, type SqlRunner } from '../src/databases/sql-runner';
+import { splitSql, SQL_MAX_ROWS, SQL_MAX_TABLE_BYTES, tableText, type SqlRunner } from '../src/databases/sql-runner';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Caller } from '../src/databases/stub';
 import type { Env } from '../src/env';
@@ -201,7 +201,7 @@ describe('SQL mode', () => {
 
   it('a runner that throws → sql_timeout', async () => {
     const throwing = { SQL_RUNNER: { idFromName: (n: string) => n, get: () => ({ run: async () => { throw new Error('Durable Object reset because its code was updated.'); } }) } };
-    const r = await runSql(throwing as unknown as Env, callerOf(ali), [], new SentKeys(), 'SELECT 1', []);
+    const r = await runSql(throwing as unknown as Env, callerOf(ali), [], new SentKeys(), 'SELECT 1', [], { origin: ORIGIN });
     expect(r).toMatchObject({ ok: false, status: 503, code: 'sql_timeout' });
   });
 
@@ -297,12 +297,80 @@ describe('SQL mode', () => {
     }
   });
 
-  it('tables over 4 MB in one call → sql_invalid (P7-R96)', async () => {
+  it('tables over 2 MB of UTF-8 in one call → sql_too_large (P7-R106)', async () => {
     const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
-    const big = JSON.stringify({ name: 'collection://x', create: 'CREATE TABLE "collection://x" (a)', columns: 1, rows: [['x'.repeat(SQL_MAX_TABLE_BYTES)]] });
-    const out = JSON.parse(await runner.run([`big-${crypto.randomUUID()}`], [big], 'SELECT 1', []));
-    expect(out.error).toMatchObject({ code: 'sql_invalid' });
-    expect(out.error.message).toContain('4000000');
+    // 700,000 'ğ': 700 K characters, 1.4 MB of UTF-8; three of them pass 2 MB in bytes (not in characters).
+    const table = (i: number) => tableText({ name: `collection://x${i}`, create: `CREATE TABLE "collection://x${i}" (a)`, columns: 1 }, [['ğ'.repeat(350_000)]]);
+    const out = JSON.parse(await runner.run([1, 2, 3].map((i) => `big-${i}-${crypto.randomUUID()}`), [1, 2, 3].map(table), 'SELECT 1', []));
+    expect(out.error).toMatchObject({ code: 'sql_too_large', max: SQL_MAX_TABLE_BYTES });
+    expect(SQL_MAX_TABLE_BYTES).toBe(2_000_000);
+  });
+
+  it('SQL tables are built outside the Workspace lock (N7)', async () => {
+    const seen = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const during: number[] = [];
+      inst.onSqlBuild = () => during.push(inst.locked);
+      inst.sqlSent.forget([]);
+      try {
+        // A new key (another origin) is a table to build.
+        const r = await inst.sql(callerOf(ali), [fx.gorevler, fx.projeler], `SELECT count(*) FROM ${T(fx.gorevler)}`, [], { levels: ['view', 'view'], origin: 'https://build.ernation.test' });
+        expect(r.ok).toBe(true);
+      } finally {
+        inst.onSqlBuild = undefined;
+      }
+      return during;
+    });
+    expect(seen).toEqual([0, 0]);
+  });
+
+  it('an instance whose memory passes the recycle size is dropped after its call (N7)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const cls = () => runInDurableObject(runner, (inst) => inst.constructor as unknown as typeof SqlRunner);
+    await answer(ali, [fx.gorevler], 'SELECT 1');
+    const before = await runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).loads());
+    await runInDurableObject(runner, (inst) => void ((inst.constructor as unknown as typeof SqlRunner).limits.recycleBytes = 1));
+    try {
+      await answer(ali, [fx.gorevler], 'SELECT 1');
+    } finally {
+      await runInDurableObject(runner, (inst) => void ((inst.constructor as unknown as typeof SqlRunner).limits.recycleBytes = 12 * 1024 * 1024));
+    }
+    expect((await answer(ali, [fx.gorevler], 'SELECT 2')).rows).toEqual([[2]]);
+    expect(await runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).loads())).toBe(before + 1);
+    void cls;
+  });
+
+  it('a call waiting for the instance another call breaks runs on a fresh one (N4)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const loads = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).loads());
+    await runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).dropEngine());
+    const before = await loads();
+    const trap = `SELECT printf('%.*c', 999999, 'a') GLOB '*[${'b'.repeat(1990)}]'`;
+    // On a cold isolate both wait for the same load; the first traps, the second must not run on what it left.
+    const [a, b] = await Promise.all([sql(ali, [fx.gorevler], trap), sql(bea, [fx.gorevler], `SELECT count(*) FROM ${T(fx.gorevler)}`)]);
+    expect(a).toMatchObject({ code: 'sql_timeout' });
+    expect(b).toEqual({ columns: ['count(*)'], rows: [[2]], has_more: false });
+    expect(await loads()).toBeGreaterThanOrEqual(before + 1);
+  });
+
+  it('the answer signs the file addresses of its tables at answer time; a made-up address stays unsigned (N8)', async () => {
+    const s = await ops(ali, fx.gorevler, [{ op: 'add', property: { name: 'Dosyalar', type: 'files' } }]);
+    const [row] = await rows(ali, fx.gorevler, [{ title: 'Dosyalı', values: { [pid(s, 'Dosyalar')]: [{ name: 'plan.pdf', url: `/api/files/${fx.acik}/${'f0000000-0000-4000-8000-000000000001'}` }] } }]);
+    try {
+      const plain = `${ORIGIN}/api/files/${fx.acik}/f0000000-0000-4000-8000-000000000001`;
+      const other = `${ORIGIN}/api/files/${fx.acik}/f0000000-0000-4000-8000-000000000002`;
+      const r = await answer(ali, [fx.gorevler], `SELECT "Dosyalar", ? FROM ${T(fx.gorevler)} WHERE "Ad" = 'Dosyalı'`, [other]);
+      const [files, made] = r.rows[0] as [string, string];
+      const url = (JSON.parse(files) as string[])[0]!;
+      expect(url.startsWith(`${plain}?`)).toBe(true);
+      expect(url).toMatch(/[?&]sig=/);
+      expect(made).toBe(other);
+      // The table kept the unsigned address: a later answer is signed afresh.
+      const again = await answer(ali, [fx.gorevler], `SELECT "Dosyalar" FROM ${T(fx.gorevler)} WHERE "Ad" = 'Dosyalı'`);
+      expect((JSON.parse(again.rows[0]![0] as string) as string[])[0]).toMatch(/[?&]sig=/);
+    } finally {
+      await send('DELETE', `/api/pages/${row.id}`, ali);
+      await ops(ali, fx.gorevler, [{ op: 'delete', id: pid(s, 'Dosyalar') }]);
+    }
   });
 
   it('hostile queries stop on their budgets: recursive CTE bombs, huge cartesian joins, randomblob, big sorts', async () => {
@@ -322,9 +390,7 @@ describe('SQL mode', () => {
     expect(await sql(ali, [fx.gorevler], `WITH ${n(200)} SELECT hex(randomblob(400000)) FROM n a ORDER BY 1`)).toMatchObject({ status: 503, code: 'sql_timeout' });
     // Size: no string or blob over 1 MB, a lazy zeroblob included.
     for (const q of ['SELECT length(randomblob(1000000000))', "SELECT length(printf('%.*c', 900000000, 'x'))", 'SELECT zeroblob(900000000)', `WITH ${n(100)} SELECT length(group_concat(hex(randomblob(100)))) FROM n a, n b`]) {
-      const r = await sql(ali, [fx.gorevler], q);
-      expect(r, q).toMatchObject({ status: 400, code: 'sql_invalid' });
-      expect((r as Refusal).params?.message, q).toContain('too big');
+      expect(await sql(ali, [fx.gorevler], q), q).toMatchObject({ status: 413, code: 'sql_too_large', params: { max: 1_000_000 } });
     }
     // The runner keeps answering afterwards.
     expect((await answer(ali, [fx.gorevler], `SELECT count(*) FROM ${g}`)).rows).toEqual([[3]]);
@@ -336,6 +402,7 @@ describe('SQL mode', () => {
     const perRow = (expr: string) => `WITH o AS MATERIALIZED (SELECT ${big(999000, 'a')} j), n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(${expr}) FROM o, n`;
     const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
     const loads = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).loads());
+    const lastRunMs = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).lastRunMs());
     for (const q of [
       perRow('trim(j, \'ab\')'),
       perRow('ltrim(j, \'a\')'),
@@ -352,11 +419,13 @@ describe('SQL mode', () => {
       `SELECT ${big(999999, 'a')} GLOB '*[${'b'.repeat(1990)}]'`,
       `WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n) SELECT length(json_patch(j, j)) FROM o`,
       `WITH n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 40000), o AS (SELECT json_group_object('k' || x, x) j FROM n), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(json_extract(j, ${Array.from({ length: 900 }, () => "'$.k39999'").join(', ')})) FROM o, p`,
+      // The re-review's override cases (N1, N2), once per row.
+      perRow("replace(j, 'a', '')"),
+      `WITH s(v) AS MATERIALIZED (SELECT (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)), o(j) AS MATERIALIZED (SELECT replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text))), p(y) AS (SELECT 1 UNION ALL SELECT y + 1 FROM p) SELECT count(trim(j, v)) FROM o, s, p`,
     ]) {
-      const t0 = Date.now();
       expect(await sql(ali, [fx.gorevler], q), q.slice(0, 160)).toMatchObject({ status: 503, code: 'sql_timeout' });
-      // Wall time with other test files running alongside (alone: 0.2–0.7 s; CPU in sql-cpu.mjs).
-      expect(Date.now() - t0, q.slice(0, 160)).toBeLessThan(2000);
+      // The statement's time in the runner (N7; workerd's clock moves while code runs only locally).
+      expect(await lastRunMs(), q.slice(0, 160)).toBeLessThan(1000);
     }
     // A fuel trap drops the instance: the next call loads a fresh one and answers.
     await answer(ali, [fx.gorevler], 'SELECT 1');
@@ -366,18 +435,27 @@ describe('SQL mode', () => {
     expect(await loads()).toBe(before + 1);
   });
 
-  it('trim, instr and replace at the 1 MB cap answer in linear time, as SQLite would (P7-R95)', async () => {
+  it('trim, instr and replace at the 1 MB cap answer in linear time, as SQLite would (P7-R95, P7-R106)', async () => {
     const big = (k: number, c: string) => `printf('%.*c', ${k}, '${c}')`;
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const lastRunMs = () => runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).lastRunMs());
     for (const [q, want] of [
       [`SELECT length(trim(${big(999999, 'a')}, ${big(999990, 'b')} || 'a'))`, 0],
       [`SELECT instr(${big(999999, 'a')}, ${big(500000, 'a')} || 'b')`, 0],
       [`SELECT length(replace(${big(999999, 'a')}, ${big(500000, 'a')} || 'b', 'c'))`, 999999],
       [`SELECT instr(${big(999998, 'a')} || 'b', 'ab')`, 999998],
+      // N2: a one-byte pattern over 990,000 bytes (one match a byte), emptied.
+      [`SELECT length(replace(${big(990000, 'a')}, 'a', ''))`, 0],
+      // N1: 199,999 malformed 5-byte characters against a set of lengths 5…200 (the re-review's query).
+      [`SELECT length(trim(replace(printf('%.*c', 199999, 'x'), 'x', cast(X'C080808080' AS text)), (WITH RECURSIVE n(i) AS (SELECT 5 UNION ALL SELECT i + 1 FROM n WHERE i < 200) SELECT group_concat(cast(X'C0' AS text) || replace(printf('%.*c', i - 1, 'x'), 'x', cast(X'80' AS text)), '') FROM n)))`, 0],
+      // One malformed character of ~900 KB in the set: no stack overflow.
+      [`SELECT length(trim('a', cast(X'C0' AS text) || replace(printf('%.*c', 900000, 'x'), 'x', cast(X'80' AS text))))`, 1],
     ] as const) {
-      const t0 = Date.now();
       expect((await answer(ali, [fx.gorevler], q)).rows, q.slice(0, 120)).toEqual([[want]]);
-      expect(Date.now() - t0, q.slice(0, 120)).toBeLessThan(2000);
+      expect(await lastRunMs(), q.slice(0, 120)).toBeLessThan(1000);
     }
+    // A one-byte pattern growing past 1 MB stops at the cap.
+    expect(await sql(ali, [fx.gorevler], `SELECT replace(${big(990000, 'a')}, 'a', 'bb')`)).toMatchObject({ status: 413, code: 'sql_too_large' });
     const same = await answer(
       ali,
       [fx.gorevler],
@@ -385,6 +463,17 @@ describe('SQL mode', () => {
     );
     // Measured against sql.js's own SQLite 3.54.1 functions.
     expect(same.rows).toEqual([['a', 'a', 'a', null, null, 4, 2, null, 1, 'bbbbbb', '5', 'abc', null, '123', 'text', 3, 'azc']]);
+  });
+
+  it('a row is sized from its column byte lengths before any value is read: twelve 990 KB blobs → sql_too_large (N3)', async () => {
+    const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
+    const r = await sql(ali, [fx.gorevler], `WITH t(b) AS MATERIALIZED (SELECT randomblob(990000)) SELECT ${Array.from({ length: 12 }, () => 'b').join(', ')} FROM t`);
+    expect(r).toMatchObject({ status: 413, code: 'sql_too_large', params: { max: 1_000_000 } });
+    expect(await runInDurableObject(runner, (inst) => (inst.constructor as unknown as typeof SqlRunner).lastRunMs())).toBeLessThan(200);
+    // A blob reads as hex, its size counted twice.
+    const h = await answer(ali, [fx.gorevler], "SELECT x'00ff10'");
+    expect(h.rows).toEqual([['00ff10']]);
+    expect(code(await sql(ali, [fx.gorevler], 'SELECT randomblob(600000)'))).toBe('sql_too_large');
   });
 
   it('a result larger than 1 MB stops early with has_more; the cap counts UTF-8 bytes (F8)', async () => {

@@ -1,6 +1,7 @@
 import { THIN_D1_CALLS } from './history/thin';
 import { DRAIN_D1_CALLS } from './rooms/purge';
 import { LINKED_CLEANUP_D1_CALLS } from './databases/linked-cleanup';
+import { UPLOAD_PURGE_D1_CALLS } from './v1/file-uploads';
 
 // The daily cron's subrequest budget (F5). Its own module: the Worker's entry (index.ts) may
 // export only handlers and Durable Object classes.
@@ -20,6 +21,10 @@ export const CRON_D1_CALLS = {
   backfill: 1,
   // Notifications archived more than 180 days ago (Plan 6 Task 7, F48): one DELETE.
   notifications: 1,
+  // Expired staged uploads (/v1/file_uploads, Plan 7 Task 7): its read and write batches. Its Files
+  // calls (one per shard holding an expired upload, at most FILES_MAX_SHARDS) come out of the same 50:
+  // index.ts takes the number it made off the room purges' share.
+  uploads: UPLOAD_PURGE_D1_CALLS,
 };
 export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 

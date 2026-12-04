@@ -50,6 +50,7 @@ import {
   toNotionPage,
   toNotionValue,
   toRichText,
+  unseenHref,
   type InlineContent,
   type NotionCtx,
   type NotionRowInput,
@@ -1654,6 +1655,38 @@ function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: stri
   return out;
 }
 
+/** A stored file path of this workspace (`/api/files/<page>/<file>`): what a Notion file object signs. */
+const FILE_PATH = /^\/api\/files\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/;
+
+/**
+ * The file paths a Notion-shaped answer of `rows` shows (P7-R76): files values of the properties
+ * `keep` names (all when null) and, with `images`, the rows' `file:` icons and covers.
+ */
+function filePathsOf(schema: Schema, rows: Iterable<CachedRow>, keep: ReadonlySet<string> | null, images: boolean): string[] {
+  const out = new Set<string>();
+  const files = schema.properties.filter((p) => p.type === 'files' && (keep === null || keep.has(p.id)));
+  for (const r of rows) {
+    for (const p of files) {
+      const v = r.values[p.id];
+      if (Array.isArray(v)) for (const f of v) if (isObj(f) && typeof f.url === 'string' && FILE_PATH.test(f.url)) out.add(f.url);
+    }
+    if (images) for (const v of [r.icon, r.cover]) if (typeof v === 'string' && v.startsWith('file:')) out.add(`/api/files/${v.slice(5)}`);
+  }
+  return [...out];
+}
+
+/**
+ * The NotionCtx `signedFile` of an answer naming file `paths` (Task 3/4 + Task 7, P7-R76): signed in
+ * one pass by the DO's signer; none when no file is named. A production host without
+ * FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+ */
+async function fileSignerOf(ctx: RowsCtx, origin: string, paths: string[]): Promise<DbResult<Pick<NotionCtx, 'signedFile'>>> {
+  if (paths.length === 0 || !ctx.signFiles) return ok({});
+  const signed = await ctx.signFiles(origin, paths);
+  if (!signed) return refuse(503, 'file_urls_unavailable');
+  return ok({ signedFile: (path: string) => signed.get(path) });
+}
+
 /**
  * What a Notion-shaped answer knows of its reader (Task 2's NotionCtx): the DO's visibility for rows
  * and databases, and for any other page a value names by reference (`refs`) one D1 lookup of the
@@ -1752,7 +1785,9 @@ async function notionList(ctx: RowsCtx, by: Caller, m: Matched, input: Record<st
   const more = start + page.length < list.length;
   const last = page[page.length - 1];
   const next = more && last ? base64urlJson({ d: db.id, k: keyOf(last), id: last.row.id }) : null;
-  const nctx = await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, page.map((x) => x.row), common.origin, keep), now);
+  const signer = await fileSignerOf(ctx, common.origin, filePathsOf(db.schema, page.map((x) => x.row), keep, true));
+  if (!signer.ok) return signer;
+  const nctx = { ...(await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, page.map((x) => x.row), common.origin, keep), now)), ...signer.value };
   const pctx = wanted ? { ...nctx, properties: wanted } : nctx;
   const results = page.map((x) => toNotionPage({ row: notionRowOf(x), meta: rowMetaOf(db, x.row) }, schema, pctx));
   return ok(JSON.stringify({ object: 'list', results, next_cursor: next, has_more: more, type: 'page_or_data_source', page_or_data_source: {} }));
@@ -1824,7 +1859,9 @@ export function propertyItems(
     const offset = opts.cursor === undefined ? 0 : decodeItemsCursor(opts.cursor, rowId, propId);
     const s = mask(vis, ctx.store, db.schema, row, override);
     const nrow = notionRowOf(s);
-    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin, new Set([prop.id])), now);
+    const signer = await fileSignerOf(ctx, origin, filePathsOf(db.schema, [s.row], new Set([prop.id]), false));
+    if (!signer.ok) return signer;
+    const nctx = { ...(await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin, new Set([prop.id])), now)), ...signer.value };
     const item = (type: string, v: unknown) => ({ object: 'property_item', id: prop.id, type, [type]: v });
     let items: Record<string, unknown>[] | null = null;
     const value = rowValue(prop, nrow);
@@ -1894,7 +1931,9 @@ export function notionPage(
       await vis.load(ctx.d1, by, [], [...people, s.row.created_by, s.row.edited_by]);
     }
     const trashedAt = opts.trashedAt ?? null;
-    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now);
+    const signer = await fileSignerOf(ctx, origin, filePathsOf(db.schema, [s.row], null, true));
+    if (!signer.ok) return signer;
+    const nctx = { ...(await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now)), ...signer.value };
     return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
   });
 }
@@ -1916,6 +1955,8 @@ export type SqlSnapshot = {
   schema: Schema;
   rows: NotionRowInput[];
   nctx: NotionCtx;
+  /** The workspace file paths (`/api/files/<page>/<file>`) the table's files cells show: signed per answer, never stored signed (N8). */
+  files: string[];
 };
 
 /**
@@ -1968,6 +2009,33 @@ export function sqlSnapshot(ctx: RowsCtx, by: Caller, dbId: string, access: { le
       vis.fingerprint(), [...seen].sort(), ctx.usersAt.at,
       computer.volatileProps(db.id).size > 0 ? now : 0,
     ]);
-    return ok({ dsId, material, schema: schemaFor(store, vis, db.schema), rows: list.map((x) => notionRowOf(x)), nctx });
+    // Files the table shows unsigned (the build has no signer); the answer signs those it names.
+    const files = filePathsOf(db.schema, list.map((x) => x.row), null, false).filter((path) => !unseenHref(path, common.origin, nctx.visible));
+    return ok({ dsId, material, schema: schemaFor(store, vis, db.schema), rows: list.map((x) => notionRowOf(x)), nctx, files });
   });
 }
+
+/**
+ * An agent's view settings by name (MCP create-view and update-view, Plan 7 Task 7): `filter`,
+ * `sorts`, `group_by` and `sub_group_by` as `query` takes them by name (P4-R41: properties, options,
+ * people by email, rows by address) → the view model's ids, values kept otherwise (a `{"$hidden": n}`
+ * placeholder passes unchanged). `named` is what `agentNamesStatements` read. A name that fits
+ * nothing is the refusal `query` gives for it.
+ */
+export function agentViewFields(schema: Schema, raw: Record<string, unknown>, named: NamedValues): DbResult<Record<string, unknown>> {
+  try {
+    const out: Record<string, unknown> = { ...raw };
+    if (Object.hasOwn(raw, 'filter') && raw.filter !== null) out.filter = filterByName(schema, raw.filter, named);
+    if (Object.hasOwn(raw, 'sorts')) out.sorts = sortsByName(schema, raw.sorts);
+    if (Object.hasOwn(raw, 'group_by') && raw.group_by !== null) out.group_by = groupByName(schema, raw.group_by);
+    if (Object.hasOwn(raw, 'sub_group_by') && raw.sub_group_by !== null) out.sub_group_by = groupByName(schema, raw.sub_group_by);
+    return ok(out);
+  } catch (e) {
+    if (e instanceof Refused) return e.result;
+    throw e;
+  }
+}
+
+/** The statements that look up the emails and row addresses an agent's filter names (`agentViewFields`), and their reader. */
+export const agentNamesStatements = namedValueStatements;
+export type { NamedValues };

@@ -9,6 +9,7 @@ import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
 import { flushStatements } from '../src/rooms/flush';
 import type { RoomClock } from '../src/rooms/schedule';
+import * as Y from 'yjs';
 
 // The MCP connector (Task 17, spec §8): every tool runs with the connecting
 // person's permissions, through the same functions as the REST routes. A page
@@ -20,6 +21,8 @@ const EXPECTED_TOOLS = [
   'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
   'query', 'create-database', 'update-database', 'duplicate-page',
   'create-comment', 'get-comments', 'update-comment', 'delete-comment', 'set-discussion-resolved', 'set-comment-reaction',
+  // Plan 7 Task 7.
+  'get-view', 'create-view', 'update-view', 'create-attachment', 'get-file-download-urls', 'list-versions', 'get-version', 'restore-version', 'list-favorites', 'update-favorites',
 ];
 
 let owner: Who;
@@ -1614,5 +1617,209 @@ describe('comments, full search and backlinks (Plan 7 Task 6)', () => {
     const reader = await tokenWith(owner, ['read_content']);
     expect(await refused(reader, 'get-comments', { page })).toBe('capability_missing');
     expect(await refused(reader, 'create-comment', { page, markdown: 'x' })).toBe('capability_missing');
+  });
+});
+
+describe('views, files, versions and favorites (Plan 7 Task 7)', () => {
+  let place = '';
+  let db = '';
+  let reader = '';
+  let writer = '';
+
+  /** A gzip Yjs version of `blocks` on page `pageId`, inserted as the room writes it. */
+  async function addVersion(pageId: string, blocks: Block[], at = Date.now() - 60_000): Promise<string> {
+    const d = new Y.Doc();
+    writeBlocks(d, blocks, 'replace');
+    const gz = await new Response(new Response(Y.encodeStateAsUpdate(d)).body!.pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+    const id = crypto.randomUUID();
+    await env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES (?1, ?2, ?3, ?4, 'auto', ?5, ?6)`)
+      .bind(id, pageId, at, JSON.stringify([owner.id]), gz, gz.byteLength).run();
+    return id;
+  }
+
+  beforeAll(async () => {
+    place = await insertPage({ title: 'Görünüm yeri', createdBy: owner.id, teamspace: genel });
+    const res = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: place }, title: 'İşler', properties: [{ name: 'Durum', type: 'status' }, { name: 'Puan', type: 'number' }] });
+    expect(res.status).toBe(201);
+    db = ((await res.json()) as { page: { id: string } }).page.id;
+    const r = await send('POST', '/api/tokens', owner, { label: 'Okur', capabilities: ['read_content'] });
+    reader = ((await r.json()) as { token: string }).token;
+    const w = await send('POST', '/api/tokens', owner, { label: 'Yalnız ekler', capabilities: ['insert_content'] });
+    writer = ((await w.json()) as { token: string }).token;
+  });
+
+  it('create-view adds a board by property names; update-view changes and deletes it; a reader cannot', async () => {
+    const made = await ok(ownerToken, 'create-view', { database: db, type: 'board', name: 'Pano', group_by: { property: 'Durum' }, filter: { property: 'Puan', condition: 'greater_than', value: 2 }, sorts: [{ property: 'Puan', direction: 'ascending' }] });
+    // Answered as get-view reads it: by property name, as the input takes it.
+    expect(made.view).toMatchObject({ type: 'board', name: 'Pano', database: db, filter: { property: 'Puan', condition: 'greater_than', value: 2 }, sorts: [{ property: 'Puan', direction: 'ascending' }] });
+    expect(made.view.group_by).toMatchObject({ property: 'Durum' });
+    expect(made.view).not.toHaveProperty('default_template');
+    expect(made.view.settings).not.toHaveProperty('default_template');
+    expect(await ok(ownerToken, 'get-view', { view: made.view.id })).toEqual(made);
+    const changed = await ok(ownerToken, 'update-view', { view: made.view.id, name: 'Pano 2', filter: null });
+    expect(changed.view).toMatchObject({ name: 'Pano 2', filter: null });
+    expect(await refused(reader, 'create-view', { database: db, type: 'list', name: 'Liste' })).toBe('capability_missing');
+    expect(await refused(ownerToken, 'create-view', { database: db, type: 'list', name: 'Liste', filter: { property: 'Yok', condition: 'equals', value: 1 } })).toBe('invalid_filter');
+    expect(await refused(reader, 'update-view', { view: made.view.id, name: 'x' })).toBe('capability_missing');
+    expect(await refused(writer, 'get-view', { view: made.view.id })).toBe('capability_missing');
+    expect(await ok(ownerToken, 'update-view', { view: made.view.id, delete: true })).toEqual({ deleted: true, view: made.view.id });
+    expect(await refused(ownerToken, 'update-view', { view: made.view.id, name: 'x' })).toBe('view_not_found');
+    expect(await refused(ownerToken, 'get-view', { view: made.view.id })).toBe('view_not_found');
+    expect(await refused(memberToken, 'create-view', { database: ownerPrivate, type: 'table', name: 'x' })).toBe('page_not_found');
+  });
+
+  it('get-view gives a filter naming a hidden page as {"$hidden": n}; update-view with it keeps the stored id; a forged one is invalid_view', async () => {
+    const hidden = await insertPage({ title: 'Gizli hedef satır', createdBy: owner.id, privateOf: owner.id });
+    const visible = await insertPage({ title: 'Açık hedef', createdBy: owner.id, teamspace: genel });
+    const res = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: place }, title: 'Bağlı işler', properties: [] });
+    const linked = ((await res.json()) as { page: { id: string } }).page.id;
+    const sch = await send('PATCH', `/api/databases/${linked}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target: db } } }] });
+    const hedef = ((await sch.json()) as { schema: { properties: { id: string; name: string }[] } }).schema.properties.find((p) => p.name === 'Hedef')!.id;
+    const filter = { or: [{ property: hedef, condition: 'contains', value: hidden }, { property: hedef, condition: 'contains', value: visible }] };
+    const added = await send('PATCH', `/api/databases/${linked}/views`, owner, { ops: [{ op: 'add', view: { type: 'table', name: 'Hedefe göre', filter } }] });
+    const viewId = ((await added.json()) as { views: { id: string }[] }).views[1]!.id;
+
+    const read = await call(memberToken, 'get-view', { view: viewId });
+    expect(read.isError, read.text).toBe(false);
+    expect(read.text).not.toContain(hidden);
+    expect(read.data.view.filter).toEqual({ or: [{ property: 'Hedef', condition: 'contains', value: { $hidden: 0 } }, { property: 'Hedef', condition: 'contains', value: visible }] });
+    // Written back with a new name: the hidden condition keeps its stored id.
+    const kept = await call(memberToken, 'update-view', { view: viewId, name: 'Yeni', filter: read.data.view.filter });
+    expect(kept.isError, kept.text).toBe(false);
+    expect(kept.text).not.toContain(hidden);
+    const stored = JSON.parse((await env.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(linked).first<{ views: string }>())!.views) as { filter: unknown; name: string }[];
+    expect(stored[1]).toMatchObject({ name: 'Yeni', filter });
+    // A placeholder with no stored match.
+    expect(await refused(memberToken, 'update-view', { view: viewId, filter: { property: 'Hedef', condition: 'contains', value: { $hidden: 3 } } })).toBe('invalid_view');
+    expect(await refused(memberToken, 'create-view', { database: linked, type: 'list', name: 'Sahte', filter: { property: 'Hedef', condition: 'contains', value: { $hidden: 0 } } })).toBe('invalid_view');
+  });
+
+  it('create-attachment stores base64 bytes on a page and gives its media tag; get-file-download-urls gives signed addresses only for files the caller sees', async () => {
+    const bytes = Uint8Array.from({ length: 300 }, (_, i) => i % 256);
+    const b64 = btoa(String.fromCharCode(...bytes));
+    const out = await ok(ownerToken, 'create-attachment', { page: place, name: 'grafik.png', data_base64: b64 });
+    expect(out.file).toMatchObject({ name: 'grafik.png', mime: 'image/png', size: 300 });
+    // A signed address (P7-R76): it downloads with no credential at all.
+    expect(out.url).toMatch(new RegExp(`^${ORIGIN}/api/files/${place}/${out.file.id}\\?exp=\\d+&sig=`));
+    expect(Date.parse(out.expiry_time)).toBeGreaterThan(Date.now() + 59 * 60_000);
+    expect(out.markdown).toBe(`<image src="/api/files/${place}/${out.file.id}" name="grafik.png"/>`);
+    expect(new Uint8Array(await (await SELF.fetch(out.url)).arrayBuffer())).toEqual(bytes);
+    // The URL alphabet (base64url) decodes too.
+    const url64 = await ok(ownerToken, 'create-attachment', { page: place, name: 'b.bin', data_base64: btoa(String.fromCharCode(251, 255, 254)).replace(/\+/g, '-').replace(/\//g, '_') });
+    expect(new Uint8Array(await (await SELF.fetch(url64.url)).arrayBuffer())).toEqual(new Uint8Array([251, 255, 254]));
+    expect(await refused(ownerToken, 'create-attachment', { page: place, name: 'a.txt', data_base64: 'not base64 at all!' })).toBe('invalid_file');
+    expect(await refused(reader, 'create-attachment', { page: place, name: 'a.txt', data_base64: 'YQ==' })).toBe('capability_missing');
+    expect(await refused(memberToken, 'create-attachment', { page: ownerPrivate, name: 'a.txt', data_base64: 'YQ==' })).toBe('page_not_found');
+    expect(await refused(ownerToken, 'create-attachment', { page: place, name: 'a.txt', url: 'https://127.0.0.1/a.txt' })).toBe('invalid_file');
+
+    const secret = await ok(ownerToken, 'create-attachment', { page: ownerPrivate, name: 'gizli.txt', data_base64: 'Z2l6bGk=' });
+    const own = `/api/files/${place}/${out.file.id}`;
+    const urls = await ok(memberToken, 'get-file-download-urls', { urls: [own, secret.url, 'https://example.com/x.png'] });
+    expect(urls.files).toEqual([{ url: own, download_url: expect.stringMatching(new RegExp(`^${ORIGIN}${own}\\?exp=\\d+&sig=`)), expiry_time: expect.any(String) }]);
+    expect(Number(new URL(urls.files[0].download_url).searchParams.get('exp'))).toBe(Date.parse(urls.files[0].expiry_time));
+    expect(new Uint8Array(await (await SELF.fetch(urls.files[0].download_url)).arrayBuffer())).toEqual(bytes);
+    expect(urls.unresolved.map((u: { url: string }) => u.url)).toEqual([secret.url, 'https://example.com/x.png']);
+    expect(await refused(writer, 'get-file-download-urls', { urls: [own] })).toBe('capability_missing');
+    // A file of a page in the trash gets no address (N1).
+    await env.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), place).run();
+    try {
+      const trashed = await ok(memberToken, 'get-file-download-urls', { urls: [own] });
+      expect(trashed).toEqual({ files: [], unresolved: [{ url: own, reason: 'file_not_found' }] });
+    } finally {
+      await env.DB.prepare('UPDATE pages SET trashed_at = NULL WHERE id = ?').bind(place).run();
+    }
+  });
+
+  it('create-attachment takes at most 1 MB of data_base64 (P7-R89): just under is stored, just over is the tool\'s own file_too_large', async () => {
+    const MB1 = 1024 * 1024;
+    const b64 = (n: number) => {
+      const bytes = new Uint8Array(n);
+      let bin = '';
+      for (let i = 0; i < n; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return btoa(bin);
+    };
+    const under = await call(ownerToken, 'create-attachment', { page: place, name: 'bir.bin', data_base64: b64(MB1) });
+    expect(under.isError, under.text.slice(0, 300)).toBe(false);
+    expect(under.data.file.size).toBe(MB1);
+    const over = await call(ownerToken, 'create-attachment', { page: place, name: 'fazla.bin', data_base64: b64(MB1 + 3) });
+    expect(over.isError).toBe(true);
+    expect(over.data.error).toMatchObject({ code: 'file_too_large', params: { max: 1 } });
+  });
+
+  it('without FILE_URL_SECRET a production host gives no file addresses: 503 file_urls_unavailable, and nothing is stored (P7-R89)', async () => {
+    const prod = 'https://ernation.example.com';
+    const me = { id: owner.id, email: 'owner@mcp.test', name: 'Sahip', role: 'owner', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Üretim' } } as AuthUser;
+    const ctx = { db: env.DB, me, origin: prod, env: env as unknown as Env, waitUntil: () => {} };
+    const made = await ok(ownerToken, 'create-attachment', { page: place, name: 'var.txt', data_base64: 'dmFy' });
+    const urls = await runTool(ctx, 'get-file-download-urls', { urls: [`/api/files/${place}/${made.file.id}`] });
+    expect(urls.isError).toBe(true);
+    expect(JSON.parse(urls.content[0]!.text).error).toMatchObject({ code: 'file_urls_unavailable', status: 503 });
+    const count = () => env.DB.prepare('SELECT COUNT(*) AS n FROM files WHERE page_id = ?').bind(place).first<number>('n');
+    const before = await count();
+    const att = await runTool(ctx, 'create-attachment', { page: place, name: 'yok.txt', data_base64: 'eW9r' });
+    expect(JSON.parse(att.content[0]!.text).error).toMatchObject({ code: 'file_urls_unavailable', status: 503 });
+    expect(await count()).toBe(before);
+    // The helper /v1 file objects sign with refuses the same way.
+    const { signFileUrls } = await import('../src/files/signed');
+    await expect(signFileUrls(env as unknown as Env, prod, [`/api/files/${place}/${made.file.id}`])).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('list-versions, get-version (hidden references masked) and restore-version; a page the caller cannot see is page_not_found', async () => {
+    const page = await insertPage({ title: 'Sürümlü', createdBy: owner.id, teamspace: genel });
+    const mention: Block = {
+      id: crypto.randomUUID(), type: 'paragraph', props: {}, children: [],
+      content: [{ type: 'text', text: 'Bkz. ', styles: {} }, { type: 'mention', props: { kind: 'page', id: ownerPrivate, date: '', label: 'Sahibin gizli planı' }, content: undefined }],
+    } as unknown as Block;
+    const vid = await addVersion(page, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'İlk hâl', styles: {} }], children: [] } as unknown as Block, mention]);
+    const listed = await ok(memberToken, 'list-versions', { page });
+    expect(listed.versions).toEqual([expect.objectContaining({ id: vid, kind: 'auto', at: expect.any(String) })]);
+    expect(listed.next).toBeNull();
+
+    const seen = await ok(memberToken, 'get-version', { page, version: vid });
+    expect(seen.content).toContain('İlk hâl');
+    expect(seen.content).toContain('Erişilemeyen sayfa');
+    expect(seen.content).not.toContain(ownerPrivate);
+    expect(seen.content).not.toContain('Sahibin gizli planı');
+    expect((await ok(ownerToken, 'get-version', { page, version: vid })).content).toContain(ownerPrivate);
+    expect(await refused(memberToken, 'get-version', { page, version: crypto.randomUUID() })).toBe('version_not_found');
+    expect(await refused(memberToken, 'list-versions', { page: ownerPrivate })).toBe('page_not_found');
+    expect(await refused(memberToken, 'get-version', { page: ownerPrivate, version: vid })).toBe('page_not_found');
+
+    expect(await refused(reader, 'restore-version', { page, version: vid })).toBe('capability_missing');
+    const restored = await ok(ownerToken, 'restore-version', { page, version: vid });
+    expect(restored).toMatchObject({ restored: true, page });
+    expect(await refused(memberToken, 'restore-version', { page: ownerPrivate, version: vid })).toBe('page_not_found');
+  });
+
+  it('list-favorites and update-favorites: add, keep the order, remove; a page the caller cannot see is page_not_found and nothing is written', async () => {
+    const a = await insertPage({ title: 'Favori A', createdBy: owner.id, teamspace: genel });
+    const b = await insertPage({ title: 'Favori B', createdBy: owner.id, teamspace: genel });
+    const first = await ok(memberToken, 'update-favorites', { add: [a, b] });
+    expect(first.favorites.map((f: { id: string }) => f.id)).toEqual([a, b]);
+    expect((await ok(memberToken, 'list-favorites')).favorites.map((f: { title: string }) => f.title)).toEqual(['Favori A', 'Favori B']);
+    // The app reads the same favorites.
+    const tree = (await (await send('GET', '/api/tree', member)).json()) as { favorites: string[] };
+    expect(tree.favorites).toEqual([a, b]);
+
+    expect(await refused(memberToken, 'update-favorites', { add: [ownerPrivate], remove: [a] })).toBe('page_not_found');
+    expect((await ok(memberToken, 'list-favorites')).favorites.map((f: { id: string }) => f.id)).toEqual([a, b]);
+    const after = await ok(memberToken, 'update-favorites', { remove: [a] });
+    expect(after.favorites.map((f: { id: string }) => f.id)).toEqual([b]);
+    expect(await refused(reader, 'update-favorites', { add: [a] })).toBe('capability_missing');
+    expect(await refused(writer, 'list-favorites')).toBe('capability_missing');
+    // A favorite of a page the member then loses access to is left out of their list, and removing
+    // it answers as removing an id of nothing.
+    const c = await insertPage({ title: 'Sonra gizlenen', createdBy: owner.id, teamspace: genel });
+    expect((await ok(memberToken, 'update-favorites', { add: [c] })).favorites.map((f: { id: string }) => f.id)).toEqual([b, c]);
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(c),
+      env.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full')`).bind(`c:${c}`, `u:${owner.id}`),
+    ]);
+    expect(await env.DB.prepare('SELECT 1 AS f FROM favorites WHERE user_id = ? AND page_id = ?').bind(member.id, c).first('f')).toBe(1);
+    const listed = await call(memberToken, 'list-favorites');
+    expect(listed.text).not.toContain(c);
+    expect(listed.data.favorites.map((f: { id: string }) => f.id)).toEqual([b]);
+    const gone = crypto.randomUUID();
+    expect(await ok(memberToken, 'update-favorites', { remove: [c] })).toEqual(await ok(memberToken, 'update-favorites', { remove: [gone] }));
   });
 });

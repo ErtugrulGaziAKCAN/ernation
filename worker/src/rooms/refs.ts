@@ -31,6 +31,17 @@ const sameList = (a: string[], b: string[]) => a.length === b.length && a.every(
  *   restore brings back old text) notifies nobody.
  * Nothing changed: no statement (the copy stays at its 3 rows written).
  */
+/**
+ * A writer of the room as `flushActors` keeps it (P7-C1): the user id, and for an agent's write the
+ * connection it came through (`t:…` / `o:…`), as `uid` or `uid\u0000via` (plain strings, so the
+ * room's stored clock keeps its shape).
+ */
+export const writerKey = (uid: string, via: string | null | undefined): string => (via ? `${uid}\u0000${via}` : uid);
+export function writerOf(key: string): { uid: string; via: string | null } {
+  const at = key.indexOf('\u0000');
+  return at < 0 ? { uid: key, via: null } : { uid: key.slice(0, at), via: key.slice(at + 1) };
+}
+
 export function refStatements(
   db: D1Database,
   pageId: string,
@@ -69,9 +80,10 @@ export function refStatements(
     for (const m of refs.users) {
       if (told.has(m.user) || before.has(key(m)) || (now.get(m.user) ?? 0) <= (was.get(m.user) ?? 0)) continue;
       told.add(m.user);
-      const actor = actors.find((a) => a !== m.user);
+      const actor = actors.map(writerOf).find((a) => a.uid !== m.user);
       if (actor === undefined) continue;
-      notices.push({ user: m.user, page: pageId, actor, snippet: snippetOf(m.text), block: m.block });
+      // An agent's mention (written with its connection) uses that connection's budget (P7-R86, P7-C1).
+      notices.push({ user: m.user, page: pageId, actor: actor.uid, snippet: snippetOf(m.text), block: m.block, via: actor.via });
     }
     statements.push(...noticeStatements(db, 'mention', notices, opts.now ?? Date.now()));
   }

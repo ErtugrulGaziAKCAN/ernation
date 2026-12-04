@@ -1,6 +1,7 @@
 import {
-  applyBlockEdits, blockRefs, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, refIdsOf,
-  removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  applyBlockEdits, blockRefs, blocksToMarkdown, copyFragment, editRefIds, exportBlocks, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP, hasPlaceholder, hasSubpageBlock,
+  markdownToBlocks, maskedMarkdown, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem,
+  swapRefBlocks, writeBlocks,
   type Block, type ContentEdit, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -16,10 +17,11 @@ import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
-import { refStateChanged, refStatements, type RefState } from './refs';
+import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
+import { VISIBLE_SQL } from '../export/export';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
 const CHUNK = 1_048_576;
@@ -103,6 +105,8 @@ export type WriteContentRequest = {
   actor: string;
   /** An agent's write (an access token or an AI connection): it counts against the room's agent budget (P7-R70). */
   agent?: boolean;
+  /** The agent connection the write came through (`t:…` / `o:…`): its mentions use that connection's budget (P7-C1, P7-R86). */
+  via?: string;
   /** Refuse with `page_conflict` when the content changed after this time (ms). */
   ifUnchangedSince?: number;
 };
@@ -118,6 +122,12 @@ export type { EditContentOptions, EditContentResult } from './edit-plan';
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
   if (origin && typeof origin === 'object' && 'uid' in origin && typeof origin.uid === 'string') return origin.uid;
+  return null;
+}
+
+/** The agent connection in a transaction origin (`{ uid, via }`: a token's or an AI's server-side write, P7-C1), else null. */
+function originVia(origin: unknown): string | null {
+  if (origin && typeof origin === 'object' && 'via' in origin && typeof origin.via === 'string') return origin.via;
   return null;
 }
 
@@ -240,6 +250,8 @@ export class PageRoom extends YServer {
   recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
+  /** The agent connection of the socket whose message is applied (a token's, P7-C1), else null. */
+  editorVia: string | null = null;
   /** The in-memory cap of the document (tests set a small one). */
   maxDocBytes: number = ROOM_MAX_DOC_BYTES;
   /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
@@ -371,6 +383,8 @@ export class PageRoom extends YServer {
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
       if (origin === THREAD_OP) return;
       const uid = this.editor ?? originUid(origin);
+      // Who wrote, with the agent connection it came through: their mentions use its budget (P7-C1).
+      const via = this.editor !== null ? this.editorVia : originVia(origin);
       const now = Date.now();
       const c = this.clock;
       c.d1Dirty = true;
@@ -378,7 +392,8 @@ export class PageRoom extends YServer {
       if (uid !== null) {
         c.lastEditBy = uid;
         if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
-        if (!c.flushActors.includes(uid)) c.flushActors.push(uid);
+        const writer = writerKey(uid, via);
+        if (!c.flushActors.includes(writer)) c.flushActors.push(writer);
       }
       c.snapFirstAt ??= now;
     });
@@ -723,10 +738,12 @@ export class PageRoom extends YServer {
       }
     }
     this.editor = connectionUid(connection);
+    this.editorVia = identityOf(connection)?.via ?? null;
     try {
       super.handleMessage(connection, message);
     } finally {
       this.editor = null;
+      this.editorVia = null;
     }
     // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
     // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
@@ -1096,7 +1113,7 @@ export class PageRoom extends YServer {
     if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
       return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
     }
-    const origin = { uid: req.actor };
+    const origin = { uid: req.actor, ...(req.via ? { via: req.via } : {}) };
     let apply: () => void;
     if (req.mode === 'swap_ref') {
       const ref = req.ref;
@@ -1210,7 +1227,7 @@ export class PageRoom extends YServer {
     return run;
   }
 
-  private async editNow(edit: ContentEdit, by: { id: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
+  private async editNow(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
     if (this.purged) return editRefused(404, 'page_not_found');
     if (this.clock.seedRejected) return editRefused(409, 'page_content_frozen');
     // An agent's edit waits while agents' edits used the room's CPU budget (P7-R70); people never do.
@@ -1261,7 +1278,7 @@ export class PageRoom extends YServer {
     this.agentEdits.push({ at, ms: Math.max(measured, predicted) });
   }
 
-  private async editPlanned(edit: ContentEdit, by: { id: string; agent?: boolean }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
+  private async editPlanned(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
     const lap = () => {
       const t = performance.now();
       meter.ms += t - meter.from;
@@ -1317,7 +1334,7 @@ export class PageRoom extends YServer {
     const { ops, result, warnings } = plan;
     if (ops !== null && ops.every((op) => op.op === 'insert' && op.blocks.length === 0)) return { ok: true, edited_at: this.clock.lastEditAt, warnings };
     // 3. One transaction, then D1 at once.
-    const origin = { uid: by.id };
+    const origin = { uid: by.id, ...(by.connection ? { via: by.connection } : {}) };
     const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
     try {
       if (ops !== null) applyBlockEdits(this.document, ops, origin);
@@ -1635,6 +1652,42 @@ export class PageRoom extends YServer {
     await this.ctx.storage.sync();
     if (this.loaded) this.ctx.abort(ROOM_RESET);
     this.purged = false;
+  }
+
+  /**
+   * Version `vid` of page `pageId` as markdown for reader `uid` (MCP get-version, Plan 7 Task 7):
+   * a reference to a page they cannot see says only "Erişilemeyen sayfa" / "Inaccessible page"
+   * (`lang`), with no id, title or address (exportBlocks, Plan 6 F1); pages and files they see are
+   * absolute addresses on `origin`. Read in this object (the Yjs decode of a large version would not
+   * fit a Worker's 10 ms); it uses neither the room's document nor its name, so a plain stub
+   * (`roomStub`) calls it without loading the room. Two D1 calls (the version, the visible ids).
+   */
+  async versionMarkdown(pageId: string, vid: string, uid: string, origin: string, lang: 'tr' | 'en'): Promise<{ ok: true; markdown: string; at: number } | { ok: false; code: 'version_not_found' }> {
+    const db = this.roomEnv.DB;
+    const row = await db.prepare(`SELECT snapshot, at FROM history WHERE id = ?1 AND page_id = ?2 AND format = 'yjs'`).bind(vid, pageId)
+      .first<{ snapshot: ArrayBuffer | number[]; at: number }>();
+    if (!row) return { ok: false, code: 'version_not_found' };
+    const old = new Y.Doc();
+    let blocks: Block[];
+    try {
+      Y.applyUpdate(old, await gunzip(blobBytes(row.snapshot)));
+      blocks = readBlocks(old);
+    } catch (e) {
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      return { ok: false, code: 'version_not_found' };
+    } finally {
+      old.destroy();
+    }
+    const ids = refIds(blocks);
+    let seen = new Set<string>();
+    if (ids.length > 0) {
+      const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ids), uid).first<{ j: string }>();
+      seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
+    }
+    const shown = exportBlocks(blocks, {
+      origin, visible: (id) => seen.has(id), pagePath: () => null, databasePath: () => null, filePath: () => null, inaccessible: INACCESSIBLE_PAGE[lang],
+    });
+    return { ok: true, markdown: blocksToMarkdown(shown), at: row.at };
   }
 }
 

@@ -285,3 +285,15 @@ export function peekWidth(saved: number | null, width: number): number {
   const want = saved ?? width / 2;
   return Math.round(Math.max(Math.min(MIN_PEEK, width), Math.min(want, width - 240)));
 }
+
+/**
+ * A side peek with the comments panel beside it (Plan 6 Task 5, review round 1): the peek gives up
+ * the panel's width when both would not fit in the page area (`area`), so the panel never starts
+ * off the left edge; when even then less than MIN_PEEK would be left, the panel goes inside the peek
+ * instead (over its right side, as in the center peek). Closed: the peek as it is.
+ */
+export function sidePeekBeside(width: number, area: number, open: boolean, panel: number): { width: number; inside: boolean } {
+  if (!open || width + panel <= area) return { width, inside: false };
+  if (area - panel < MIN_PEEK) return { width, inside: true };
+  return { width: area - panel, inside: false };
+}

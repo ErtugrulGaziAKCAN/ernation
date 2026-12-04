@@ -2,7 +2,7 @@ import { sqlRows, sqlTable } from '@ernation/shared';
 import type { Env } from '../env';
 import type { SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
-import { SQL_MAX_TABLE_BYTES, type SqlRefusal } from './sql-runner';
+import { SQL_MAX_TABLE_BYTES, tableText, utf8Bytes, type SqlRefusal } from './sql-runner';
 import type { Caller } from './stub';
 
 /**
@@ -26,10 +26,10 @@ export async function sqlKey(material: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/** A snapshot's table as the runner takes it: `{ name, create, columns, rows }` JSON. */
+/** A snapshot's table as the runner takes it (`tableText`: a header line, then a JSON line per row). */
 export function buildTable(s: SqlSnapshot): string {
   const table = sqlTable(s.schema, s.dsId);
-  return JSON.stringify({ name: table.name, create: table.create, columns: table.columns.length, rows: sqlRows(s.schema, s.rows, s.nctx) });
+  return tableText({ name: table.name, create: table.create, columns: table.columns.length }, sqlRows(s.schema, s.rows, s.nctx));
 }
 
 /** The keys the Workspace DO sent to runners, oldest first (`remember`). */
@@ -53,26 +53,61 @@ export class SentKeys {
   }
 }
 
+/** What runSql needs of the Workspace DO besides the snapshots. */
+export type RunSqlOptions = {
+  /** The request's origin: the files cells' addresses start with it. */
+  origin: string;
+  /** The DO's file signer (P7-R76): the answer's file addresses are signed when it is shown (N8). */
+  signFiles?: (origin: string, paths: string[]) => Promise<Map<string, { url: string; expiry_time: string }> | null>;
+  /** Called as each table is built (tests: outside the lock, N7). */
+  built?: () => void;
+};
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * The answer with each file address of the tables' files cells (`<origin>/api/files/<page>/<file>`,
+ * one of `files`) replaced by its signed address, one signing pass for the ones it names. Addresses
+ * the tables do not hold (text a query made up) stay unsigned, so a query cannot sign a file the
+ * caller cannot see. Tables keep unsigned addresses: a cached table never serves an expired one.
+ * A host without a signing key (P7-R89) answers 503 file_urls_unavailable when a file is named.
+ */
+async function signAnswer(text: string, files: Set<string>, opts: RunSqlOptions): Promise<DbResult<string>> {
+  if (files.size === 0 || !text.includes('/api/files/')) return ok(text);
+  const origin = opts.origin.replace(/\/+$/, '');
+  const re = new RegExp(`${escapeRe(origin)}(/api/files/[0-9a-f-]{36}/[0-9a-f-]{36})(?![?#\\w-])`, 'g');
+  const named = new Set<string>();
+  for (const m of text.matchAll(re)) if (files.has(m[1]!)) named.add(m[1]!);
+  if (named.size === 0) return ok(text);
+  const signed = opts.signFiles ? await opts.signFiles(opts.origin, [...named]) : null;
+  if (!signed) return refuse(503, 'file_urls_unavailable');
+  return ok(text.replace(re, (whole, path: string) => (files.has(path) ? (signed.get(path)?.url ?? whole) : whole)));
+}
+
 /**
  * Runs `query` over the snapshots' tables in the caller's SqlRunner (`idFromName('sql:' + caller
  * id)`): tables `sent` says the runner holds go as keys, the others built; when the runner answers
  * `missing` (its isolate was reset or dropped them) those are built and sent once more. More than
- * SQL_MAX_TABLE_BYTES of tables → `sql_invalid`; a runner that throws or was reset (a query past the
- * platform's limit) → `sql_timeout`.
+ * SQL_MAX_TABLE_BYTES of tables (UTF-8) → `sql_too_large`; a runner that throws or was reset (a
+ * query past the platform's limit) → `sql_timeout`. The answer's file addresses are signed (N8).
  */
-export async function runSql(env: Env, by: Caller, snapshots: SqlSnapshot[], sent: SentKeys, query: string, params: unknown[]): Promise<DbResult<string>> {
+export async function runSql(env: Env, by: Caller, snapshots: SqlSnapshot[], sent: SentKeys, query: string, params: unknown[], opts: RunSqlOptions): Promise<DbResult<string>> {
   const keys = await Promise.all(snapshots.map((s) => sqlKey(s.material)));
   const built = new Map<number, string>();
   const tablesFor = (need: (i: number) => boolean): DbResult<(string | null)[]> => {
     let size = 0;
     const out = snapshots.map((s, i) => {
       if (!need(i)) return null;
-      const t = built.get(i) ?? buildTable(s);
-      built.set(i, t);
-      size += t.length;
+      let t = built.get(i);
+      if (t === undefined) {
+        opts.built?.();
+        t = buildTable(s);
+        built.set(i, t);
+      }
+      size += utf8Bytes(t);
       return t;
     });
-    if (size > SQL_MAX_TABLE_BYTES) return refuse(400, 'sql_invalid', { message: `the data sources hold more than ${SQL_MAX_TABLE_BYTES} bytes; query fewer at once` });
+    if (size > SQL_MAX_TABLE_BYTES) return refuse(413, 'sql_too_large', { max: SQL_MAX_TABLE_BYTES });
     return ok(out);
   };
   const runner = env.SQL_RUNNER.get(env.SQL_RUNNER.idFromName(`sql:${by.id}`));
@@ -95,8 +130,9 @@ export async function runSql(env: Env, by: Caller, snapshots: SqlSnapshot[], sen
   }
   if (text.startsWith('{"missing":')) return refuse(503, 'sql_timeout');
   sent.remember(keys);
-  if (!text.startsWith('{"error":')) return ok(text);
+  if (!text.startsWith('{"error":')) return signAnswer(text, new Set(snapshots.flatMap((s) => s.files)), opts);
   const { error } = JSON.parse(text) as SqlRefusal;
   if (error.code === 'sql_invalid') return refuse(400, 'sql_invalid', { message: error.message ?? '' });
+  if (error.code === 'sql_too_large') return refuse(413, 'sql_too_large', { max: error.max ?? SQL_MAX_TABLE_BYTES });
   return error.code === 'sql_read_only' ? refuse(400, 'sql_read_only') : refuse(503, 'sql_timeout');
 }

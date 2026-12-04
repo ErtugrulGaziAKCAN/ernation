@@ -1,14 +1,13 @@
-import { CommentEditorSubmitExtension, CommentsExtension, type ThreadData } from '@blocknote/core/comments';
-import { FloatingComposer, RenderInPortalElement, useCreateBlockNote, useDictionary, useExtension, useThreads } from '@blocknote/react';
+import { CommentsExtension, type ThreadData } from '@blocknote/core/comments';
+import { RenderInPortalElement, useExtension, useThreads } from '@blocknote/react';
 import { MessageSquare, MessageSquarePlus } from 'lucide-react';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useT, type Messages } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { editorHost, type AnyEditor } from '../editor/actions';
 import { commentAnchorFor } from './anchors';
-import { commentSchema } from './comment-schema';
 import { CommentThread } from './CommentThread';
-import type { ErnThreadStore } from './thread-store';
+import { NewThreadComposer } from './NewThread';
 
 // Comments on a whole block (Plan 6 Task 4): an image, a file, a sub-page, a database, … (F42:
 // comments/anchors.ts). Each block with open block threads gets a speech-bubble badge with their
@@ -31,11 +30,13 @@ export const blockContentOf = (body: HTMLElement | null, blockId: string): HTMLE
 
 /**
  * Calls `place` again whenever the page's layout may have moved (its content, its size): at most
- * once an animation frame. The overlay positions come from it.
+ * once an animation frame. The overlay positions come from it. Returns a stable function that asks
+ * for one more placing (an overlay's own items changed size, Task 5's margin).
  */
-export function useLayoutTick(body: HTMLElement | null, place: () => void, deps: unknown[]) {
+export function useLayoutTick(body: HTMLElement | null, place: () => void, deps: unknown[]): () => void {
   const latest = useRef(place);
   latest.current = place;
+  const kick = useRef<() => void>(() => undefined);
   useLayoutEffect(() => {
     if (!body) return;
     let frame = 0;
@@ -48,13 +49,16 @@ export function useLayoutTick(body: HTMLElement | null, place: () => void, deps:
     const sizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     sizes?.observe(body);
     window.addEventListener('resize', schedule);
+    kick.current = schedule;
     return () => {
+      kick.current = () => undefined;
       cancelAnimationFrame(frame);
       mutations.disconnect();
       sizes?.disconnect();
       window.removeEventListener('resize', schedule);
     };
   }, [body, ...deps]); // eslint-disable-line react-hooks/exhaustive-deps
+  return useCallback(() => kick.current(), []);
 }
 
 /** BlockNote's comment UI inside our popover: in a themed root registered with the editor, so its menus and pickers stay styled and count as inside. */
@@ -63,36 +67,6 @@ export function InEditorUi({ children }: { children: ReactNode }) {
   return (
     <div ref={setHost} className="ern-comment-ui">
       {host && <RenderInPortalElement target={host}>{children}</RenderInPortalElement>}
-    </div>
-  );
-}
-
-/** The composer of a new thread on block `blockId` (BlockNote's FloatingComposer card, our editor). */
-function NewBlockThread({ blockId, onDone }: { blockId: string; onDone: (threadId: string) => void }) {
-  const dict = useDictionary();
-  const ext = useExtension(CommentsExtension);
-  const store = ext.threadStore as ErnThreadStore;
-  const editor = useCreateBlockNote(
-    {
-      trailingBlock: false,
-      dictionary: { ...dict, placeholders: { ...dict.placeholders, emptyDocument: dict.placeholders.new_comment } },
-      schema: commentSchema,
-      extensions: [
-        CommentEditorSubmitExtension({
-          submitOnEnter: ext.submitOnEnter,
-          onSubmit: async (ed) => {
-            const thread = await store.createThread({ initialComment: { body: ed.document }, metadata: { anchor: 'block', block: blockId } });
-            ed.removeBlocks(ed.document);
-            onDone(thread.id);
-          },
-        }),
-      ],
-    },
-    [blockId],
-  );
-  return (
-    <div className="ern-block-composer" data-testid="block-comment-composer">
-      <FloatingComposer newCommentEditor={editor as never} />
     </div>
   );
 }
@@ -281,7 +255,7 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
               {list.map((t, i) => (
                 <CommentThread key={t.id} thread={t} selected={!open.compose && i === list.length - 1} />
               ))}
-              {canWrite && (open.compose || list.length === 0) && !posted && <NewBlockThread blockId={open.blockId} onDone={(id) => setPosted(id)} />}
+              {canWrite && (open.compose || list.length === 0) && !posted && <NewThreadComposer metadata={{ anchor: 'block', block: open.blockId }} testId="block-comment-composer" onDone={(id) => setPosted(id)} />}
             </div>
           </InEditorUi>
         </Popover>
