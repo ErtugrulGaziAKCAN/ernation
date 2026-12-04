@@ -1,26 +1,8 @@
-import { blocksToMarkdown, blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, type Block } from '@ernation/shared';
+import { blocksToMarkdown, blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, rowFits, type Block } from '@ernation/shared';
 import type { RoomClock } from './schedule';
 
-/**
- * D1 caps a whole row at 2,000,000 bytes: the copied columns together (json, markdown, text,
- * search body, as UTF-8) stay within MAX_CONTENT_JSON_BYTES, leaving the rest for the row's
- * other fields.
- */
-export function rowFits(columns: string[]): boolean {
-  const chars = columns.reduce((n, s) => n + s.length, 0);
-  if (chars > MAX_CONTENT_JSON_BYTES) return false;
-  if (chars * 3 <= MAX_CONTENT_JSON_BYTES) return true; // a UTF-16 unit is at most 3 UTF-8 bytes
-  const enc = new TextEncoder();
-  return columns.reduce((n, s) => n + enc.encode(s).byteLength, 0) <= MAX_CONTENT_JSON_BYTES;
-}
-
-/** True when blocks fit one D1 row as the copy writes it (the rule of `flushStatements`). */
-export function copyFits(blocks: Block[]): boolean {
-  const json = JSON.stringify(blocks);
-  if (json.length > MAX_CONTENT_JSON_BYTES) return false;
-  const text = blocksToSearchText(blocks);
-  return rowFits([json, blocksToMarkdown(blocks), text, normalizeForSearch(text).slice(0, MAX_SEARCH_BODY)]);
-}
+// The body-fit rule is shared (P8-R89): the room's copy, the import's writer and the migrate CLI use one.
+export { copyFits, rowFits } from '@ernation/shared';
 
 /**
  * The room's D1 copy of a page (spec §4): BlockNote JSON is the source, markdown, plain text and

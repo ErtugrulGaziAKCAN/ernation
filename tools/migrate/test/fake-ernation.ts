@@ -4,9 +4,14 @@
 // `estimateStatements`) is 413, `schemas` records validate with `validateSchema` against their whole
 // component, row values pass `normalizeValue`, the take cap defers what comes after 1 MB of records,
 // a record whose parent or database is not there yet is `deferred`, the same hash is `unchanged`.
-// Task 4's pieces (`thread` records, `/file`, `/settle`) follow the plan's interface. Nothing here
-// talks to a network: `fetch` is a function the loader is given.
+// Task 4's pieces (`thread` records, `/file`, `/settle`) follow the plan's interface and the
+// contracts Task 10 records for it: a file is stored once per (page, source key) and its name travels
+// in a multipart body. Moves follow Task 3: one move a batch (the rest deferred), a move under the
+// moved page's own subtree refused `import_move_cycle`, a row whose database changed moves to it.
+// An option named by a name its property lacks refuses the whole batch (400 naming the record).
+// Nothing here talks to a network: `fetch` is a function the loader is given.
 import {
+  bodyFits,
   estimateStatements,
   IMPORT_MAX_BATCH_BYTES,
   IMPORT_MAX_RECORDS,
@@ -20,7 +25,6 @@ import {
   type ImportRecord,
   type Schema,
 } from '@ernation/shared';
-import { bodyFits } from '../src/load/plan';
 
 export const FAKE_IMPORT_KEY = 'imp_fake-key'; // fake; never a real key
 export const FAKE_ORIGIN = 'http://localhost:8799';
@@ -54,6 +58,10 @@ export type FakeErnationOptions = {
   settlePerCall?: number;
   /** The server's clock (trash stamps). */
   now?: () => number;
+  /** More lines than this in one batch: 413 import_batch_too_large (a server whose limit shrank). */
+  maxLines?: number;
+  /** Favorites answered `skipped` (their person cannot see the page). */
+  skipFavorites?: string[];
 };
 
 const enc = new TextEncoder();
@@ -77,7 +85,9 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   const threads = new Map<string, Record<string, unknown>>();
   const favorites = new Map<string, Record<string, unknown>>();
   const grants = new Map<string, unknown>();
-  const files = new Map<string, { id: string; page: string; url: string; ref: string; size: number }>();
+  /** Stored files by `<page>:<source key>` (once per owner page, M4). */
+  const files = new Map<string, { id: string; page: string; url: string; ref: string; size: number; name: string }>();
+  const uploads: { url: string; name: string | null }[] = [];
   const settled = new Map<string, number>();
   const log: LogEntry[] = [];
   const requests: { method: string; path: string; status: number }[] = [];
@@ -85,7 +95,12 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   const faults = new Map<string, Fault>();
   const deferredOnce = new Set(o.deferOnce ?? []);
   const deferAlways = new Set(o.deferAlways ?? []);
+  const skipFavorites = new Set(o.skipFavorites ?? []);
   let batches = 0;
+  /** Moves applied in the batch being answered (Task 3: one a batch). */
+  let movesThisBatch = 0;
+  /** Unique numbers by database. */
+  const numbers = new Map<string, string>();
   let roomCalls = 0;
   let killAfter: { path: string; n: number } | null = null;
   let seen = new Map<string, number>();
@@ -143,7 +158,21 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     return n.id;
   }
 
-  function apply(key: string, r: ImportRecord | ThreadIn, now: number): Outcome {
+  /** Whether `id` is `ancestor` or under it. */
+  const under = (id: string | null, ancestor: string): boolean => {
+    for (let x = id, depth = 0; x && depth < 200; x = nodes.get(x)?.parent ?? null, depth++) if (x === ancestor) return true;
+    return false;
+  };
+  /** A changed parent of an existing node: one move a batch, never under itself. */
+  function move(n: Node, parent: string | null): Outcome | null {
+    if (n.parent === parent) return null;
+    if (parent !== null && under(parent, n.id)) return refused('import_move_cycle');
+    if (movesThisBatch > 0) return DEFERRED;
+    movesThisBatch++;
+    return null;
+  }
+
+  function apply(key: string, r: ImportRecord | ThreadIn, now: number): Outcome | { batch: Response } {
     if (deferAlways.has(key)) return DEFERRED;
     if (deferredOnce.has(key)) {
       deferredOnce.delete(key);
@@ -162,8 +191,13 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
         if (r.kind === 'page' && r.content && !bodyFits(r.content)) return refused('content_too_large');
         const before = nodes.get(r.id);
         if (before && state === 'new') return refused('import_target_exists');
+        const parentId = r.parent.kind === 'page' ? r.parent.id : null;
+        if (before) {
+          const moved = move(before, parentId);
+          if (moved) return moved;
+        }
         if (before && r.kind === 'page' && JSON.stringify(before.record.content) !== JSON.stringify(r.content)) roomCalls++;
-        nodes.set(r.id, { id: r.id, kind: r.kind, parent: r.parent.kind === 'page' ? r.parent.id : null, trashedAt: before?.trashedAt ?? null, record: r as unknown as Record<string, unknown> });
+        nodes.set(r.id, { id: r.id, kind: r.kind, parent: parentId, trashedAt: before?.trashedAt ?? null, record: r as unknown as Record<string, unknown> });
         if (r.kind === 'database') dbs.set(r.id, { schema: dbs.get(r.id)?.schema ?? r.schema, prefix: r.uid_prefix });
         if (state === 'new' && r.acl !== 'inherit') grants.set(r.id, r.acl.grants);
         break;
@@ -189,11 +223,25 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
           const prop = db.schema.properties.find((p) => p.id === id);
           if (!prop || prop.type === 'title' || READ_ONLY_TYPES.has(prop.type)) return refused('invalid_import_record');
           const checked = normalizeValue(prop, value, { newId: () => '\u0000no-option', isUser: userKnown });
-          if (!checked.ok || checked.newOptions) return refused('invalid_import_record');
+          // An option by a name its property lacks refuses the whole batch (Task 3, P8-R82).
+          if (checked.ok && checked.newOptions) return { batch: error(400, 'invalid_import_record', { reason: 'option', record: key, property: prop.name }) };
+          if (!checked.ok) return refused('invalid_import_record');
+        }
+        // Unique numbers only where the database has a unique id, never two rows with one number (F11).
+        if (r.unique_num !== null) {
+          if (!db.schema.properties.some((p) => p.type === 'unique_id')) return refused('invalid_import_record');
+          const holder = numbers.get(`${r.db}:${r.unique_num}`);
+          if (holder !== undefined && holder !== r.id) return refused('invalid_import_record');
         }
         if (r.content && !bodyFits(r.content)) return refused('content_too_large');
         const before = nodes.get(r.id);
         if (before && state === 'new') return refused('import_target_exists');
+        if (before && before.kind !== 'row') return refused('invalid_import_record');
+        if (before) {
+          const moved = move(before, r.db);
+          if (moved) return moved;
+        }
+        if (r.unique_num !== null) numbers.set(`${r.db}:${r.unique_num}`, r.id);
         if (before && JSON.stringify(before.record.content) !== JSON.stringify(r.content)) roomCalls++;
         nodes.set(r.id, { id: r.id, kind: 'row', parent: r.db, trashedAt: before?.trashedAt ?? null, record: r as unknown as Record<string, unknown> });
         break;
@@ -213,6 +261,7 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
       case 'favorite':
         if (!activeUser(r.user)) return refused('invalid_import_record');
         if (!nodes.has(r.page)) return DEFERRED;
+        if (skipFavorites.has(key)) return { status: 'skipped' };
         favorites.set(key, r as unknown as Record<string, unknown>);
         break;
       case 'share':
@@ -236,6 +285,7 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     if (enc.encode(text).byteLength > IMPORT_MAX_BATCH_BYTES) return error(413, 'import_batch_too_large');
     const lines = text.split('\n').filter((l) => l.trim() !== '');
     if (lines.length > IMPORT_MAX_RECORDS) return error(413, 'import_batch_too_large', { max: IMPORT_MAX_RECORDS });
+    if (o.maxLines !== undefined && lines.length > o.maxLines) return error(413, 'import_batch_too_large', { max: o.maxLines });
     type Parsed = { key: string; record: ImportRecord | ThreadIn | null; reason?: string; bytes: number };
     const parsed: Parsed[] = lines.map((line, i) => {
       const bytes = enc.encode(line).byteLength + 1;
@@ -258,6 +308,9 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     if (statements > IMPORT_MAX_STATEMENTS) return error(413, 'import_batch_too_large', { max: IMPORT_MAX_STATEMENTS });
     batches++;
     batchSizes.push(lines.length);
+    movesThisBatch = 0;
+    // The real DO writes nothing of a batch it refuses whole: work on copies, keep them if it answers.
+    const saved = { items: new Map(items), nodes: new Map([...nodes].map(([k, n]) => [k, { ...n }])), dbs: new Map([...dbs].map(([k, d]) => [k, { ...d }])), numbers: new Map(numbers) };
     const now = o.now?.() ?? Date.now();
     const results: { id: string; status: Status; code?: string }[] = [];
     let taken = 0;
@@ -277,6 +330,14 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
       taken++;
       takenBytes += p.bytes;
       const out = apply(p.key, p.record, now);
+      if ('batch' in out) {
+        for (const [m, copy] of [[items, saved.items], [nodes, saved.nodes], [dbs, saved.dbs], [numbers, saved.numbers]] as [Map<string, unknown>, Map<string, unknown>][]) {
+          m.clear();
+          for (const [k, v] of copy) m.set(k, v);
+        }
+        log.push({ batch: batches, key: p.key, kind: p.record.kind, status: 'refused', code: 'batch_option' });
+        return out.batch;
+      }
       if (out.status === 'applied') rowsWritten += (o.rowsWritten ?? ((r) => DEFAULT_ROWS[r.kind] ?? 1))(p.record);
       results.push({ id: p.key, status: out.status, ...(out.code ? { code: out.code } : {}) });
       log.push({ batch: batches, key: p.key, kind: p.record.kind, status: out.status, ...(out.code ? { code: out.code } : {}) });
@@ -297,18 +358,28 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   async function file(req: Request, url: URL): Promise<Response> {
     const page = url.searchParams.get('page') ?? '';
     const key = url.searchParams.get('source_key') ?? '';
-    const name = url.searchParams.get('name') ?? '';
-    if (!/^[0-9a-f]{64}$/.test(key) || name === '') return error(400, 'invalid_request');
+    // The file's name travels in the body (a multipart field), never in the query string (M11).
+    let form: FormData;
+    try {
+      form = await req.formData();
+    } catch {
+      return error(400, 'invalid_request');
+    }
+    const name = form.get('name');
+    const blob = form.get('file');
+    uploads.push({ url: url.search, name: typeof name === 'string' ? name : null });
+    if (!/^[0-9a-f]{64}$/.test(key) || typeof name !== 'string' || name === '' || !(blob instanceof Blob)) return error(400, 'invalid_request');
     const n = nodes.get(page);
     if (!n || n.trashedAt !== null) return error(404, 'page_not_found');
-    const have = files.get(key);
-    if (have) return json(200, { file: { id: have.id, url: have.url, ref: have.ref } });
-    const bytes = new Uint8Array(await req.arrayBuffer());
+    // Once per owner page (M4): another page's copy is its own file.
+    const have = files.get(`${page}:${key}`);
+    if (have) return json(200, { file: { id: have.id, url: have.url, ref: have.ref }, rows_written: 0 });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
     if (bytes.byteLength > (o.maxFileBytes ?? 20 * 1024 * 1024)) return error(413, 'file_too_large');
     const id = `f1000000-0000-4000-8000-${String(files.size + 1).padStart(12, '0')}`;
-    const stored = { id, page, url: `/api/files/${page}/${id}`, ref: `file:${page}/${id}`, size: bytes.byteLength };
-    files.set(key, stored);
-    return json(201, { file: { id, url: stored.url, ref: stored.ref } });
+    const stored = { id, page, url: `/api/files/${page}/${id}`, ref: `file:${page}/${id}`, size: bytes.byteLength, name };
+    files.set(`${page}:${key}`, stored);
+    return json(201, { file: { id, url: stored.url, ref: stored.ref }, rows_written: 4 });
   }
 
   function settle(db: string, body: { cursor?: string | null }): Response {
@@ -369,6 +440,7 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     favorites,
     grants,
     files,
+    uploads,
     settled,
     get roomCalls() {
       return roomCalls;
@@ -376,6 +448,9 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     /** The next `times` requests whose path starts with `path` answer `status` with `code`. */
     fail(path: string, status: number, code: string, times = Number.POSITIVE_INFINITY) {
       faults.set(path, { status, code, times });
+    },
+    heal(path: string) {
+      faults.delete(path);
     },
     /** The `n`th request to `path` (counted from now) is applied, then the process dies before reading the answer. */
     killAfter(path: string, n: number) {

@@ -71,6 +71,11 @@ export const REPORT_KEYS = {
   'comment:anchor_parent': 'mapped',
   'comment:anchor_column': 'mapped',
   'comment:time_invalid': 'mapped',
+  // Task 10's review round 1 (M5): what the import cannot carry after a delta.
+  /** Notion restored an item a delta had sent to ErNation's trash (the import has no restore). */
+  'item:restored': 'dropped',
+  /** A comment thread Notion no longer lists (deleted or resolved) stays open in ErNation. */
+  'thread:gone': 'dropped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

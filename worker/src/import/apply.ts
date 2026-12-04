@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown,
+  bodyColumns as sharedBodyColumns,
   blocksToSearchText,
   cleanName,
   estimateStatements,
@@ -11,9 +11,7 @@ import {
   IMPORT_MAX_STATEMENTS,
   IMPORT_MOVE_STATEMENTS,
   importRecordKey,
-  MAX_CONTENT_JSON_BYTES,
   MAX_LINKED_VIEWS_PER_HOST,
-  MAX_SEARCH_BODY,
   MAX_VIEWS,
   MAX_VIEWS_BYTES,
   normalizeForSearch,
@@ -51,7 +49,6 @@ import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/
 import { refuse } from '../databases/result';
 import { formulaTypes } from '../databases/schema-ops';
 import { pageCover, pageIcon } from '../pages/write';
-import { rowFits } from '../rooms/flush';
 
 // The Notion import's writer (Plan 8 Task 3, spec §11): the import records of one batch, applied by
 // the Workspace DO (`Workspace.importBatch`) in one D1 read batch and one D1 write batch. Pure
@@ -121,7 +118,8 @@ export type ImportAnswer = {
 };
 
 /** A new page's body columns (Plan 6's page writers: rooms/flush.ts). */
-export type BodyColumns = { cj: string | null; cm: string | null; ct: string | null; sb: string | null };
+export type { BodyColumns } from '@ernation/shared';
+import type { BodyColumns } from '@ernation/shared';
 /**
  * One line of the batch: its record (or why it was refused before anything was read), its bytes,
  * and a page's or row's body columns, made here so the Workspace lock never waits on them (P8-R82;
@@ -280,15 +278,9 @@ export function batchRefusal(lines: ImportLine[]) {
 
 const EMPTY_BODY: BodyColumns = { cj: null, cm: null, ct: null, sb: null };
 
-/** Plan 6's body columns of a new page, each made once (rooms/flush.ts rules), or null when they do not fit one D1 row (the CLI cuts, Task 10). */
+/** Plan 6's body columns of a new page, each made once (shared `bodyColumns`, P8-R89), or null when they do not fit one D1 row (the CLI cuts, Task 10). */
 function bodyColumns(content: Block[] | null): BodyColumns | null {
-  if (!content || content.length === 0) return EMPTY_BODY;
-  const cj = JSON.stringify(content);
-  if (cj.length > MAX_CONTENT_JSON_BYTES) return null;
-  const ct = blocksToSearchText(content);
-  const cm = blocksToMarkdown(content);
-  const sb = normalizeForSearch(ct).slice(0, MAX_SEARCH_BODY);
-  return rowFits([cj, cm, ct, sb]) ? { cj, cm, ct, sb } : null;
+  return sharedBodyColumns(content);
 }
 
 // --- the read ----------------------------------------------------------------------------------------
@@ -435,7 +427,7 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
 
 /** The move of one page to a new parent (F10): `movePage`'s statements over its bound parameters. */
 type Move = {
-  id: string; parent: string; parentKind: 'teamspace' | 'private' | 'page'; oldAcl: string; newAcl: string;
+  id: string; parent: string; parentKind: 'teamspace' | 'private' | 'page' | 'database'; oldAcl: string; newAcl: string;
   spaceKind: 'teamspace' | 'private'; spaceId: string; crossSpace: boolean; isDb: boolean;
   /** The new parent's `trashed_at` when it is in the trash and the page is not: the moved subtree goes with it. */
   trashed: number | null;
@@ -456,6 +448,8 @@ type Plan = {
   bump: Set<string>;
   pagesNew: PageColumns[];
   pagesChanged: PageColumns[];
+  /** Rows moved to another database (Task 10 review M7): their `dbv` follows the new database. */
+  movedRows: string[];
   counters: Map<string, number>;
   links: { id: string; host: string; block: string; db: string; views: string }[];
   favorites: { u: string; p: string; o: string; key: string }[];
@@ -470,7 +464,7 @@ type Plan = {
 
 const emptyPlan = (): Plan => ({
   teamspacesNew: [], teamspacesChanged: [], members: [], grants: [], replaced: [], customize: [], moves: [], dbsNew: [], dbsChanged: [], bump: new Set(),
-  pagesNew: [], pagesChanged: [], counters: new Map(), links: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
+  pagesNew: [], pagesChanged: [], movedRows: [], counters: new Map(), links: [], favorites: [], trash: [], items: [], creates: [], rowDbs: new Set(), acl: [],
   shared: false, news: { rows: new Map(), schemas: new Map(), versions: new Map() },
 });
 
@@ -1022,7 +1016,7 @@ class Batch {
     const target = this.nodes.get(r.id);
     if (target && (!it.existing || !target.run)) return exists();
     if (it.existing && !target && this.purged.has(r.id)) return refused(refuse(409, 'import_target_purged'));
-    if (target && (target.kind !== 'row' || target.parent_id !== r.db)) return invalid('db');
+    if (target && target.kind !== 'row') return invalid('db');
     const dbNode = this.runNode(r.db);
     if ('status' in dbNode) return dbNode;
     if (dbNode.kind !== 'database') return invalid('db');
@@ -1042,12 +1036,39 @@ class Batch {
     if (!body) return invalid('content_too_large');
     if (target) {
       if (this.bodyChanged.has(r.id)) return refused(refuse(501, 'import_step_pending'));
+      // A row Notion moved to another data source moves to that database (Task 10 review M7): the
+      // one move a batch, as a page's (P8-R85), its values checked against the new schema above.
+      let move: Move | null = null;
+      const from = target.parent_id;
+      if (from !== r.db) {
+        if (this.plan.moves.length > 0 || !this.reserve(IMPORT_MOVE_STATEMENTS + 1)) return DEFERRED;
+        const trashed = this.trashedAt(dbNode);
+        move = {
+          id: r.id, parent: r.db, parentKind: 'database', oldAcl: target.acl_id, newAcl: target.custom ? target.acl_id : dbNode.acl_id,
+          spaceKind: dbNode.space_kind, spaceId: dbNode.space_id, crossSpace: dbNode.space_kind !== target.space_kind || dbNode.space_id !== target.space_id,
+          isDb: false, trashed: trashed !== null && this.trashedAt(target) === null ? trashed : null,
+        };
+      }
       // A row in the trash stays there: the cache takes it as trashed (P8-R85).
       const cols = {
-        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: target.space_kind, space_id: target.space_id, acl_id: target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY, this.trashedAt(target)),
+        ...this.columns(r, { parent_id: r.db, parent_kind: 'database', space_kind: move ? move.spaceKind : target.space_kind, space_id: move ? move.spaceId : target.space_id, acl_id: move ? move.newAcl : target.acl_id, custom: target.custom, under_row: target.under_row }, EMPTY_BODY, move?.trashed ?? this.trashedAt(target)),
         ...rowCols,
       };
       this.plan.pagesChanged.push(cols);
+      if (move) {
+        this.plan.moves.push(move);
+        this.plan.movedRows.push(r.id);
+        Object.assign(target, { parent_id: r.db, parent_kind: 'database', acl_id: move.newAcl, space_kind: move.spaceKind, space_id: move.spaceId });
+        if (move.trashed !== null) target.trashed = move.trashed;
+        // The old database's cache and change log lose it.
+        if (from) {
+          let n = this.plan.news.rows.get(from);
+          if (!n) this.plan.news.rows.set(from, (n = { written: [], trashed: [] }));
+          n.trashed.push(r.id);
+          this.plan.rowDbs.add(from);
+          this.bumpDb(from);
+        }
+      }
       this.noteRow(r.db, cols);
     } else {
       // A row of a database in the trash is in the trash with it (F4).
@@ -1485,6 +1506,10 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
   }
   // Moves (F10): one page a batch, `movePage`'s statements.
   for (const m of plan.moves) out.push(...moveStatements(d1, run, by, now, m));
+  // A moved row's `dbv` is its new database's version (the update above read the old parent's).
+  if (plan.movedRows.length) {
+    add(`UPDATE pages SET dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id) WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND import_run = ?2 AND ${open}`, plan.movedRows);
+  }
   // Unique-id counters never go back (F11).
   if (plan.counters.size) {
     add(

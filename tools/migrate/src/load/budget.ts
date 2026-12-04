@@ -22,8 +22,12 @@ export function inSettleWindow(now: number, window: MigrateConfig['settleWindow'
   return at >= window.from && at < window.to;
 }
 
-/** D1 rows one imported page or row writes (Task 3's bench, until staging measures it: F30). */
-export const MEASURED_ROWS_PER_PAGE = 12.4;
+/**
+ * D1 rows one imported page or row writes, until staging measures it (F30): Task 3's bench gave
+ * about 14 with the change log; Plan 7's recent-pages index (merged into plan-08-server) adds about
+ * 1.2, so 15.2.
+ */
+export const MEASURED_ROWS_PER_PAGE = 15.2;
 /** Rows one stored file writes: the files row, its shard total, import_files and its item. */
 const FILE_ROWS = 4;
 /** Rows one comment thread writes (thread, comments, item), on average. */
@@ -35,18 +39,22 @@ export type LoadSize = {
   databases: number;
   files: number;
   threads?: number;
+  /** Pages and rows holding files: each is written twice (once without its files, P8-R89). */
+  fileHolders?: number;
   /** Objects the extract read; each may become an `import_items` row (an upper bound). */
   objects?: number;
 };
 
 /**
- * F30's estimate: `(pages + rows) × measured_per_page` (databases at the same rate) + settle rows
- * (every row's computed values once) + threads + files + import_items.
+ * F30's estimate: `(pages + rows) × measured_per_page` (databases at the same rate, and the second
+ * write of each page holding files) + settle rows (every row's computed values once) + threads +
+ * files + import_items.
  */
 export function estimateLoadWrites(s: LoadSize, config: MigrateConfig): { perPage: number; total: number } {
   const perPage = config.measuredRowsPerPage ?? MEASURED_ROWS_PER_PAGE;
   const items = s.objects ?? s.pages + s.databases + s.files + (s.threads ?? 0);
-  const total = Math.ceil((s.pages + s.databases) * perPage + s.pages + (s.threads ?? 0) * THREAD_ROWS + s.files * FILE_ROWS + items);
+  const holders = s.fileHolders ?? s.files;
+  const total = Math.ceil((s.pages + s.databases + holders) * perPage + s.pages + (s.threads ?? 0) * THREAD_ROWS + s.files * FILE_ROWS + items);
   return { perPage, total };
 }
 

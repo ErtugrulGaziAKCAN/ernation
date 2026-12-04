@@ -24,7 +24,8 @@ import { extractDatabase } from './databases';
 import { FileStore, NOTION_FILE_HOSTS, type FileOwner } from './files';
 import { extractUsers } from './users';
 
-export const EXTRACT_KINDS = ['users', 'pages', 'databases', 'data_sources', 'blocks', 'comments', 'views', 'property_items'] as const;
+/** `row_order`: each data source's rows in Notion's default query order (P8-R87), written by a full read. */
+export const EXTRACT_KINDS = ['users', 'pages', 'databases', 'data_sources', 'blocks', 'comments', 'views', 'property_items', 'row_order'] as const;
 export type ExtractKind = (typeof EXTRACT_KINDS)[number];
 
 /** `extract` exits with this when any object failed; the next run retries only those and changed ones. */
@@ -156,6 +157,8 @@ async function walkPage(w: Walk, id: string): Promise<void> {
       return page.last_edited_time;
     }
     if (w.isFresh(key, page.last_edited_time, 'blocks', id) && w.store.has('pages', id)) {
+      // The object as read now: a move changes its parent, not always its own edit time (review I3).
+      await w.store.write('pages', id, page);
       found.tree = await w.store.read<NotionBlockTree[]>('blocks', id);
       return null;
     }
@@ -361,7 +364,21 @@ export class Walk {
     await mkdir(report, { recursive: true, mode: 0o700 });
     await writePrivate(join(report, NOTES_FILE), `${JSON.stringify([...this.#notes.values()], null, 2)}\n`);
     const sorted = (s: Set<string>) => [...s].sort();
-    const reached = { started: this.started, since: this.since ?? null, pages: sorted(this.reached.pages), databases: sorted(this.reached.databases), rows: sorted(this.reached.rows) };
+    // A read with failures keeps the earlier start (review I8): the next delta's `since` must reach
+    // back to what this read could not see.
+    let started = this.started;
+    if (this.failures > 0) {
+      try {
+        const before = JSON.parse(await readFile(join(report, REACHED_FILE), 'utf8')) as { started?: unknown };
+        if (typeof before.started === 'string' && before.started < started) started = before.started;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      }
+    }
+    const reached = {
+      started, since: this.since ?? null, failures: this.failures,
+      pages: sorted(this.reached.pages), databases: sorted(this.reached.databases), rows: sorted(this.reached.rows),
+    };
     await writePrivate(join(report, REACHED_FILE), `${JSON.stringify(reached)}\n`);
   }
 

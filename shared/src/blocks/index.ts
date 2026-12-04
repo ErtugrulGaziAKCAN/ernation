@@ -30,3 +30,4 @@ export { parseBlocks, parseInline, structureProblem } from './validate';
 export { buttonTemplate, cloneWithNewIds } from './button';
 export { fileRefs } from './file-refs';
 export { cutPart, firstCutAfter } from './paging';
+export { bodyColumns, bodyFits, copyFits, rowFits, type BodyColumns } from './fit';

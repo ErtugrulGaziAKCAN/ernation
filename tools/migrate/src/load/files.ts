@@ -2,8 +2,10 @@
 // left (media blocks, files values, icons, covers, comment attachments) is uploaded once from the
 // extract's copy (`files/<sha>`, indexed by `files/index.json`) through `POST /api/import/file`,
 // under the page that holds it, and swapped for the answer: `url` (`/api/files/<page>/<file>`) in
-// blocks and files values, `ref` (`file:<page>/<file>`) in icons and covers. Uploaded files are kept
-// in `map/files.json`, so no file is sent twice. A file the extract could not copy or the server
+// blocks and files values, `ref` (`file:<page>/<file>`) in icons and covers. A file is stored once
+// per page that holds it (review M4: an address into another page would follow that page's access and
+// trash), kept in `map/files.json` by `<page>:<source key>`, so no file is sent twice. The name goes in
+// the multipart body with the bytes, never in the query string (review M11: query strings are logged). A file the extract could not copy or the server
 // finds too large is reported (`file:failed`, `file:too_large`) and its block becomes the warning
 // callout. Task 4's file route takes a page that already exists (F52: the live-page check), so a
 // record that creates its page goes first without its files (`pending`) and again once they are up.
@@ -37,8 +39,11 @@ export function filePage(r: LoadRecord): string | null {
   return null;
 }
 
-/** The uploader's view of the server: one call that answers the status and the JSON body. */
-export type UploadCall = (path: string, body: Uint8Array, contentType: string) => Promise<{ status: number; body: Record<string, unknown> }>;
+/** The uploader's view of the server: one multipart call that answers the status and the JSON body. */
+export type UploadCall = (path: string, form: FormData) => Promise<{ status: number; body: Record<string, unknown> }>;
+
+/** D1 rows one stored file writes when the route does not say (the files row, its shard total, import_files and its item). */
+export const FILE_ROWS_ASSUMED = 4;
 
 export class FileResolver {
   readonly #dir: string;
@@ -59,9 +64,9 @@ export class FileResolver {
     return new FileResolver(dir, read(join(dir, 'files', 'index.json'), {}), read(join(dir, 'map', FILES_MAP), {}));
   }
 
-  /** What is known of a file without uploading: uploaded, failed for good this run, or still to upload. */
-  known(key: string): FileState {
-    const up = this.#map[key];
+  /** What is known of a file on `page` without uploading: uploaded, failed for good this run, or still to upload. */
+  known(key: string, page: string | null): FileState {
+    const up = page === null ? undefined : this.#map[`${page}:${key}`];
     if (up) return up;
     const failed = this.#failed.get(key);
     if (failed) return { fail: failed };
@@ -72,27 +77,36 @@ export class FileResolver {
     return 'pending';
   }
 
-  /** Uploads one file under `page` (once): its state after the call; `pending` when the page is not there yet. */
-  async upload(key: string, page: string, call: UploadCall): Promise<FileState> {
-    const now = this.known(key);
-    if (now !== 'pending') return now;
+  /**
+   * Uploads one file under `page` (once per page): its state after the call (`pending` when the
+   * route does not find the page) and the D1 rows the call wrote (the route's `rows_written`, else
+   * FILE_ROWS_ASSUMED for a stored file).
+   */
+  async upload(key: string, page: string, call: UploadCall): Promise<{ state: FileState; rows: number }> {
+    const now = this.known(key, page);
+    if (now !== 'pending') return { state: now, rows: 0 };
     const entry = this.#index[key] as { sha: string; size: number; name: string; mime: string };
     const bytes = new Uint8Array(await readFile(join(this.#dir, 'files', entry.sha)));
-    const q = new URLSearchParams({ page, source_key: key, name: entry.name || 'dosya' });
-    const res = await call(`/api/import/file?${q.toString()}`, bytes, entry.mime || 'application/octet-stream');
+    const form = new FormData();
+    form.append('name', entry.name || 'dosya');
+    form.append('file', new Blob([bytes], { type: entry.mime || 'application/octet-stream' }), 'file');
+    const q = new URLSearchParams({ page, source_key: key });
+    const res = await call(`/api/import/file?${q.toString()}`, form);
     this.uploads++;
+    const said = res.body.rows_written;
+    const rows = typeof said === 'number' && Number.isInteger(said) && said >= 0 ? said : res.status === 201 ? FILE_ROWS_ASSUMED : 0;
     if (res.status === 200 || res.status === 201) {
       const file = res.body.file as { url?: unknown; ref?: unknown } | undefined;
       if (typeof file?.url !== 'string' || typeof file.ref !== 'string') throw new MigrateError('import_bad_response', 'ErNation dosya yanıtı beklenen biçimde değil.');
       const up = { page, url: file.url, ref: file.ref };
-      this.#map[key] = up;
+      this.#map[`${page}:${key}`] = up;
       await writePrivate(join(this.#dir, 'map', FILES_MAP), `${JSON.stringify(this.#map, null, 2)}\n`);
-      return up;
+      return { state: up, rows };
     }
-    if (res.status === 404) return 'pending';
+    if (res.status === 404) return { state: 'pending', rows };
     const why = res.status === 413 || res.body.code === 'file_too_large' ? 'file:too_large' : 'file:failed';
     this.#failed.set(key, why);
-    return { fail: why };
+    return { state: { fail: why }, rows };
   }
 }
 

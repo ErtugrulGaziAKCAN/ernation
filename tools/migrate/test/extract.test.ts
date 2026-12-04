@@ -512,10 +512,34 @@ describe('extract', () => {
     expect(reached).toEqual({
       started: reached.started,
       since: null,
+      failures: 0,
       pages: [IDS.root, IDS.child, IDS.private, IDS.nested].sort(),
       databases: [IDS.database],
       rows: [IDS.row1, IDS.row2, IDS.row3],
     });
+  });
+
+  it('a read with failures keeps the earlier start, so the next delta reaches back to it (Task 10 review I8)', async () => {
+    await run(fakeNotion(workspace()), { now: '2026-11-26T09:00:00.000Z' });
+    const first = JSON.parse(await readFile(join(dir, 'report', REACHED_FILE), 'utf8')) as { started: string };
+    const fake = fakeNotion(workspace());
+    fake.fail(`/v1/pages/${IDS.child}`, 404, 'object_not_found');
+    await run(fake, { now: '2026-11-26T12:00:00.000Z' });
+    const second = JSON.parse(await readFile(join(dir, 'report', REACHED_FILE), 'utf8')) as { started: string; failures: number };
+    expect(second.started).toBe(first.started);
+    expect(second.failures).toBeGreaterThan(0);
+  });
+
+  it('the page object is written again on every read, and a full read keeps each data source\'s row order (Task 10 review I3, I5)', async () => {
+    const ws = workspace();
+    await run(fakeNotion(ws), { now: '2026-11-26T09:00:00.000Z' });
+    ws.pages.get(IDS.child)!.parent = { type: 'page_id', page_id: IDS.private };
+    const row1 = ws.pages.get(IDS.row1)!;
+    ws.pages.delete(IDS.row1);
+    ws.pages.set(IDS.row1, row1);
+    await run(fakeNotion(ws), { now: '2026-11-26T12:00:00.000Z' });
+    expect((await read<NotionPage>('pages', IDS.child)).parent).toEqual({ type: 'page_id', page_id: IDS.private });
+    expect(await read<string[]>('row_order', IDS.dataSource)).toEqual([IDS.row2, IDS.row3, IDS.row1]);
   });
 
   it('the source key is the sha256 of the URL without its query, as Task 9 computes it (M4)', () => {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { between, IMPORT_MAX_STATEMENTS, MAX_CONTENT_JSON_BYTES, packBatches, type Block, type ImportRecord } from '@ernation/shared';
+import { between, bodyFits, IMPORT_MAX_STATEMENTS, MAX_CONTENT_JSON_BYTES, packBatches, type Block, type ImportRecord } from '@ernation/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, type MigrateConfig } from '../src/config';
 import { deltaSince, extract } from '../src/extract/walk';
@@ -10,7 +10,7 @@ import { INVENTORY_FILE, type Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
 import { estimateLoadWrites, inSettleWindow, planDays } from '../src/load/budget';
 import { delta } from '../src/load/delta';
-import { buildRecords, bodyFits, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
+import { buildRecords, canonicalJson, CUT_NOTICE, cutBody, recordHash, type LoadRecord } from '../src/load/plan';
 import { BatchSizer, ErnationClient, LoadStop, load, packRecords, sendRecords, type LoadResult } from '../src/load/send';
 import { ReportSink } from '../src/report-keys';
 import { runDir } from '../src/run-dir';
@@ -211,7 +211,7 @@ describe('load', () => {
     // Uploaded once for good: a second load neither uploads nor sends.
     await runLoad(ern);
     expect(ern.requests.filter((r) => r.path === '/api/import/file')).toHaveLength(1);
-    expect(JSON.parse(readFileSync(join(dir, 'map', 'files.json'), 'utf8'))).toEqual({ [Object.keys(JSON.parse(readFileSync(join(dir, 'files', 'index.json'), 'utf8')))[0]!]: { page: IDS.private, url: file!.url, ref: file!.ref } });
+    expect(JSON.parse(readFileSync(join(dir, 'map', 'files.json'), 'utf8'))).toEqual({ [`${IDS.private}:${Object.keys(JSON.parse(readFileSync(join(dir, 'files', 'index.json'), 'utf8')))[0]!}`]: { page: IDS.private, url: file!.url, ref: file!.ref } });
   });
 
   it('a file the extract could not copy, or one the server finds too large, becomes the warning callout and is reported', async () => {
@@ -313,18 +313,25 @@ describe('load', () => {
   });
 
   it('the rehearsal\'s volume spreads over days under the 70,000 a day budget', async () => {
-    // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, 13,744 objects.
-    const est = estimateLoadWrites({ pages: 5949, databases: 27, files: 144, objects: 13_744 }, config());
-    expect(est.perPage).toBeCloseTo(12.4);
-    expect(est.total).toBeGreaterThan(70_000);
-    const days = planDays(est.total, config({ otherWritesPerDay: 10_000 }));
-    expect(days.budget).toBe(70_000);
-    expect(days.days).toBeGreaterThanOrEqual(2);
-    expect(days.perDay.every((n) => n <= 70_000 - DEFAULT_CONFIG.batchWriteReserve)).toBe(true);
-    expect(days.perDay.reduce((a, b) => a + b, 0)).toBe(est.total);
+    // The rehearsal extract (prova-1): 5,949 pages (rows included), 27 databases, 144 files, 13,744
+    // objects, fewer than 100 comment threads; every file on its own page (the worst case for second writes).
+    const size = { pages: 5949, databases: 27, files: 144, threads: 100, fileHolders: 144, objects: 13_744 };
+    const est = estimateLoadWrites(size, config());
+    expect(est.perPage).toBeCloseTo(15.2);
+    // (5,949 + 27 + 144) × 15.2 + 5,949 settle + 100 × 3 + 144 × 4 + 13,744 items.
+    expect(est.total).toBe(Math.ceil(6120 * 15.2 + 5949 + 300 + 576 + 13_744));
+    expect(est.total).toBe(113_593);
+    // Other use entered as 10,000 a day: 70,000; left unset (30,000 assumed): 60,000. Two days either way.
+    for (const [other, budget] of [[10_000, 70_000], [null, 60_000]] as const) {
+      const days = planDays(est.total, config({ otherWritesPerDay: other }));
+      expect(days.budget).toBe(budget);
+      expect(days.days).toBe(2);
+      expect(days.perDay.every((n) => n <= budget - DEFAULT_CONFIG.batchWriteReserve)).toBe(true);
+      expect(days.perDay.reduce((a, b) => a + b, 0)).toBe(est.total);
+    }
 
-    // The loader itself: 5,949 pages at 13 rows written each, under the default budget.
-    const ern = fake({ rowsWritten: () => 13 });
+    // The loader itself: 5,949 pages at 16 rows written each (15.2 rounded up), under the default budget.
+    const ern = fake({ rowsWritten: () => 16 });
     const clock = { t: DAY };
     const records = manyPages(5949);
     const perDay: number[] = [];
@@ -519,6 +526,388 @@ describe('load', () => {
     const share = ern.log.slice(before).find((e) => e.kind === 'share');
     expect(share).toMatchObject({ key: `share:${IDS.root}`, status: 'applied' });
     expect(ern.grants.get(IDS.root)).toEqual([{ principal: `u:${ERN.bora}`, level: 'comment' }]);
+  });
+});
+
+// --- review round 1 ---------------------------------------------------------------------------------
+
+const DS2 = id(0x330);
+const ARSIV = [id(0x441), id(0x442)];
+
+/** The fixture's database gets a second data source, "Arşiv", with two rows (P8-R88). */
+function multiSource(ws: FakeWorkspace): void {
+  ws.databases.get(IDS.database)!.data_sources.push({ id: DS2, name: 'Arşiv' });
+  ws.dataSources.set(DS2, {
+    object: 'data_source', id: DS2, title: text('Arşiv'), last_edited_time: '2026-11-20T10:00:00.000Z',
+    properties: { Ad: { id: 'title', name: 'Ad', type: 'title', title: {} }, Not: { id: 'Nt', name: 'Not', type: 'rich_text', rich_text: {} } },
+  });
+  for (const [i, rid] of ARSIV.entries()) {
+    const base = ws.pages.get(IDS.row3)!;
+    ws.pages.set(rid, {
+      ...structuredClone(base), id: rid, parent: { type: 'data_source_id', data_source_id: DS2, database_id: IDS.database },
+      properties: { Ad: { id: 'title', type: 'title', title: text(`Arşiv ${i + 1}`) }, Not: { id: 'Nt', type: 'rich_text', rich_text: text('eski') } },
+    });
+  }
+}
+
+/** One delta process over `notion`, as the CLI runs it. */
+async function runDelta(notion: FakeNotion, ern: FakeErnation, at: string, o: { clock?: Clock; commentsSweep?: boolean } = {}) {
+  const clock = o.clock ?? { t: DAY + 3_600_000 };
+  return notion.drive(
+    delta({
+      dir, target: FAKE_ORIGIN, key: FAKE_IMPORT_KEY, ledger: await Ledger.open(dir, { now: () => new Date(clock.t) }), config: config(), fetch: ern.fetch,
+      now: () => clock.t, sleep: async () => undefined, since: (await deltaSince(dir))!, client: notion.client(), fetchFile: notion.fetchFile,
+      fileHosts: ['notion.test'], extractNow: () => new Date(at), ...(o.commentsSweep ? { commentsSweep: true } : {}),
+    }),
+  );
+}
+
+const readJson = (...p: string[]) => JSON.parse(readFileSync(join(dir, ...p), 'utf8')) as unknown;
+/** Removes `child` from `parent`'s block children in the fake workspace and stamps the parent edited. */
+function unlink(ws: FakeWorkspace, parent: string, child: string, at = '2026-11-26T12:00:00.000Z') {
+  ws.children.set(parent, (ws.children.get(parent) ?? []).filter((c) => c !== child));
+  const top = ws.blocks.get(parent)?.parent?.type === 'block_id' ? undefined : parent;
+  for (const pid of [parent, top, IDS.root]) if (pid && ws.pages.has(pid)) ws.pages.get(pid)!.last_edited_time = at;
+}
+
+/** Row 1 holds an inline database "Alt" related both ways to the fixture's database (review M1). */
+function relatedInRow(ws: FakeWorkspace): { ALT_DB: string; ALT_ROW: string } {
+    const ALT_DB = id(0x350);
+    const ALT_DS = id(0x351);
+    const ALT_ROW = id(0x452);
+    ws.databases.set(ALT_DB, { ...structuredClone(ws.databases.get(IDS.database)!), id: ALT_DB, parent: { type: 'block_id', block_id: ALT_DB }, title: text('Alt'), data_sources: [{ id: ALT_DS, name: 'Alt' }], is_inline: true });
+    ws.blocks.set(ALT_DB, { object: 'block', id: ALT_DB, type: 'child_database', has_children: false, child_database: { title: 'Alt' }, parent: { type: 'page_id', page_id: IDS.row1 } });
+    ws.children.set(IDS.row1, [...ws.children.get(IDS.row1)!, ALT_DB]);
+    ws.dataSources.set(ALT_DS, {
+      object: 'data_source', id: ALT_DS, title: text('Alt'),
+      properties: { Ad: { id: 'title', name: 'Ad', type: 'title', title: {} }, Üst: { id: 'Ust', name: 'Üst', type: 'relation', relation: { data_source_id: IDS.dataSource, single_property: {} } } },
+    });
+    ws.pages.set(ALT_ROW, { ...structuredClone(ws.pages.get(IDS.row3)!), id: ALT_ROW, parent: { type: 'data_source_id', data_source_id: ALT_DS, database_id: ALT_DB }, properties: { Ad: { id: 'title', type: 'title', title: text('Alt satır') }, Üst: { id: 'Ust', type: 'relation', relation: [{ id: IDS.row2 }], has_more: false } } });
+    ws.dataSources.get(IDS.dataSource)!.properties['Alt'] = { id: 'Alt1', name: 'Alt', type: 'relation', relation: { data_source_id: ALT_DS, single_property: {} } };
+    ws.pages.get(IDS.row2)!.properties['Alt'] = { id: 'Alt1', type: 'relation', relation: [{ id: ALT_ROW }], has_more: false };
+  return { ALT_DB, ALT_ROW };
+}
+
+describe('review round 1', () => {
+  it('I1: a file the files route cannot place is listed as pending, the run exits 2, and a later run loads it', async () => {
+    await extracted();
+    const ern = fake();
+    ern.fail('/api/import/file', 404, 'page_not_found');
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([{ id: IDS.private, code: 'import_file_pending' }]);
+    expect(r.exitCode).toBe(2);
+    expect(readJson('report', 'load-pending.json')).toEqual(expect.arrayContaining([expect.objectContaining({ id: IDS.private, code: 'import_file_pending' })]));
+    ern.heal('/api/import/file');
+    const again = await runLoad(ern);
+    expect(again.failures).toEqual([]);
+    expect(again.exitCode).toBe(0);
+    expect((ern.nodes.get(IDS.private)!.record as { content: Block[] }).content.find((b) => b.id === IDS.image)?.props.url).toMatch(/^\/api\/files\//);
+    expect(readJson('report', 'load-pending.json')).toEqual([]);
+  });
+
+  it('I2: delta trashes a database Notion trashed, a page it deleted and a page moved out of the roots, and names each', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    ws.databases.get(IDS.database)!.in_trash = true;
+    unlink(ws, IDS.root, IDS.database);
+    ws.pages.delete(IDS.nested);
+    unlink(ws, IDS.toggle, IDS.nested);
+    ws.pages.get(IDS.child)!.parent = { type: 'workspace', workspace: true };
+    unlink(ws, IDS.root, IDS.child);
+    const r = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(r.failures).toEqual([]);
+    for (const gone of [IDS.database, IDS.nested, IDS.child]) expect(ern.nodes.get(gone)!.trashedAt, gone).not.toBeNull();
+    expect(ern.nodes.get(IDS.root)!.trashedAt).toBeNull();
+    expect(readJson('report', 'delta-gone.json')).toEqual({ trashed: [IDS.database], deleted: [IDS.nested], out_of_roots: [IDS.child] });
+  });
+
+  it('I3: a page moved inside the roots moves although only its parents were edited', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    unlink(ws, IDS.root, IDS.child);
+    ws.children.set(IDS.private, [...ws.children.get(IDS.private)!, IDS.child]);
+    ws.blocks.set(IDS.child, { ...ws.blocks.get(IDS.child)!, parent: { type: 'page_id', page_id: IDS.private } });
+    ws.pages.get(IDS.private)!.last_edited_time = '2026-11-26T12:00:00.000Z';
+    ws.pages.get(IDS.child)!.parent = { type: 'page_id', page_id: IDS.private };
+    const r = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.get(IDS.child)!.record.parent).toEqual({ kind: 'page', id: IDS.private });
+    expect(ern.nodes.get(IDS.child)!.parent).toBe(IDS.private);
+  });
+
+  it('I4: a database with two data sources loads as two databases under the same parent, rows and linked views each in their own', async () => {
+    const ws = workspace();
+    multiSource(ws);
+    const inv = withFavorite(inventory());
+    inv.overrides[IDS.linkedView] = { type: 'linked_view', data_source_id: DS2 };
+    await extracted({ ws, inv });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    const first = ern.nodes.get(IDS.database)!.record;
+    const second = ern.nodes.get(DS2)!.record;
+    expect(first).toMatchObject({ title: 'Görevler — Görevler', data_source_id: IDS.dataSource, parent: { kind: 'page', id: IDS.root } });
+    expect(second).toMatchObject({ title: 'Görevler — Arşiv', data_source_id: DS2, parent: { kind: 'page', id: IDS.root } });
+    for (const rid of ARSIV) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(DS2);
+    for (const rid of [IDS.row1, IDS.row2, IDS.row3]) expect((ern.nodes.get(rid)!.record as { db: string }).db).toBe(IDS.database);
+    expect((ern.nodes.get(ARSIV[0]!)!.record as { props: Record<string, unknown> }).props.Nt).toBeTruthy();
+    expect([...ern.links.values()].map((l) => l.database)).toEqual([DS2]);
+  });
+
+  it('I5: rows keep Notion\'s query order, and a row added in the middle is the only row sent again', async () => {
+    const ws = workspace();
+    // Notion lists row 2, row 3, then row 1 (all created at the same time).
+    const row1 = ws.pages.get(IDS.row1)!;
+    ws.pages.delete(IDS.row1);
+    ws.pages.set(IDS.row1, row1);
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const pos = (rid: string) => (ern.nodes.get(rid)!.record as { position: string }).position;
+    expect(pos(IDS.row2) < pos(IDS.row3) && pos(IDS.row3) < pos(IDS.row1)).toBe(true);
+    // A new row Notion lists between row 3 and row 1.
+    const fresh = id(0x405);
+    const entries = [...ws.pages.entries()];
+    ws.pages.clear();
+    for (const [k, v] of entries) {
+      if (k === IDS.row1) {
+        const like = structuredClone(ws.pages.get(IDS.row3)!);
+        ws.pages.set(fresh, { ...like, id: fresh, last_edited_time: '2026-11-26T12:00:00.000Z', properties: { ...like.properties, Ad: { id: 'title', type: 'title', title: text('Yeni') } } });
+      }
+      ws.pages.set(k, v);
+    }
+    const before = ern.log.length;
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(ern.log.slice(before).map((e) => e.key)).toEqual([fresh]);
+    expect(pos(IDS.row3) < pos(fresh) && pos(fresh) < pos(IDS.row1)).toBe(true);
+  });
+
+  it('I7: a grants change whose share record has not been sent is kept for the next run and listed', async () => {
+    await extracted();
+    const ern = fake();
+    const clock = { t: DAY };
+    await runLoad(ern, { clock });
+    const before = readJson('map', 'grants.json') as Record<string, string>;
+    const inv = withFavorite(inventory());
+    inv.roots[0]!.shares = [{ notion_user: IDS.bora, level: 'comment' }];
+    writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(inv));
+    const day = (await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten;
+    const stopped = await runLoad(ern, { clock, config: { d1WriteBudget: day + 10, batchWriteReserve: 50 } });
+    expect(stopped.exitCode).toBe(75);
+    expect(readJson('map', 'grants.json')).toEqual(before);
+    expect((readJson('report', 'load-pending.json') as { id: string }[]).map((p) => p.id)).toContain(`share:${IDS.root}`);
+    clock.t += 24 * 3_600_000;
+    const next = await runLoad(ern, { clock });
+    expect(next.exitCode).toBe(0);
+    expect(ern.grants.get(IDS.root)).toEqual([{ principal: `u:${ERN.bora}`, level: 'comment' }]);
+    expect(readJson('map', 'grants.json')).not.toEqual(before);
+  });
+
+  it('I8: load refuses an extract that never ran or had failures; a failed delta extract loads nothing and keeps its since', async () => {
+    const ern = fake();
+    const none = await runLoad(ern).catch((e: unknown) => e);
+    expect(none).toMatchObject({ exitCode: 2 });
+    expect((none as Error).message).toMatch(/extract/);
+
+    const ws = workspace();
+    const notion = fakeNotion(ws);
+    notion.fail(`/v1/pages/${IDS.child}`, 404, 'object_not_found');
+    writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(withFavorite(inventory())));
+    await notion.drive(extract({ client: notion.client(), ledger: await Ledger.open(dir), dir, inventory: withFavorite(inventory()), config: config(), fetchFile: notion.fetchFile, fileHosts: ['notion.test'], now: () => new Date('2026-11-26T09:00:00.000Z') }));
+    const failed = await runLoad(ern).catch((e: unknown) => e);
+    expect(failed).toMatchObject({ exitCode: 2 });
+    expect(ern.requests.some((q) => q.path === '/api/import/batch')).toBe(false);
+
+    notion.heal(`/v1/pages/${IDS.child}`);
+    await notion.drive(extract({ client: notion.client(), ledger: await Ledger.open(dir), dir, inventory: withFavorite(inventory()), config: config(), fetchFile: notion.fetchFile, fileHosts: ['notion.test'], now: () => new Date('2026-11-26T10:00:00.000Z') }));
+    expect((await runLoad(ern)).exitCode).toBe(0);
+    const since = await deltaSince(dir);
+    notion.fail(`/v1/pages/${IDS.child}`, 404, 'object_not_found');
+    const sent = ern.log.length;
+    const d = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z').catch((e: unknown) => e);
+    expect(d).toMatchObject({ exitCode: 2 });
+    expect(ern.log.length).toBe(sent);
+    expect(await deltaSince(dir)).toBe(since);
+  });
+
+  it('M1: a database inside a row of a database it relates to loads without a refusal', async () => {
+    const ws = workspace();
+    const { ALT_DB, ALT_ROW } = relatedInRow(ws);
+    await extracted({ ws });
+    const ern = fake();
+    const r = await runLoad(ern);
+    expect(r.failures).toEqual([]);
+    expect((ern.nodes.get(IDS.row2)!.record as { props: Record<string, unknown> }).props.Alt1).toEqual([ALT_ROW]);
+    expect((ern.nodes.get(ALT_ROW)!.record as { props: Record<string, unknown> }).props.Ust).toEqual([IDS.row2]);
+    expect(ern.nodes.get(ALT_DB)!.record.parent).toEqual({ kind: 'page', id: IDS.row1 });
+    expect(ern.log.filter((e) => e.status === 'refused')).toEqual([]);
+  });
+
+  it('M2: a change in one database settles every database of its relation component again', async () => {
+    const ws = workspace();
+    const { ALT_DB, ALT_ROW } = relatedInRow(ws);
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern, { clock: { t: NIGHT } });
+    const calls = (db: string) => ern.requests.filter((q) => q.path === `/api/import/settle/${db}`).length;
+    const before = { a: calls(IDS.database), b: calls(ALT_DB) };
+    expect(before.a).toBeGreaterThan(0);
+    expect(before.b).toBeGreaterThan(0);
+    const alt = ws.pages.get(ALT_ROW)!;
+    (alt.properties.Ad as unknown as { title: unknown }).title = text('Alt satır (yeni)');
+    alt.last_edited_time = '2026-11-26T21:30:00.000Z';
+    const dd = await runDelta(notion, ern, '2026-11-26T21:45:00.000Z', { clock: { t: NIGHT + 60_000 } });
+    // Only the changed row went; the database inside the unchanged row 1 stays live.
+    expect(dd.sent).toBe(1);
+    expect(ern.nodes.get(ALT_DB)!.trashedAt).toBeNull();
+    expect(calls(ALT_DB)).toBeGreaterThan(before.b);
+    expect(calls(IDS.database)).toBeGreaterThan(before.a);
+  });
+
+  it('M3: the day\'s budget is never crossed, whatever the reserve, and file uploads count against it', async () => {
+    const ws = workspace();
+    ws.pages.get(IDS.private)!.icon = { type: 'file', file: { url: `${IMAGE_URL}?sig=1`, expiry_time: '2026-11-20T11:00:00.000Z' } };
+    await extracted({ ws });
+    const ern = fake();
+    const clock = { t: DAY };
+    for (let day = 0; day < 20; day++) {
+      const r = await runLoad(ern, { clock, config: { d1WriteBudget: 60, batchWriteReserve: 1 } });
+      expect((await Ledger.open(dir, { now: () => new Date(clock.t) })).day().rowsWritten).toBeLessThanOrEqual(60);
+      if (!r.stoppedForBudget) break;
+      clock.t += 24 * 3_600_000;
+    }
+    expect(ern.nodes.get(IDS.private)!.record.icon).toMatch(/^file:/);
+  });
+
+  it('M4: a file on two pages is stored once for each page; M11: its name travels in the body', async () => {
+    const ws = workspace();
+    ws.pages.get(IDS.child)!.icon = { type: 'file', file: { url: `${IMAGE_URL}?sig=1`, expiry_time: '2026-11-20T11:00:00.000Z' } };
+    await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    expect([...ern.files.values()].map((f) => f.page).sort()).toEqual([IDS.child, IDS.private].sort());
+    expect(ern.nodes.get(IDS.child)!.record.icon).toBe([...ern.files.values()].find((f) => f.page === IDS.child)!.ref);
+    expect(ern.uploads.length).toBe(2);
+    for (const u of ern.uploads) {
+      expect(u.url).not.toContain('name=');
+      expect(u.name).toBe('foto.png');
+    }
+  });
+
+  it('M5: a row restored in Notion after a delta trashed it, and a comment gone from Notion, are reported', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const row3 = ws.pages.get(IDS.row3)!;
+    ws.pages.delete(IDS.row3);
+    const gone = ws.comments.splice(0);
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z', { commentsSweep: true });
+    ws.pages.set(IDS.row3, row3);
+    ws.comments.push(...gone.slice(0, 0));
+    const r = await runDelta(notion, ern, '2026-11-26T14:00:00.000Z', { commentsSweep: true });
+    const items = readFileSync(join(dir, 'report', 'load-items.jsonl'), 'utf8');
+    expect(items).toContain(`"object":"${IDS.row3}","what":"item:restored"`);
+    expect(items).toContain(`"object":"${IDS.discussion}","what":"thread:gone"`);
+    expect(r.exitCode).toBe(2);
+  });
+
+  it('M6: a favorite the server skips is printed and listed', async () => {
+    await extracted();
+    const key = `favorite:${ERN.ayse}:${IDS.child}`;
+    const ern = fake({ skipFavorites: [key] });
+    const r = await runLoad(ern);
+    expect(r.skipped).toBe(1);
+    expect(readJson('report', 'load-pending.json')).toEqual([{ id: key, code: 'skipped' }]);
+  });
+
+  it('M7: a row moved to another data source moves to its database', async () => {
+    const ws = workspace();
+    multiSource(ws);
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    const row = ws.pages.get(IDS.row3)!;
+    row.parent = { type: 'data_source_id', data_source_id: DS2, database_id: IDS.database };
+    row.properties = { Ad: { id: 'title', type: 'title', title: text('Taşındı') }, Not: { id: 'Nt', type: 'rich_text', rich_text: text('yeni') } };
+    row.last_edited_time = '2026-11-26T12:00:00.000Z';
+    const r = await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(r.failures).toEqual([]);
+    expect(ern.nodes.get(IDS.row3)!.parent).toBe(DS2);
+    expect(ern.nodes.get(IDS.row3)!.trashedAt).toBeNull();
+  });
+
+  it('M8: a whole batch refused for one record fails that record only; a batch the server finds too large is halved', async () => {
+    const records = synthetic(3);
+    const [bad] = rowIds(1);
+    const db = records.find((r) => r.kind === 'database') as Extract<LoadRecord, { kind: 'database' }>;
+    db.schema = { properties: [...db.schema.properties, { id: 'Sec', name: 'Seçim', type: 'select', config: { options: [{ id: 'o1', name: 'Bir', color: 'default' }] } }], sub_items: null } as never;
+    db.hash = recordHash(db);
+    const row = records.find((r) => r.kind === 'row' && r.id === bad) as Extract<LoadRecord, { kind: 'row' }>;
+    row.props = { Sec: 'Olmayan' };
+    row.hash = recordHash(row);
+    const ern = fake();
+    const r = await send(ern, records);
+    expect(r.failures).toEqual([{ id: bad, code: 'invalid_import_record' }]);
+    for (const other of rowIds(3).slice(1)) expect(ern.items.has(other)).toBe(true);
+
+    const small = fake({ maxLines: 2 });
+    const r2 = await sendRecords(synthetic(5), sendCtx(small, await Ledger.open(runDir('half', base))));
+    expect(r2.failures).toEqual([]);
+    expect(small.batchSizes.every((n) => n <= 2)).toBe(true);
+    expect(small.items.size).toBe(7);
+  });
+
+  it('M8: a move under the page\'s own subtree is refused and listed', async () => {
+    const ws = workspace();
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    // In Notion the root's parent becomes its own child (impossible there; a stale read could show it).
+    ws.pages.get(IDS.child)!.last_edited_time = '2026-11-26T12:00:00.000Z';
+    const inv = withFavorite(inventory());
+    inv.roots = inv.roots.filter((x) => x.id !== IDS.root).concat([]);
+    writeFileSync(join(dir, INVENTORY_FILE), JSON.stringify(withFavorite(inventory())));
+    // Through the sender directly: the root moved under its child.
+    const rootRec = ern.nodes.get(IDS.root)!.record as unknown as Extract<LoadRecord, { kind: 'page' }>;
+    const moved = hashed({ ...rootRec, parent: { kind: 'page' as const, id: IDS.child }, hash: '' });
+    const r = await send(ern, [moved]);
+    expect(r.failures).toEqual([{ id: IDS.root, code: 'import_move_cycle' }]);
+    void notion;
+  });
+
+  it('M9: a load killed during a file upload, or during settle, resumes to the same result', async () => {
+    const cleanDir = runDir('clean2', base);
+    await extracted();
+    await extracted({ into: cleanDir });
+    const clean = fake();
+    await runLoad(clean, { into: cleanDir, clock: { t: NIGHT } });
+
+    const ern = fake();
+    ern.killAfter('/api/import/file', 1);
+    await expect(runLoad(ern, { clock: { t: NIGHT } })).rejects.toMatchObject({ name: 'Killed' });
+    ern.killAfter(`/api/import/settle/${IDS.database}`, 1);
+    await expect(runLoad(ern, { clock: { t: NIGHT } })).rejects.toMatchObject({ name: 'Killed' });
+    const r = await runLoad(ern, { clock: { t: NIGHT } });
+    expect(r.exitCode).toBe(0);
+    expect(r.settle).toBe('done');
+    expect(ern.snapshot()).toEqual(clean.snapshot());
+    expect([...ern.settled.keys()].sort()).toEqual([...clean.settled.keys()].sort());
+  });
+
+  it('M10: pages Notion changed outside the roots are written to the report', async () => {
+    const ws = workspace();
+    const outside = id(0x190);
+    const notion = await extracted({ ws });
+    const ern = fake();
+    await runLoad(ern);
+    ws.pages.set(outside, { ...structuredClone(ws.pages.get(IDS.private)!), id: outside, last_edited_time: '2026-11-26T12:00:00.000Z' });
+    await runDelta(notion, ern, '2026-11-26T13:00:00.000Z');
+    expect(readJson('report', 'delta-unreached.json')).toEqual([outside]);
   });
 });
 

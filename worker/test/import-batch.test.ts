@@ -373,6 +373,29 @@ describe('idempotency (Review Focus 1, F25)', () => {
     expect(second.results.map((x) => x.status)).toEqual(['applied', 'applied']);
     expect(await pageRow(r)).toMatchObject({ parent_id: db, kind: 'row', import_run: run });
   });
+  it('a row moved to another database of the run moves there, one a batch (Task 10 review M7)', async () => {
+    const [a, b, r1, r2] = [uuid(), uuid(), uuid(), uuid()];
+    const first = await batch([
+      dbRec(a, { kind: 'teamspace', id: TS }, 'Kaynak', [], { position: 'b40' }),
+      dbRec(b, { kind: 'teamspace', id: TS }, 'Hedef', [], { position: 'b41' }),
+      rowRec(r1, a, 'Taşınacak 1'),
+      rowRec(r2, a, 'Taşınacak 2'),
+    ]);
+    expect(first.results.map((x) => x.status)).toEqual(['applied', 'applied', 'applied', 'applied']);
+    // Warm the DO's cache of both databases.
+    expect((await query(owner, a, {})).rows.map((x: any) => x.id).sort()).toEqual([r1, r2].sort());
+    expect((await query(owner, b, {})).rows).toEqual([]);
+    const moved = await batch([rowRec(r1, b, 'Taşındı 1', {}, { hash: h() }), rowRec(r2, b, 'Taşındı 2', {}, { hash: h() })]);
+    expect(moved.results.map((x) => x.status)).toEqual(['applied', 'deferred']);
+    expect(await pageRow(r1)).toMatchObject({ parent_id: b, parent_kind: 'database', kind: 'row', title: 'Taşındı 1', import_run: run });
+    // Its dbv is the new database's version as the batch left it.
+    const dbv = await e.DB.prepare('SELECT p.dbv AS dbv, d.version AS version FROM pages p JOIN databases d ON d.page_id = p.parent_id WHERE p.id = ?').bind(r1).first<{ dbv: number; version: number }>();
+    expect(dbv!.dbv).toBe(dbv!.version);
+    const again = await batch([rowRec(r2, b, 'Taşındı 2', {}, { hash: h() })]);
+    expect(again.results.map((x) => x.status)).toEqual(['applied']);
+    expect((await query(owner, a, {})).rows).toEqual([]);
+    expect((await query(owner, b, {})).rows.map((x: any) => x.id).sort()).toEqual([r1, r2].sort());
+  });
 });
 
 describe('ACLs at insert (F22, F27)', () => {

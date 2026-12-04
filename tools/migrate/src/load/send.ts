@@ -24,9 +24,9 @@ import type { Ledger, Mark } from '../ledger';
 import { ReportSink } from '../report-keys';
 import { buildPeople, readPeopleOverrides, referencedUsers } from '../transform/people';
 import type { NotionUser } from '../transform/context';
-import { budgetMessage, EXIT_BUDGET, inSettleWindow, overBudget, SETTLE_WINDOW_MESSAGE } from './budget';
-import { filePage, fileKeys, FileResolver, swapFiles, type FileState, type UploadCall } from './files';
-import { buildRecords, dependencyIndex, recordDeps, recordHash, recordKey, type LoadRecord, type PlanExtras } from './plan';
+import { budgetMessage, EXIT_BUDGET, inSettleWindow, MEASURED_ROWS_PER_PAGE, overBudget, SETTLE_WINDOW_MESSAGE } from './budget';
+import { FILE_ROWS_ASSUMED, filePage, fileKeys, FileResolver, swapFiles, type FileState, type UploadCall } from './files';
+import { buildRecords, dependencyIndex, planExtras, recordDeps, recordHash, recordKey, type LoadRecord } from './plan';
 
 /** sysexits: data the server cannot map, the service unavailable, a temporary stop, no permission. */
 export const EXIT_DATAERR = 65;
@@ -46,8 +46,6 @@ const TAKE_BYTES = 1_000_000;
 const MAX_PASSES = 3;
 /** Sends of one record in one run, whatever the reason (a safety stop). */
 const MAX_SENDS = 20;
-/** D1 rows one stored file writes (the files route answers no count). */
-const FILE_ROWS = 4;
 /** A thread record: its D1 statement and its room call (Task 4). */
 const THREAD_STATEMENTS = 2;
 
@@ -64,7 +62,7 @@ export class LoadStop extends MigrateError {
 const unavailable = (what: string) =>
   new LoadStop(EXIT_UNAVAILABLE, 'ernation_unavailable', `ErNation ${TRIES} denemede yanıt vermedi (${what}); biraz sonra aynı komutla kaldığı yerden devam edin.`);
 
-type Body = { json: unknown } | { ndjson: string } | { bytes: Uint8Array; type: string };
+type Body = { json: unknown } | { ndjson: string } | { form: FormData };
 
 /** `/api/import/*` of one target with the run's import key. Nothing about it serialises. */
 export class ErnationClient {
@@ -82,7 +80,7 @@ export class ErnationClient {
 
   async call(method: 'GET' | 'POST', path: string, body?: Body): Promise<{ status: number; body: Record<string, unknown> }> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.#key}` };
-    let payload: string | Uint8Array | undefined;
+    let payload: string | FormData | undefined;
     if (body && 'json' in body) {
       headers['content-type'] = 'application/json';
       payload = JSON.stringify(body.json);
@@ -90,8 +88,8 @@ export class ErnationClient {
       headers['content-type'] = 'application/x-ndjson';
       payload = body.ndjson;
     } else if (body) {
-      headers['content-type'] = body.type;
-      payload = body.bytes;
+      // multipart/form-data: fetch sets the type with its boundary.
+      payload = body.form;
     }
     for (let attempt = 1; ; attempt++) {
       let res: Response;
@@ -199,6 +197,8 @@ export type SendCtx = {
   now: () => number;
   report: ReportSink;
   files?: FileResolver;
+  /** Rows sent first with their Phase A values (buildRecords' extras.stubs): skipped once their key is loaded. */
+  stubs?: ReadonlySet<LoadRecord>;
   log?: (line: string) => void;
 };
 
@@ -213,27 +213,80 @@ export type SendResult = {
   rowsWritten: number;
   stoppedForBudget: boolean;
   failures: Failure[];
+  /** What is not loaded when the run ends (P8-R90): failures, skipped favorites and what a stop left unsent. */
+  pending: Failure[];
 };
 
-type Entry = { key: string; final: LoadRecord; deps: string[]; passes: number; sends: number; after: string | null; loadedBefore: boolean };
+type Entry = {
+  key: string;
+  final: LoadRecord;
+  deps: string[];
+  passes: number;
+  sends: number;
+  after: string | null;
+  loadedBefore: boolean;
+  stub: boolean;
+  /** Times it was moved behind something it waits for (a safety stop against a cycle). */
+  holds: number;
+};
 type Prepared = { e: Entry; record: LoadRecord; hash: string; pending: boolean };
 type Result = { id: string; status: string; code?: string };
 
 const utf8 = new TextEncoder();
+/** Times a record is put behind what it waits for before it is sent anyway. */
+const MAX_HOLDS = 50;
+
+/**
+ * D1 rows a record may write, for the budget check before its batch goes (review M3): a page, row or
+ * database at the measured rate (a database also writes its row of `databases`), others a few.
+ */
+function rowsEstimate(r: LoadRecord, perPage: number): number {
+  switch (r.kind) {
+    case 'page':
+    case 'row':
+    case 'teamspace':
+      return Math.ceil(perPage);
+    case 'database':
+      return Math.ceil(perPage) + 2;
+    case 'schemas':
+      return 2 + r.schemas.length;
+    case 'thread':
+      return 3 + r.comments.length;
+    default:
+      return 3;
+  }
+}
 
 /** Sends `records` (in load order, hashed) until each is loaded, failed or the day's budget is spent. */
 export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx): Promise<SendResult> {
-  const out: SendResult = { sent: 0, applied: 0, unchanged: 0, deferred: 0, skipped: 0, rowsWritten: 0, stoppedForBudget: false, failures: [] };
+  const out: SendResult = { sent: 0, applied: 0, unchanged: 0, deferred: 0, skipped: 0, rowsWritten: 0, stoppedForBudget: false, failures: [], pending: [] };
   const idx = dependencyIndex(records);
   const files = ctx.files ?? FileResolver.open(ctx.dir);
   const applied = new Set<string>();
   const failed = new Map<string, string>();
+  const skippedKeys: string[] = [];
   const loaded = (k: string) => applied.has(k) || ctx.ledger.get(k)?.stage === 'loaded';
-  const upload: UploadCall = (path, bytes, type) => ctx.client.call('POST', path, { bytes, type });
+  const upload: UploadCall = (path, form) => ctx.client.call('POST', path, { form });
+  const perPage = ctx.config.measuredRowsPerPage ?? MEASURED_ROWS_PER_PAGE;
+  const budget = writeBudget(ctx.config);
   let queue: Entry[] = records.map((r) => {
     const key = recordKey(r);
-    return { key, final: r, deps: recordDeps(r, idx).filter((d) => d !== key), passes: 0, sends: 0, after: null, loadedBefore: ctx.ledger.get(key)?.stage === 'loaded' };
+    const stub = ctx.stubs?.has(r) ?? false;
+    return { key, final: r, deps: recordDeps(r, idx, ctx.stubs).filter((d) => d !== key), passes: 0, sends: 0, after: null, loadedBefore: ctx.ledger.get(key)?.stage === 'loaded', stub, holds: 0 };
   });
+  /** Keys of records still to send, with how many: a record never goes before one it waits for (review M1). */
+  const queued = new Map<string, number>();
+  const count = (k: string, n: number) => {
+    const v = (queued.get(k) ?? 0) + n;
+    if (v > 0) queued.set(k, v);
+    else queued.delete(k);
+  };
+  for (const e of queue) count(e.key, 1);
+  const setQueue = (q: Entry[]) => {
+    queue = q;
+    queued.clear();
+    for (const e of queue) count(e.key, 1);
+  };
   const sizer = new BatchSizer();
   let cap = Number.POSITIVE_INFINITY;
   let batchNo = 0;
@@ -246,19 +299,27 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
     if (later) marks.push({ id: e.key, stage: 'failed', code });
     else await ctx.ledger.mark(e.key, 'failed', { code });
   };
+  const overToday = (extra: number) => ctx.ledger.day().rowsWritten + extra > budget;
 
-  /** The record as it is sent now: its files swapped (uploaded first when its page exists). */
-  const prepare = async (e: Entry): Promise<Prepared> => {
+  /**
+   * The record as it is sent now: its files swapped (uploaded first when its page exists). Null when
+   * an upload would cross the day's budget (the load stops).
+   */
+  const prepare = async (e: Entry): Promise<Prepared | null> => {
     const keys = fileKeys(e.final);
     if (keys.length === 0) return { e, record: e.final, hash: e.final.hash, pending: false };
     const page = filePage(e.final);
     const states = new Map<string, FileState>();
     for (const k of keys) {
-      let s = files.known(k);
+      let s = files.known(k, page);
       if (s === 'pending' && page !== null && loaded(page)) {
-        s = await files.upload(k, page, upload);
-        await ctx.ledger.addRowsWritten(FILE_ROWS);
-        out.rowsWritten += FILE_ROWS;
+        if (overToday(FILE_ROWS_ASSUMED + ctx.config.batchWriteReserve)) return null;
+        const up = await files.upload(k, page, upload);
+        if (up.rows > 0) {
+          await ctx.ledger.addRowsWritten(up.rows);
+          out.rowsWritten += up.rows;
+        }
+        s = up.state;
       }
       states.set(k, s);
     }
@@ -267,8 +328,8 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
     return { e, record: { ...swapped, hash } as LoadRecord, hash, pending: [...states.values()].includes('pending') };
   };
 
-  while (queue.length > 0) {
-    if (overBudget(ctx.ledger, ctx.config)) {
+  loop: while (queue.length > 0) {
+    if (overToday(ctx.config.batchWriteReserve)) {
       out.stoppedForBudget = true;
       break;
     }
@@ -281,14 +342,39 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
       const lost = e.deps.find((d) => failed.has(d));
       if (lost !== undefined) {
         queue.splice(i, 1);
+        count(e.key, -1);
         await fail(e, 'import_parent_failed');
         continue;
       }
       if (e.after !== null && inBatch.has(e.after)) break;
+      // A row's stub has done its work once its key is loaded (review M1).
+      if (e.stub && loaded(e.key)) {
+        queue.splice(i, 1);
+        count(e.key, -1);
+        continue;
+      }
+      // Something it waits for is still to be sent: it goes behind that (never ahead of a schema, review M1).
+      const waits = e.deps.find((d) => !loaded(d) && !inBatch.has(d) && (queued.get(d) ?? 0) > 0);
+      if (waits !== undefined && e.holds < MAX_HOLDS) {
+        e.holds++;
+        queue.splice(i, 1);
+        const at = queue.findIndex((q) => q.key === waits);
+        let to = at;
+        while (to + 1 < queue.length && queue[to + 1]!.key === waits) to++;
+        queue.splice(to + 1, 0, e);
+        continue;
+      }
       const p = await prepare(e);
+      if (p === null) {
+        out.stoppedForBudget = true;
+        break loop;
+      }
       const led = ctx.ledger.get(e.key);
       if (led?.stage === 'loaded' && led.hash === p.hash) {
         queue.splice(i, 1);
+        count(e.key, -1);
+        // Its page is there and a file still is not (the route did not place it): never silently done (review I1).
+        if (p.pending) await fail(e, 'import_file_pending');
         continue;
       }
       candidates.push(p);
@@ -297,9 +383,16 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
     }
     if (candidates.length === 0) continue;
     cap = Number.POSITIVE_INFINITY;
-    const first = packRecords(candidates.map((c) => c.record), sizer.size, { bodyChanged: (r) => (r.kind === 'page' || r.kind === 'row') && loaded(recordKey(r)) })[0]!;
+    let first = packRecords(candidates.map((c) => c.record), sizer.size, { bodyChanged: (r) => (r.kind === 'page' || r.kind === 'row') && loaded(recordKey(r)) })[0]!;
+    // Never past the day's budget (review M3): the batch shrinks to what its estimate leaves room for.
+    while (first.length > 0 && overToday(first.reduce((n, r) => n + rowsEstimate(r, perPage), 0))) first = first.slice(0, -1);
+    if (first.length === 0) {
+      out.stoppedForBudget = true;
+      break;
+    }
     const taken = candidates.slice(0, first.length);
     queue.splice(0, taken.length);
+    for (const t of taken) count(t.e.key, -1);
     batchNo++;
     for (const t of taken) t.e.sends++;
     out.sent += taken.length;
@@ -313,10 +406,10 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
       if (res.status === 400 && code === 'invalid_import_record' && typeof named === 'string' && taken.some((t) => t.e.key === named)) {
         const bad = taken.find((t) => t.e.key === named)!;
         await fail(bad.e, code);
-        queue = [...taken.filter((t) => t !== bad).map((t) => t.e), ...queue];
+        setQueue([...taken.filter((t) => t !== bad).map((t) => t.e), ...queue]);
       } else if ((res.status === 413 || res.status === 400) && taken.length > 1) {
         cap = Math.ceil(taken.length / 2);
-        queue = [...taken.map((t) => t.e), ...queue];
+        setQueue([...taken.map((t) => t.e), ...queue]);
       } else if (res.status === 413 || res.status === 400) {
         await fail(taken[0]!.e, code);
       } else {
@@ -346,10 +439,9 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
           applied.add(t.e.key);
           if (r.status === 'applied') (out.applied++, tally.a++);
           else (out.unchanged++, tally.u++);
-          // Its page exists now: its files go up and it is sent again with them (a page the files
-          // route still does not find is left for the next run).
-          if (t.pending && t.e.sends < 3) front.push(t.e);
-          else if (t.pending) await fail(t.e, 'import_file_pending', true);
+          // Its page exists now: its files go up and it is sent again with them (at the next prepare,
+          // a file the route still does not place fails it as import_file_pending, review I1).
+          if (t.pending) front.push(t.e);
           break;
         case 'refused':
           tally.r++;
@@ -357,18 +449,19 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
           break;
         case 'skipped':
           out.skipped++;
+          skippedKeys.push(t.e.key);
           break;
         default: {
           out.deferred++;
           tally.d++;
           deferredHere.add(t.e.key);
           const takeCap = bytesBefore >= TAKE_BYTES;
-          const waiting = t.e.deps.find((d) => !loaded(d) && (deferredHere.has(d) || queue.some((q) => q.key === d)));
+          const waiting = t.e.deps.find((d) => !loaded(d) && (deferredHere.has(d) || (queued.get(d) ?? 0) > 0));
           if (t.e.sends >= MAX_SENDS) await fail(t.e, 'import_deferred', true);
           else if (waiting !== undefined) {
             t.e.after = waiting;
             afterDep.push(t.e);
-          } else if (takeCap || t.e.final.kind === 'share' || ((t.e.final.kind === 'page' || t.e.final.kind === 'database') && t.e.loadedBefore)) {
+          } else if (takeCap || t.e.final.kind === 'share' || ((t.e.final.kind === 'page' || t.e.final.kind === 'database' || t.e.final.kind === 'row') && t.e.loadedBefore)) {
             // The take cap, or the one move or own-ACL share a batch may hold (Task 3): sent again next.
             front.push(t.e);
           } else if (++t.e.passes >= MAX_PASSES) await fail(t.e, 'import_deferred', true);
@@ -379,14 +472,25 @@ export async function sendRecords(records: readonly LoadRecord[], ctx: SendCtx):
     }
     await ctx.ledger.markMany(marks);
     marks = [];
-    queue = [...front, ...queue];
+    setQueue([...front, ...queue]);
     for (const e of afterDep) {
       let at = queue.findIndex((q) => q.key === e.after);
       while (at >= 0 && at + 1 < queue.length && queue[at + 1]!.after === e.after) at++;
       queue.splice(at + 1, 0, e);
+      count(e.key, 1);
     }
     ctx.log?.(`parça ${batchNo}: ${taken.length} kayıt, ${tally.a} uygulandı, ${tally.u} aynı, ${tally.d} ertelendi, ${tally.r} reddedildi, ${rows} satır yazıldı`);
   }
+  // Nothing dropped silently (P8-R90): what failed, what the server skipped, what a stop left unsent.
+  const listed = new Set<string>();
+  const add = (id: string, code: string) => {
+    if (listed.has(id)) return;
+    listed.add(id);
+    out.pending.push({ id, code });
+  };
+  for (const f of out.failures) if (!loaded(f.id) || f.code === 'import_file_pending') add(f.id, f.code);
+  for (const k of skippedKeys) add(k, 'skipped');
+  for (const e of queue) if (!(e.stub && loaded(e.key))) add(e.key, 'unsent');
   return out;
 }
 
@@ -449,24 +553,39 @@ export type SettleProblem = { db: string; row: string; property: string; code: s
 type SettleOutcome = { state: 'done' | 'waiting' | 'budget'; problems: SettleProblem[] };
 
 /**
- * POST /api/import/settle/:db until `done` for every database whose rows changed since it was last
- * settled (the ledger's `settle:<db>`, keyed by a digest of what is loaded), only inside the night
+ * POST /api/import/settle/:db until `done` for every database of a relation component whose loaded
+ * content changed since it was last settled (review M2: a rollup reads the other databases of its
+ * component), keyed in the ledger by `settle:<db>` with the component's digest. Only inside the night
  * window unless `settleNow`; the cursor is kept in `map/settle.json`, so a stop resumes mid-database.
  */
 async function settleAll(records: readonly LoadRecord[], ctx: LoadCtx, client: ErnationClient, now: () => number): Promise<SettleOutcome> {
   const problems: SettleProblem[] = [];
-  const byDb = new Map<string, string[]>();
+  const keysOf = new Map<string, string[]>();
+  const componentOf = new Map<string, string[]>();
   for (const r of records) {
-    if (r.kind === 'database') byDb.set(r.id, [...(byDb.get(r.id) ?? []), r.id]);
-    if (r.kind === 'schemas') for (const s of r.schemas) byDb.set(s.db, [...(byDb.get(s.db) ?? []), r.id]);
-    if (r.kind === 'row') byDb.set(r.db, [...(byDb.get(r.db) ?? []), r.id]);
+    if (r.kind === 'database') keysOf.set(r.id, [...(keysOf.get(r.id) ?? []), r.id]);
+    if (r.kind === 'row') keysOf.set(r.db, [...(keysOf.get(r.db) ?? []), r.id]);
+    if (r.kind === 'schemas') {
+      const dbs = r.schemas.map((x) => x.db).sort();
+      for (const d of dbs) {
+        componentOf.set(d, dbs);
+        keysOf.set(d, [...(keysOf.get(d) ?? []), r.id]);
+      }
+    }
   }
   const needs: { db: string; digest: string }[] = [];
-  for (const [db, keys] of byDb) {
-    if (ctx.ledger.get(db)?.stage !== 'loaded') continue;
-    const parts = keys.sort().map((k) => `${k}:${ctx.ledger.get(k)?.stage === 'loaded' ? ctx.ledger.get(k)!.hash : '-'}`);
-    const digest = createHash('sha256').update(parts.join('\n')).digest('hex');
-    if (ctx.ledger.get(`settle:${db}`)?.hash !== digest) needs.push({ db, digest });
+  const done = new Set<string>();
+  for (const db of keysOf.keys()) {
+    const component = componentOf.get(db) ?? [db];
+    if (done.has(component[0]!)) continue;
+    done.add(component[0]!);
+    if (component.some((d) => ctx.ledger.get(d)?.stage !== 'loaded')) continue;
+    const parts = component
+      .flatMap((d) => keysOf.get(d) ?? [])
+      .sort()
+      .map((k) => `${k}:${ctx.ledger.get(k)?.stage === 'loaded' ? ctx.ledger.get(k)!.hash : '-'}`);
+    const digest = createHash('sha256').update([...new Set(parts)].join('\n')).digest('hex');
+    for (const d of component) if (ctx.ledger.get(`settle:${d}`)?.hash !== digest) needs.push({ db: d, digest });
   }
   if (needs.length === 0) return { state: 'done', problems };
   const open = () => ctx.settleNow === true || inSettleWindow(now(), ctx.config.settleWindow);
@@ -533,21 +652,41 @@ export type LoadResult = SendResult & {
 };
 
 const GRANTS_FILE = 'grants.json';
+const POSITIONS_FILE = 'positions.json';
+const THREADS_FILE = 'threads.json';
+export const INCOMPLETE_EXTRACT_MESSAGE = "Okuma eksik ya da hatalı bitti; yüklemeden önce extract komutunu yeniden çalıştırın (hatalı kalan nesneler ledger.jsonl'da).";
+
+/**
+ * load and delta refuse an extract that never finished or whose last read left failures (P8-R90,
+ * review I8): exit 2, with the way out. There is no override.
+ */
+export function assertExtractComplete(dir: string, ledger: Ledger): void {
+  if (!existsSync(join(dir, 'report', 'extract-reached.json'))) throw new LoadStop(EXIT_RECORDS_FAILED, 'extract_incomplete', INCOMPLETE_EXTRACT_MESSAGE);
+  const failed = ledger.failures().filter((f) => f.id.startsWith('extract:'));
+  if (failed.length > 0) throw new LoadStop(EXIT_RECORDS_FAILED, 'extract_incomplete', `${INCOMPLETE_EXTRACT_MESSAGE} (${failed.length} nesne)`);
+}
+
+const readMap = (path: string): Record<string, unknown> => (existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>) : {});
 
 /**
  * The whole load: people (users), the records (buildRecords) sent in batches, then settle. Writes
- * `report/load-items.jsonl` (what the load cut or dropped), `report/load-failures.json` and
- * `map/grants.json` (each loaded root's grants, so a later change sends a `share` record).
+ * `report/load-items.jsonl` (what the load cut, dropped or found changed), `report/load-failures.json`,
+ * `report/load-pending.json` (everything not loaded yet: failures, skipped favorites, what a stop left
+ * unsent), `map/grants.json` (each root's grants once ErNation holds them), `map/positions.json` and
+ * `map/threads.json`.
  */
 export async function load(ctx: LoadCtx): Promise<LoadResult> {
+  assertExtractComplete(ctx.dir, ctx.ledger);
   const now = ctx.now ?? Date.now;
   const client = new ErnationClient({ origin: ctx.target, key: ctx.key, ...(ctx.fetch ? { fetch: ctx.fetch } : {}), ...(ctx.sleep ? { sleep: ctx.sleep } : {}) });
   const inventory = ctx.inventory ?? readInventory(join(ctx.dir, INVENTORY_FILE));
   const { people, statuses } = await mapPeople(ctx.dir, client);
   const report = new ReportSink();
-  const grantsPath = join(ctx.dir, 'map', GRANTS_FILE);
-  const previous: Record<string, string> = existsSync(grantsPath) ? JSON.parse(readFileSync(grantsPath, 'utf8')) : {};
-  const extras: PlanExtras = { grants: new Map() };
+  const mapDir = join(ctx.dir, 'map');
+  const previous = readMap(join(mapDir, GRANTS_FILE)) as Record<string, string>;
+  const positions = readMap(join(mapDir, POSITIONS_FILE)) as Record<string, string>;
+  const threadsBefore = readMap(join(mapDir, THREADS_FILE)) as Record<string, string[]>;
+  const extras = planExtras();
   const records = buildRecords(
     ctx.dir,
     inventory,
@@ -557,23 +696,46 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
       origin: ctx.target,
       report,
       previousGrants: new Map(Object.entries(previous)),
+      previousPositions: new Map(Object.entries(positions)),
       loaded: (k) => ctx.ledger.get(k)?.stage === 'loaded',
       ...(ctx.gone ? { gone: ctx.gone } : {}),
     },
     extras,
   );
+  await writePrivate(join(mapDir, POSITIONS_FILE), `${JSON.stringify({ ...positions, ...Object.fromEntries(extras.positions) })}\n`);
+  // What the server cannot carry is named (review M5): an item Notion restored after a delta trashed
+  // it (the import has no restore), and a comment thread Notion no longer lists.
+  for (const r of records) {
+    const id = r.kind === 'page' || r.kind === 'database' || r.kind === 'row' ? r.id : null;
+    if (id && ctx.ledger.get(`trash:${id}`)?.stage === 'loaded') report.add({ kind: 'dropped', object: id, what: 'item:restored' });
+  }
+  for (const [page, before] of Object.entries(threadsBefore)) {
+    if (extras.gone.has(page)) continue;
+    const nowThreads = new Set(extras.threads.get(page) ?? []);
+    for (const t of before) if (!nowThreads.has(t) && ctx.ledger.get(t)?.stage === 'loaded') report.add({ kind: 'dropped', object: t, what: 'thread:gone', detail: page });
+  }
   let sent: SendResult;
   try {
-    sent = await sendRecords(records, { client, ledger: ctx.ledger, config: ctx.config, dir: ctx.dir, now, report, ...(ctx.log ? { log: ctx.log } : {}) });
+    sent = await sendRecords(records, { client, ledger: ctx.ledger, config: ctx.config, dir: ctx.dir, now, report, stubs: extras.stubs, ...(ctx.log ? { log: ctx.log } : {}) });
   } finally {
     await writeReports(ctx.dir, report);
   }
-  // Each loaded root's grants as sent: what a later load compares (F22).
+  // A root's grants are kept as ErNation holds them (review I7): a share record built for it counts
+  // only once loaded with this hash; without one, once the root itself is loaded.
   const grants = { ...previous };
-  for (const [root, g] of extras.grants) if (ctx.ledger.get(root)?.stage === 'loaded' && !sent.failures.some((f) => f.id === `share:${root}`)) grants[root] = g;
-  await writePrivate(grantsPath, `${JSON.stringify(grants, null, 2)}\n`);
+  for (const [root, g] of extras.grants) {
+    const share = extras.shares.get(root);
+    const held = share !== undefined ? ctx.ledger.get(`share:${root}`)?.stage === 'loaded' && ctx.ledger.get(`share:${root}`)?.hash === share : ctx.ledger.get(root)?.stage === 'loaded' && previous[root] === undefined;
+    if (held) grants[root] = g;
+  }
+  await writePrivate(join(mapDir, GRANTS_FILE), `${JSON.stringify(grants, null, 2)}\n`);
+  const threadsNow: Record<string, string[]> = { ...threadsBefore };
+  for (const [page, ids] of extras.threads) threadsNow[page] = [...new Set([...(threadsBefore[page] ?? []).filter((t) => ctx.ledger.get(t)?.stage === 'loaded'), ...ids])];
+  await writePrivate(join(mapDir, THREADS_FILE), `${JSON.stringify(threadsNow)}\n`);
   await writePrivate(join(ctx.dir, 'report', 'load-failures.json'), `${JSON.stringify(sent.failures, null, 2)}\n`);
-  const failedExit = sent.failures.length > 0 ? EXIT_RECORDS_FAILED : 0;
+  await writePrivate(join(ctx.dir, 'report', 'load-pending.json'), `${JSON.stringify(sent.pending, null, 2)}\n`);
+  const differences = report.items().some((i) => i.what === 'item:restored' || i.what === 'thread:gone');
+  const failedExit = sent.failures.length > 0 || differences ? EXIT_RECORDS_FAILED : 0;
   if (sent.stoppedForBudget) return { ...sent, exitCode: EXIT_BUDGET, message: budgetMessage(writeBudget(ctx.config)), settle: 'skipped', settleProblems: [] };
   const settle = await settleAll(records, ctx, client, now);
   if (settle.problems.length > 0) await writePrivate(join(ctx.dir, 'report', 'settle-problems.json'), `${JSON.stringify(settle.problems, null, 2)}\n`);
@@ -585,4 +747,3 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
 async function writeReports(dir: string, report: ReportSink): Promise<void> {
   await writePrivate(join(dir, 'report', 'load-items.jsonl'), report.items().map((i) => `${JSON.stringify(i)}\n`).join(''));
 }
-

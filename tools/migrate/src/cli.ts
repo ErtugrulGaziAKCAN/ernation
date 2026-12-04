@@ -199,13 +199,14 @@ async function runLoad(args: Args, dir: string, config: MigrateConfig, io: Io): 
     const token = await secretOf(io)('ernation-migrate-notion');
     const d = await delta({ ...base, since: since!, client: notionClient(token, config, io), ...(io.fetchFile ? { fetchFile: io.fetchFile } : {}), ...(args.commentsSweep ? { commentsSweep: true } : {}) });
     io.out(`Okundu: ${d.extract.objects} nesne, ${d.extract.failures} hata. Çöpe giden satır: ${d.trashed.length}.`);
-    if (d.unreached.length) io.out(`Notion'da değişen ama köklerin dışında kalan sayfalar (envantere eklenmeli): ${d.unreached.join(', ')}`);
+    if (d.unreached.length) io.out(`Notion'da değişen ama köklerin dışında kalan ${d.unreached.length} sayfa (envantere eklenmeli): report/delta-unreached.json`);
     r = d;
   } else {
     r = await load(base);
   }
-  io.out(`Gönderildi: ${r.sent}, uygulandı: ${r.applied}, aynı: ${r.unchanged}, ertelendi: ${r.deferred}, yazılan satır: ${r.rowsWritten}.`);
+  io.out(`Gönderildi: ${r.sent}, uygulandı: ${r.applied}, aynı: ${r.unchanged}, ertelendi: ${r.deferred}, atlanan favori: ${r.skipped}, yazılan satır: ${r.rowsWritten}.`);
   if (r.failures.length) io.out(`Reddedilen ya da yerleşemeyen ${r.failures.length} kayıt (report/load-failures.json); aynı komut yeniden dener.`);
+  if (r.pending.length) io.out(`Henüz yüklenmemiş ${r.pending.length} kayıt (report/load-pending.json).`);
   if (r.message) io.out(r.message);
   return r.exitCode;
 }

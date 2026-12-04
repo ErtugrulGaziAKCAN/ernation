@@ -38,7 +38,8 @@ export async function extractDatabase(w: Walk, id: string, via: 'root' | 'block'
     }
     w.reached.databases.add(id);
     const fresh = w.isFresh(key, db.last_edited_time, 'databases', id) && w.store.has('views', id);
-    if (!fresh) await w.store.write('databases', id, db);
+    // Always the object as read now: a move changes its parent, not always its edit time (review I3).
+    await w.store.write('databases', id, db);
     if (db.in_trash !== true) {
       for (const ref of db.data_sources) {
         const ds = await w.client.get<NotionDataSource>(`/v1/data_sources/${ref.id}`);
@@ -73,6 +74,8 @@ async function extractRows(w: Walk, ds: NotionDataSource, databaseId: string): P
     w.client.query(ds.id, { page_size: QUERY_PAGE, ...delta, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
   );
   let batch: NotionPage[] = [];
+  /** Notion's default order of the rows (P8-R87): kept only from a full listing, never a delta's. */
+  const order: string[] = [];
   const flush = async () => {
     const rows = batch;
     batch = [];
@@ -81,9 +84,22 @@ async function extractRows(w: Walk, ds: NotionDataSource, databaseId: string): P
   for await (const r of pages) {
     if (r.object !== 'page') continue;
     batch.push(r as NotionPage);
+    const rowId = uuidOf((r as NotionPage).id);
+    if (rowId) order.push(rowId);
     if (batch.length >= QUERY_PAGE) await flush();
   }
   await flush();
+  if (w.since === undefined) await w.store.write('row_order', ds.id, order);
+  else {
+    // A delta lists only rows edited since `since`; pages and databases inside the other rows are
+    // still walked, from their cached trees (Task 10 review M2: a database in an unchanged row).
+    const listed = new Set(order);
+    const known = w.store.has('row_order', ds.id) ? await w.store.read<string[]>('row_order', ds.id) : [];
+    for (const rowId of known) {
+      if (listed.has(rowId) || !w.store.has('blocks', rowId)) continue;
+      w.addTree(rowId, await w.store.read<NotionBlockTree[]>('blocks', rowId));
+    }
+  }
 }
 
 /**

@@ -23,7 +23,7 @@ const EXPECTED = {
   ],
   dropped: [
     'relation:target_missing', 'mention:unmigrated', 'file:too_large', 'file:failed', 'block:empty_media', 'icon:insecure_url', 'formula:unsupported', 'content:cut',
-    'comment:cut', 'linked_view:cut', 'text:too_long', 'block:synced_missing', 'link:unsafe', 'comment:anchor_page',
+    'comment:cut', 'linked_view:cut', 'text:too_long', 'block:synced_missing', 'link:unsafe', 'comment:anchor_page', 'item:restored', 'thread:gone',
   ],
 };
 

@@ -16,7 +16,9 @@ import { cursorParam, extract, writePrivate, type ExtractResult } from '../extra
 import { INVENTORY_FILE, readInventory } from '../inventory';
 import type { NotionClient } from '../notion/client';
 import type { NotionComment, NotionPage } from '../notion/types';
-import { load, type LoadCtx, type LoadResult } from './send';
+import { MigrateError } from '../config';
+import { unreachedNodes } from './plan';
+import { assertExtractComplete, EXIT_RECORDS_FAILED, INCOMPLETE_EXTRACT_MESSAGE, load, LoadStop, type LoadCtx, type LoadResult } from './send';
 
 export type DeltaCtx = LoadCtx & {
   /** The earliest `last_edited_time` to read again (`deltaSince(dir)`). */
@@ -45,6 +47,8 @@ function extracted<T>(dir: string, kind: string): T[] {
 
 export async function delta(ctx: DeltaCtx): Promise<DeltaResult> {
   const inventory = ctx.inventory ?? readInventory(join(ctx.dir, INVENTORY_FILE));
+  // A delta starts from a finished, clean read (review I8).
+  assertExtractComplete(ctx.dir, ctx.ledger);
   const ex = await extract({
     client: ctx.client,
     ledger: ctx.ledger,
@@ -56,11 +60,43 @@ export async function delta(ctx: DeltaCtx): Promise<DeltaResult> {
     ...(ctx.fileHosts ? { fileHosts: ctx.fileHosts } : {}),
     ...(ctx.extractNow ? { now: ctx.extractNow } : {}),
   });
+  // A read with failures loads nothing; its start stays the next `since` (walk.ts), so nothing it
+  // missed is lost (review I8).
+  if (ex.failures > 0) throw new LoadStop(EXIT_RECORDS_FAILED, 'extract_incomplete', `${INCOMPLETE_EXTRACT_MESSAGE} (${ex.failures} nesne)`);
+  const loaded = (id: string) => ctx.ledger.get(id)?.stage === 'loaded';
   const unreached = await changedOutside(ctx.client, ctx.dir, ctx.since);
+  await writePrivate(join(ctx.dir, 'report', 'delta-unreached.json'), `${JSON.stringify(unreached)}\n`);
+  await writePrivate(join(ctx.dir, 'report', 'delta-gone.json'), `${JSON.stringify(await classifyUnreached(ctx.client, ctx.dir, loaded))}\n`);
   if (ctx.commentsSweep) await sweepComments(ctx.client, ctx.dir);
-  const gone = await goneRows(ctx.client, ctx.dir, (id) => ctx.ledger.get(id)?.stage === 'loaded');
+  const gone = await goneRows(ctx.client, ctx.dir, loaded);
   const result = await load({ ...ctx, inventory, gone });
   return { ...result, trashed: [...gone].sort(), unreached, extract: ex };
+}
+
+/**
+ * Plain pages and databases an earlier load sent that this read did not reach (review I2): Notion
+ * trashed them, deleted them for good, or moved them out of the roots. buildRecords sends each to the
+ * trash; this names which, for `report/delta-gone.json`.
+ */
+async function classifyUnreached(client: NotionClient, dir: string, loaded: (id: string) => boolean): Promise<{ trashed: string[]; deleted: string[]; out_of_roots: string[] }> {
+  const out = { trashed: [] as string[], deleted: [] as string[], out_of_roots: [] as string[] };
+  const unreached = unreachedNodes(dir);
+  const candidates: { id: string; path: string }[] = [
+    ...extracted<NotionPage>(dir, 'pages').filter((p) => unreached.has(p.id)).map((p) => ({ id: p.id, path: `/v1/pages/${p.id}` })),
+    ...extracted<{ id: string }>(dir, 'databases').filter((d) => unreached.has(d.id)).map((d) => ({ id: d.id, path: `/v1/databases/${d.id}` })),
+  ];
+  for (const c of candidates) {
+    if (!loaded(c.id)) continue;
+    try {
+      const obj = await client.get<{ in_trash?: boolean; archived?: boolean }>(c.path);
+      (obj.in_trash || obj.archived ? out.trashed : out.out_of_roots).push(c.id);
+    } catch (e) {
+      if (e instanceof MigrateError && (e.status === 404 || e.notionCode === 'object_not_found')) out.deleted.push(c.id);
+      else throw e;
+    }
+  }
+  for (const list of Object.values(out)) list.sort();
+  return out;
 }
 
 /** Pages and databases Notion's search lists as edited at or after `since` that the extract does not hold. */
@@ -80,29 +116,31 @@ async function changedOutside(client: NotionClient, dir: string, since: string):
 }
 
 /**
- * Rows an earlier load sent (`loaded`) that their data source no longer lists and that the extract
- * does not hold as trashed: deleted for good or moved away in Notion.
+ * Every data source's rows listed again in Notion's default order (`filter_properties=title`): the
+ * order is kept for the load (P8-R87), and a row an earlier load sent (`loaded`) that its data source
+ * no longer lists, and that the extract does not hold as trashed, is gone: deleted for good or moved
+ * away (a row moved to another data source is listed there and moves, review M7).
  */
 async function goneRows(client: NotionClient, dir: string, loaded: (id: string) => boolean): Promise<Set<string>> {
   const rows = extracted<NotionPage>(dir, 'pages').filter((p) => p.parent.type === 'data_source_id' && !p.in_trash);
-  const bySource = new Map<string, string[]>();
-  for (const r of rows) {
-    const ds = (r.parent as { data_source_id: string }).data_source_id;
-    bySource.set(ds, [...(bySource.get(ds) ?? []), r.id]);
-  }
-  const gone = new Set<string>();
-  for (const [ds, ids] of bySource) {
-    if (!existsSync(join(dir, 'extract', 'data_sources', `${ds}.json`))) continue;
-    const listed = new Set<string>();
+  const listed = new Set<string>();
+  for (const ds of extracted<{ id: string }>(dir, 'data_sources')) {
+    const order: string[] = [];
     const pages = client.paginate<{ object?: string; id?: unknown }>((cursor) =>
-      client.request('POST', `/v1/data_sources/${ds}/query?filter_properties=title`, { page_size: QUERY_PAGE, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
+      client.request('POST', `/v1/data_sources/${ds.id}/query?filter_properties=title`, { page_size: QUERY_PAGE, ...(cursor === undefined ? {} : { start_cursor: cursor }) }),
     );
     for await (const p of pages) {
       const id = uuidOf(p.id);
-      if (p.object === 'page' && id) listed.add(id);
+      if (p.object === 'page' && id) {
+        listed.add(id);
+        order.push(id);
+      }
     }
-    for (const id of ids) if (!listed.has(id) && loaded(id)) gone.add(id);
+    await mkdir(join(dir, 'extract', 'row_order'), { recursive: true, mode: 0o700 });
+    await writePrivate(join(dir, 'extract', 'row_order', `${ds.id}.json`), JSON.stringify(order));
   }
+  const gone = new Set<string>();
+  for (const r of rows) if (!listed.has(r.id) && loaded(r.id)) gone.add(r.id);
   return gone;
 }
 
