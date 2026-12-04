@@ -191,8 +191,6 @@ const API: Record<string, Case[]> = {
     // Task 9b: a self two-way relation with a distinct partner.
     { byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: id } }, two_way: true, partner_name: 'Sonra' }] }) },
   ],
-  // Task 9b: the description (P7-R78).
-  'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'Ajan', styles: {} }] }) }],
   'PATCH /api/databases/:id/views': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/views`, { ops: [] }) }],
   'PATCH /api/databases/:id/layout': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/layout`, { layout: { pinned: [], sections: [], visibility: {}, relations: {} } }) }],
   'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'x', styles: {} }] }) }],
