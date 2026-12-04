@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeValue, type PropertyDef } from '../src/database';
+import { normalizeValue, type PropertyDef, type Schema } from '../src/database';
 import type { InlineContent } from '../src/blocks/types';
 import { fromNotionPropertyInput, fromNotionValue, rowValue, toNotionPage, toNotionProperty, toNotionValue, type NotionCtx, type NotionRowInput } from '../src/notion';
 import { CTX, DB, DS, EXPECTED, EXPECTED_SCHEMA, HIDDEN_DB, HIDDEN_PAGE, META, ORIGIN, P, PARENT_PAGE, PEOPLE, ROW, ROWS, SCHEMA } from './fixtures/notion-objects';
@@ -243,6 +243,27 @@ describe('toNotionProperty and fromNotionPropertyInput', () => {
     expect(out).toEqual(EXPECTED_SCHEMA['Gizli bağ']);
     expect(JSON.stringify(out)).not.toMatch(/data_source_id|database_id/);
     expect(JSON.stringify(toNotionProperty(P.hidden_rollup!, PCTX))).not.toMatch(/rollup_property/);
+  });
+
+  it('a self relation pair names its partner (P7-R78: Bağımlı Olduğu ↔ Bunu Bekleyen); a self relation that is its own partner names itself', () => {
+    const SELF = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const schema = {
+      properties: [
+        { id: 'title', name: 'Ad', type: 'title', config: {} },
+        { id: 'deps0001', name: 'Bağımlı Olduğu', type: 'relation', config: { target: SELF, partner: 'wait0001', limit: null } },
+        { id: 'wait0001', name: 'Bunu Bekleyen', type: 'relation', config: { target: SELF, partner: 'deps0001', limit: null } },
+        { id: 'ilgi0001', name: 'İlgili', type: 'relation', config: { target: SELF, partner: 'ilgi0001', limit: null } },
+      ],
+      sub_items: null,
+    } as unknown as Schema;
+    const ctx = { dataSourceOf: (db: string) => db, schema, schemaOf: (db: string) => (db === SELF ? schema : null) };
+    const out = (id: string) => toNotionProperty(schema.properties.find((p) => p.id === id)!, ctx).relation;
+    expect(out('deps0001')).toEqual({ data_source_id: SELF, database_id: SELF, type: 'dual_property', dual_property: { synced_property_id: 'wait0001', synced_property_name: 'Bunu Bekleyen' } });
+    expect(out('wait0001')).toEqual({ data_source_id: SELF, database_id: SELF, type: 'dual_property', dual_property: { synced_property_id: 'deps0001', synced_property_name: 'Bağımlı Olduğu' } });
+    expect(out('ilgi0001')).toMatchObject({ dual_property: { synced_property_id: 'ilgi0001', synced_property_name: 'İlgili' } });
+    // Written back, the pair's input names the partner to make.
+    const r = fromNotionPropertyInput('Bağımlı Olduğu', toNotionProperty(schema.properties[1]!, ctx), ctx);
+    expect(r).toEqual({ ok: true, input: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: SELF }, two_way: true, partner_name: 'Bunu Bekleyen' } });
   });
 
   it('an ISO currency maps to its Notion name, one without a Notion name to number', () => {

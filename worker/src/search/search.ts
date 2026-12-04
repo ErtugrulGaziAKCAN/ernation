@@ -99,7 +99,7 @@ export function v1ItemSql(): string {
     'title_name', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
       WHERE d.page_id = p.parent_id AND j.value ->> '$.type' = 'title' LIMIT 1) END,
     'parent_ds', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT COALESCE(d.data_source_id, d.page_id) FROM databases d WHERE d.page_id = p.parent_id) END,
-    'db', CASE WHEN p.kind = 'database' THEN (SELECT json_object('schema', d.schema, 'ds', COALESCE(d.data_source_id, d.page_id), 'inline', d.inline) FROM databases d WHERE d.page_id = p.id) END,
+    'db', CASE WHEN p.kind = 'database' THEN (SELECT json_object('schema', d.schema, 'ds', COALESCE(d.data_source_id, d.page_id), 'inline', d.inline, 'description', d.description) FROM databases d WHERE d.page_id = p.id) END,
     'related', CASE WHEN p.kind = 'database' THEN (SELECT json_group_object(r.id, json_object('ds', r.ds, 'schema', json(r.schema))) FROM (
       SELECT DISTINCT t.page_id AS id, COALESCE(t.data_source_id, t.page_id) AS ds, t.schema AS schema FROM databases y, json_each(y.schema, '$.properties') x
         JOIN databases t ON t.page_id = x.value ->> '$.config.target' JOIN pages tp ON tp.id = t.page_id

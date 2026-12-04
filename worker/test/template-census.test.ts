@@ -79,10 +79,19 @@ const V1: Record<string, Case[]> = {
   'GET /users/:id': [{ lists: () => rest('GET', `/v1/users/${owner.id}`) }],
   'GET /databases/:id': [{ byId: (id) => rest('GET', `/v1/databases/${id}`) }],
   'POST /databases': [{ byId: (id) => rest('POST', '/v1/databases', { parent: { type: 'page_id', page_id: id }, title: [{ type: 'text', text: { content: 'Ajan' } }], initial_data_source: { properties: {} } }) }],
-  'PATCH /databases/:id': [{ byId: (id) => rest('PATCH', `/v1/databases/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) }],
+  'PATCH /databases/:id': [
+    { byId: (id) => rest('PATCH', `/v1/databases/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) },
+    // Task 9b: the description (P7-R78).
+    { byId: (id) => rest('PATCH', `/v1/databases/${id}`, { description: [{ type: 'text', text: { content: 'Ajan açıklaması' } }] }) },
+  ],
   'POST /data_sources': [{ byId: (id) => rest('POST', '/v1/data_sources', { parent: { type: 'database_id', database_id: id }, properties: {} }) }],
   'GET /data_sources/:id': [{ byId: (id) => rest('GET', `/v1/data_sources/${id}`) }],
-  'PATCH /data_sources/:id': [{ byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) }],
+  'PATCH /data_sources/:id': [
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) },
+    // Task 9b: the description and a self two-way relation with a distinct partner.
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { description: [{ type: 'text', text: { content: 'Ajan açıklaması' } }] }) },
+    { byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { properties: { Önce: { relation: { data_source_id: id, type: 'dual_property', dual_property: { synced_property_name: 'Sonra' } } } } }) },
+  ],
   'POST /data_sources/:id/query': [{ byId: (id) => rest('POST', `/v1/data_sources/${id}/query`, {}) }],
   'GET /pages/:id/properties/:propId': [{ byId: (id) => rest('GET', `/v1/pages/${id}/properties/title`) }],
   // Task 4's pages and Markdown routes (merged with Task 3).
@@ -106,6 +115,14 @@ const V1: Record<string, Case[]> = {
     { byId: (id) => rest('POST', `/v1/pages/${plain}/move`, { parent: { page_id: id } }) },
     { byId: (id) => rest('POST', `/v1/pages/${plain}/move`, { parent: { data_source_id: id } }) },
   ],
+  'GET /blocks/:id': [{ byId: (id) => rest('GET', `/v1/blocks/${id}`) }],
+  'GET /blocks/:id/children': [{ byId: (id) => rest('GET', `/v1/blocks/${id}/children`) }],
+  'PATCH /blocks/:id/children': [{ byId: (id) => rest('PATCH', `/v1/blocks/${id}/children`, { children: [{ type: 'paragraph', paragraph: { rich_text: [] } }] }) }],
+  'PATCH /blocks/:id': [
+    { byId: (id) => rest('PATCH', `/v1/blocks/${id}`, { paragraph: { rich_text: [] } }) },
+    { byId: (id) => rest('PATCH', `/v1/blocks/${id}`, { in_trash: true }) },
+  ],
+  'DELETE /blocks/:id': [{ byId: (id) => rest('DELETE', `/v1/blocks/${id}`) }],
   'GET /pages/:id/markdown': [{ byId: (id) => rest('GET', `/v1/pages/${id}/markdown`) }],
   // Plan 7 Task 6: search and comments.
   'POST /search': [
@@ -169,9 +186,14 @@ const API: Record<string, Case[]> = {
   'GET /api/pages/:id/history/:vid': [{ byId: (id) => rest('GET', `/api/pages/${id}/history/${crypto.randomUUID()}`) }],
   'POST /api/pages/:id/history/:vid/restore': [{ byId: (id) => rest('POST', `/api/pages/${id}/history/${crypto.randomUUID()}/restore`, {}) }],
   'GET /api/databases/:id': [{ byId: (id) => rest('GET', `/api/databases/${id}`) }],
-  'PATCH /api/databases/:id/schema': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Ajan', type: 'number' } }] }) }],
+  'PATCH /api/databases/:id/schema': [
+    { byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Ajan', type: 'number' } }] }) },
+    // Task 9b: a self two-way relation with a distinct partner.
+    { byId: (id) => rest('PATCH', `/api/databases/${id}/schema`, { ops: [{ op: 'add', property: { name: 'Önce', type: 'relation', config: { target: id } }, two_way: true, partner_name: 'Sonra' }] }) },
+  ],
   'PATCH /api/databases/:id/views': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/views`, { ops: [] }) }],
   'PATCH /api/databases/:id/layout': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/layout`, { layout: { pinned: [], sections: [], visibility: {}, relations: {} } }) }],
+  'PATCH /api/databases/:id/description': [{ byId: (id) => rest('PATCH', `/api/databases/${id}/description`, { description: [{ type: 'text', text: 'x', styles: {} }] }) }],
   'POST /api/databases/:id/placement': [{ byId: (id) => rest('POST', `/api/databases/${id}/placement`, { inline: false }) }],
   'POST /api/databases/:id/rows': [{ byId: (id) => rest('POST', `/api/databases/${id}/rows`, { rows: [{ title: 'Ajan' }] }) }],
   'POST /api/databases/:id/rows/read': [
@@ -231,6 +253,7 @@ const DO_ROUTES: Record<string, string[] | string> = {
   updateSchema: ['PATCH /api/databases/:id/schema'],
   updateViews: ['PATCH /api/databases/:id/views'],
   setLayout: ['PATCH /api/databases/:id/layout'],
+  describe: ['PATCH /api/databases/:id/description'],
   createLinkedView: ['POST /api/linked-views'],
   deleteLinkedView: 'by a linked view id, never a page id',
   inline: ['POST /api/databases/:id/placement'],
@@ -292,7 +315,12 @@ const MCP: Record<string, Case[]> = {
   'get-self': [{ lists: () => tool('get-self', {}) }],
   query: [{ byId: (id) => tool('query', { database: id }) }],
   'create-database': [{ byId: (id) => tool('create-database', { parent: { type: 'page', id }, title: 'Ajan' }) }],
-  'update-database': [{ byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) }],
+  'update-database': [
+    { byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) },
+    // Task 9b: the description, and a self two-way relation with a distinct partner.
+    { byId: (id) => tool('update-database', { id, description: 'Ajan açıklaması', changes: [] }) },
+    { byId: (id) => tool('update-database', { id, changes: [{ add: { name: 'Önce', type: 'relation', target: id, two_way: true, partner_name: 'Sonra' } }] }) },
+  ],
   'duplicate-page': [{ byId: (id) => tool('duplicate-page', { id }) }],
   'create-comment': [
     { byId: (id) => tool('create-comment', { page: id, markdown: 'Ajan' }) },
@@ -480,6 +508,47 @@ describe('template content named in a page body (P7-R68, Task 4 masking)', () =>
       expect({ status: made.status, code: made.code }, key).toEqual({ status: 409, code: 'content_reference_changed' });
     }
     expect(JSON.parse((await rest('GET', `/v1/pages/${page}/markdown`)).text).markdown).toBe('Bir satır');
+  });
+});
+
+// Blocks (Plan 7 Task 5): a container block inside a template is template content too, and a block
+// naming template content reads as one naming a missing page.
+describe('template content through /v1/blocks (P7-R68, Task 5)', () => {
+  const para = (text: string, inline: unknown[] = []) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }, ...inline], children: [] as unknown[] });
+  const toggle = (kids: unknown[]) => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: kids });
+
+  it('a container in a template body answers as a missing block; a block naming template content reads as one naming missing pages', async () => {
+    const inTemplate = toggle([para('şablon içi')]);
+    expect((await send('PUT', `/api/pages/${tc.template}/content`, owner, { mode: 'replace', blocks: [inTemplate] })).status).toBe(200);
+    const missing = await rest('GET', `/v1/blocks/${crypto.randomUUID()}/children`);
+    for (const path of [`/v1/blocks/${inTemplate.id}`, `/v1/blocks/${inTemplate.id}/children`]) {
+      const got = await rest('GET', path);
+      expect({ status: got.status, code: got.code }, path).toEqual({ status: missing.status, code: missing.code });
+    }
+    const write = await rest('PATCH', `/v1/blocks/${inTemplate.id}/children`, { children: [{ type: 'divider', divider: {} }] });
+    expect({ status: write.status, code: write.code }).toEqual({ status: missing.status, code: missing.code });
+
+    const naming = (ids: typeof tc) => [
+      toggle([
+        para('bak ', [{ type: 'mention', props: { kind: 'page', id: ids.sub, date: '', label: 'Alt' }, content: undefined }]),
+        { id: crypto.randomUUID(), type: 'subpage', props: { pageId: ids.template, label: 'Şablon' }, children: [] },
+        { id: crypto.randomUUID(), type: 'pageLink', props: { pageId: ids.sub, label: 'Alt' }, children: [] },
+        { id: crypto.randomUUID(), type: 'database', props: { databaseId: ids.inner, linkId: '' }, children: [] },
+      ]),
+    ];
+    const read = async (blocks: ReturnType<typeof naming>) => {
+      const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Bloklarla bakan' });
+      const id = ((await json(p)) as { page: { id: string } }).page.id;
+      expect((await send('PUT', `/api/pages/${id}/content`, owner, { mode: 'replace', blocks })).status).toBe(200);
+      const top = JSON.parse((await rest('GET', `/v1/blocks/${id}/children`)).text).results;
+      const kids = JSON.parse((await rest('GET', `/v1/blocks/${blocks[0]!.id}/children`)).text).results;
+      // Ids, times and parents differ between the two pages; nothing else may.
+      const strip = (o: Record<string, unknown>) => ({ ...o, id: '-', parent: '-', created_time: '-', last_edited_time: '-' });
+      return JSON.stringify([...top, ...kids].map(strip));
+    };
+    const a = await read(naming(tc));
+    for (const id of Object.values(tc)) expect(a).not.toContain(id);
+    expect(a).toBe(await read(naming({ template: crypto.randomUUID(), sub: crypto.randomUUID(), inner: crypto.randomUUID(), row: crypto.randomUUID() })));
   });
 });
 

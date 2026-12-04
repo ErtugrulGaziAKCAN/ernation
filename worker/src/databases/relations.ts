@@ -23,7 +23,8 @@ function withList(values: Record<string, unknown>, prop: string, list: string[])
  * row id → that row's new values. Each target gained lists `rowId` in the partner property (a
  * partner with `limit: 1` replaces its old value, and the row it pointed at loses the target);
  * each target lost no longer lists it. A self relation that is its own partner mirrors in the
- * same property. Targets that are not live (`get` gives null) and templates are skipped.
+ * same property; with a separate partner a link to the row itself lists it on both sides (P7-R92).
+ * Targets that are not live (`get` gives null) and templates are skipped.
  */
 export function mirror(rowId: string, before: string[], after: string[], prop: PropertyDef, get: RowLookup): Map<string, Record<string, unknown>> {
   const out = new Map<string, Record<string, unknown>>();
@@ -37,8 +38,15 @@ export function mirror(rowId: string, before: string[], after: string[], prop: P
   };
   const was = new Set(before);
   const now = new Set(after);
+  // A row linked to itself (P7-R92 F1): a self-partner already lists it in the same property, and a
+  // sub-item is never its own parent; a separate partner of the same database lists the row too,
+  // so the pair stays one set of links seen from both ends.
+  const own = get(rowId);
+  const sub = own?.schema.sub_items;
+  const selfLinks = partnerId !== prop.id && !!own && own.db === prop.config.target && !(sub && (sub.parent === prop.id || sub.children === prop.id));
+  const skip = (t: string) => t === rowId && !selfLinks;
   for (const t of before) {
-    if (now.has(t) || t === rowId) continue;
+    if (now.has(t) || skip(t)) continue;
     const at = read(t);
     if (!at) continue;
     // Only a list that held the row changes (an asymmetric pair is left as it is, P4-R60 M1).
@@ -46,7 +54,7 @@ export function mirror(rowId: string, before: string[], after: string[], prop: P
     if (list.includes(rowId)) out.set(t, withList(at.values, partnerId, list.filter((x) => x !== rowId)));
   }
   for (const t of after) {
-    if (was.has(t) || t === rowId) continue;
+    if (was.has(t) || skip(t)) continue;
     const at = read(t);
     if (!at) continue;
     const partner = at.schema.properties.find((p) => p.id === partnerId);

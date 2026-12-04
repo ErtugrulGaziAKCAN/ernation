@@ -6,6 +6,8 @@ import type { AppEnv } from '../env';
 import type { RelatedDb } from '../databases/schema-mask';
 import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
 import { listRecent, SEARCH_MAX_LIMIT, searchPages } from '../search/search';
+import { descriptionVisibility, parseDescription } from '../databases/description';
+import { callerOf } from '../databases/stub';
 import { dataSourceObject } from './data-sources';
 import type { DatabaseRow } from './databases';
 import { v1Caller, v1Json } from './door';
@@ -42,7 +44,7 @@ type Item = {
   parent_kind: string; parent_id: string | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string;
   space_kind: string; title_name: string | null; parent_ds: string | null;
-  db: { schema: string; ds: string; inline: number } | null; related: Record<string, { ds: string; schema: Schema }> | null;
+  db: { schema: string; ds: string; inline: number; description: string | null } | null; related: Record<string, { ds: string; schema: Schema }> | null;
 };
 
 const EMPTY = { object: 'list', results: [], next_cursor: null, has_more: false, type: 'page_or_data_source', page_or_data_source: {} };
@@ -80,7 +82,9 @@ v1Search.post('/', async (c) => {
     // The item names its parent only when the reader sees it (v1ItemSql); titles are plain text.
     visible: (id) => id === item.parent_id,
   });
-  const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item, signedFile) : pageObject(item, ctx(item))));
+  // The pages the results' descriptions name, as the reader sees them (P7-R78): one D1 call, none when none names one.
+  const seen = await descriptionVisibility(c.env.DB, callerOf(me), origin, ...answer.results.map((i) => parseDescription(i.db?.description)));
+  const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item, seen, signedFile) : pageObject(item, ctx(item))));
   const out = { ...EMPTY, results, next_cursor: answer.next_cursor, has_more: answer.next_cursor !== null };
   return v1Json(c, JSON.stringify(out));
 });
@@ -117,14 +121,15 @@ function pageObject(item: Item, ctx: NotionCtx): Record<string, unknown> {
  * v1ItemSql read: the schema masked against the related databases the reader sees (a hidden one is
  * absent from `related`, so its relations name neither it nor its data source, P7-R12/F5).
  */
-function dataSource(c: Context<AppEnv>, item: Item, signedFile?: FileSigner): Record<string, unknown> {
-  const db = item.db ?? { schema: '{"properties":[],"sub_items":null}', ds: item.id, inline: 0 };
+function dataSource(c: Context<AppEnv>, item: Item, seen: (id: string) => boolean, signedFile?: FileSigner): Record<string, unknown> {
+  const db = item.db ?? { schema: '{"properties":[],"sub_items":null}', ds: item.id, inline: 0, description: null };
   const row: DatabaseRow = {
     id: item.id, title: item.title, icon: item.icon, cover: item.cover, locked: item.locked, trashed_at: null,
     created_at: item.created_at, created_by: item.created_by, edited_at: item.edited_at, edited_by: item.edited_by,
     parent_kind: item.parent_kind, parent_id: item.parent_id, space_kind: item.space_kind,
     schema: db.schema, data_source_id: db.ds === item.id ? null : db.ds, inline: db.inline, parent_seen: item.parent_id !== null ? 1 : 0,
+    description: db.description ?? null,
   };
   const related = new Map<string, RelatedDb>(Object.entries(item.related ?? {}).map(([id, r]) => [id, { ds: r.ds, schema: r.schema }]));
-  return dataSourceObject(c, row, related, signedFile);
+  return dataSourceObject(c, row, related, seen, signedFile);
 }

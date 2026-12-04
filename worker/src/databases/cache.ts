@@ -113,6 +113,18 @@ export function emailEntry(userId: string): string {
   return e;
 }
 
+/**
+ * A touched-set entry for a page a stored value names by reference (P7-R103): a mention or link in
+ * rich text, a url, a file's address. A computed value that read one is restricted for a reader
+ * who cannot see that page (its label or address would show through).
+ */
+export const REF_MARK = '#';
+export const refEntry = (pageId: string) => REF_MARK + pageId;
+/** The page a touched-set entry names by reference, else null. */
+export function refReadOf(entry: string): string | null {
+  return entry.startsWith(REF_MARK) ? entry.slice(REF_MARK.length) : null;
+}
+
 /** The person a touched-set entry names when it is an email read, else null (a row id). */
 export function emailReadOf(entry: string): string | null {
   return entry.startsWith(EMAIL_MARK) ? entry.slice(EMAIL_MARK.length) : null;
