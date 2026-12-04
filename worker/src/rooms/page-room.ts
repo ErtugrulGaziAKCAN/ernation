@@ -439,7 +439,10 @@ export class PageRoom extends YServer {
       return (await db.batch([epochGuard(db, epoch), ...statements])).slice(1);
     } catch (e) {
       if (!isEpochGuardFailure(e)) throw e;
-      this.endStale();
+      // A room whose D1 copy lags holds the only up-to-date content: it keeps its state and takes D1's
+      // current epoch, so its next copy lands (a rewind resets rooms explicitly, rooms/reset).
+      if (this.holdsNewerThanD1()) await this.adoptEpoch();
+      else this.endStale();
       throw new EpochStale();
     }
   }
@@ -458,6 +461,24 @@ export class PageRoom extends YServer {
         return typeof v === 'function' ? v.bind(target) : v;
       },
     });
+  }
+
+  /** Whether this room holds content its D1 copy does not (a lag row, a refused or failing copy). */
+  private holdsNewerThanD1(): boolean {
+    const c = this.clock;
+    return c.lag !== null || c.oversize || c.seedRejected || c.copyFailures > 0;
+  }
+
+  /** The epoch D1 holds now becomes this room's (it keeps its state); a failed read changes nothing and the next guard failure tries again. */
+  private async adoptEpoch(): Promise<void> {
+    console.warn(JSON.stringify({ event: 'ROOM_EPOCH_ADOPTED_LAGGING', page: this.name }));
+    try {
+      const row = await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<{ value: string }>();
+      this.clock.roomsEpoch = row?.value ?? '0';
+      this.saveClock();
+    } catch (e) {
+      this.warnOnce('ROOM_EPOCH_ADOPT_FAILED', errorKind(e));
+    }
   }
 
   /**
@@ -1137,7 +1158,16 @@ export class PageRoom extends YServer {
           c.copyRetryAt = null;
         } catch (e) {
           // The room's epoch is not D1's any more: it is ending itself (endStale); nothing of this run is kept.
-          if (e instanceof EpochStale) return { ...NOTHING, copy: 'retrying' };
+          if (e instanceof EpochStale) {
+            // A room that kept its state (adoptEpoch) still owes this copy: due again at once.
+            if (!this.purged) {
+              c.d1Dirty = true;
+              c.flushedAt = before;
+              c.flushActors = [...new Set([...actors, ...c.flushActors])];
+              await this.schedule();
+            }
+            return { ...NOTHING, copy: 'retrying' };
+          }
           if (TOO_BIG.test(e instanceof Error ? e.message : '')) {
             // D1 can never hold this row: the "too large" state, until an edit makes it fit.
             c.copyFailures = 0;
@@ -1191,7 +1221,14 @@ export class PageRoom extends YServer {
           c.snapFailures = 0;
           c.snapLost = false;
         } catch (e) {
-          if (e instanceof EpochStale) return { ...NOTHING, copy: 'retrying' };
+          if (e instanceof EpochStale) {
+            if (!this.purged) {
+              c.snapFirstAt = Math.min(first, c.snapFirstAt ?? first);
+              c.snapActors = [...new Set([...actors, ...c.snapActors])];
+              await this.schedule();
+            }
+            return { ...NOTHING, copy: 'retrying' };
+          }
           if (++c.snapFailures >= MAX_TRIES) {
             c.snapFailures = 0;
             c.snapLost = true;
@@ -2344,6 +2381,13 @@ export class PageRoom extends YServer {
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+    // The room no longer holds anything D1 lacks (a reset reseeds, a purged page has no copy to wait for).
+    // Unguarded on purpose: deleting this one row is right under any epoch.
+    try {
+      await this.roomEnv.DB.batch([this.roomEnv.DB.prepare('DELETE FROM room_d1_lag WHERE page_id = ?1').bind(this.name)]);
+    } catch (e) {
+      this.warnOnce('ROOM_LAG_DROP_FAILED', errorKind(e));
+    }
     if (!opts.reset) return;
     await this.ctx.storage.sync();
     if (this.loaded) this.ctx.abort(ROOM_RESET);

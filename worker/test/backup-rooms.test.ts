@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import { bumpRoomsEpoch } from '../src/changes';
 import type { Env } from '../src/env';
+import { isEpochGuardFailure } from '../src/rooms/epoch';
 import { room, roomStub, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, createTeamspace, insertPage, send, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
@@ -413,5 +414,81 @@ describe('a reseeded room rebuilds its comment threads from D1 (P9-R62)', () => 
     });
     // The thread stays (D1 holds it); no text carries a mark, so nothing is drawn: it is an orphan.
     expect(out).toEqual({ marks: 0, held: true });
+  });
+});
+
+describe('a lagging room is not reset by an epoch bump', () => {
+  const guardEvents = () => vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+  it('three failed copies, then the epoch moves: the room keeps its content, adopts the epoch and the next copy lands', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    const warn = guardEvents();
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Gecikmiş içerik.'), 'replace'));
+      const f = failingCopies(inst, 2);
+      let at = inst.clock.lastEditAt + 30_000;
+      for (const gap of [0, 60_000, 120_000]) await inst.runDue((at += gap));
+      expect(await lagRow(id)).toMatchObject({ reason: 'retrying' });
+      f.state.failing = false;
+      f.restore();
+      await bumpRoomsEpoch(e.DB).run();
+      await inst.runDue((at += 240_000)).catch(() => {});
+      expect(blocksText(inst)).toBe('Gecikmiş içerik.');
+      expect(inst.clock.roomsEpoch).toBe(await epochNow());
+      await inst.runDue((at += 480_000), { force: true });
+    });
+    expect(await pageText(id)).toBe('Gecikmiş içerik.');
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('ROOM_EPOCH_STALE'))).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('an oversize room keeps its stored state through an import-style epoch bump', async () => {
+    const id = await newPage(md('Küçük.'));
+    const stub = await room(e, id);
+    const line = (i: number) => Array.from({ length: 500 }, (_, k) => `s${i}k${k}abcd`.slice(0, 10)).join('');
+    const big = canonical(Array.from({ length: 400 }, (_, i) => markdownToBlocks(line(i), () => crypto.randomUUID())[0]!));
+    const warn = guardEvents();
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      writeBlocks(inst.document, big, 'replace', { uid: ALI });
+      await inst.runDue(Date.now() + 30_000, { force: true });
+      expect(inst.clock.oversize).toBe(true);
+      await bumpRoomsEpoch(e.DB).run();
+      // The page shrinks below the limit: its copy is tried, hits the guard, and must not reset the room.
+      writeBlocks(inst.document, md('Sığdı, yeni içerik.'), 'replace', { uid: ALI });
+      await inst.runDue(Date.now() + 60_000, { force: true }).catch(() => {});
+      await inst.runDue(Date.now() + 90_000, { force: true });
+      await new Promise((r) => setTimeout(r, 200));
+      // Kept in memory and in storage: no stale reset, the epoch is D1's now.
+      expect(blocksText(inst)).toBe('Sığdı, yeni içerik.');
+      expect(inst.clock.roomsEpoch).toBe(await epochNow());
+    });
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('ROOM_EPOCH_STALE'))).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('a reset or a purge deletes the room_d1_lag row', async () => {
+    for (const reset of [true, false]) {
+      const id = await newPage(null);
+      await e.DB.prepare('UPDATE pages SET content_json = ?2 WHERE id = ?1').bind(id, '{"kein":"blocks"}').run();
+      const warn = guardEvents();
+      await room(e, id);
+      expect(await lagRow(id)).toMatchObject({ reason: 'unreadable' });
+      await roomStub(e, id).purge({ reset, stale: reset }).catch(() => {});
+      expect(await lagRow(id)).toBeNull();
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('isEpochGuardFailure', () => {
+  it('matches the guard constraint by its own name, whatever D1 wraps around it', () => {
+    expect(isEpochGuardFailure(new Error('D1_ERROR: CHECK constraint failed: rooms_epoch_stale_guard: SQLITE_CONSTRAINT'))).toBe(true);
+    expect(isEpochGuardFailure(new Error('x', { cause: 'CHECK constraint failed: rooms_epoch_stale_guard' }))).toBe(true);
+    expect(isEpochGuardFailure(new Error('CHECK constraint failed: ok = 1'))).toBe(false);
+  });
+  it('a real stale batch fails with that name', async () => {
+    const err = await e.DB.batch([e.DB.prepare('INSERT INTO epoch_guard (ok) VALUES (0)')]).catch((x: unknown) => x);
+    expect(isEpochGuardFailure(err)).toBe(true);
   });
 });

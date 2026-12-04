@@ -11,10 +11,13 @@ export function epochGuard(db: D1Database, roomsEpoch: string): D1PreparedStatem
   return db.prepare(`INSERT INTO epoch_guard (ok) SELECT 0 WHERE (SELECT value FROM meta WHERE key = 'rooms_epoch') IS NOT ?1`).bind(roomsEpoch);
 }
 
-/** Whether `e` is the guard's refusal: the CHECK of `epoch_guard.ok` (D1 does not name the table, so the constraint text decides). */
+/** The name of `epoch_guard.ok`'s CHECK constraint (migration 0039): SQLite puts a named constraint's name in its error text, whatever else D1 wraps around it. */
+export const EPOCH_GUARD_TOKEN = 'rooms_epoch_stale_guard';
+
+/** Whether `e` is the guard's refusal: its text carries the constraint's name (EPOCH_GUARD_TOKEN), which this code owns. */
 export function isEpochGuardFailure(e: unknown): boolean {
   const text = e instanceof Error ? `${e.message} ${String((e as { cause?: unknown }).cause ?? '')}` : '';
-  return /CHECK constraint failed: ok = 1/i.test(text);
+  return text.includes(EPOCH_GUARD_TOKEN);
 }
 
 /** Thrown by a room's guarded batch when the guard failed: the room is already ending itself (callers answer as for any failed D1 write). */

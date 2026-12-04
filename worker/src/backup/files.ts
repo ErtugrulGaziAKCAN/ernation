@@ -12,6 +12,14 @@ export const backupFiles = new Hono<AppEnv>();
 
 /** Ids one `missing` call takes. */
 const MISSING_MAX = 1000;
+const MISSING_BODY_MAX = 64 * 1024;
+
+async function boundedText(req: Request, max: number): Promise<string> {
+  if (Number(req.headers.get('content-length') ?? 0) > max) fail(413, 'request_too_large');
+  const text = await req.text();
+  if (new TextEncoder().encode(text).byteLength > max) fail(413, 'request_too_large');
+  return text;
+}
 /** Chunk-holding file ids one `orphans` answer reads from a shard. */
 const ORPHANS_PAGE = 1000;
 
@@ -51,7 +59,9 @@ backupFiles.get('/orphans', requireBackupKey, async (c) => {
  * out. 1 D1 call and one Files call per shard used.
  */
 backupFiles.post('/missing', requireBackupKey, async (c) => {
-  const body = await c.req.json().catch(() => null);
+  // 1,000 ids of 36 characters fit well under 64 KiB; refused by declared and by real size before parsing.
+  const text = await boundedText(c.req.raw, MISSING_BODY_MAX);
+  const body: unknown = (() => { try { return JSON.parse(text); } catch { return null; } })();
   if (!Array.isArray(body) || body.some((id) => typeof id !== 'string')) fail(400, 'invalid_request');
   const ids = [...new Set(body as string[])];
   if (ids.length > MISSING_MAX || (body as string[]).length > MISSING_MAX) fail(413, 'request_too_large');

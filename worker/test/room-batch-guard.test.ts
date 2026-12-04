@@ -28,8 +28,9 @@ describe('no raw .batch( or write .run( in worker/src/rooms outside roomBatch', 
     it(`${name} has no unguarded D1 write`, () => {
       const src = code(text);
       const batches = src.match(/\.batch\(/g)?.length ?? 0;
-      // roomBatch's own two calls (the guarded one and the one for a room without a recorded epoch).
-      expect(batches).toBe(name === 'page-room.ts' ? 2 : 0);
+      // roomBatch's own two calls (the guarded one and the one for a room without a recorded epoch) and purge's
+      // unguarded delete of the room's own room_d1_lag row.
+      expect(batches).toBe(name === 'page-room.ts' ? 3 : 0);
       expect(src.match(/\.run\(/g)?.length ?? 0).toBe(0);
       expect(src).not.toMatch(/\.exec\(\s*['"`]\s*(INSERT|UPDATE|DELETE)[^'"`]*\b(pages|history|page_links|block_index|notifications|comment_threads|comments)\b/i);
     });

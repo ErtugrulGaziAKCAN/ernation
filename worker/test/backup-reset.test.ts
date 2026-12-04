@@ -91,4 +91,15 @@ describe('the backup rooms/reset', () => {
     expect((await backupDoor('/api/backup/rooms/reset', { key: null, method: 'POST', body: '{}' })).status).toBe(401);
     expect((await backupReset({ cursor: 12 })).status).toBe(400);
   });
+
+  it('a failed first step answers cursor "" (never null: that would rerun resetAfterRewind) and a retry with it resumes', async () => {
+    const broken = {
+      idFromName: (n: string) => e.PAGE_ROOM.idFromName(n),
+      get: () => ({ purge: () => Promise.reject(new Error('room unreachable')) }),
+    };
+    const failed = (await (await backupDoor('/api/backup/rooms/reset', { method: 'POST', body: '{}', extraEnv: { PAGE_ROOM: broken } })).json()) as { done: boolean; cursor: string | null; reset: number };
+    expect(failed).toMatchObject({ done: false, cursor: '', reset: 0 });
+    const retry = (await (await backupReset({ cursor: failed.cursor })).json()) as { done: boolean };
+    expect(typeof retry.done).toBe('boolean');
+  });
 });

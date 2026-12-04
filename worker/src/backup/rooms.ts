@@ -27,7 +27,10 @@ backupRooms.post('/reset', requireBackupKey, async (c) => {
   if (b.cursor !== undefined && b.cursor !== null && typeof b.cursor !== 'string') fail(400, 'invalid_request');
   const cursor = typeof b.cursor === 'string' ? b.cursor : null;
   if (cursor === null) await workspaceDo(c.env).resetAfterRewind();
-  return c.json(await resetRoomsStep(c.env, cursor), 200, { 'cache-control': 'no-store' });
+  const step = await resetRoomsStep(c.env, cursor);
+  // A failed first step reached nothing: `cursor: null` would read as "start" and rerun resetAfterRewind. '' = "from the start, Workspace already reset".
+  if (!step.done && step.cursor === null) return c.json({ ...step, cursor: '' }, 200, { 'cache-control': 'no-store' });
+  return c.json(step, 200, { 'cache-control': 'no-store' });
 });
 
 /**

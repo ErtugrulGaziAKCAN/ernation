@@ -12,4 +12,5 @@ CREATE TABLE room_d1_lag (
   page_id TEXT PRIMARY KEY, since INTEGER NOT NULL,
   reason TEXT NOT NULL CHECK (reason IN ('too_large', 'unreadable', 'retrying'))
 );
-CREATE TABLE epoch_guard (ok INTEGER NOT NULL CHECK (ok = 1));
+-- The CHECK is named: its name is what worker/src/rooms/epoch.ts (EPOCH_GUARD_TOKEN) recognises in the error.
+CREATE TABLE epoch_guard (ok INTEGER NOT NULL CONSTRAINT rooms_epoch_stale_guard CHECK (ok = 1));

@@ -411,7 +411,7 @@ describe('the route census', () => {
       placementState: 'its own stored placement state', savePlacements: 'its own stored placement state',
       // Plan 9 Task 2: the epoch guard and the backup's room state (backup key only).
       roomBatch: 'the one way the room writes D1: the epoch guard first (P9-R64)', roomRun: 'inside roomBatch', guardedDb: 'the comment ops’ D1: its batch is roomBatch',
-      endStale: 'the room ending itself after a failed epoch guard', noteLag: 'its own room_d1_lag row (not content)',
+      endStale: 'the room ending itself after a failed epoch guard', holdsNewerThanD1: 'reads the room clock', adoptEpoch: 'reads meta, sets the clock epoch (no D1 write)', noteLag: 'its own room_d1_lag row (not content)',
       exportState: 'a read (the backup door’s room state)',
       importState: 'POST /api/backup: restores a room’s state into an empty room (backup key only, Plan 9 restore)',
     };

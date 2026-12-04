@@ -80,6 +80,10 @@ describe('the backup door’s file routes', () => {
     // `ghost` has no row: it is not a file of this workspace, so only rows whose chunks are gone are listed.
     expect(((await res.json()) as { missing: string[] }).missing.sort()).toEqual([c].sort());
     expect((await backupDoor('/api/backup/files/missing', { method: 'POST', body: JSON.stringify(Array(1001).fill(a)) })).status).toBe(413);
+    // The body is capped before it is parsed (64 KiB), declared or real.
+    const huge = await backupDoor('/api/backup/files/missing', { method: 'POST', body: JSON.stringify([a.padEnd(70_000, 'x')]) });
+    expect(huge.status).toBe(413);
+    expect(await huge.json()).toMatchObject({ code: 'request_too_large' });
   });
 
   it('orphans walks shards 0 and 1 with a [shard, id] cursor and lists chunks whose files row is gone; a staged upload is not an orphan', async () => {
