@@ -50,7 +50,7 @@ describe('readConfig', () => {
       otherWritesPerDay: null,
       batchWriteReserve: 600,
       measuredRowsPerPage: null,
-      blockComments: 'auto',
+      blockComments: 'all',
       blockCommentCallCap: 30_000,
       settleWindow: { from: '00:00', to: '07:00', tz: 'Europe/Istanbul' },
       maxFileMb: 20,

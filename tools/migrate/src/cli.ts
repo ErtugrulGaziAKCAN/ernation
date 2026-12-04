@@ -1,8 +1,8 @@
 // `npm run migrate -w tools/migrate -- <command> --run <name> [--target local|staging|production]`
 // (Plan 8 Task 6). The CLI never takes a secret on the command line: the Notion token and the import
 // key come from the Keychain (`secrets.ts`). Task 6 gave the skeleton (arguments, run folder, config,
-// cleanup before `extract`); Task 10 wires `extract`, `load` and `delta`; Task 12 `preflight` and
-// `rehearse-sql`. `verify` lands in Task 11.
+// cleanup before `extract`); Task 10 wires `extract`, `load` and `delta`; Task 11 `verify` and
+// `freeze`; Task 12 `preflight` and `rehearse-sql`.
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -11,7 +11,7 @@ import { MigrateError, readConfig, TARGETS, type MigrateConfig, type Target } fr
 import { deltaSince, extract, extractExitCode } from './extract/walk';
 import { INVENTORY_FILE, readInventory } from './inventory';
 import { Ledger } from './ledger';
-import { delta } from './load/delta';
+import { delta, recordFreeze, voidSweep } from './load/delta';
 import { loadWaiting } from './load/wait';
 import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
@@ -20,8 +20,10 @@ import { rehearseSql } from './rehearse-sql';
 import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
 import { readSecret, type SecretService } from './secrets';
 import { TransformError } from './transform/context';
+import { compare, notionProbe, type Probe } from './verify/compare';
+import { ACCEPTED_FILE, openDiffs, readAccepted, writeReport } from './verify/report';
 
-export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'rehearse-sql', 'clean', 'close-report'] as const;
+export const COMMANDS = ['preflight', 'extract', 'load', 'verify', 'delta', 'freeze', 'rehearse-sql', 'clean', 'close-report'] as const;
 export type Command = (typeof COMMANDS)[number];
 
 /** BSD sysexits: a bad command line, and a command this build does not have yet. */
@@ -34,8 +36,11 @@ Komutlar:
   preflight     Taşıma öncesi denetimler ve tahmin
   extract       Notion'dan okuma (salt okunur) çalıştırma klasörüne
   load          ErNation'a yükleme (günlük D1 yazma bütçesi içinde)
-  verify        Karşılaştırma raporu
+  verify        Karşılaştırma raporu (report/report.md); --accept <dosya> kabul listesi (varsayılan
+                <çalıştırma>/accepted.json), --strict zamana bağlı ve Notion'da kesilmiş değerlerde de başarısız
   delta         Son okumadan bu yana değişenler (okuma, yükleme, Notion'da silinen satırlar)
+  freeze        Düzenleme dondurmasının başladığını kaydeder (yorum taraması yalnız bundan sonra
+                başlamış yarım bir geçişi sürdürür)
   rehearse-sql  Yerel provadaki SQL tuzaklarını tarama (planlayıcı denetimi, yerel provanın D1'i üzerinde)
                 --state <klasör>: yerel Worker'ın --persist-to klasörü (varsayılan <çalıştırma>/local-state)
   close-report  Kapatma yanıtının (Ayarlar'dan kaydedilen JSON) düşürülen ilişkilerini rapora yazma
@@ -46,18 +51,19 @@ Komutlar:
 Seçenekler:
   --settle-now      load, delta: hesaplamayı gece penceresini (00:00–07:00 TSİ) beklemeden çalıştırır
   --no-wait         load: günlük D1 bütçesi dolunca 00:00 UTC'yi (03:00 TSİ) beklemeden çıkar (kod 75)
-  --comments-sweep  delta: her sayfanın yorumlarını yeniden okur (geçiş günü)
+  --comments-sweep  delta: her sayfanın, satırın ve bloğun yorumlarını yeniden okur (geçiş günü)
 
 Çalıştırma klasörü: ${defaultBase()}/<ad> (yalnız sizin okuyabileceğiniz klasörler).
 Notion anahtarı anahtar zincirinden okunur; komut satırına yazılmaz.`;
 
-export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; noWait?: true; answer?: string; state?: string };
+export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; strict?: true; noWait?: true; answer?: string; state?: string; accept?: string };
 
 /** Switches without a value, and the commands that take them. */
-const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep' | 'noWait'; commands: readonly Command[] }> = {
+const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep' | 'noWait' | 'strict'; commands: readonly Command[] }> = {
   '--settle-now': { key: 'settleNow', commands: ['load', 'delta'] },
   '--no-wait': { key: 'noWait', commands: ['load'] },
   '--comments-sweep': { key: 'commentsSweep', commands: ['delta'] },
+  '--strict': { key: 'strict', commands: ['verify'] },
 };
 
 /** Parses argv after the script name; null = not a valid command line. */
@@ -81,6 +87,7 @@ export function parseArgs(argv: readonly string[]): Args | null {
     else if (flag === '--older-than-days' && args.command === 'clean' && /^\d{1,5}$/.test(value)) args.olderThanDays = Number(value);
     else if (flag === '--answer' && args.command === 'close-report' && args.answer === undefined) args.answer = value;
     else if (flag === '--state' && args.command === 'rehearse-sql' && args.state === undefined) args.state = value;
+    else if (flag === '--accept' && args.command === 'verify' && args.accept === undefined) args.accept = value;
     else return null;
   }
   if (args.run === undefined && args.command !== 'clean') return null;
@@ -150,6 +157,13 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     if (args.command === 'rehearse-sql') {
       const r = await rehearseSql({ dir, ...(args.state ? { state: resolve(args.state) } : {}), log: io.out });
       return r.exitCode;
+    }
+    if (args.command === 'verify') return await runVerify(args, dir, config, io);
+    if (args.command === 'freeze') {
+      const at = new Date((io.now ?? Date.now)());
+      await recordFreeze(dir, at);
+      io.out(`Dondurma başlangıcı kaydedildi: ${at.toISOString()} (map/freeze.json).`);
+      return 0;
     }
     if (args.command === 'close-report') {
       const n = await recordCloseAnswer(dir, JSON.parse(await readFile(args.answer!, 'utf8')) as unknown);
@@ -248,6 +262,7 @@ async function runLoad(args: Args, dir: string, config: MigrateConfig, io: Io): 
     if (d.unreached.length) io.out(`Notion'da değişen ama köklerin dışında kalan ${d.unreached.length} sayfa (envantere eklenmeli): report/delta-unreached.json`);
     r = d;
   } else {
+    await voidSweep(dir);
     // At the day's budget the load waits for 00:00 UTC and goes on (P8-R106); --no-wait exits 75.
     r = await loadWaiting(() => load(base), {
       wait: !args.noWait,
@@ -261,6 +276,31 @@ async function runLoad(args: Args, dir: string, config: MigrateConfig, io: Io): 
   if (r.pending.length) io.out(`Henüz yüklenmemiş ${r.pending.length} kayıt (report/load-pending.json).`);
   if (r.message) io.out(r.message);
   return r.exitCode;
+}
+
+/**
+ * `verify` (Task 11): the comparison against the target through the import key, then the report.
+ * Notion is asked (read-only) only about the targets of dropped items the extract does not hold. Run
+ * it after the load or delta has answered (the D1 copy is written before `importContent` answers).
+ */
+async function runVerify(args: Args, dir: string, config: MigrateConfig, io: Io): Promise<number> {
+  const target = config.targets[args.target];
+  if (target === '') throw new MigrateError('target_missing', `migrate.config.json içinde targets.${args.target} adresi yok.`);
+  const accepted = readAccepted(args.accept ?? join(dir, ACCEPTED_FILE));
+  const key = await secretOf(io)('ernation-migrate-import');
+  let probe: Probe | undefined;
+  const probeOf = async (id: string) => {
+    probe ??= notionProbe(notionClient(await secretOf(io)('ernation-migrate-notion'), config, io));
+    return probe(id);
+  };
+  const reached = JSON.parse(await readFile(join(dir, 'report', 'extract-reached.json'), 'utf8').catch(() => '{}')) as { started?: string };
+  const started = reached.started ? Date.parse(reached.started) : (io.now ?? Date.now)();
+  const t0 = (io.now ?? Date.now)();
+  const r = await compare(dir, target, key, { referenceTime: started, probe: probeOf, ...(io.fetch ? { fetch: io.fetch } : {}) });
+  const v = await writeReport(dir, r, { accepted, ...(args.strict ? { strict: true } : {}), meta: { hedef: args.target, 'süre (ms)': (io.now ?? Date.now)() - t0 } });
+  io.out(`Fark: ${openDiffs(r, accepted).length}${openDiffs(r, accepted).length !== r.diffs.length ? ` (kabul edilen ${r.diffs.length - openDiffs(r, accepted).length})` : ''}, zamana bağlı: ${r.timeDependent.length}, eşitlik kuralına duyarlı: ${r.paritySensitive.length}, Notion'da kesilmiş: ${r.notionTruncated.length} (report/report.md).`);
+  for (const p of v.problems) io.err(p);
+  return v.exitCode;
 }
 
 function isEntryPoint(): boolean {

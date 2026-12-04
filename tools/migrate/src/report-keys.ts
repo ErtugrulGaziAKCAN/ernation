@@ -32,8 +32,13 @@ export const REPORT_KEYS = {
   'view:map': 'phase2',
   'view:feed': 'phase2',
   'view:dashboard': 'phase2',
-  'block:embed': 'phase2',
-  'block:link_preview': 'phase2',
+  /**
+   * Verify's own key, never a transform's (P8-R103): a Notion property ErNation's schema does not
+   * hold is a difference unless accepted.json names it by `<database id>:<property id>`.
+   */
+  'property:dropped': 'phase2',
+  /** A view's quick filters (the filter bar): ErNation has no place for them yet (review 13). */
+  'view:quick_filters': 'phase2',
   'block:synced_link': 'phase2',
   'block:template': 'phase2',
   'icon:custom_emoji': 'phase2',
@@ -51,12 +56,16 @@ export const REPORT_KEYS = {
   'schema:default': 'mapped',
   'icon:emoji_fallback': 'mapped',
   'uid:prefix_changed': 'mapped',
+  /** ErNation has no embed block: a bookmark keeps the address and shows it (Task 11b, P8-R95 b). */
+  'block:embed': 'mapped',
+  'block:link_preview': 'mapped',
+  /** An empty media placeholder (no file, no address): nothing to lose (Task 11b, P8-R95 e). */
+  'block:empty_media': 'mapped',
   // Lost: a difference unless the target is trashed or gone in Notion.
   'relation:target_missing': 'dropped',
   'mention:unmigrated': 'dropped',
   'file:too_large': 'dropped',
   'file:failed': 'dropped',
-  'block:empty_media': 'dropped',
   'icon:insecure_url': 'dropped',
   'formula:unsupported': 'dropped',
   'content:cut': 'dropped',
@@ -76,6 +85,22 @@ export const REPORT_KEYS = {
   'item:restored': 'dropped',
   /** A comment thread Notion no longer lists (deleted or resolved) stays open in ErNation. */
   'thread:gone': 'dropped',
+  // Task 11 review round 1 (P8-R99): every extract warning has a class, and a formula blanked because
+  // it reads a property that goes has its own key (never accepted under that property's key).
+  /** A formula kept without its expression: it reads a property the import does not keep. */
+  'formula:reads_dropped': 'dropped',
+  /** A row the extract skipped (Notion gave it an id that is no id). */
+  'row:bad_id': 'dropped',
+  /** A `child_database` block Notion would not serve (not shared, or a linked view with no override). */
+  'database:linked_without_override': 'dropped',
+  /** A property item the client refused to ask for (an id that decodes to a separator). */
+  path_refused: 'dropped',
+  /** A media block in a payload type the import does not know: its file is lost, never acceptable (P8-R103). */
+  'block:media_unknown': 'dropped',
+  /** A linked database over several data sources, only some of them held by an extracted original (P8-R103). */
+  'database:partial_copy': 'dropped',
+  /** A page whose comments the cutover sweep could not read (retried by the next run, P8-R103). */
+  'comment:sweep_failed': 'dropped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

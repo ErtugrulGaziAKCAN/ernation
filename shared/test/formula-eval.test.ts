@@ -84,6 +84,12 @@ describe('formula evaluation', () => {
     expect(run('let(x, 1, let(x, x + 1, x * 10))')).toEqual(n(20));
   });
 
+  it('let takes several name/value pairs, as lets does (Notion accepts both spellings)', () => {
+    expect(run('let(a, 1, b, a + 1, a + b)')).toEqual(n(3));
+    expect(compileFormula('let(a, 1, b, a + b)', env, registry)).toMatchObject({ ok: false, error: { code: 'syntax' } });
+    expect(compileFormula('let(a, 1, 2, 3, a)', env, registry)).toMatchObject({ ok: false, error: { code: 'syntax' } });
+  });
+
   it('map binds current and index', () => {
     expect(run('[1, 2, 3].map(current * index)')).toEqual(list(n(0), n(2), n(6)));
     expect(run('map([[1, 2], [3]], current.map(current + index))')).toEqual(list(list(n(1), n(3)), list(n(3))));

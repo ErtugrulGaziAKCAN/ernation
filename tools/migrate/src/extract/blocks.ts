@@ -49,11 +49,18 @@ export function childObjects(tree: NotionBlockTree[], overrides: Inventory['over
   return out;
 }
 
-/** Ids of the blocks a comment can sit on: text, captions and table cells that are not empty (F21). */
+/**
+ * Blocks without text a comment can sit on all the same (review 11): media, bookmarks, embeds, link
+ * previews, equations and dividers. Containers (column lists, columns), sub-pages and databases (their
+ * own page-level read) and structure blocks are not asked.
+ */
+const COMMENTABLE_WITHOUT_TEXT: ReadonlySet<string> = new Set(['image', 'video', 'audio', 'file', 'pdf', 'bookmark', 'embed', 'link_preview', 'equation', 'divider']);
+
+/** Ids of the blocks a comment can sit on: text, captions and table cells that are not empty (F21), and the blocks without text that hold comments too. */
 export function richTextBlockIds(tree: NotionBlockTree[]): string[] {
   const out: string[] = [];
   eachBlock(tree, (b) => {
-    if (hasRichText(b)) out.push(b.id);
+    if (hasRichText(b) || COMMENTABLE_WITHOUT_TEXT.has(b.type)) out.push(b.id);
   });
   return out;
 }

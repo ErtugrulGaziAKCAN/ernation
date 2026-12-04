@@ -32,8 +32,8 @@ export const REPORT_KINDS = {
   'block:transcription': 'unsupported',
   'block:tab': 'unsupported',
   'block:form': 'unsupported',
-  'block:embed': 'unsupported',
-  'block:link_preview': 'unsupported',
+  'block:embed': 'mapped',
+  'block:link_preview': 'mapped',
   'block:synced_link': 'unsupported',
   'block:template': 'unsupported',
   'code:language': 'unsupported',
@@ -41,7 +41,8 @@ export const REPORT_KINDS = {
   'icon:custom_emoji': 'unsupported',
   'cover:notion_gallery': 'unsupported',
   'icon:emoji_fallback': 'mapped',
-  'block:empty_media': 'dropped',
+  'block:empty_media': 'mapped',
+  'block:media_unknown': 'dropped',
   'mention:unmigrated': 'dropped',
   'icon:insecure_url': 'dropped',
   'comment:cut': 'dropped',
@@ -68,6 +69,8 @@ export type ReportItem = { kind: 'unsupported' | 'dropped' | 'mapped' | 'manual'
 export type TransformBase = {
   people: ReadonlyMap<string, string>;
   migrated: ReadonlySet<string>;
+  /** A linked database's id → the page holding its linked view. */
+  aliases?: ReadonlyMap<string, string>;
   origin: string;
   tz: string;
   report: { add(item: ReportItem): void };
@@ -90,6 +93,7 @@ export function richTextRefs(ctx: RichTextCtx, object = ctx.pageId): RichTextRef
   return {
     user: (id) => ctx.people.get(id) ?? null,
     page: (id) => ctx.migrated.has(id),
+    resolve: (id) => ctx.aliases?.get(id) ?? id,
     origin: ctx.origin,
     tz: ctx.tz,
     lost: (kind, id) => (kind === 'link' ? report(ctx, 'link:unsafe', object) : report(ctx, 'mention:unmigrated', ctx.pageId, id)),

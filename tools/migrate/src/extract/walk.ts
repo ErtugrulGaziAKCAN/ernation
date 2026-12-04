@@ -264,6 +264,8 @@ export class Walk {
   readonly started: string;
   readonly queue: { kind: 'page' | 'database'; id: string; via: 'root' | 'block' }[] = [];
   readonly rows: RowBlocks[] = [];
+  /** The rows in `rows` (a linked copy lists them again). */
+  readonly rowIds = new Set<string>();
   /** Every block id in the trees this run holds, and the synced references among them (I3). */
   readonly blockIds = new Set<string>();
   readonly syncedRefs: { page: string; block: string; original: string }[] = [];

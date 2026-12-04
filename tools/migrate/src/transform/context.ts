@@ -67,6 +67,8 @@ export type TransformCtx = {
   people: Map<string, string>;
   /** Page, database and row ids in the extract. */
   migrated: Set<string>;
+  /** A Notion linked database's id → the ErNation page that holds its linked view (links and mentions of it go there). */
+  aliases?: Map<string, string>;
   /** Every data source of the extract (indexDataSources). */
   dataSources: Map<string, DataSourceIndex>;
   /** Notion option id → ErNation option id (F2), filled by transformSchema. */
@@ -86,6 +88,7 @@ export function createTransformCtx(o: { origin: string } & Partial<Omit<Transfor
   return {
     people: o.people ?? new Map(),
     migrated: o.migrated ?? new Set(),
+    ...(o.aliases ? { aliases: o.aliases } : {}),
     dataSources: o.dataSources ?? new Map(),
     options: o.options ?? new Map(),
     files: o.files ?? new Map(),

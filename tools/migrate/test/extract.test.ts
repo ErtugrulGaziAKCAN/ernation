@@ -11,7 +11,7 @@ import { Ledger } from '../src/ledger';
 import type { NotionBlockTree, NotionComment, NotionPage, NotionPropertyItemList } from '../src/notion/types';
 import { runDir } from '../src/run-dir';
 import { fakeNotion, line, type FakeNotion, type Req } from './fake-notion';
-import { IDS, IMAGE_BYTES, IMAGE_URL, inventory, PROP, RELATED, text, workspace } from './fixtures/workspace';
+import { id, IDS, IMAGE_BYTES, IMAGE_URL, inventory, PROP, RELATED, text, workspace } from './fixtures/workspace';
 
 // Plan 8 Task 7: the resumable extract over an invented workspace served by an in-memory Notion.
 // Nothing here reaches api.notion.com or a real file host.
@@ -200,22 +200,37 @@ describe('extract', () => {
     // Page-level for every page and row; block-level for text blocks of plain pages.
     for (const p of [IDS.root, IDS.child, IDS.nested, IDS.private, IDS.row1, IDS.row2, IDS.row3]) expect(targets).toContain(p);
     for (const b of [IDS.toggleText, IDS.innerText1, IDS.syncedText, IDS.tableRow1, IDS.childText, IDS.privateText]) expect(targets).toContain(b);
-    // No comment call for blocks without text (columns, an image without a caption).
+    // No comment call for a column list; an image without a caption can hold a comment (review 11).
     expect(targets).not.toContain(IDS.columns);
-    expect(targets).not.toContain(IDS.image);
+    expect(targets).toContain(IDS.image);
     for (const b of rowBlocks) expect(targets).not.toContain(b);
     const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string }[];
     expect(notes.filter((n) => n.key === 'comment:block_unscanned').map((n) => n.id)).toEqual([IDS.database]);
     expect(capped.commentCalls).toBe(targets.length);
 
-    // `all` scans the row blocks too.
+    // `all` (the default since Task 11b, P8-R95 g: every block comment is read) scans the row blocks too.
     await rm(dir, { recursive: true, force: true });
     dir = runDir('r', base);
     const all = fakeNotion(workspace());
-    await run(all, { config: { blockComments: 'all' } });
+    await run(all);
     for (const b of rowBlocks) expect(commentTargets(all.log)).toContain(b);
     const allNotes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string }[];
     expect(allNotes).toEqual([]);
+  });
+
+  // Review 12: a linked copy lists the same rows again; each row's blocks count once.
+  it('the block-comment estimate counts each row once when a linked copy lists the same rows', async () => {
+    const ws = workspace();
+    const LINKED = id(0x370);
+    ws.dataSources.get(IDS.dataSource)!.parent = { type: 'database_id', database_id: IDS.database };
+    ws.databases.set(LINKED, { ...ws.databases.get(IDS.database)!, id: LINKED, title: text('Kopya'), data_sources: [{ id: IDS.dataSource, name: 'Görevler' }] });
+    ws.blocks.set(LINKED, { object: 'block', id: LINKED, type: 'child_database', has_children: false, created_time: '2026-11-20T10:00:00.000Z', last_edited_time: '2026-11-20T10:00:00.000Z', in_trash: false, child_database: { title: 'Kopya' }, parent: { type: 'block_id', block_id: IDS.root } });
+    ws.children.set(IDS.root, [...ws.children.get(IDS.root)!, LINKED]);
+    const fake = fakeNotion(ws);
+    await run(fake, { config: { blockComments: 'auto', blockCommentCallCap: 1 } });
+    const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string; detail?: string }[];
+    const unscanned = notes.filter((n) => n.key === 'comment:block_unscanned');
+    expect(unscanned.map((n) => n.detail)).toEqual(['4 çağrı tahmini; blockComments auto']);
   });
 
   it('a row block comment is merged with the row page comments', async () => {
@@ -329,6 +344,32 @@ describe('extract', () => {
     const rest = fakeNotion(workspace(), { viewsEndpoint: true });
     await run(rest, { inventory: inv });
     expect(await read('views', IDS.database)).toMatchObject({ source: 'rest', views: [{ object: 'view', name: 'Tablo', type: 'table' }] });
+  });
+
+  // Task 11b (P8-R95 d): the rehearsal's views list answered every view as `{ object, id }`; each
+  // such partial view is read whole with `GET /v1/views/:id` (one call per view).
+  it('a view the list answers partially is read whole by its id', async () => {
+    const ws = workspace();
+    const listed = ws.views.get(IDS.database)!;
+    const fake = fakeNotion(ws, { viewsEndpoint: true, partialViews: true });
+    await run(fake);
+    expect(await read('views', IDS.database)).toMatchObject({ source: 'rest', views: listed.map((v) => ({ id: (v as { id: string }).id, type: (v as { type: string }).type })) });
+    expect(fake.log.filter((r) => r.path.startsWith('/v1/views/')).map((r) => r.path)).toEqual(listed.map((v) => `/v1/views/${(v as { id: string }).id}`));
+  });
+
+  // Review 13: a run whose cached views are references (an older extract) reads them again even
+  // when the database itself did not change.
+  it('cached views that are references are read again on the next extract of the same run', async () => {
+    const ws = workspace();
+    const fake = fakeNotion(ws, { viewsEndpoint: true });
+    await run(fake);
+    const path = join(dir, 'extract', 'views', `${IDS.database}.json`);
+    const cached = JSON.parse(await readFile(path, 'utf8')) as { views: { id: string }[] };
+    await writeFile(path, JSON.stringify({ ...cached, views: cached.views.map((v) => ({ object: 'view', id: v.id })) }));
+    const before = fake.log.filter((r) => r.path === '/v1/views').length;
+    await run(fake, { now: '2026-11-26T12:00:00.000Z' });
+    expect(fake.log.filter((r) => r.path === '/v1/views').length).toBe(before + 1);
+    expect(await read('views', IDS.database)).toMatchObject({ views: [{ type: 'table' }] });
   });
 
   it('the Notion token never reaches the file host and no write request is made', async () => {

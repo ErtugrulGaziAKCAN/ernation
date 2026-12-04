@@ -158,6 +158,7 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/import/status', READ],
   ['GET', '/api/import/manifest', READ],
   ['GET', '/api/import/values/:dbId', READ],
+  ['POST', '/api/import/notion', READ], // P8-R103: the import key's read-back in Notion's shape
   ['POST', '/api/import/settle/:dbId', WRITE],
   ['POST', '/api/import/users', NONE],
   ['POST', '/api/import/batch', NONE],

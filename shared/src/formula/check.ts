@@ -309,10 +309,13 @@ class Checker {
     this.viaEntry(pathKey(path), path, 'title');
   }
 
-  /** `let(name, value, body)` and `lets(n1, v1, …, body)`; each value sees the names before it. */
+  /**
+   * `let(name, value, body)` and `lets(n1, v1, …, body)`; each value sees the names before it.
+   * Notion runs `let` with several pairs too (the two spellings are one function there).
+   */
   private let(n: Node & { k: 'call' }, scope: Scope): Typed {
     const { args } = n;
-    if (n.method || args.length < 3 || args.length % 2 === 0 || (n.name === 'let' && args.length !== 3)) {
+    if (n.method || args.length < 3 || args.length % 2 === 0) {
       this.fail({ code: 'syntax', params: { at: n.start } });
       return this.checkAll(args.filter((a) => a.k !== 'ident'), scope);
     }

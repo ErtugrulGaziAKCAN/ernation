@@ -15,7 +15,8 @@ import { notionColor, plainText, report, safeHref, transformRichText, type Notio
 export type NotionBlockTree = { object?: 'block'; id: string; type: string; has_children?: boolean; children: NotionBlockTree[] };
 
 /** Task 7's `Inventory['overrides']`: what the user decided for a block the API cannot read. */
-export type BlockOverrides = Readonly<Record<string, { type: 'linked_view'; data_source_id: string; view?: object } | { type: 'bookmark'; url: string } | { type: 'drop' }>>;
+/** `data_source_ids`: a linked database over several data sources: one linked view per data source (P8-R99). */
+export type BlockOverrides = Readonly<Record<string, { type: 'linked_view'; data_source_id: string; data_source_ids?: string[]; view?: object } | { type: 'bookmark'; url: string } | { type: 'drop' }>>;
 
 /**
  * What transformBlocks reads besides Task 8's TransformCtx (a TransformCtx is a RichTextCtx with
@@ -134,8 +135,11 @@ class Walk {
       report(this.ctx, 'block:button', b.id, 'button');
       return [this.warning(id, 'button', children, label ? ` Düğmenin adı: «${label}».` : '')];
     }
-    report(this.ctx, Object.hasOwn(UNSUPPORTED, b.type) ? UNSUPPORTED[b.type]! : 'block:unsupported', b.id, b.type);
-    return [this.warning(id, b.type, children)];
+    // The API names what it cannot give in `unsupported.block_type` (a Google Drive block is `drive`).
+    const inner = b.type === 'unsupported' ? str(payloadOf(b).block_type) : '';
+    const type = inner !== '' && inner !== 'unsupported' ? inner : b.type;
+    report(this.ctx, Object.hasOwn(UNSUPPORTED, type) && type !== 'button' ? UNSUPPORTED[type]! : 'block:unsupported', b.id, type);
+    return [this.warning(id, type, children)];
   }
 
   private override(b: NotionBlockTree, id: string): Block[] | null {
@@ -143,23 +147,37 @@ class Walk {
     if (!o) return null;
     if (o.type === 'drop') return [];
     if (o.type === 'bookmark') return [mk('bookmark', id, { url: this.webUrl(o.url, b.id) })];
-    const database = this.ctx.dataSources.get(o.data_source_id)?.databaseId;
-    if (!database) {
-      report(this.ctx, 'block:unsupported', b.id, 'linked_view');
-      return [this.warning(id, 'linked_view', [])];
+    const sources = o.data_source_ids && o.data_source_ids.length > 0 ? o.data_source_ids : [o.data_source_id];
+    const out: Block[] = [];
+    for (const [n, ds] of sources.entries()) {
+      // The first data source keeps the block's id; another one gets an id of its own, stable per source.
+      const blockId = n === 0 ? id : uuidv5(`${id}:source:${ds}`);
+      const database = this.ctx.dataSources.get(ds)?.databaseId;
+      if (!database) {
+        report(this.ctx, 'block:unsupported', b.id, 'linked_view');
+        out.push(this.warning(blockId, 'linked_view', []));
+        continue;
+      }
+      if (this.linked >= MAX_LINKED_VIEWS_ON_PAGE) {
+        report(this.ctx, 'linked_view:cut', b.id, 'page');
+        out.push(this.warning(blockId, 'linked_view', []));
+        continue;
+      }
+      this.linked++;
+      const linkId = linkedViewId(this.ctx.pageId, blockId);
+      const listed = this.ctx.views && Object.hasOwn(this.ctx.views, b.id) ? this.ctx.views[b.id] : undefined;
+      const all = listed ?? (o.view ? [o.view] : null);
+      // Views that name a data source go with it; with several sources, one naming none goes with the first.
+      const defs = all === null || sources.length === 1 ? all : all.filter((v) => {
+        const named = (v as { data_source_id?: unknown }).data_source_id;
+        return typeof named === 'string' ? named.toLowerCase().replace(/-/g, '') === ds.toLowerCase().replace(/-/g, '') : n === 0;
+      });
+      const fitted = fitViewSet(this.ctx.viewsOf(defs, database));
+      if (fitted.cut) report(this.ctx, 'linked_view:cut', b.id, 'views');
+      this.linkedViews.push({ kind: 'linked_view', id: linkId, host: this.ctx.pageId, block: blockId, database, views: fitted.views, hash: '' });
+      out.push(mk('database', blockId, { databaseId: database, linkId }));
     }
-    if (this.linked >= MAX_LINKED_VIEWS_ON_PAGE) {
-      report(this.ctx, 'linked_view:cut', b.id, 'page');
-      return [this.warning(id, 'linked_view', [])];
-    }
-    this.linked++;
-    const linkId = linkedViewId(this.ctx.pageId, id);
-    const listed = this.ctx.views && Object.hasOwn(this.ctx.views, b.id) ? this.ctx.views[b.id] : undefined;
-    const defs = listed ?? (o.view ? [o.view] : null);
-    const fitted = fitViewSet(this.ctx.viewsOf(defs, database));
-    if (fitted.cut) report(this.ctx, 'linked_view:cut', b.id, 'views');
-    this.linkedViews.push({ kind: 'linked_view', id: linkId, host: this.ctx.pageId, block: id, database, views: fitted.views, hash: '' });
-    return [mk('database', id, { databaseId: database, linkId })];
+    return out;
   }
 
   /** An http(s) address a bookmark keeps, else '' — reported `link:unsafe` when an address was there. */
@@ -180,11 +198,23 @@ class Walk {
 
   private media(type: BlockType, b: NotionBlockTree, id: string): Block[] {
     const p = payloadOf(b);
-    const source = str(p.type) === 'file' ? str(obj(p.file).url) : str(p.type) === 'external' ? str(obj(p.external).url).trim() : '';
-    const url = str(p.type) === 'file' ? (source ? `ernfile:${fileSourceKey(source)}` : '') : isWebUrl(source) ? source : '';
-    if (url === '') {
+    const kind = str(p.type);
+    if (kind !== 'file' && kind !== 'external') {
+      // A payload type the import does not know (review 6): its file is not carried, never "empty".
+      report(this.ctx, 'block:media_unknown', b.id, `${b.type}:${kind || '?'}`);
+      return [this.warning(id, b.type, [])];
+    }
+    const source = kind === 'file' ? str(obj(p.file).url) : str(obj(p.external).url).trim();
+    if (source === '') {
+      // An empty placeholder: no file and no address, nothing to lose (P8-R95 e).
       report(this.ctx, 'block:empty_media', b.id, b.type);
       return [];
+    }
+    const url = kind === 'file' ? `ernfile:${fileSourceKey(source)}` : isWebUrl(source) ? source : '';
+    if (url === '') {
+      // An address the import refuses: lost, so loud (review 6).
+      report(this.ctx, 'link:unsafe', b.id);
+      return [this.warning(id, b.type, [])];
     }
     return [mk(type, id, { url, name: str(p.name) || fileName(source), caption: plainText(p.caption as NotionRichTextItem[]) })];
   }
@@ -262,7 +292,7 @@ class Walk {
   private pageLink(b: NotionBlockTree, id: string, ids: (n: string) => string, inCopy: boolean): Block[] {
     const p = payloadOf(b);
     const target = str(p.page_id || p.database_id).toLowerCase();
-    if (target !== '' && this.ctx.migrated.has(target)) return [mk('pageLink', id, { pageId: target, label: '' })];
+    if (target !== '' && this.ctx.migrated.has(target)) return [mk('pageLink', id, { pageId: this.ctx.aliases?.get(target) ?? target, label: '' })];
     if (target === '') return this.unsupported(b, id, ids, inCopy);
     report(this.ctx, 'mention:unmigrated', b.id, target);
     const href = `https://www.notion.so/${target.replace(/-/g, '')}`;
@@ -318,6 +348,11 @@ class Walk {
         return this.bookmark(b, id, str(p.url));
       case 'embed':
       case 'link_preview':
+        if (str(p.url).trim() === '') {
+          // An empty placeholder: nothing to keep but its caption.
+          report(this.ctx, 'block:empty_media', b.id, b.type);
+          return this.bookmark(b, id, '').slice(1);
+        }
         report(this.ctx, b.type === 'embed' ? 'block:embed' : 'block:link_preview', b.id);
         return this.bookmark(b, id, str(p.url));
       case 'child_page':
