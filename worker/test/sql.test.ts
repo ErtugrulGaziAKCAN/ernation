@@ -2,7 +2,9 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runSql, SentKeys } from '../src/databases/sql';
-import { splitSql, type SqlTestConfig } from '../src/sql/runner';
+import { splitSql, type SqlCall } from '../src/sql/runner';
+import { SQL_RPC_VERSION } from '../src/sql/shared';
+import type { SqlRunner as TestSqlRunner, SqlTestConfig } from './sql-entry';
 import { SQL_MAX_ROWS, SQL_MAX_TABLE_BYTES, tableText } from '../src/sql/shared';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Caller } from '../src/databases/stub';
@@ -20,7 +22,13 @@ let bea: Who;
 let ts = '';
 const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
 /** The caller's runner, in the separate `ernation-sql` Worker (P7-R110): read and changed through its test RPCs. */
-const runnerOf = (who: Who) => e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${who.id}`));
+const runnerOf = (who: Who) => {
+  // The tests' runner (test/sql-entry.ts): the production class plus `diagnostics` and `configure`.
+  const ns = e.SQL_RUNNER as unknown as DurableObjectNamespace<TestSqlRunner>;
+  return ns.get(ns.idFromName(`sql:${who.id}`));
+};
+/** A call as the Workspace DO makes it (review round 4 S5: versioned). */
+const call = (sql: string, params: unknown[] = [], v = SQL_RPC_VERSION) => ({ v, keys: [], tables: [], sql, params });
 const diag = (who: Who = ali) => runnerOf(who).diagnostics();
 const configure = (c: SqlTestConfig, who: Who = ali) => runnerOf(who).configure(c);
 const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
@@ -243,7 +251,7 @@ describe('SQL mode', () => {
             idFromName: (n: string) => real.idFromName(n),
             get: (id: DurableObjectId) => {
               const stub = real.get(id);
-              return { run: (keys: string[], tables: (string | null)[], q: string, p: unknown[]) => (seen.push(tables.map((t) => (t === null ? null : 'table'))), stub.run(keys, tables, q, p)) };
+              return { run: (c: SqlCall) => (seen.push(c.tables.map((t) => (t === null ? null : 'table'))), stub.run(c)) };
             },
           } as never,
         };
@@ -291,7 +299,7 @@ describe('SQL mode', () => {
     const runner = e.SQL_RUNNER.get(e.SQL_RUNNER.idFromName(`sql:${ali.id}`));
     // 700,000 'ğ': 700 K characters, 1.4 MB of UTF-8; three of them pass 2 MB in bytes (not in characters).
     const table = (i: number) => tableText({ name: `collection://x${i}`, create: `CREATE TABLE "collection://x${i}" (a)`, columns: 1 }, [['ğ'.repeat(350_000)]]);
-    const out = JSON.parse(await runner.run([1, 2, 3].map((i) => `big-${i}-${crypto.randomUUID()}`), [1, 2, 3].map(table), 'SELECT 1', []));
+    const out = JSON.parse(await runner.run({ v: SQL_RPC_VERSION, keys: [1, 2, 3].map((i) => `big-${i}-${crypto.randomUUID()}`), tables: [1, 2, 3].map(table), sql: 'SELECT 1', params: [] }));
     expect(out.error).toMatchObject({ code: 'sql_too_large', max: SQL_MAX_TABLE_BYTES });
     expect(SQL_MAX_TABLE_BYTES).toBe(2_000_000);
   });
@@ -332,7 +340,7 @@ describe('SQL mode', () => {
     const trap = `SELECT printf('%.*c', 999999, 'a') GLOB '*[${'b'.repeat(1990)}]'`;
     // On a cold isolate both runners (two callers, one isolate) wait for the same load: the first
     // traps, the second must not run on what it left. Called directly, so both are in flight at once.
-    const [a, b] = await Promise.all([runnerOf(ali).run([], [], trap, []), runnerOf(bea).run([], [], 'SELECT 2 + 2', [])]);
+    const [a, b] = await Promise.all([runnerOf(ali).run(call(trap)), runnerOf(bea).run(call('SELECT 2 + 2'))]);
     expect(JSON.parse(a)).toEqual({ error: { code: 'sql_timeout' } });
     expect(JSON.parse(b)).toEqual({ columns: ['2 + 2'], rows: [[4]], has_more: false });
     // Two loads: the cold one the trap broke, and a fresh one for the call that waited (R2: one load means it ran on the broken one).
@@ -346,6 +354,40 @@ describe('SQL mode', () => {
     // The queue is not stuck: the next call (another caller's runner in the same isolate too) loads and answers.
     expect((await answer(bea, [fx.gorevler], 'SELECT 3')).rows).toEqual([[3]]);
     expect((await diag()).loads).toBe(before + 1);
+  });
+
+  it('a malloc that answers 0 is sql_too_large, never a write at address 0, and the instance stays whole (S2)', async () => {
+    await answer(ali, [fx.gorevler], 'SELECT 1');
+    const before = (await diag()).loads;
+    const big = { status: 413, code: 'sql_too_large' };
+    try {
+      // prepare's statement text (stringToNewUTF8) and its 4-byte out-pointer (_malloc).
+      await configure({ zeroMalloc: 'string' });
+      expect(await sql(ali, [fx.gorevler], 'SELECT 1')).toMatchObject(big);
+      await configure({ zeroMalloc: 'malloc' });
+      expect(await sql(ali, [fx.gorevler], 'SELECT 1')).toMatchObject(big);
+      // An override's result buffer (resultText): the statement prepares, the result cannot be stored.
+      await configure({ zeroMalloc: 'result' });
+      expect(await sql(ali, [fx.gorevler], "SELECT trim('  abcdefghijklmnop  ')")).toMatchObject({ ...big, params: { max: 1_000_000 } });
+    } finally {
+      await configure({ zeroMalloc: null });
+    }
+    // The same instance answers afterwards: nothing was written at address 0, nothing reloaded.
+    expect((await answer(ali, [fx.gorevler], "SELECT trim('  a  '), count(*) FROM " + T(fx.gorevler))).rows).toEqual([['a', 3]]);
+    expect((await diag()).loads).toBe(before);
+  });
+
+  it('at most 2 SQL calls are in flight per Workspace DO; the third is 429 sql_busy with Retry-After, before its snapshot (S3)', async () => {
+    const slow = 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c';
+    // Three calls in one DO turn (as an agent's parallel tool calls arrive while the first ones wait on the runner).
+    const answers = await runInDurableObject(ws(), (inst: Workspace) =>
+      Promise.all([ali, bea, ali].map((who) => inst.sql(callerOf(who), [fx.gorevler], slow, [], { levels: ['view'], origin: ORIGIN }))),
+    );
+    expect(answers.slice(0, 2)).toMatchObject([{ code: 'sql_timeout' }, { code: 'sql_timeout' }]);
+    expect(answers[2]).toMatchObject({ ok: false, status: 429, code: 'sql_busy', params: { seconds: 1 }, headers: { 'Retry-After': '1' } });
+    // Refused before the snapshot: no table was built for it, and the next call answers.
+    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.sqlInFlight)).toBe(0);
+    expect((await answer(ali, [fx.gorevler], 'SELECT 5')).rows).toEqual([[5]]);
   });
 
   it('the answer signs the file addresses of its tables at answer time; a made-up address stays unsigned (N8)', async () => {
@@ -552,11 +594,27 @@ describe('the ernation-sql Worker (P7-R110)', () => {
     expect(Object.keys(main)).not.toContain('SqlRunner');
   });
 
-  it('its test hooks answer only with SQL_TEST_HOOKS (set by the tests\' Miniflare)', async () => {
-    await answer(ali, [fx.gorevler], 'SELECT 1');
-    expect((await diag()).loads).toBeGreaterThan(0);
-    const { testHooksOn } = await import('../src/sql/runner');
-    expect([testHooksOn({ SQL_TEST_HOOKS: '1' }), testHooksOn({}), testHooksOn({ SQL_TEST_HOOKS: 'yes' }), testHooksOn(undefined)]).toEqual([true, false, false, false]);
+  it('the deployed SqlRunner has no test methods, and no binding or variable adds them (S1)', async () => {
+    const { SqlRunner } = await import('../src/sql/runner');
+    // Only `run` is an RPC method of the production class; the tests' subclass adds the others.
+    expect(Object.getOwnPropertyNames(SqlRunner.prototype).sort()).toEqual(['constructor', 'run']);
+    const entry = await import('../src/sql/index');
+    expect(entry.SqlRunner).toBe(SqlRunner);
+    // Not inherited either, so no binding or variable can switch them on: they do not exist there.
+    expect('diagnostics' in SqlRunner.prototype || 'configure' in SqlRunner.prototype).toBe(false);
+    // The tests' subclass has them.
+    expect(typeof (await diag()).loads).toBe('number');
+  });
+
+  it('a call of another RPC version is refused clearly (S5)', async () => {
+    const r = JSON.parse(await runnerOf(ali).run(call('SELECT 1', [], SQL_RPC_VERSION + 1)));
+    expect(r.error.code).toBe('sql_unavailable');
+    expect(r.error.message).toContain(`version ${SQL_RPC_VERSION + 1}`);
+    expect(r.error.message).toContain(`speaks ${SQL_RPC_VERSION}`);
+    // The positional call of an older main Worker (no `v`) is refused the same way.
+    const old = JSON.parse(await (runnerOf(ali).run as unknown as (...a: unknown[]) => Promise<string>)([], [], 'SELECT 1', []));
+    expect(old.error.code).toBe('sql_unavailable');
+    expect(JSON.parse(await runnerOf(ali).run(call('SELECT 1'))).rows).toEqual([[1]]);
   });
 });
 

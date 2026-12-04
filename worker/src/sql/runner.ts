@@ -9,6 +9,7 @@ import {
   type SqlAnswer,
   type SqlRefusal,
   type SqlTable,
+  SQL_RPC_VERSION,
 } from './shared';
 
 /**
@@ -238,7 +239,7 @@ let loads = 0;
  * overrides made (objects, bytes).
  */
 const stats = { lastRunMs: 0, columnReads: 0, overrideObjects: 0, overrideBytes: 0 };
-/** Test hooks (`SqlRunner.configure`, only with SQL_TEST_HOOKS): the next instantiation fails. */
+/** Test hooks (set only by the tests' subclass, worker/test/sql-entry.ts): the next instantiation fails. */
 const hooks = { failNextInstantiate: false };
 
 /** Drops the current instance: the next call loads a fresh one (after a fuel trap, a big memory, a failed check). */
@@ -982,87 +983,67 @@ function execute(e: Engine, tables: SqlTable[], query: string, params: unknown[]
   }
 }
 
-/** The `ernation-sql` Worker's bindings (worker/wrangler.sql.jsonc): `SQL_TEST_HOOKS` is set only by the tests' Miniflare. */
-export type SqlEnv = { SQL_TEST_HOOKS?: string };
-
-/** Whether the tests' hooks (`diagnostics`, `configure`) answer: only with SQL_TEST_HOOKS = '1' (never in wrangler.sql.jsonc). */
-export const testHooksOn = (env: SqlEnv | undefined): boolean => env?.SQL_TEST_HOOKS === '1';
-
-/** What the tests read of the isolate (`SqlRunner.diagnostics`). */
-export type SqlDiagnostics = {
-  loads: number;
-  lastRunMs: number;
-  columnReads: number;
-  overrideObjects: number;
-  overrideBytes: number;
-  cachedKeys: string[];
-  memoryBytes: number;
-  databaseSize: number;
-  storedTables: string[];
+/**
+ * The isolate's state for the tests' subclass (worker/test/sql-entry.ts, bundled only by
+ * vitest.config.ts; review round 4 S1): the production class has no test methods, and no binding or
+ * variable gives it any. Plain module access, never reachable over RPC.
+ */
+export const sqlInternals = {
+  layout: sqlLayout,
+  limits: sqlLimits,
+  stats,
+  hooks,
+  loads: () => loads,
+  cachedKeys: () => [...tableCache.keys()],
+  clearTables: () => {
+    tableCache.clear();
+    cachedBytes = 0;
+  },
+  dropEngine,
+  /** The current instance's sql.js module (a test patches its malloc), or null. */
+  engine: async (): Promise<SqlJs | null> => (engine ? (await engine).sql : null),
+  memoryBytes: async (): Promise<number> => (engine ? (await engine).mem.buffer.byteLength : 0),
+  exclusive,
 };
 
-/** What the tests may change (`SqlRunner.configure`). */
-export type SqlTestConfig = { progress?: number; version?: string; recycleBytes?: number; dropEngine?: boolean; clearTables?: boolean; failNextInstantiate?: boolean };
+/** One call from the Workspace DO (review round 4 S5): `v` is SQL_RPC_VERSION of the main Worker that sent it. */
+export type SqlCall = { v: number; keys: string[]; tables: (string | null)[]; sql: string; params: unknown[] };
 
-export class SqlRunner extends DurableObject<SqlEnv> {
-  /** The layout, limits and engine hooks of the Node benches (the tests use `configure`). */
+export class SqlRunner extends DurableObject {
+  /** The Node benches' hooks (module state; static methods are not reachable over RPC). */
   static readonly layout = sqlLayout;
   static readonly limits = sqlLimits;
   static dropEngine(): void {
     dropEngine();
   }
   static cachedKeys(): string[] {
-    return [...tableCache.keys()];
+    return sqlInternals.cachedKeys();
   }
   static loads(): number {
     return loads;
   }
   static clearTables(): void {
-    tableCache.clear();
-    cachedBytes = 0;
+    sqlInternals.clearTables();
   }
   /** The current instance's WebAssembly memory in bytes (0 when none is loaded; benches). */
   static async memoryBytes(): Promise<number> {
-    return engine ? (await engine).mem.buffer.byteLength : 0;
-  }
-
-  /** The tests' hooks answer only where SQL_TEST_HOOKS is set (the tests' Miniflare); nothing else can reach them. */
-  private testHooks(): void {
-    if (!testHooksOn(this.env)) throw new Error('sql: test hooks are off');
-  }
-
-  /** The isolate as the tests see it (P7-R110: the runner is another Worker, out of runInDurableObject's reach). */
-  async diagnostics(): Promise<SqlDiagnostics> {
-    this.testHooks();
-    const stored = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name NOT LIKE '\\_%' ESCAPE '\\'").toArray();
-    return {
-      loads, lastRunMs: stats.lastRunMs, columnReads: stats.columnReads, overrideObjects: stats.overrideObjects, overrideBytes: stats.overrideBytes,
-      cachedKeys: [...tableCache.keys()], memoryBytes: await SqlRunner.memoryBytes(), databaseSize: this.ctx.storage.sql.databaseSize,
-      storedTables: stored.map((r) => r.name),
-    };
-  }
-
-  /** Changes the layout, the recycle size or the engine for a test, between statements. */
-  async configure(c: SqlTestConfig): Promise<void> {
-    this.testHooks();
-    await exclusive(async () => {
-      if (c.progress !== undefined) sqlLayout.progress = c.progress;
-      if (c.version !== undefined) sqlLayout.version = c.version;
-      if (c.recycleBytes !== undefined) sqlLimits.recycleBytes = c.recycleBytes;
-      if (c.failNextInstantiate) hooks.failNextInstantiate = true;
-      if (c.clearTables) SqlRunner.clearTables();
-      if (c.dropEngine) dropEngine();
-    });
+    return sqlInternals.memoryBytes();
   }
 
   /**
-   * Runs `sql` with `params` over the tables `keys` name (P7-R96). `tables[i]`: table `keys[i]`'s
-   * text (`tableText`), or null when the Workspace DO expects this isolate to hold it. Answers
-   * JSON text: `{ missing: [keys] }` when a null one is not held (the Workspace DO sends them and
-   * calls again), `{ columns, rows, has_more }`, or `{ error: { code, message?, max? } }`. An
-   * exception (sql.js failed to load or a check failed) reaches the Workspace DO: `sql_timeout`.
+   * Runs `call.sql` with `call.params` over the tables `call.keys` name (P7-R96). `call.tables[i]`:
+   * table `keys[i]`'s text (`tableText`), or null when the Workspace DO expects this isolate to hold
+   * it. Answers JSON text: `{ missing: [keys] }` when a null one is not held (the Workspace DO sends
+   * them and calls again), `{ columns, rows, has_more }`, or `{ error: { code, message?, max? } }`.
+   * A call of another SQL_RPC_VERSION (a main Worker older or newer than this script: `ernation-sql`
+   * deploys first) is `sql_unavailable` with both versions named (S5). An exception (sql.js failed
+   * to load or a check failed) reaches the Workspace DO: `sql_timeout`.
    */
-  async run(keys: string[], tables: (string | null)[], sql: string, params: unknown[]): Promise<string> {
+  async run(call: SqlCall): Promise<string> {
+    if (call?.v !== SQL_RPC_VERSION) {
+      return JSON.stringify(refusal('sql_unavailable', `the main Worker speaks SQL RPC version ${String(call?.v)}; ernation-sql speaks ${SQL_RPC_VERSION}: deploy both`));
+    }
+    const { keys, tables, sql, params } = call;
     if (!Array.isArray(keys) || !Array.isArray(tables) || keys.length !== tables.length) throw new Error('sql: keys and tables differ');
     const texts: string[] = [];
     const missing: string[] = [];

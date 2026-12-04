@@ -12,7 +12,15 @@ export const SQL_MAX_TABLE_BYTES = 2_000_000;
 /** UTF-8 bytes of built tables kept per isolate, least recently used out first. */
 export const SQL_TABLE_CACHE_BYTES = 4_000_000;
 export type SqlAnswer = { columns: string[]; rows: unknown[][]; has_more: boolean };
-export type SqlRefusal = { error: { code: 'sql_invalid' | 'sql_read_only' | 'sql_timeout' | 'sql_too_large'; message?: string; max?: number } };
+export type SqlRefusal = { error: { code: 'sql_invalid' | 'sql_read_only' | 'sql_timeout' | 'sql_too_large' | 'sql_unavailable'; message?: string; max?: number } };
+/**
+ * The version of the call between the main Worker and `ernation-sql` (SqlRunner.run, review round 4
+ * S5). `ernation-sql` deploys first, so a new runner meets the previous main Worker until the main
+ * deploy lands: change the call, the table text or the caps compatibly (accept the old shape), and
+ * raise this only for a change that cannot be; the runner refuses another version with
+ * `sql_unavailable`, naming both.
+ */
+export const SQL_RPC_VERSION = 1;
 /**
  * One table as the Workspace DO builds it and the runner keeps it by key: JSON lines, the header
  * `{ name, create, columns }` and then one JSON array per row (`tableText`). The runner reads the

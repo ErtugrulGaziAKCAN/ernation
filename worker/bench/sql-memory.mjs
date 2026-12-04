@@ -59,14 +59,14 @@ function tables(prefix, count, bytes) {
 }
 
 gc();
-await runner.run([], [], 'SELECT 1', []);
+await runner.run({ v: 1, keys: [], tables: [], sql: 'SELECT 1', params: [] });
 gc();
 const base = { ...process.memoryUsage(), committed: v8.getHeapStatistics().total_heap_size };
 
 // A full cache from earlier calls: two other callers' tables (2 MB each), sent and kept.
 for (const p of ['a', 'b']) {
   const old = tables(p, 5, SQL_TABLE_CACHE_BYTES / 2);
-  await runner.run(old.map((_, i) => `old-${p}-${i}`), old.map(copy), 'SELECT 1', []);
+  await runner.run({ v: 1, keys: old.map((_, i) => `old-${p}-${i}`), tables: old.map(copy), sql: 'SELECT 1', params: [] });
 }
 // This call's tables, as the Workspace sends them (the cache then drops the oldest to stay at 4 MB).
 const mine = tables('t', 10, SQL_MAX_TABLE_BYTES).map(copy);
@@ -106,7 +106,7 @@ const cases = {
 for (const [name, [q, given]] of Object.entries(cases)) {
   gc();
   const before = await SqlRunner.memoryBytes();
-  const a = JSON.parse(await runner.run(keys, given ?? mine.map(() => null), q, []));
+  const a = JSON.parse(await runner.run({ v: 1, keys, tables: given ?? mine.map(() => null), sql: q, params: [] }));
   // An instance dropped in this step (a trap, a big memory) holds its memory, at most the 16 MB cap, until a GC.
   if ((await SqlRunner.memoryBytes()) === 0 && before > 0) dropped = 16 * 1048576;
   await note(name, a.error?.code ?? (a.missing ? 'missing' : `${a.rows?.length} rows${a.has_more ? ', has_more' : ''}`));

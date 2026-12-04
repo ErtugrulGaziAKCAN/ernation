@@ -12,7 +12,7 @@ import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type NotionWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
-import { runSql, SentKeys, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
+import { runSql, SentKeys, SQL_MAX_IN_FLIGHT, SQL_MAX_QUERY_CHARS, SQL_MAX_SOURCES } from './sql';
 import { SQL_MAX_PARAMS } from '../sql/shared';
 import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
@@ -924,6 +924,21 @@ export class Workspace extends DurableObject {
     if (!Array.isArray(dsIds) || dsIds.length === 0 || !Array.isArray(access?.levels) || access.levels.length !== dsIds.length) return refuse(400, 'invalid_request');
     if (dsIds.length > SQL_MAX_SOURCES) return refuse(400, 'sql_too_many_tables', { max: SQL_MAX_SOURCES });
     if (typeof query !== 'string' || query.length > SQL_MAX_QUERY_CHARS || !Array.isArray(params) || params.length > SQL_MAX_PARAMS) return refuse(400, 'invalid_request');
+    // At most SQL_MAX_IN_FLIGHT calls hold snapshots and tables at once (review round 4 S3): checked
+    // before the snapshot, so a burst of parallel calls cannot pile its tables up in this isolate.
+    if (this.sqlInFlight >= SQL_MAX_IN_FLIGHT) return { ...refuse(429, 'sql_busy', { seconds: 1 }), headers: { 'Retry-After': '1' } };
+    this.sqlInFlight++;
+    try {
+      return await this.sqlCall(by, dsIds, query, params, access);
+    } finally {
+      this.sqlInFlight--;
+    }
+  }
+
+  /** SQL calls between the cap check and their answer (`sql`). */
+  sqlInFlight = 0;
+
+  private async sqlCall(by: Caller, dsIds: string[], query: string, params: unknown[], access: { levels: Level[]; origin: string }): Promise<DbResult<string>> {
     const ids = [...new Set(dsIds)];
     const levels = ids.map((id) => access.levels[dsIds.indexOf(id)]!);
     const snapped = await this.lockFor(by, ids, async () => {

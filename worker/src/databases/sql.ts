@@ -2,7 +2,7 @@ import { sqlRows, sqlTable } from '@ernation/shared';
 import type { Env } from '../env';
 import type { SqlSnapshot } from './query';
 import { ok, refuse, type DbResult } from './result';
-import { SQL_MAX_TABLE_BYTES, tableText, utf8Bytes, type SqlRefusal } from '../sql/shared';
+import { SQL_MAX_TABLE_BYTES, SQL_RPC_VERSION, tableText, utf8Bytes, type SqlRefusal } from '../sql/shared';
 import type { Caller } from './stub';
 
 /**
@@ -15,6 +15,8 @@ import type { Caller } from './stub';
  */
 /** Data sources one query may name. */
 export const SQL_MAX_SOURCES = 10;
+/** SQL calls one Workspace DO serves at once; more answer 429 sql_busy (review round 4 S3). */
+export const SQL_MAX_IN_FLIGHT = 2;
 /** Characters of one query. */
 export const SQL_MAX_QUERY_CHARS = 20_000;
 /** Keys the Workspace DO remembers having sent (each names its caller): the table goes as a key only. */
@@ -115,13 +117,13 @@ export async function runSql(env: Env, by: Caller, snapshots: SqlSnapshot[], sen
   if (!tables.ok) return tables;
   let text: string;
   try {
-    text = await runner.run(keys, tables.value, query, params);
+    text = await runner.run({ v: SQL_RPC_VERSION, keys, tables: tables.value, sql: query, params });
     if (text.startsWith('{"missing":')) {
       const missing = new Set((JSON.parse(text) as { missing: string[] }).missing);
       sent.forget([...missing]);
       tables = tablesFor((i) => missing.has(keys[i]!));
       if (!tables.ok) return tables;
-      text = await runner.run(keys, tables.value, query, params);
+      text = await runner.run({ v: SQL_RPC_VERSION, keys, tables: tables.value, sql: query, params });
     }
   } catch (e) {
     sent.forget(keys);
@@ -134,5 +136,9 @@ export async function runSql(env: Env, by: Caller, snapshots: SqlSnapshot[], sen
   const { error } = JSON.parse(text) as SqlRefusal;
   if (error.code === 'sql_invalid') return refuse(400, 'sql_invalid', { message: error.message ?? '' });
   if (error.code === 'sql_too_large') return refuse(413, 'sql_too_large', { max: error.max ?? SQL_MAX_TABLE_BYTES });
+  if (error.code === 'sql_unavailable') {
+    console.error('SQL_RUNNER_VERSION', error.message ?? '');
+    return refuse(503, 'sql_unavailable');
+  }
   return error.code === 'sql_read_only' ? refuse(400, 'sql_read_only') : refuse(503, 'sql_timeout');
 }

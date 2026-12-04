@@ -178,6 +178,8 @@ export const ERRORS = {
   sql_timeout: 'SQL sorgusu çok uzun sürdü.',
   sql_too_many_tables: 'Bir sorguda en çok {max} veri kaynağı.',
   sql_too_large: 'SQL değeri, tabloları ya da yanıtı çok büyük (en çok {max} bayt); sorguyu daraltın.',
+  sql_busy: 'Aynı anda çok sayıda SQL sorgusu çalışıyor; {seconds} sn sonra yeniden deneyin.',
+  sql_unavailable: 'SQL kipi şu an kullanılamıyor (sürüm geçişi); biraz sonra yeniden deneyin.',
 
   // Version history
   version_not_found: 'Sürüm bulunamadı.',

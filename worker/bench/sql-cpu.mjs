@@ -165,7 +165,7 @@ new WebAssembly.Module(wasmBytes);
 const compileMs = (cpu() - t) / 1000;
 
 t = cpu();
-const firstAnswer = JSON.parse(await runner.run([], [], 'SELECT 1', []));
+const firstAnswer = JSON.parse(await runner.run({ v: 1, keys: [], tables: [], sql: 'SELECT 1', params: [] }));
 const loadMs = (cpu() - t) / 1000;
 if (firstAnswer.rows?.[0]?.[0] !== 1) throw new Error(`runner: ${JSON.stringify(firstAnswer)}`);
 
@@ -313,7 +313,7 @@ for (const [name, q] of Object.entries({
   const xs = [];
   for (let i = 0; i < 5; i++) {
     const t0 = cpu();
-    const a = JSON.parse(await runner.run([], [], q, []));
+    const a = JSON.parse(await runner.run({ v: 1, keys: [], tables: [], sql: q, params: [] }));
     xs.push((cpu() - t0) / 1000);
     if (a.error?.code !== 'sql_timeout' && a.error?.code !== 'sql_too_large') throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
     worst[name] = a.error.code;
@@ -332,7 +332,7 @@ for (const [name, q] of Object.entries({
   const xs = [];
   for (let i = 0; i < 5; i++) {
     const t0 = cpu();
-    const a = JSON.parse(await runner.run([], [], q, []));
+    const a = JSON.parse(await runner.run({ v: 1, keys: [], tables: [], sql: q, params: [] }));
     xs.push((cpu() - t0) / 1000);
     if (!a.rows) throw new Error(`${name}: ${JSON.stringify(a).slice(0, 200)}`);
   }

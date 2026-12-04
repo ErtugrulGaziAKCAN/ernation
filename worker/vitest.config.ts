@@ -9,11 +9,12 @@ const migrations = await readD1Migrations('./migrations');
 
 // The `ernation-sql` Worker (wrangler.sql.jsonc; review round 3 P7-R110): SqlRunner lives in its own
 // script, which the main Worker binds by `script_name`. The tests run it as an auxiliary Miniflare
-// worker: src/sql/index.ts bundled here (its .wasm imports kept as separate CompiledWasm modules, as
-// wrangler uploads them), with SQL_TEST_HOOKS set so the runner's `diagnostics`/`configure` answer.
+// worker: test/sql-entry.ts bundled here (the production SqlRunner subclassed with the test-only RPCs
+// `diagnostics` and `configure`, review round 4 S1; its .wasm imports kept as separate CompiledWasm
+// modules, as wrangler uploads them). The deployed entry, src/sql/index.ts, has neither method.
 const sqlOut = mkdtempSync(join(tmpdir(), 'ernation-sql-test-'));
 await build({
-  entryPoints: ['./src/sql/index.ts'],
+  entryPoints: ['./test/sql-entry.ts'],
   bundle: true,
   format: 'esm',
   platform: 'neutral',
@@ -59,7 +60,6 @@ export default defineConfig({
               ...wasm.map((f) => ({ type: 'CompiledWasm' as const, path: join(sqlOut, f) })),
             ],
             durableObjects: { SQL_RUNNER: { className: 'SqlRunner', useSQLite: true } },
-            bindings: { SQL_TEST_HOOKS: '1' },
           },
         ],
       },

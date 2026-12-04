@@ -251,7 +251,7 @@ const DO_ROUTES: Record<string, string[] | string> = {
 const DO_PRIVATE = new Set([
   'lock', 'lockFor', 'importRefusal', 'formRefusal', 'noteForm', 'duplicateRefusal', 'noteDuplicate', 'countingCtx', 'recomputeAfter', 'rowsCtx',
   'dependantTypes', 'announce', 'noteWrites', 'schedule', 'markPending', 'rearmPending', 'backfillStep', 'snapshotsDue', 'copyOpts', 'afterWrite',
-  'afterBypass', 'runCleanup', 'scheduleNow',
+  'afterBypass', 'runCleanup', 'scheduleNow', 'sqlCall',
 ]);
 
 const MCP: Record<string, Case[]> = {
