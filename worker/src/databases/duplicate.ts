@@ -366,7 +366,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
          SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND c.parent_kind = 'page'
            AND EXISTS (SELECT 1 FROM pages t WHERE t.id = c.parent_id AND t.trashed_at = ?2)
          UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
-       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`,
+       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`,
     ).bind(all, now),
     // meta.seq stays: rows and the pages under them are not in the sidebar (P4-R83 I5).
     d1.prepare(trashChangesSql(by)).bind(all, by.id, now),

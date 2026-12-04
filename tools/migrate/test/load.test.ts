@@ -591,6 +591,18 @@ function relatedInRow(ws: FakeWorkspace): { ALT_DB: string; ALT_ROW: string } {
   return { ALT_DB, ALT_ROW };
 }
 
+describe('unique-id prefixes the user picked (Plan 8 Task 12, F11)', () => {
+  it('migrate.config.json uidPrefixes is the prefix the database loads with', async () => {
+    const ws = workspace();
+    ws.dataSources.get(IDS.dataSource)!.properties.ID = { id: 'uid', name: 'ID', type: 'unique_id', unique_id: { prefix: 'ÇOK-UZUN-ÖNEK' } };
+    await extracted({ ws });
+    const ern = fake();
+    const result = await runLoad(ern, { config: { uidPrefixes: { [IDS.database]: 'GRV2' } } });
+    expect(result.failures).toEqual([]);
+    expect(ern.dbs.get(IDS.database)?.prefix).toBe('GRV2');
+  });
+});
+
 describe('review round 1', () => {
   it('I1: a file the files route cannot place is listed as pending, the run exits 2, and a later run loads it', async () => {
     await extracted();

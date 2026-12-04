@@ -13,7 +13,7 @@ export type Req = { method: string; path: string; search: URLSearchParams; body?
 
 type Fault = { status: number; code: string; times: number; headers?: Record<string, string> };
 
-export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean } = {}) {
+export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpoint?: boolean; me?: Record<string, unknown> } = {}) {
   const pageSize = o.pageSize ?? 2;
   const log: Req[] = [];
   const fileLog: { url: string; status: number }[] = [];
@@ -39,6 +39,8 @@ export function fakeNotion(ws: FakeWorkspace, o: { pageSize?: number; viewsEndpo
 
   function route(method: string, path: string, q: URLSearchParams, body: Record<string, unknown> | undefined): Response {
     let m: RegExpMatchArray | null;
+    // The integration itself (Task 12's preflight): an internal integration is a bot owned by the workspace.
+    if (method === 'GET' && path === '/v1/users/me') return json(200, o.me ?? { object: 'user', id: 'b0700000-0000-4000-8000-000000000001', type: 'bot', name: 'ErNation taşıma', bot: { owner: { type: 'workspace', workspace: true } } });
     if (method === 'GET' && path === '/v1/users') return json(200, list(ws.users, q.get('start_cursor'), q.get('page_size')));
     if (method === 'GET' && (m = path.match(/^\/v1\/pages\/([^/]+)$/))) {
       const p = ws.pages.get(m[1]!);

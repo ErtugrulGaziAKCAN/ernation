@@ -69,6 +69,10 @@ export type FakeErnationOptions = {
   settleRetryAt?: number;
   /** Problems every settle call lists (`relation_target_missing` until close, Task 4). */
   settleProblems?: { row: string; property: string; code: string }[];
+  /** The run `GET /api/import/status` answers (Task 12's preflight); default an open run. */
+  run?: { id: string; state: 'open' | 'closing' | 'closed' } | null;
+  /** Accounts waiting for the owner's approval: email (any case) → user id (`status: 'pending'`). */
+  pending?: Account[];
 };
 
 const enc = new TextEncoder();
@@ -119,9 +123,15 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
   const userKnown = (id: string) => [...people.values()].some((p) => p.user_id === id) || id === o.owner;
   const activeUser = (id: string) => id === o.owner || [...people.values()].some((p) => p.user_id === id && p.status === 'active');
 
+  const pending = new Map((o.pending ?? []).map((a) => [a.email.toLowerCase(), a.id]));
+  /** Requests to `/api/import/users` with `dry_run` (they write nothing, as Task 2's server). */
+  const dryRuns: number[] = [];
+
   function users(body: unknown): Response {
     const list = (body as { users?: unknown }).users;
+    const dry = (body as { dry_run?: unknown }).dry_run === true;
     if (!Array.isArray(list) || list.length > 100) return error(400, 'invalid_request');
+    if (dry) dryRuns.push(list.length);
     const map: Record<string, { user_id: string | null; status: string }> = {};
     for (const u of list as Record<string, unknown>[]) {
       const notion = String(u.notion_id);
@@ -130,18 +140,24 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
         map[notion] = known;
         continue;
       }
-      const byEmail = typeof u.email === 'string' && !u.bot ? accounts.get(u.email.toLowerCase()) : undefined;
+      const email = typeof u.email === 'string' && !u.bot ? u.email.toLowerCase() : undefined;
+      const byEmail = email ? accounts.get(email) : undefined;
       const over = typeof u.user_id === 'string' ? u.user_id : undefined;
       const id = over ?? byEmail;
-      if (id) people.set(notion, { user_id: id, status: 'active' });
-      else if (u.bot === true || u.accept_placeholder === true || u.email === null) people.set(notion, { user_id: placeholderId(notion), status: 'placeholder' });
-      else {
-        map[notion] = { user_id: null, status: 'unmatched' };
-        continue;
-      }
-      map[notion] = people.get(notion)!;
+      let out: { user_id: string | null; status: 'active' | 'placeholder' | 'pending' | 'unmatched' };
+      if (id) out = { user_id: id, status: 'active' };
+      else if (email && pending.has(email)) out = { user_id: pending.get(email)!, status: 'pending' };
+      else if (u.bot === true || u.accept_placeholder === true || u.email === null) out = { user_id: dry ? null : placeholderId(notion), status: 'placeholder' };
+      else out = { user_id: null, status: 'unmatched' };
+      if (!dry && (out.status === 'active' || out.status === 'placeholder')) people.set(notion, out as { user_id: string; status: 'active' | 'placeholder' });
+      map[notion] = out;
     }
     return json(200, { map });
+  }
+
+  function status(): Response {
+    const run = o.run === undefined ? { id: 'fa000000-0000-4000-8000-00000000f001', state: 'open' as const } : o.run;
+    return json(200, { run: run && { ...run, created_at: 1, closed_at: run.state === 'closed' ? 2 : null }, counts: {}, files_bytes: 0, locked_pages: 0, relations_dropped: null });
   }
 
   /** Any `ernfile:` placeholder left in a record: the server would store a dead address. */
@@ -423,6 +439,8 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
       res = error(fault.status, fault.code);
     } else if (req.headers.get('authorization') !== `Bearer ${FAKE_IMPORT_KEY}`) {
       res = error(401, 'import_key_invalid');
+    } else if (req.method === 'GET' && path === '/api/import/status') {
+      res = status();
     } else if (req.method === 'POST' && path === '/api/import/users') {
       res = users(await req.json());
     } else if (req.method === 'POST' && path === '/api/import/batch') {
@@ -461,6 +479,7 @@ export function fakeErnation(o: FakeErnationOptions = {}) {
     uploads,
     settled,
     settleBodies,
+    dryRuns,
     get roomCalls() {
       return roomCalls;
     },

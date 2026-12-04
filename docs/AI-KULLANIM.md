@@ -159,4 +159,5 @@ Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): 
 - **`invite_link_session_required`**: Hesabı olmayan bir e-postayla paylaşım davet bağlantısı ister; uygulamanın Paylaş menüsünden yapın.
 - **`connector_only`**: OAuth jetonu yalnız `/mcp`'de geçerlidir; REST API (`/api/…`, `/v1/…`) için erişim anahtarı kullanın.
 - **`capability_missing`**: Anahtarın bu iş için yeteneği yok (hata hangi yeteneğin eksik olduğunu söyler). Ayarlar › Bağlantılar'da o yetenekle yeni bir anahtar oluşturun; yetenekler sonradan değiştirilemez.
+- **`import_locked` (409)**: Sayfa Notion'dan taşınıyor (kenar çubuğunda ve sayfada "Taşınıyor" işareti); taşıma bitene kadar sayfa, veritabanı ve satırları her yazmayı (gövde, alan, yorum, taşıma, paylaşma) reddeder, okumak serbesttir. AI o sırada başka sayfalarda çalışır; sahip taşımayı bitirince (Ayarlar › Notion'dan taşıma) sayfa düzenlenebilir olur.
 - **`rate_limited` (429)**: Bu anahtar ya da bağlantı son bir dakikada 180 istek yaptı; bir dakika bekleyip yeniden deneyin.

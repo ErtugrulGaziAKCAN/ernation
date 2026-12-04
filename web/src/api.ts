@@ -120,7 +120,11 @@ export type ImportStatus = {
   counts: { users: number; teamspaces: number; pages: number; databases: number; rows: number; threads: number; files: number };
   files_bytes: number;
   locked_pages: number;
+  /** After close: the relation ids it dropped (their row never arrived), kept on the run; null before (Plan 8 Task 4). */
+  relations_dropped: ImportDropped | null;
 };
+/** What a close dropped: the count, and the first 200 as `{ row, property, id }`. */
+export type ImportDropped = { count: number; items: { row: string; property: string; id: string }[] };
 /** A new import key: shown once (the server keeps only its SHA-256). */
 export type ImportKey = { key: string; key_expires_at: number };
 

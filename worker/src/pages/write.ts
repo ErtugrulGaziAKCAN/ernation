@@ -574,7 +574,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}${agentTemplateRule(me)}`).bind(id, me.id, now),
     db.prepare(`${SUBTREE} ${bumpDatabasesSql('SELECT id FROM sub', 'EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)')}`).bind(id, now),
     db.prepare(
-      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
+      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
@@ -744,7 +744,7 @@ export async function movePage(
     parent.kind === 'page'
       ? [
           templateRoomStmt(db, parent.id),
-          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`).bind(id),
+          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`).bind(id),
           templateRoomStmt(db, id),
         ]
       : [];
@@ -943,7 +943,7 @@ export async function movePage(
         UNION ALL SELECT c.id, c.kind, c.template, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END, CASE WHEN ur.tpl = 1 OR ur.t = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v, under_template = ur.t FROM ur
-      WHERE pages.id = ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
+      WHERE pages.id = +ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
   );
   // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
   // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
@@ -1182,7 +1182,7 @@ const purgeSubtree = (rootIf: string) => `WITH RECURSIVE
     sp(prop) AS MATERIALIZED (SELECT json_extract(d.schema, '$.sub_items.parent') FROM databases d, root WHERE root.kind = 'row' AND d.page_id = root.parent_id),
     item(id, up) AS MATERIALIZED (
       SELECT r.id, (SELECT json_extract(k.value, '$[0]') FROM json_each(r.props) k, sp WHERE k.key = sp.prop)
-      FROM root, pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
+      FROM root CROSS JOIN pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
       LIMIT ${WALK}),
     items(id) AS (SELECT id FROM root UNION SELECT i.id FROM item i JOIN items ON i.up = items.id LIMIT ${WALK}),
     walk(id) AS (SELECT id FROM items UNION SELECT c.id FROM pages c JOIN walk ON c.parent_id = walk.id AND c.parent_kind IN ('page', 'database') LIMIT ${WALK}),
@@ -1209,7 +1209,8 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   const now = Date.now();
   const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
   const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}`);
-  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
+  // `+` keeps SQLite on the subtree's ids, not the trashed_at index (it read every live page; Plan 8 Task 12's audit).
+  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND +s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
   const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)
       GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${aclRankSql('d', '?3')} < ${rankOf('full')})`;

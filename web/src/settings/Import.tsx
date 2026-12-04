@@ -1,4 +1,5 @@
 import { fillParams } from '@ernation/shared';
+import { Copy } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api, type ImportKey, type ImportStatus } from '../api';
 import { ConfirmDialog } from '../database/ConfirmDialog';
@@ -10,7 +11,9 @@ import { SettingRow, SettingsHeading } from './SettingsParts';
 // Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only, spec §11): start the
 // one import run (its key shown once, with the Keychain command the migration tool reads it with),
 // what it has moved so far, a new key (the older ones stop working), and the end of the move, after
-// which the pages that came from Notion are editable and the import never opens again.
+// which the pages that came from Notion are editable and the import never opens again. After the end,
+// the close answer (Plan 8 Task 12): the relation ids the close dropped, kept on the run, copied as the
+// JSON `migrate close-report --answer <file>` reads.
 
 const KEYCHAIN = 'security add-generic-password -s ernation-migrate-import -a ernation -w';
 const KINDS = ['users', 'teamspaces', 'pages', 'databases', 'rows', 'threads', 'files'] as const;
@@ -25,6 +28,7 @@ export function ImportPanel() {
   const [fresh, setFresh] = useState<ImportKey | null>(null);
   const [confirm, setConfirm] = useState<'start' | 'finish' | null>(null);
   const [busy, setBusy] = useState(false);
+  const [manualCopy, setManualCopy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -49,6 +53,23 @@ export function ImportPanel() {
       toast(errorText(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  // The close answer as close-report reads it (`relations_dropped`); a close that dropped nothing kept no report.
+  const answer =
+    run?.state === 'closed' && status
+      ? JSON.stringify({ run: { id: run.id, state: run.state, closed_at: run.closed_at ?? null }, relations_dropped: status.relations_dropped ?? { count: 0, items: [] } }, null, 2)
+      : null;
+  const copyAnswer = async () => {
+    if (answer === null) return;
+    try {
+      await navigator.clipboard.writeText(answer);
+      setManualCopy(false);
+      toast(t.answerCopied);
+    } catch {
+      setManualCopy(true);
+      toast(t.answerCopyFailed);
     }
   };
 
@@ -109,6 +130,19 @@ export function ImportPanel() {
             )}
           </div>
         </>
+      )}
+      {answer !== null && (
+        <div className="settings-import-answer" data-testid="import-close-answer">
+          <SettingsHeading>{t.closeAnswer}</SettingsHeading>
+          <p className="settings-row-hint">{fillParams(t.closeAnswerHint, { count: (status?.relations_dropped?.count ?? 0).toLocaleString() })}</p>
+          <div className="settings-import-actions">
+            <button type="button" className="secondary-button small" onClick={() => void copyAnswer()}>
+              <Copy size={14} />
+              {t.copyAnswer}
+            </button>
+          </div>
+          {manualCopy && <textarea className="text-input settings-import-json" readOnly value={answer} aria-label={t.closeAnswer} onFocus={(e) => e.currentTarget.select()} />}
+        </div>
       )}
       {(run?.state === 'open' || run?.state === 'closing') && (
         <div className="settings-import-actions">

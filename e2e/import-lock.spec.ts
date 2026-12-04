@@ -113,6 +113,17 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   await confirm.getByRole('button', { name: 'Taşımayı bitir' }).click();
   await expect(panel.getByTestId('import-state')).toHaveText('Taşıma tamamlandı.');
   await expect(panel.getByRole('button', { name: 'Taşımayı başlat' })).toHaveCount(0);
+  // The close answer (Plan 8 Task 12): what the close dropped, kept on the run, copied as the JSON
+  // `migrate close-report --answer <file>` reads.
+  const answer = panel.getByTestId('import-close-answer');
+  await expect(answer).toContainText('Kapatma yanıtı');
+  await expect(answer).toContainText('0 ilişki');
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await answer.getByRole('button', { name: "JSON'u kopyala" }).click();
+  await expect(owner.getByText('Kapatma yanıtı kopyalandı.')).toBeVisible();
+  const copied = JSON.parse(await owner.evaluate(() => navigator.clipboard.readText())) as { run: { id: string; state: string }; relations_dropped: { count: number; items: unknown[] } };
+  expect(copied.run.state).toBe('closed');
+  expect(copied.relations_dropped).toEqual({ count: 0, items: [] });
   await owner.keyboard.press('Escape');
 
   // The watcher's socket drops and comes back (the app's own offline/online handling, no real network

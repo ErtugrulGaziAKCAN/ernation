@@ -1,8 +1,8 @@
 // `npm run migrate -w tools/migrate -- <command> --run <name> [--target local|staging|production]`
 // (Plan 8 Task 6). The CLI never takes a secret on the command line: the Notion token and the import
 // key come from the Keychain (`secrets.ts`). Task 6 gave the skeleton (arguments, run folder, config,
-// cleanup before `extract`); Task 10 wires `extract`, `load` and `delta`. `verify`, `preflight` and
-// `rehearse-sql` land in Tasks 11 and 12.
+// cleanup before `extract`); Task 10 wires `extract`, `load` and `delta`; Task 12 `preflight` and
+// `rehearse-sql`. `verify` lands in Task 11.
 import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -14,6 +14,8 @@ import { Ledger } from './ledger';
 import { delta } from './load/delta';
 import { EXIT_DATAERR, load, LoadStop, recordCloseAnswer, type LoadResult } from './load/send';
 import { NotionClient } from './notion/client';
+import { CHECK_LABELS, preflight } from './preflight';
+import { rehearseSql } from './rehearse-sql';
 import { assertRunName, clean, defaultBase, lockRun, runDir } from './run-dir';
 import { readSecret, type SecretService } from './secrets';
 import { TransformError } from './transform/context';
@@ -33,7 +35,8 @@ Komutlar:
   load          ErNation'a yükleme (günlük D1 yazma bütçesi içinde)
   verify        Karşılaştırma raporu
   delta         Son okumadan bu yana değişenler (okuma, yükleme, Notion'da silinen satırlar)
-  rehearse-sql  Yerel provadaki SQL tuzaklarını tarama
+  rehearse-sql  Yerel provadaki SQL tuzaklarını tarama (planlayıcı denetimi, yerel provanın D1'i üzerinde)
+                --state <klasör>: yerel Worker'ın --persist-to klasörü (varsayılan <çalıştırma>/local-state)
   close-report  Kapatma yanıtının (Ayarlar'dan kaydedilen JSON) düşürülen ilişkilerini rapora yazma
                 --answer <dosya> gerekir
   clean         Diğer çalıştırmaların extract/ ve files/ klasörlerini silme (raporlar kalır)
@@ -46,7 +49,7 @@ Seçenekler:
 Çalıştırma klasörü: ${defaultBase()}/<ad> (yalnız sizin okuyabileceğiniz klasörler).
 Notion anahtarı anahtar zincirinden okunur; komut satırına yazılmaz.`;
 
-export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; answer?: string };
+export type Args = { command: Command; run?: string; target: Target; olderThanDays?: number; settleNow?: true; commentsSweep?: true; answer?: string; state?: string };
 
 /** Switches without a value, and the commands that take them. */
 const SWITCHES: Record<string, { key: 'settleNow' | 'commentsSweep'; commands: readonly Command[] }> = {
@@ -74,6 +77,7 @@ export function parseArgs(argv: readonly string[]): Args | null {
     else if (flag === '--target' && (TARGETS as readonly string[]).includes(value)) args.target = value as Target;
     else if (flag === '--older-than-days' && args.command === 'clean' && /^\d{1,5}$/.test(value)) args.olderThanDays = Number(value);
     else if (flag === '--answer' && args.command === 'close-report' && args.answer === undefined) args.answer = value;
+    else if (flag === '--state' && args.command === 'rehearse-sql' && args.state === undefined) args.state = value;
     else return null;
   }
   if (args.run === undefined && args.command !== 'clean') return null;
@@ -137,6 +141,11 @@ export async function main(argv: readonly string[], io: Io): Promise<number> {
     const config = await readConfig(dir);
     if (args.command === 'extract') return await runExtract(dir, config, io);
     if (args.command === 'load' || args.command === 'delta') return await runLoad(args, dir, config, io);
+    if (args.command === 'preflight') return await runPreflight(args, dir, config, io);
+    if (args.command === 'rehearse-sql') {
+      const r = await rehearseSql({ dir, ...(args.state ? { state: resolve(args.state) } : {}), log: io.out });
+      return r.exitCode;
+    }
     if (args.command === 'close-report') {
       const n = await recordCloseAnswer(dir, JSON.parse(await readFile(args.answer!, 'utf8')) as unknown);
       io.out(`Kapatmada düşürülen ilişki: ${n} (report/close-relations-dropped.json).`);
@@ -168,6 +177,28 @@ const secretOf = (io: Io) => io.secret ?? ((service: SecretService) => readSecre
 
 function notionClient(token: string, config: MigrateConfig, io: Io): NotionClient {
   return new NotionClient({ token, version: config.notionVersion, rps: config.rps, ...(io.notionFetch ? { fetch: io.notionFetch } : {}) });
+}
+
+/** Preflight's exit code when a check fails (the report says which). */
+export const EXIT_PREFLIGHT = 2;
+
+/** `preflight` (Task 12): every check printed with its label; exit 0 only when all pass. */
+async function runPreflight(args: Args, dir: string, config: MigrateConfig, io: Io): Promise<number> {
+  const r = await preflight({
+    dir,
+    config,
+    target: config.targets[args.target],
+    secret: secretOf(io),
+    notionClient: (token) => notionClient(token, config, io),
+    ...(io.fetch ? { fetch: io.fetch } : {}),
+  });
+  for (const c of r.checks) {
+    io.out(`${c.ok ? '✓' : '✗'} ${CHECK_LABELS[c.name] ?? c.name}`);
+    for (const l of c.detail.split('\n')) io.out(`    ${l}`);
+    for (const w of c.warnings ?? []) io.out(`    uyarı: ${w}`);
+  }
+  io.out(r.ok ? 'Bütün denetimler geçti.' : `Geçmeyen denetim: ${r.checks.filter((c) => !c.ok).length} (report/preflight.json).`);
+  return r.ok ? 0 : EXIT_PREFLIGHT;
 }
 
 /** `extract`: the whole workspace from the inventory's roots into the run folder (Task 7). */

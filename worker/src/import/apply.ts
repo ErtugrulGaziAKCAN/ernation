@@ -1593,7 +1593,7 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
           FROM pages m WHERE m.id = ?1) WHERE v <> under_row
         UNION ALL SELECT c.id, c.kind, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
-      UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
+      UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = +ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
   );
   // A database leaving the pages is a full-page one (Plan 5 Task 10, as movePage).
   if (m.isDb && m.parentKind !== 'page') out.push(prep(d1, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
@@ -1602,7 +1602,7 @@ function moveStatements(d1: D1Database, run: string, by: Writer, now: number, m:
     const pt = [...p, m.trashed];
     out.push(
       prep(d1, `${SUB} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, MARK)}`, pt),
-      prep(d1, `${SUB} UPDATE pages SET trashed_at = ?11, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND ${MARK}`, pt),
+      prep(d1, `${SUB} UPDATE pages SET trashed_at = ?11, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND ${MARK}`, pt),
     );
   }
   const moved = m.crossSpace ? `${SUB} SELECT id FROM sub` : m.newAcl !== m.oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
@@ -1794,7 +1794,7 @@ function writeStatements(d1: D1Database, run: string, now: number, by: Writer, p
       `${sub} ${bumpDatabasesSql(`SELECT id FROM sub UNION SELECT parent_id FROM pages WHERE id IN (SELECT id FROM sub) AND kind = 'row'`, open)}`,
       plan.trash,
     );
-    add(`${sub} UPDATE pages SET trashed_at = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND import_run = ?2 AND ${open}`, plan.trash, now);
+    add(`${sub} UPDATE pages SET trashed_at = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND import_run = ?2 AND ${open}`, plan.trash, now);
   }
   // The map (F7): an item backed by a page only when that page is the run's (F9), a favorite only
   // when it was written (P8-R82), and a key never changes kind (F8).

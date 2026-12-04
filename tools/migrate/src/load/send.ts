@@ -737,6 +737,8 @@ export async function load(ctx: LoadCtx): Promise<LoadResult> {
       previousPositions: new Map(Object.entries(positions)),
       loaded: (k) => ctx.ledger.get(k)?.stage === 'loaded',
       ...(ctx.gone ? { gone: ctx.gone } : {}),
+      // F11: the prefixes the user picked after preflight listed Notion's.
+      ...(Object.keys(ctx.config.uidPrefixes ?? {}).length > 0 ? { uidPrefixes: new Map(Object.entries(ctx.config.uidPrefixes)) } : {}),
     },
     extras,
   );

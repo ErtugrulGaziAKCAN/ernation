@@ -197,6 +197,11 @@ export const tr = {
       kinds: { users: 'Kişi', teamspaces: "Teamspace", pages: 'Sayfa', databases: 'Veritabanı', rows: 'Satır', threads: 'Yorum dizisi', files: 'Dosya' },
       locked: 'Salt okunur sayfa',
       bytes: 'Dosya boyutu',
+      closeAnswer: 'Kapatma yanıtı',
+      closeAnswerHint: "Bitirirken hiç gelmeyen satırlara giden {count} ilişki düşürüldü. Taşıma aracı bu yanıtı rapora yazar: JSON'u kopyalayıp bir dosyaya kaydedin ve close-report --answer <dosya> ile verin.",
+      copyAnswer: "JSON'u kopyala",
+      answerCopied: 'Kapatma yanıtı kopyalandı.',
+      answerCopyFailed: 'Kopyalanamadı; aşağıdaki metni seçip kendiniz kopyalayın.',
     },
     // Hesabım
     profile: 'Profil',

@@ -463,6 +463,11 @@ export const en: Messages = {
       kinds: { users: 'People', teamspaces: 'Teamspaces', pages: 'Pages', databases: 'Databases', rows: 'Rows', threads: 'Comment threads', files: 'Files' },
       locked: 'Read-only pages',
       bytes: 'File size',
+      closeAnswer: 'Close answer',
+      closeAnswerHint: 'Finishing dropped {count} relations to rows that never arrived. The migration tool writes this answer into its report: copy the JSON, save it to a file and pass it with close-report --answer <file>.',
+      copyAnswer: 'Copy JSON',
+      answerCopied: 'Close answer copied.',
+      answerCopyFailed: 'Couldn’t copy; select the text below and copy it yourself.',
     },
     // My account
     profile: 'Profile',
