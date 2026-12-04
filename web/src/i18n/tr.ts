@@ -212,7 +212,7 @@ export const tr = {
       discardPaused: 'Bugünün D1 payı doldu; taşımayı atma kaldığı yerde durdu. {time} sonrasında yeniden basın: oradan sürer.',
       maintenance: 'Bakım',
       resetRooms: "Odaları D1'den yeniden yükle",
-      resetRoomsHint: "Yalnız D1 Time Travel ile geri yüklemeden sonra (docs/TASIMA.md §7): her sayfanın odası sakladığı kopyayı bırakır ve bir sonraki açılışta D1'den yüklenir. Önce herkes ErNation sekmelerini kapatmalı.",
+      resetRoomsHint: "Yalnız D1 Time Travel ile geri yüklemeden sonra (docs/YEDEK.md §1): her sayfanın odası sakladığı kopyayı bırakır ve bir sonraki açılışta D1'den yüklenir. Önce herkes ErNation sekmelerini kapatmalı.",
       resetRoomsConfirm: "Her sayfanın odasının sakladığı kopya silinir ve sayfalar D1'den yeniden yüklenir; açık sayfalar kapanır. Yalnız D1 geri yüklemesinden sonra yapın.",
       resetRoomsProgress: 'Odalar sıfırlanıyor… {count}',
       resetRoomsDone: 'Odalar sıfırlandı: {count}.',
@@ -241,6 +241,8 @@ export const tr = {
       lastDrillFailed: '{when} önce · başarısız',
       none: 'Henüz yok',
       notSetUp: 'Yedek kurulmadı. Adımlar: docs/KURULUM.md §10',
+      /** While a restore is open (`restoring` in the status; Plan 9 Task 6). */
+      restoring: 'Geri yükleme sürüyor; çalışma alanı kapanana kadar salt okunur.',
       /** D1 Time Travel's window from the status (`time_travel_days`, 7 on the Free plan). */
       timeTravel: (days: number) => `Zaman yolculuğu: son ${days} günün herhangi bir dakikasına dönülebilir. Adımlar: docs/YEDEK.md §1`,
     },

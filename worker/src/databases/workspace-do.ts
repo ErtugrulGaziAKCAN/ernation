@@ -7,7 +7,7 @@ import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
 import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
 import { roomStub } from '../rooms/page-room';
-import { MAINTENANCE_RETRY_MS, maintenanceOn } from '../maintenance';
+import { isMaintenance, MAINTENANCE_RETRY_MS } from '../maintenance';
 import { parts, SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
 import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
@@ -650,7 +650,7 @@ export class Workspace extends DurableObject {
     // The owner's maintenance (P8-R105): due versions, the relation cleanup, the backfill and the
     // recomputes all write D1 from this cache, which a restore made stale; they wait (one meta read),
     // the alarm looking again in MAINTENANCE_RETRY_MS. The reset's resetAfterRewind clears the cache first.
-    if (await maintenanceOn(this.d1)) {
+    if (await isMaintenance({ DB: this.d1, RESTORE_MODE: (this.env as unknown as Env).RESTORE_MODE })) {
       await this.ctx.storage.setAlarm(now + MAINTENANCE_RETRY_MS);
       return;
     }

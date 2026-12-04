@@ -22,7 +22,7 @@ import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOp
 import { fileSigner, fileSigningKey, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
-import { MAINTENANCE_ABORT_SQL } from '../maintenance';
+import { MAINTENANCE_ABORT_SQL, restoreModeOn } from '../maintenance';
 import { ROOM_PENDING } from '../import/apply';
 import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type LagReason, type RoomClock } from './schedule';
@@ -621,7 +621,7 @@ export class PageRoom extends YServer {
       // The epoch and the owner's maintenance flag (P8-R101) in one read.
       const rows = (await this.roomEnv.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('rooms_epoch', 'maintenance')`).all<{ key: string; value: string }>()).results;
       roomsEpoch = rows.find((r) => r.key === 'rooms_epoch')?.value ?? '0';
-      maintenance = rows.some((r) => r.key === 'maintenance' && r.value === '1');
+      maintenance = restoreModeOn(this.roomEnv) || rows.some((r) => r.key === 'maintenance' && r.value === '1');
     } catch (e) {
       // Without the epoch a device copy could not be judged: the client reconnects and asks again.
       this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
@@ -790,6 +790,7 @@ export class PageRoom extends YServer {
     let maintenance = false;
     try {
       ({ results, maintenance } = await checkRoomAccessAndMaintenance(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)));
+      maintenance ||= restoreModeOn(this.roomEnv);
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
     }

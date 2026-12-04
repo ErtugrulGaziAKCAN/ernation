@@ -35,7 +35,11 @@ describe('backup table classes', () => {
   });
 
   it('DERIVED names epoch, rooms_epoch, files_bytes, file_shards and d1_migrations.applied_at', () => {
-    expect(DERIVED).toEqual({ metaKeys: ['epoch', 'rooms_epoch', 'files_bytes'], tables: ['file_shards'], columns: { d1_migrations: ['applied_at'] } });
+    expect(DERIVED).toEqual({ metaKeys: ['epoch', 'rooms_epoch', 'files_bytes'], tables: ['file_shards'], columns: { d1_migrations: ['applied_at'] }, rows: { files: 'page_id IS NULL' } });
+  });
+
+  it('DERIVED.rows leaves out files rows without a page', () => {
+    expect(DERIVED.rows).toEqual({ files: 'page_id IS NULL' });
   });
 
   it('has the window, cell and answer limits of the backup contract', () => {

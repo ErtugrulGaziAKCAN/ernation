@@ -4,9 +4,11 @@ import { fail, jsonBody } from '../auth/http';
 import { isAgent, requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { readCatalog, readTable } from './catalog';
+import { restoreModeOn } from '../maintenance';
 import { requireBackupKey } from './door';
 import { parseCursor, readCell, readIds, readRows } from './read';
 import { backupFiles } from './files';
+import { backupRestore } from './restore';
 import { backupRooms, backupWorkspace } from './rooms';
 import { backupStatus, parseReport, recordReport, REPORT_BODY_BYTES } from './report';
 
@@ -91,9 +93,11 @@ backup.get('/status', async (c) => {
   const me = await requireUser(c);
   if (isAgent(me)) fail(403, 'workspace_session_required');
   if (me.role !== 'owner') fail(403, 'forbidden');
-  return jsonText(c, await backupStatus(c.env.DB));
+  // `restoring`: this database is open to a restore (RESTORE_MODE), so Settings › Yedekler says it is read-only.
+  return jsonText(c, JSON.stringify({ ...(JSON.parse(await backupStatus(c.env.DB)) as object), restoring: restoreModeOn(c.env) }));
 });
 
 backup.route('/files', backupFiles);
 backup.route('/rooms', backupRooms);
 backup.route('/workspace', backupWorkspace);
+backup.route('/restore', backupRestore);

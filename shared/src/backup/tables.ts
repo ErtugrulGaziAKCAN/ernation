@@ -39,12 +39,14 @@ export function classifyTable(name: string, virtualTables: string[]): { kind: Ta
  * Values a restore cannot or must not reproduce (F18): the restore check compares them by rule,
  * every other cell by hash. `meta` keys `epoch` and `rooms_epoch` get fresh values, `files_bytes`
  * and the `file_shards` table are recounted from the restored files, and `d1_migrations.applied_at`
- * is the restore's own time.
+ * is the restore's own time. `rows` are rows the check leaves out of its comparison.
  */
-export const DERIVED: { metaKeys: string[]; tables: string[]; columns: Record<string, string[]> } = {
+export const DERIVED: { metaKeys: string[]; tables: string[]; columns: Record<string, string[]>; rows: Record<string, string> } = {
   metaKeys: ['epoch', 'rooms_epoch', 'files_bytes'],
   tables: ['file_shards'],
   columns: { d1_migrations: ['applied_at'] },
+  /** Rows `check` ignores (SQL over the table's columns): staged uploads, page-less `files` rows the restore's close drops (P9-R67). */
+  rows: { files: 'page_id IS NULL' },
 };
 
 /** Rows in one answer of the backup door. */

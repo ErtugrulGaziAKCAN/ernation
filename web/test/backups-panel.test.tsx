@@ -19,6 +19,7 @@ const status = (o: Partial<BackupStatus> = {}): BackupStatus => ({
   last_failure: null,
   last_drill: { at: Date.now() - 50 * HOUR, ok: true },
   time_travel_days: 7,
+  restoring: false,
   ...o,
 });
 
@@ -66,6 +67,23 @@ describe('BackupsPanel', () => {
     await render(<BackupsPanel />);
     expect(text('backups-last-ok')).toBe('2 days ago · 0 MB · 2 files');
     expect(text('backups-time-travel')).toBe('Time travel: any minute of the last 7 days can be restored. Steps: docs/YEDEK.md §1');
+  });
+
+  it('a restore in progress shows the read-only banner, in both languages', async () => {
+    setLocale('tr');
+    vi.spyOn(api, 'backupStatus').mockResolvedValue(status({ restoring: true }));
+    await render(<BackupsPanel />);
+    expect(text('backups-restoring')).toBe('Geri yükleme sürüyor; çalışma alanı kapanana kadar salt okunur.');
+    act(() => root.unmount());
+    setLocale('en');
+    root = createRoot(document.body.appendChild(document.createElement('div')));
+    await render(<BackupsPanel />);
+    expect(text('backups-restoring')).toBe('A restore is in progress; the workspace is read-only until it closes.');
+    act(() => root.unmount());
+    root = createRoot(document.body.appendChild(document.createElement('div')));
+    vi.spyOn(api, 'backupStatus').mockResolvedValue(status());
+    await render(<BackupsPanel />);
+    expect(text('backups-restoring')).toBeUndefined();
   });
 
   it('not set up: where the steps are', async () => {

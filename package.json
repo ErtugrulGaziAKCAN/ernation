@@ -20,7 +20,8 @@
     "build": "npm run build -w web",
     "e2e": "playwright test",
     "sweep": "playwright test -c playwright.sweep.config.ts",
-    "icons": "node scripts/build-icons.mjs"
+    "icons": "node scripts/build-icons.mjs",
+    "drill": "npm run drill -w tools/backup"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",

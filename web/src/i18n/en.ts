@@ -274,6 +274,11 @@ export const en: Messages = {
     // Backup
     backup_key_invalid: 'The backup key isn’t valid.',
     backup_table_unknown: 'This table isn’t backed up.',
+    restore_target_not_empty: 'A restore only goes into an empty database.',
+    restore_not_open: 'No restore is open.',
+    restore_order: 'Parent rows must be restored first: a row’s parent is not there yet.',
+    file_exists: 'This file’s bytes are already there.',
+    room_not_empty: 'This room already has state; reset the rooms first.',
 
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
@@ -486,7 +491,7 @@ export const en: Messages = {
       discardPaused: 'Today’s D1 budget is spent; the discard stopped where it was. Press again after {time}: it goes on from there.',
       maintenance: 'Maintenance',
       resetRooms: 'Reload rooms from D1',
-      resetRoomsHint: 'Only after a D1 Time Travel restore (docs/TASIMA.md §7): every page’s room drops its stored copy and loads from D1 when next opened. Everyone closes their ErNation tabs first.',
+      resetRoomsHint: 'Only after a D1 Time Travel restore (docs/YEDEK.md §1): every page’s room drops its stored copy and loads from D1 when next opened. Everyone closes their ErNation tabs first.',
       resetRoomsConfirm: 'Every page room’s stored copy is deleted and pages load from D1 again; open pages close. Only do this after a D1 restore.',
       resetRoomsProgress: 'Resetting rooms… {count}',
       resetRoomsDone: 'Rooms reset: {count}.',
@@ -511,6 +516,7 @@ export const en: Messages = {
       lastDrillFailed: '{when} ago · failed',
       none: 'None yet',
       notSetUp: 'Backups are not set up. Steps: docs/KURULUM.md §10',
+      restoring: 'A restore is in progress; the workspace is read-only until it closes.',
       timeTravel: (days: number) => `Time travel: any minute of the last ${days === 1 ? 'day' : `${days} days`} can be restored. Steps: docs/YEDEK.md §1`,
     },
     // My account

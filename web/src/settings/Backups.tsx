@@ -56,6 +56,11 @@ export function BackupsPanel() {
           {error}
         </p>
       )}
+      {status?.restoring && (
+        <p className="settings-backups-state" role="status" data-testid="backups-restoring">
+          {t.restoring}
+        </p>
+      )}
       {status && !status.configured && (
         <p className="settings-backups-state" data-testid="backups-not-set-up">
           {t.notSetUp}

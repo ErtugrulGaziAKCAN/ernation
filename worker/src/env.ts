@@ -37,6 +37,8 @@ export interface Env {
   SQL_RUNNER: DurableObjectNamespace<SqlRunner>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
   ROOM_FLUSH_MS?: string;
+  /** Worker secret (Plan 9 Task 6): `on` while a backup is restored into this database; implies maintenance and opens the restore routes. */
+  RESTORE_MODE?: string;
   /** Tests only: pages one import discard call deletes (default DISCARD_BATCH, import/routes.ts). */
   IMPORT_DISCARD_BATCH?: string;
   /** Tests only: the discard's daily D1 caps (DISCARD_DAY_WRITES, DISCARD_DAY_READS). */

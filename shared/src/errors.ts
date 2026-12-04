@@ -310,6 +310,11 @@ export const ERRORS = {
   // Backup (Plan 9: worker/src/backup)
   backup_key_invalid: 'Yedek anahtarı geçersiz.',
   backup_table_unknown: 'Bu tablo yedeklenmiyor.',
+  restore_target_not_empty: 'Geri yükleme yalnız boş bir veritabanına yapılır.',
+  restore_not_open: 'Açık bir geri yükleme yok.',
+  restore_order: 'Önce üst kayıtlar yüklenmeli: bir satırın bağlı olduğu satır henüz yok.',
+  file_exists: 'Bu dosyanın baytları zaten var.',
+  room_not_empty: 'Bu odanın durumu boş değil; önce odaları sıfırlayın.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

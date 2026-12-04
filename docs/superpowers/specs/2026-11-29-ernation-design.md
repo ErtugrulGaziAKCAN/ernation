@@ -579,7 +579,12 @@ Zinciri ölçüm her koşuda doğrular: roll-up ve formül değişikliği 3.000 
 
 ## 13. Yedek ve kurtarma
 
-- D1 Time Travel: son 7 günün herhangi bir anına dönüş (ücretsiz).
+- **D1 Time Travel:** son 7 günün herhangi bir dakikasına dönüş (ücretsiz). Geri sarma tek bir yoldan geçer (`docs/YEDEK.md` §1): bakım açık → D1 geri yükleme → göçler → Workspace DO ve oda sıfırlama → dönem değişimi (`epoch`, `rooms_epoch`: yeni rastgele değerler, asla `+1`) → bakım kapalı; böylece geride kalmış bir oda geri sarılmış satırın üstüne kendi gövdesini yazamaz.
+- **Şifreli gece yedeği:** özel bir GitHub deposunda `age` ile şifreli (iki alıcı); D1 tabloları, değişiklik günlüğü zinciri, geçmiş sürümleri, dosya baytları ve D1'i geride kalmış odaların durumu, düz bir manifestle (kimlikler, boyutlar, özetler; hiçbir hücre değeri). Saklama: 7 gece, 4 hafta, 6 ay.
+- **Geri yükleme:** hedef boş bir ErNation'dır, `RESTORE_MODE=on` ile salt okunur. Satırlar tetikleyiciler düşürülmüş, `REPLACE` olmadan, ana anahtar sırasına göre (`foreign`) pencereler hâlinde girer; büyük hücreler hex parçalarla; dosyalar satırlarının shard'ına; kapanış tetikleyicileri geri koyar, arama dizinini yeniden kurar, `epoch`/`rooms_epoch`'u yeniler ve dosya sayaçlarını yeniden sayar. Günlük D1 yazma bütçesiyle günlere yayılır, günlükten kaldığı yerden sürer; manifestin göçleri bir KÜMEdir (aynı SHA-256'lı dosyalar bu depoda olmalı, daha yenileri sorun değil).
+- **Doğrulama ve prova:** `check` hedefi yeniden döker ve geceyle tablo tablo, dosya dosya karşılaştırır (türetilmiş değerler kuralla); aylık yerel prova (`npm run drill`) bunu geçici bir yerel ErNation'da yapar ve sonucu Ayarlar › Yedekler'e bildirir; üç ayda bir üretimin kapı dökümü Cloudflare'in kendi dışa aktarmasıyla karşılaştırılır.
+- **Yedeklenmeyenler:** `ernation-sql` (veri tutmaz), `/v1/file_uploads` ile yüklenip eklenmemiş dosyalar (bir saat yaşar), oturumlar ve OAuth izinleri; Time Travel'ın geri almadığı `OAUTH_KV`, Files parçaları ve cihaz kopyaları.
+- **Kalıcı silinen sayfalar** şifreli yedeklerde en çok 6 ay kalır; geri yükleme o geceye döner (`purged_rows` korunur).
 - Gecelik dışa aktarma (JSON + markdown + dosyalar), sahibin indirebileceği bir arşiv; son 7 gece.
 - Çöp kutusu 30 gün; sayfa geçmişi süresiz (§4).
 
@@ -589,6 +594,7 @@ Zinciri ölçüm her koşuda doğrular: roll-up ve formül değişikliği 3.000 
 - Kota aşımı: üstte açık uyarı, salt okuma moduna geçiş; veri kaybı yok.
 - MCP çakışması: `if_unchanged_since` ile açık hata ve güncel değer.
 - Taşıma yarıda kalırsa kaldığı yerden devam eder (idempotent).
+- Yedek alınamazsa sahibe Gelen Kutusu bildirimi; geri yükleme günlük yazma bütçesiyle günlere yayılır; geri dönüşte cihazlardaki gönderilmemiş değişiklikler ve bekleyen veritabanı sürümleri atılır.
 
 ## 15. Test
 

@@ -4,6 +4,7 @@
 // ernation-backup watch  --store … [--deep]        the morning watchdog (`izle` workflow)
 // ernation-backup mirror --store … --to <path>     the local second copy
 // ernation-backup forget-night --store … <date>    stop expecting a night deleted by hand (P9-R84)
+// ernation-backup migrate | restore | reset-rooms | check | heal | drill | rewind-sql   the restore side (restore-cli.ts, docs/YEDEK.md)
 //
 // Settings: AGE_RECIPIENTS (age public keys, one per line), the backup key (ERNATION_BACKUP_KEY or the
 // macOS Keychain item `ernation-backup-key`), ERNATION_BACKUP_REPO (the store repo when `github:` names
@@ -25,6 +26,7 @@ import { DirStore } from './store/dir';
 import { GitHubReleaseStore } from './store/github';
 import type { BackupStore } from './store/types';
 import { loadBackupKey, Target } from './target';
+import { RESTORE_COMMANDS, restoreMain, RESTORE_USAGE } from './restore-cli';
 import { watch } from './watch';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +39,10 @@ const USAGE = [
   '          ernation-backup watch --store <depo> [--deep]',
   '          ernation-backup mirror --store <depo> --to <klasör>',
   '          ernation-backup forget-night --store <depo> <YYYY-AA-GG | gece-…>',
+  RESTORE_USAGE,
 ].join('\n');
+
+export { rewindSqlCommand } from './restore-cli';
 
 export class ConfigError extends Error {
   readonly setting: string;
@@ -136,6 +141,7 @@ function inside(dir: string, root: string): boolean {
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
+  if (RESTORE_COMMANDS.includes(argv[0] ?? '')) return restoreMain(argv);
   if (argv[0] === 'prune' || argv[0] === 'watch' || argv[0] === 'mirror' || argv[0] === 'forget-night') return storeCommand(argv);
   let config: Awaited<ReturnType<typeof readConfig>>;
   try {
