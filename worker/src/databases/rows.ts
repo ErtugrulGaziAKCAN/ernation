@@ -158,12 +158,17 @@ export type NotionWrite = { origin: string };
 export type RowsCtx = {
   d1: D1Database;
   /**
-   * Set by the /api routes only (P7-R92 F5): the workspace's origin as the request had it. Their
-   * answers in the API's shape mask rich text naming pages the caller cannot see, and their writes
-   * merge the placeholders back. Internal reads that merge values themselves (/v1's `readRow`)
-   * leave it unset and get the stored values.
+   * The workspace's origin as the request had it (the /api routes pass it): which absolute links
+   * name pages here. Answers in the API's shape always mask rich text, url and files values naming
+   * pages the caller cannot see (P7-R92 F5, fail-closed P7-R99: without an origin every absolute
+   * link counts as this workspace's), and writes merge the placeholders back.
    */
   origin?: string;
+  /**
+   * Stored values, unmasked: the one opt-in, for a read the Worker merges a write with and never
+   * returns (/v1 `readRow`, P7-R99).
+   */
+  raw?: boolean;
   store: DbCacheStore;
   computer: Computer;
   /**
@@ -1119,6 +1124,10 @@ function hiddenPlan(
       const incoming = typeof v === 'string' && format !== 'ids' ? markdownToInline(v) : Array.isArray(v) ? (v as InlineContent[]) : v === null ? [] : null;
       if (incoming === null) continue;
       add([...pageRefsOf(old, origin), ...pageRefsOf(incoming, origin)]);
+      // An API write naming no page, over a value naming none: nothing to merge (a call without
+      // an origin, whose merge would fail closed, P7-R99).
+      const placeholder = incoming.some((i) => isObj(i) && i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && !i.props.id);
+      if (format === 'ids' && !placeholder && pageRefsOf(old, origin).length === 0 && pageRefsOf(incoming, origin).length === 0 && origin === '') continue;
       steps.push({
         id: p.id,
         run: (visible) => {
@@ -1126,7 +1135,7 @@ function hiddenPlan(
           return merged.ok ? ok(merged.inline) : refused;
         },
       });
-    } else if ((p.type === 'url' || p.type === 'files') && format !== 'ids') {
+    } else if (p.type === 'url' || p.type === 'files') {
       for (const h of [...hrefsOf(old, p), ...hrefsOf(v, p)]) add(refsOfHref(h, origin));
       steps.push({
         id: p.id,
@@ -1231,10 +1240,11 @@ export function writeValues(
       const kept = plan.apply(await seenPages(ctx, by, plan.ids));
       if (!kept.ok) return kept;
       input = kept.value;
-    } else if (ctx.origin !== undefined && isObj(input)) {
-      // The API's rich text: its id-less placeholders take back the stored references the writer
-      // cannot see, as an agent's do (P7-R92 F5); a new one to such a page is refused.
-      const plan = hiddenPlan(db.schema, row.values, input, ctx.origin, rowId, 'ids');
+    } else if (isObj(input)) {
+      // The API's values: rich text placeholders, a url read as none and the files left out take
+      // back the stored references the writer cannot see, as an agent's do (P7-R92 F5, P7-R99);
+      // a new one to such a page is refused.
+      const plan = hiddenPlan(db.schema, row.values, input, ctx.origin ?? '', rowId, 'ids');
       const kept = plan.apply(await seenPages(ctx, by, plan.ids, true));
       if (!kept.ok) return kept;
       input = kept.value;

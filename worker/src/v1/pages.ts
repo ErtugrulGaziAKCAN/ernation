@@ -86,7 +86,8 @@ type RowRead = { database: { id: string; title: string | null; schema: Schema };
 
 /** A row's stored values as the caller may write them (the DO checks the access): what `valuesIn` merges with. */
 async function readRow(env: Env, me: AuthUser, id: string): Promise<RowRead> {
-  return JSON.parse(unwrap(await workspace(env).rows(callerOf(me), [id], { format: 'ids', one: true }))) as RowRead;
+  // The one raw read (P7-R99): its values are merged with the write and never returned.
+  return JSON.parse(unwrap(await workspace(env).rows(callerOf(me), [id], { format: 'ids', one: true, raw: true }))) as RowRead;
 }
 
 /** What the caller sees of the pages `ids` name (one D1 call, none when no id); template content reads as missing for a token (P7-R68). */

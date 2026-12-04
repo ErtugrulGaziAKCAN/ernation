@@ -1,8 +1,15 @@
-import { env, SELF } from 'cloudflare:test';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { AuthUser } from '../src/auth/session';
 import { databaseBody } from '../src/databases/routes';
 import type { Env } from '../src/env';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { DbResult } from '../src/databases/result';
+
+const unwrapDb = (r: DbResult<string>) => {
+  if (!r.ok) throw new Error(`${r.status} ${r.code}`);
+  return r.value;
+};
 import { connectLive, dbHelpers, json, refusal } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
@@ -319,6 +326,58 @@ describe('rich_text cells on /api mask as the description does (P7-R92 F5: a pre
     // Dropping or forging a placeholder, or a new hidden mention, is refused.
     for (const bad of [[text('yok')], [...shown, masked], [pageMention(secret, 'x')]]) {
       expect(await refusal(await send('PATCH', `/api/pages/${row}/properties`, bea, { values: { [note]: bad } }))).toEqual({ status: 409, code: 'hidden_reference_changed', params: { property: 'Not' } });
+    }
+  });
+
+  it('fail-closed (P7-R99): a reader called without the request origin still masks; only the explicit raw read gives stored values', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db, schema } = await newDb(ali, 'Kapalı', [{ name: 'Not', type: 'rich_text' }, { name: 'Adres', type: 'url' }], [[bea, 'edit']]);
+    const note = schema.properties.find((p) => p.name === 'Not')!.id;
+    const url = schema.properties.find((p) => p.name === 'Adres')!.id;
+    const value = [text('Bkz. '), pageMention(secret, 'Gizli plan'), text(' '), { type: 'link', href: `${ORIGIN}/p/${secret}`, content: [text('plan')] }];
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [note]: value, [url]: `${ORIGIN}/p/${secret}` } }] });
+    const row = (await json(made)).rows[0].id as string;
+    const caller = { id: bea.id, role: bea.role };
+    const ws = e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+    const read = (opts: Record<string, unknown>) =>
+      runInDurableObject(ws, async (inst: Workspace) => JSON.parse(unwrapDb(await inst.rows(caller, [row], { one: true, ...opts }))) as { row: { values: Record<string, unknown> } });
+    const plain = await read({});
+    expect(JSON.stringify(plain)).not.toContain(secret);
+    expect(plain.row.values[note]).toEqual([text('Bkz. '), masked, text(' '), pageMention('', 'plan')]);
+    expect(plain.row.values[url]).toBeUndefined();
+    const q = await runInDurableObject(ws, async (inst: Workspace) => unwrapDb(await inst.query(caller, db, {}, { level: 'edit' })));
+    expect(q).not.toContain(secret);
+    // The raw read (only /v1's write merge asks for it) gives the stored values.
+    expect((await read({ raw: true })).row.values[note]).toEqual(value);
+  });
+});
+
+describe('url and files values on /api (P7-R99): a hidden page reads as a missing one; a write-back keeps it', () => {
+  it('a url naming a hidden page reads as none and a file naming one is left out; written back they stay; replacing the hidden url or a new hidden reference is refused', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db, schema } = await newDb(ali, 'Adresler', [{ name: 'Adres', type: 'url' }, { name: 'Ekler', type: 'files' }], [[bea, 'edit']]);
+    const url = schema.properties.find((p) => p.name === 'Adres')!.id;
+    const files = schema.properties.find((p) => p.name === 'Ekler')!.id;
+    const hiddenFile = { name: 'gizli.pdf', url: `${ORIGIN}/p/${secret}` };
+    const openFile = { name: 'açık.pdf', url: 'https://ornek.test/acik.pdf' };
+    const made = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'Satır', values: { [url]: `${ORIGIN}/p/${secret}`, [files]: [hiddenFile, openFile] } }] });
+    const row = (await json(made)).rows[0].id as string;
+    const q = await send('POST', `/api/databases/${db}/query`, bea, {});
+    const qText = await q.text();
+    expect(qText).not.toContain(secret);
+    const values = (JSON.parse(qText) as { rows: { id: string; values: Record<string, unknown> }[] }).rows.find((r) => r.id === row)!.values;
+    expect(values[url]).toBeUndefined();
+    expect(values[files]).toEqual([openFile]);
+    // Written back as read: the hidden url and file stay; a new file list keeps the hidden file in its place.
+    const w = await send('PATCH', `/api/pages/${row}/properties`, bea, { values: { [url]: null, [files]: [openFile, { name: 'yeni.pdf', url: 'https://ornek.test/yeni.pdf' }] } });
+    const wText = await w.text();
+    expect(w.status, wText).toBe(200);
+    expect(wText).not.toContain(secret);
+    const stored = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(row).first<string>('props'))!) as Record<string, unknown>;
+    expect(stored[url]).toBe(`${ORIGIN}/p/${secret}`);
+    expect(stored[files]).toEqual([hiddenFile, openFile, { name: 'yeni.pdf', url: 'https://ornek.test/yeni.pdf' }]);
+    for (const [k, v] of [[url, 'https://ornek.test/yeni'], [files, [{ name: 'x', url: `${ORIGIN}/p/${secret}` }]]] as const) {
+      expect(await refusal(await send('PATCH', `/api/pages/${row}/properties`, bea, { values: { [k]: v } }))).toMatchObject({ status: 409, code: 'hidden_reference_changed' });
     }
   });
 });

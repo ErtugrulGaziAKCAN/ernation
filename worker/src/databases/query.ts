@@ -46,6 +46,7 @@ import {
   notionUser,
   maskAgentInline,
   refsOfHref,
+  unseenHref,
   rowValue,
   sortKeysOf,
   toNotionPage,
@@ -301,8 +302,23 @@ export function mask(vis: Visibility, store: DbCacheStore, schema: Schema, row: 
   return { row: { ...row, values, computed, parent_item: parent !== null && vis.visible(parent) ? parent : null }, hidden };
 }
 
-/** How an API-shaped answer masks rich text (P7-R92 F5): the reader's visibility of the pages values name, and the workspace's origin. */
+/**
+ * How an API-shaped answer masks values naming pages (P7-R92 F5, P7-R99): the reader's visibility
+ * of the pages values name, and the workspace's origin ('' when the call did not say: then every
+ * absolute link is read as one of this workspace, so an unknown host fails closed).
+ */
 type TextMask = { visible: (id: string) => boolean; origin: string; locale: 'tr' | 'en' };
+
+/** The origin a link is read against: the workspace's, or without one the link's own (fail-closed, P7-R99). */
+function linkOrigin(href: unknown, origin: string): string {
+  if (origin !== '' || typeof href !== 'string') return origin;
+  try {
+    const u = new URL(href);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
 
 /**
  * A shown row in the API's shape (`format: 'ids'`): hidden counts end their relation lists; `project` keeps only these properties.
@@ -313,24 +329,37 @@ function idsRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project
   for (const [p, n] of shown.hidden ?? []) out.values[p] = [...strings(out.values[p]), { hidden: n }];
   if (project) for (const k of Object.keys(out.values)) if (!project.has(k)) delete out.values[k];
   if (textMask) {
+    const { visible, origin, locale } = textMask;
+    const unseen = (href: unknown) => typeof href === 'string' && unseenHref(href, linkOrigin(href, origin), visible);
     for (const p of schema.properties) {
       const v = out.values[p.id];
-      if (p.type === 'rich_text' && Array.isArray(v)) out.values[p.id] = maskAgentInline(v as InlineContent[], textMask.visible, textMask.origin, textMask.locale);
+      if (p.type === 'rich_text' && Array.isArray(v)) {
+        out.values[p.id] = (v as InlineContent[]).flatMap((i) => maskAgentInline([i], visible, linkOrigin(i.type === 'link' ? i.href : null, origin), locale));
+      } else if (p.type === 'url' && unseen(v)) {
+        // A url naming a page the reader cannot see reads as none, as a missing page's (P7-R99).
+        delete out.values[p.id];
+      } else if (p.type === 'files' && Array.isArray(v)) {
+        const kept = v.filter((f) => !(isObj(f) && unseen(f.url)));
+        if (kept.length !== v.length) {
+          if (kept.length) out.values[p.id] = kept;
+          else delete out.values[p.id];
+        }
+      }
     }
   }
   return out;
 }
 
-/** The rich_text properties of `schema` (of `project` when given): the ones an API-shaped answer masks. */
+/** The rich_text, url and files properties of `schema` (of `project` when given): the ones an API-shaped answer masks. */
 function richTextKeep(schema: Schema, project: Set<string> | null): Set<string> {
-  return new Set(schema.properties.filter((p) => p.type === 'rich_text' && (!project || project.has(p.id))).map((p) => p.id));
+  return new Set(schema.properties.filter((p) => (p.type === 'rich_text' || p.type === 'url' || p.type === 'files') && (!project || project.has(p.id))).map((p) => p.id));
 }
 
 /** The mask of an API-shaped answer over `rows` (one D1 lookup, only when their rich text names a page the DO does not know). */
 async function textMaskOf(ctx: RowsCtx, by: Caller, vis: Visibility, schema: Schema, rows: Iterable<CachedRow>, origin: string, locale: 'tr' | 'en', project: Set<string> | null = null): Promise<TextMask | undefined> {
   const keep = richTextKeep(schema, project);
   if (keep.size === 0) return undefined;
-  return { visible: await referenceVisibility(ctx, by, vis, referencedPages(schema, rows, origin, keep)), origin, locale };
+  return { visible: await referenceVisibility(ctx, by, vis, referencedPages(schema, rows, origin, keep, origin === '')), origin, locale };
 }
 
 /**
@@ -505,7 +534,7 @@ export async function presentRows(
   // DO can still need this lookup (a cold write, already a third D1 call).
   await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows), emailsReadOf(ctx.store, rows));
   const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
-  const textMask = ctx.origin === undefined ? undefined : await textMaskOf(ctx, by, vis, schema, shown.map((s) => s.row), ctx.origin, 'tr');
+  const textMask = ctx.raw ? undefined : await textMaskOf(ctx, by, vis, schema, shown.map((s) => s.row), ctx.origin ?? '', 'tr');
   return shown.map((s, i) => idsRow(db, s, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, textMask));
 }
 
@@ -1191,7 +1220,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), common.origin, project)) : undefined;
     // The API's page masks rich text as an agent's does (P7-R92 F5): one lookup, only when a returned text names a page.
     const textMask =
-      common.format === 'ids' && ctx.origin !== undefined ? await textMaskOf(ctx, by, vis, db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), ctx.origin, common.locale, project) : undefined;
+      common.format === 'ids' && !ctx.raw ? await textMaskOf(ctx, by, vis, db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), ctx.origin ?? common.origin, common.locale, project) : undefined;
     const actx: AgentCtx = {
       locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
       ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
@@ -1544,7 +1573,7 @@ export function readRows(
     const picked = visible.filter((p) => p.db.id === db.id).map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
     // An agent's rows: pages their values name that it cannot see read as missing (P7-R72), one lookup only when one is named.
     const agentVisible = common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, picked.map((x) => x.s.row), common.origin)) : undefined;
-    const textMask = common.format === 'ids' && ctx.origin !== undefined ? await textMaskOf(ctx, by, vis, db.schema, picked.map((x) => x.s.row), ctx.origin, common.locale) : undefined;
+    const textMask = common.format === 'ids' && !ctx.raw ? await textMaskOf(ctx, by, vis, db.schema, picked.map((x) => x.s.row), ctx.origin ?? common.origin, common.locale) : undefined;
     const actx: AgentCtx = {
       locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
       ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
@@ -1645,10 +1674,10 @@ function rowMetaOf(db: DbCache, r: CachedRow, trashedAt: number | null = null): 
  * links in text, url and files values. `keep`: only these properties' (the ones the answer shows;
  * P7-R58: a title-only query looks up nothing, the row title being plain text).
  */
-function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: string, keep: ReadonlySet<string> | null = null): Set<string> {
+function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: string, keep: ReadonlySet<string> | null = null, anyHost = false): Set<string> {
   const out = new Set<string>();
   const add = (href: unknown) => {
-    if (typeof href === 'string' && href !== '') for (const id of refsOfHref(href, origin)) out.add(id);
+    if (typeof href === 'string' && href !== '') for (const id of refsOfHref(href, anyHost ? linkOrigin(href, '') : origin)) out.add(id);
   };
   const props = keep === null ? schema.properties : schema.properties.filter((p) => keep.has(p.id));
   if (props.every((p) => p.type !== 'rich_text' && p.type !== 'url' && p.type !== 'files')) return out;

@@ -227,8 +227,8 @@ export class Workspace extends DurableObject {
   }
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
-  private rowsCtx(origin?: string): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set(), ...(origin ? { origin } : {}) };
+  private rowsCtx(origin?: string, raw = false): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set(), ...(origin ? { origin } : {}), ...(raw ? { raw } : {}) };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     return ctx;
@@ -927,9 +927,9 @@ export class Workspace extends DurableObject {
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
    * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; raw?: boolean } = {}): Promise<DbResult<string>> {
     return this.lockFor(by, [opts.db], async () => {
-      const ctx = this.rowsCtx(opts.origin);
+      const ctx = this.rowsCtx(opts.origin, opts.raw === true);
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
