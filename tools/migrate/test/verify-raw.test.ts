@@ -4,6 +4,7 @@ import type { Block } from '@ernation/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoadRecord } from '../src/load/plan';
 import { runDir } from '../src/run-dir';
+import { verdict } from '../src/verify/report';
 import { rawBodyText, rawInline, syncedOriginals, treeFiles, type RawRefs } from '../src/verify/raw';
 import { IDS } from './fixtures/workspace';
 import { extended, extracted, mirror, run, RUNS, setDir } from './verify-fixture';
@@ -12,7 +13,7 @@ import { extended, extracted, mirror, run, RUNS, setDir } from './verify-fixture
 // Here the transform is broken on purpose (buildRecords mocked to lose a row, a paragraph and an
 // image): ErNation faithfully holds what the broken transform sent, and verify must still see each loss.
 
-const bug = vi.hoisted(() => ({ on: false }));
+const bug = vi.hoisted(() => ({ on: false, dropPage: false, dropDb: false }));
 vi.mock('../src/load/plan', async (original) => {
   const m = await original<typeof import('../src/load/plan')>();
   const strip = (blocks: Block[], drop: (b: Block) => boolean): Block[] => blocks.filter((b) => !drop(b)).map((b) => ({ ...b, children: strip(b.children ?? [], drop) }));
@@ -20,6 +21,12 @@ vi.mock('../src/load/plan', async (original) => {
     ...m,
     buildRecords: (...args: Parameters<typeof m.buildRecords>) => {
       const out = m.buildRecords(...args);
+      if (bug.dropPage || bug.dropDb) {
+        // The transform loses a page (or the database) and reports an item about it, which the owner accepts.
+        const lost = bug.dropPage ? IDS.nested : IDS.database;
+        args[2].report.add({ kind: 'unsupported', object: lost, what: bug.dropPage ? 'icon:notion' : 'database:template' });
+        return out.filter((r) => !(('id' in r && r.id === lost) || (r.kind === 'row' && bug.dropDb) || (r.kind === 'schemas' && bug.dropDb)));
+      }
       if (!bug.on) return out;
       return out
         .filter((r) => !(r.kind === 'row' && r.id === IDS.row3))
@@ -34,6 +41,8 @@ vi.mock('../src/load/plan', async (original) => {
 let base: string;
 beforeEach(async () => {
   bug.on = false;
+  bug.dropPage = false;
+  bug.dropDb = false;
   await mkdir(RUNS, { recursive: true });
   base = await mkdtemp(join(RUNS, 'verify-raw-'));
   setDir(runDir('r', base));
@@ -55,6 +64,22 @@ describe('verify against a broken transform', () => {
         expect.objectContaining({ kind: 'file', page: IDS.private }),
       ]),
     );
+  });
+});
+
+// P8-R103 (re-review 1): report items explain a difference, never excuse it.
+describe('a lost object is a difference whatever item names it', () => {
+  it('a plain page and a database the transform left out are missing although an accepted item names each', async () => {
+    await extracted(extended().ws);
+    bug.dropPage = true;
+    const page = await run(mirror());
+    expect(page.diffs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'missing', page: IDS.nested })]));
+    const accepted = { accepted: page.unsupported.map((i) => ({ what: i.what, objects: [i.object], ...(i.detail ? { detail: i.detail } : {}), by: 't', at: 't' })) };
+    expect(verdict(page, accepted).exitCode).toBe(3);
+    bug.dropPage = false;
+    bug.dropDb = true;
+    const db = await run(mirror());
+    expect(db.diffs).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'missing', page: IDS.database }), expect.objectContaining({ kind: 'missing', row: IDS.row1 })]));
   });
 });
 

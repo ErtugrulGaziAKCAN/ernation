@@ -107,6 +107,8 @@ function page(pageId: string, parent: NotionPage['parent'], properties: NotionPa
     last_edited_time: edited,
     last_edited_by: who(IDS.ayse),
     in_trash: false,
+    // Notion's lock flag, as the API gives it (P8-R103: no lock:unknown item names every page).
+    is_locked: false,
     properties,
   };
 }
@@ -228,6 +230,7 @@ export function workspace(): FakeWorkspace {
     created_time: T0,
     last_edited_time: T0,
     in_trash: false,
+    is_locked: false,
     is_inline: true,
     data_sources: [{ id: IDS.dataSource, name: 'Görevler' }],
   };

@@ -315,8 +315,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
   const rawDatabases = readDir<{ id: string; icon?: unknown; cover?: unknown }>(dir, 'databases');
   const originals = syncedOriginals(readDir<unknown>(dir, 'blocks').values());
   const overrides = (inventory.overrides ?? {}) as Overrides;
-  /** Whether a report item names this object: its loss is that item's (counted there). */
-  const reported = new Set(items.filter((i) => REPORT_KEYS[i.what] !== 'mapped').map((i) => i.object));
+
 
   // --- objects: every page, database and row Notion has live is in the manifest, and nothing else ---
   const kinds = new Map<string, string>();
@@ -335,7 +334,8 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     const m = manifest.get(id);
     const ok = m !== undefined && m.kind === kind;
     count(`${kind}s`, 1, ok ? 1 : 0);
-    if (!ok && !reported.has(id)) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'missing', notion: kind, ernation: m?.kind ?? null });
+    // A report item explains a missing object, never excuses it (P8-R103).
+    if (!ok) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'missing', notion: kind, ernation: m?.kind ?? null });
   }
   for (const id of trashedIds) if (!manifest.has(id)) diffs.push({ page: id, kind: 'missing', notion: 'trash', ernation: null });
   for (const m of back.manifest) {
