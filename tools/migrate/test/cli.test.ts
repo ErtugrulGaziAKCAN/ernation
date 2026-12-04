@@ -118,6 +118,13 @@ describe('migrate CLI', () => {
     });
   });
 
+  it('verify takes --accept <file> and --strict, and nothing of load', () => {
+    expect(parseArgs(['verify', '--run', 'r', '--accept', '/tmp/a.json', '--strict'])).toEqual({ command: 'verify', run: 'r', target: 'local', accept: '/tmp/a.json', strict: true });
+    expect(parseArgs(['verify', '--run', 'r', '--settle-now'])).toBeNull();
+    expect(parseArgs(['load', '--run', 'r', '--strict'])).toBeNull();
+    expect(parseArgs(['load', '--run', 'r', '--accept', 'a.json'])).toBeNull();
+  });
+
   it('load reads the import key from the Keychain, loads the run into the target and never prints the key', async () => {
     const dir = runDir('r', base);
     await seedExtract(dir);
