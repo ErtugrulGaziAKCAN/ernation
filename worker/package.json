@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "test": "node scripts/sql-meter.mjs --check && vitest run",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test:planner-audit": "vitest run test/planner-audit.test.ts --silent=false --reporter=default"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.2.4",

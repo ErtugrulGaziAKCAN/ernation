@@ -192,6 +192,10 @@ export function addUnloadCheck(check: () => boolean): () => void {
   return () => unloadChecks.delete(check);
 }
 
+/** A reload the app does itself because a document went stale (the edits are gone): the guard stays silent (P8-R84 F3). */
+let reloading = false;
+export const allowReload = (on = true) => void (reloading = on);
+
 /**
  * The window (or the desktop app) asks before closing while any edit is unsynced or an import or
  * export job runs (`unloadChecks`): the browser
@@ -201,6 +205,7 @@ export function addUnloadCheck(check: () => boolean): () => void {
  * the next start sends them (N1).
  */
 export function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (reloading) return;
   if (pages.size === 0 && ![...unloadChecks].some((check) => check())) return;
   const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
   if (desktop && desktop.leaveGuard !== true) return;

@@ -54,3 +54,4 @@ export { buttonTemplate, cloneWithNewIds } from './button';
 export { fileRefs } from './file-refs';
 export { blockRefs, MAX_REF_PAGES, MAX_REF_USERS, REF_TEXT_CHARS, type BlockRefs } from './refs';
 export { cutPart, cutPoints, firstCutAfter } from './paging';
+export { bodyColumns, bodyFits, copyFits, rowFits, type BodyColumns } from './fit';

@@ -139,6 +139,10 @@ export function setRoomsOwner(uid: string | null) {
   owner = uid;
 }
 
+/** Pages whose next room opens without a device copy (a second 4410 within a minute, room-epoch.ts). */
+const fresh = new Set<string>();
+export const openFresh = (pageId: string) => void fresh.add(pageId);
+
 export function acquireRoom(pageId: string): Room {
   const had = live.get(pageId);
   if (had) {
@@ -147,10 +151,10 @@ export function acquireRoom(pageId: string): Room {
     if (had.room.provider.awareness.getLocalState() === null) had.room.provider.awareness.setLocalState({});
     return had.room;
   }
-  const name = owner ? localCopyName(owner, pageId) : null;
+  const name = owner && !fresh.delete(pageId) ? localCopyName(owner, pageId) : null;
   // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
   const lock = name ? holdShared(name) : null;
-  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
+  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted, account: owner } : {});
   const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false, settled: false, settling: false, marked: false, keep: false, follow: () => {} };
   // A copy the account's marker names (a window closed before the room confirmed its edits): this
   // room takes the mark over, pending until the copy is in the document. Then the mark follows the
@@ -163,7 +167,8 @@ export function acquireRoom(pageId: string): Room {
   const follow = () => {
     // The tab reloads for the new editor: the mark stays as it is, for the reloaded bundle.
     if (room.ended.get() === 'update') return closeIfDone(pageId, entry);
-    const ended = !!room.ended.get();
+    // A stale room (closed with 4410, Plan 8) is as an ended one: its copy is dropped, its edits doomed.
+    const ended = !!room.ended.get() || !!room.stale.get();
     const own = room.pending.get() && !ended;
     if (own) {
       entry.marked = true;
@@ -184,7 +189,7 @@ export function acquireRoom(pageId: string): Room {
       entry.loaded = true;
       follow();
     });
-  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow)];
+  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow), room.stale.subscribe(follow)];
   entry.off = () => {
     for (const off of offs) off();
   };
@@ -210,9 +215,17 @@ export function releaseRoom(pageId: string) {
  */
 function closeIfDone(pageId: string, entry: Live) {
   if (live.get(pageId) !== entry || entry.users > 0) return;
+  // A stale room (the room closed it with 4410) has nothing left to deliver: its edits are doomed.
   const end = entry.room.ended.get();
-  if (end) return close(pageId, entry, { keep: end === 'update' });
-  if (!entry.loaded || entry.room.pending.get()) return;
+  if (end || entry.room.stale.get()) return close(pageId, entry, { keep: end === 'update' });
+  if (entry.room.pending.get()) return;
+  if (!entry.loaded) {
+    // Given back before its copy opened (the copy waits for the room's first hello, which a page that is
+    // being left or deleted never gets): with no mark naming edits on the device there is nothing to
+    // deliver, so the room closes now (its copy stays as it is) instead of reconnecting to a page that may be gone.
+    if (!entry.marked) close(pageId, entry);
+    return;
+  }
   if (entry.settled || entry.keep) close(pageId, entry);
   else void settle(pageId, entry);
 }
@@ -279,9 +292,11 @@ function close(pageId: string, entry: Live, opts: { keep?: boolean } = {}) {
   // Edits the room refuses (read-only now) stay on the device: a later visit with the right to
   // write sends them. Delivered ones (the copy read again and confirmed: `settled`), or an ended
   // room's, need no copy. A copy not read again (or that could not be) stays, with its mark.
+  // A stale room's copy (4410, Plan 8) is dropped whatever it holds, and so is its mark.
   const ended = !!entry.room.ended.get();
-  const keepLocal = opts.keep || entry.keep || !entry.loaded || (!ended && (entry.room.keepsLocal() || !entry.settled));
-  if (!entry.keep && !opts.keep) markUnsynced(pageId, { pending: false, atRisk: false });
+  const stale = !!entry.room.stale.get();
+  const keepLocal = !stale && (opts.keep || entry.keep || !entry.loaded || (!ended && (entry.room.keepsLocal() || !entry.settled)));
+  if (stale || (!entry.keep && !opts.keep)) markUnsynced(pageId, { pending: false, atRisk: false });
   entry.room.destroy();
   const unlocked = entry.unlock();
   // A copy nobody needs goes, unless another tab still has it open.

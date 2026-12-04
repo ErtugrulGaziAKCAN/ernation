@@ -29,7 +29,8 @@ exportRoutes.post('/plan', async (c) => {
     c,
     await exportPlan(c.env.DB, me, input, async (id) => {
       const a = (await pageAccess(c.env.DB, me, id)).access;
-      return a && { level: a.level, trashed: a.page.trashed_at !== null };
+      // A read: the level without the import cap (P8-R74).
+      return a && { level: a.readLevel, trashed: a.page.trashed_at !== null };
     }),
   );
 });

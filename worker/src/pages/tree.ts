@@ -1,4 +1,5 @@
-import { levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql, templateFreeSql } from '../acl/acl';
+import { aclRankSql, levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql, templateFreeSql } from '../acl/acl';
+import { importCapSql } from '../import/lock';
 
 // Read side of the page tree (spec §6 sidebar, §7). Responses are JSON text
 // built by D1 (json_group_array / json_object) and joined here as strings, so
@@ -31,7 +32,9 @@ const masked = (col: string, visible: string) => `CASE WHEN ${visible} THEN ${co
 /**
  * The page fields of the tree, as a json_object over the row aliased `p`, with
  * the caller's (`uid`) level from `rank`. `known` overrides the per-row checks
- * of parent and space visibility with columns the caller computed already.
+ * of parent and space visibility with columns the caller computed already. A
+ * page of the open import run (Plan 8) is at most `view` and carries
+ * `imported: true` (the sidebar's "Taşınıyor" badge, the editor's banner).
  */
 export const treePageJson = (
   p: string,
@@ -42,10 +45,11 @@ export const treePageJson = (
 ) => {
   const parent = known?.parent ?? parentVisibleSql(p, uid, pageVisible);
   const space = known?.space ?? spaceVisibleSql(p, uid);
-  return `json_object(
+  return `json_patch(json_object(
   'id', ${p}.id, 'parent_id', ${masked(`${p}.parent_id`, parent)}, 'parent_kind', ${masked(`${p}.parent_kind`, parent)}, 'kind', ${p}.kind,
   'title', ${p}.title, 'icon', ${p}.icon, 'position', ${p}.position,
-  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, space)}, 'level', ${levelOfRankSql(rank)})`;
+  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, space)}, 'level', ${levelOfRankSql(importCapSql(p, rank))}),
+  CASE WHEN ${p}.import_run IS NULL THEN '{}' ELSE '{"imported":true}' END)`;
 };
 
 /** The tree fields plus cover and locked: what page writes return. */
@@ -139,7 +143,7 @@ export async function treeBody(db: D1Database, userId: string, role: string, noT
                         ELSE (SELECT space_id FROM pages WHERE id = substr(m.acl_id, 3)) END AS space_id
                FROM my_acl m) x),
        vis AS MATERIALIZED (
-         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, a.r,
+         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, p.import_run, a.r,
                 CASE p.parent_kind
                   WHEN 'private' THEN p.parent_id = ?1
                   WHEN 'teamspace' THEN CASE WHEN ${sameSpace} AND p.parent_id = a.space_id THEN a.space_known ELSE ${listed('p.parent_id')} END
@@ -177,7 +181,8 @@ export async function treeBody(db: D1Database, userId: string, role: string, noT
 /**
  * GET /api/trash for user ?1: trashed pages they have `full` on whose parent
  * is not in the trash too (a trashed subtree is listed, and restored, by its
- * top page), newest first. One D1 call.
+ * top page), newest first; pages of the open import run too (a read: the lock caps writes only,
+ * P8-R74; restoring or deleting one answers 409 import_locked). One D1 call.
  */
 export async function trashBody(db: D1Database, userId: string, noTemplates: boolean): Promise<string> {
   const parent = parentVisibleSql('p', '?1', visiblePageSql('?1'));
@@ -189,7 +194,7 @@ export async function trashBody(db: D1Database, userId: string, noTemplates: boo
      FROM pages p
      WHERE p.trashed_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND pp.trashed_at IS NOT NULL)
-       AND ${rankOnPageSql('p', '?1')} = 5${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
+       AND ${aclRankSql('p', '?1')} = 5${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`,
   ).bind(userId).first<{ pages: string }>();
   return `{"pages":${row!.pages}}`;
 }

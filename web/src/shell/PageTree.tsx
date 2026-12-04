@@ -199,6 +199,8 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           </button>
         </span>
         <span className="row-title">{title}</span>
+        {/* A page of the open Notion import (Plan 8): read-only until the move ends. */}
+        {page.imported && <span className="nav-badge" data-testid="import-badge">{m.sidebar.importing}</span>}
         <span className="row-actions">
           <button
             type="button"

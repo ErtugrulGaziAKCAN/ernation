@@ -23,9 +23,10 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -74,12 +75,12 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
   d1.prepare(
-    `SELECT d.id, d.trashed_at, d.locked, ${rankOnPageSql('d', '?2')} AS r FROM pages d WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1 AND kind = 'row') AND d.kind = 'database'`,
+    `SELECT d.id, d.trashed_at, d.locked, d.import_run, ${rankOnPageSql('d', '?2')} AS r FROM pages d WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1 AND kind = 'row') AND d.kind = 'database'`,
   ).bind(rowId, by.id);
 
 /**
@@ -100,8 +101,11 @@ export async function duplicateRow(
   const access = a as Access | null;
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id || (opts.dbId !== undefined && opts.dbId !== access.parent_id)) return refuse(404, 'page_not_found');
-  const dbAccess = others[0]?.results[0] as { id: string; trashed_at: number | null; locked: number; r: number } | undefined;
+  const dbAccess = others[0]?.results[0] as { id: string; trashed_at: number | null; locked: number; r: number; import_run: string | null } | undefined;
   if (!dbAccess || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
+  // A row of the open import run's database, or a copy into it (Plan 8 F6).
+  const locked = guardWritable(store, [access.parent_id], [rowId], [access, dbAccess]);
+  if (locked) return locked;
   if (dbAccess.r < EDIT_CONTENT) return refuse(dbAccess.r > 0 ? 403 : 404, dbAccess.r > 0 ? 'forbidden' : 'page_not_found');
   const shards = (others[1]?.results ?? []) as { shard: number; bytes: number; full_bytes: number | null }[];
   const dbId = access.parent_id;
@@ -303,10 +307,12 @@ const rowRightSql = (r: string) =>
   `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
-function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof refuse> | null {
+function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore): DbResult<never> | null {
   if (!access || access.r <= 0) return refuse(404, 'page_not_found');
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+  const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
+  if (locked) return locked;
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
   // A template is the database's (Plan 6 Task 8): `edit` on it to trash or restore one.
   if (access.template && access.r < EDIT) return refuse(403, 'forbidden');
@@ -316,7 +322,7 @@ function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof 
 
 /** The access row of `rowId` (the caller's rank on it). */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {
@@ -325,7 +331,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   const cached = store.findRow(rowId);
   const { access: a, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], []);
   const access = a as Access | null;
-  const refusal = rowRefusal(access, false);
+  const refusal = rowRefusal(access, false, store);
   if (refusal) return refusal;
   const dbId = access!.parent_id!;
   await complete(ctx, ensured, comp, [dbId]);
@@ -352,7 +358,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   const all = JSON.stringify([rowId, ...below]);
   const [first] = await d1.batch([
     d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND kind = 'row' AND trashed_at IS NULL AND ${rowRightSql('pages')}`).bind(rowId, by.id, now),
-    d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id IN (SELECT value FROM json_each(?1)) AND id <> ?4 AND kind = 'row' AND trashed_at IS NULL AND ${rowRightSql('pages')}
+    d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id IN (SELECT value FROM json_each(?1)) AND id <> ?4 AND kind = 'row' AND +trashed_at IS NULL AND ${rowRightSql('pages')}
       AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?4 AND r.trashed_at = ?3)`).bind(all, by.id, now, rowId),
     // Pages under the trashed rows go with them.
     d1.prepare(
@@ -360,7 +366,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
          SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND c.parent_kind = 'page'
            AND EXISTS (SELECT 1 FROM pages t WHERE t.id = c.parent_id AND t.trashed_at = ?2)
          UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
-       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`,
+       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`,
     ).bind(all, now),
     // meta.seq stays: rows and the pages under them are not in the sidebar (P4-R83 I5).
     d1.prepare(trashChangesSql(by)).bind(all, by.id, now),
@@ -396,7 +402,7 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     d1.prepare(`SELECT d.trashed_at, d.under_template, db.schema FROM pages d JOIN databases db ON db.page_id = d.id WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1)`).bind(rowId),
   ]);
   const access = (accessRes?.results[0] as Access | undefined) ?? null;
-  const refusal = rowRefusal(access, true);
+  const refusal = rowRefusal(access, true, store);
   if (refusal) return refusal;
   if (access!.trashed_at === null) return ok(null);
   const dbRow = dbRes?.results[0] as { trashed_at: number | null; under_template: number; schema: string } | undefined;
@@ -457,7 +463,7 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     d1.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?4, edited_by = ?2 WHERE id = ?1 AND kind = 'row' AND trashed_at = ?3 AND ${rowRightSql('pages')}
       AND EXISTS (SELECT 1 FROM pages d WHERE d.id = pages.parent_id AND d.trashed_at IS NULL)`).bind(rowId, by.id, stamp, now),
     // The rows that came back (the pages under them are not in the tree: no rows of their own).
-    d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL`, by))
+    d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL`, by))
       .bind(all, by.id, now),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');

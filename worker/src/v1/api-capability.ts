@@ -48,6 +48,11 @@ const ROWS: readonly Row[] = [
   // Workspace and teamspaces (a teamspace's members carry emails only with read_user_email).
   ['GET', '/api/workspace/usage', READ],
   ['PATCH', '/api/workspace', WRITE],
+  // Plan 8 Task 12: the room reset after a D1 restore (the owner's web session only; a token then gets 403).
+  ['POST', '/api/workspace/rooms/reset', WRITE],
+  ['GET', '/api/workspace/maintenance', READ],
+  ['POST', '/api/workspace/maintenance', WRITE],
+  ['POST', '/api/workspace/files/reconcile', WRITE],
   ['GET', '/api/teamspaces', READ],
   ['GET', '/api/teamspaces/:id', READ],
   ['POST', '/api/teamspaces', WRITE],
@@ -135,10 +140,27 @@ const ROWS: readonly Row[] = [
   ['POST', '/api/inbox/archive', WRITE],
   // The Notion-shaped API (/v1, Plan 7). Task 6: search, comments.
   ['POST', '/v1/search', READ],
+  // A POST that reads (P8-R105): it stays open during the owner's maintenance, as every read does.
+  ['POST', '/v1/data_sources/:id/query', READ],
   ['GET', '/v1/comments', ['read_comments']],
   ['POST', '/v1/comments', WRITE_COMMENTS],
   ['PATCH', '/v1/comments/:id', WRITE_COMMENTS],
   ['DELETE', '/v1/comments/:id', WRITE_COMMENTS],
+  // The Notion import (Plan 8 Task 1): runs and keys need the owner's web session (an access token
+  // gets 403 import_session_required after these rows); the data routes take only an import key,
+  // never a token (401 import_key_invalid), so their rows never open them to one.
+  ['POST', '/api/import/runs', WRITE],
+  ['POST', '/api/import/runs/:id/keys', WRITE],
+  ['POST', '/api/import/runs/:id/close', WRITE],
+  ['POST', '/api/import/runs/:id/discard', WRITE],
+  ['GET', '/api/import/status', READ],
+  ['GET', '/api/import/manifest', READ],
+  ['GET', '/api/import/values/:dbId', READ],
+  ['POST', '/api/import/notion', READ], // P8-R103: the import key's read-back in Notion's shape
+  ['POST', '/api/import/settle/:dbId', WRITE],
+  ['POST', '/api/import/users', NONE],
+  ['POST', '/api/import/batch', NONE],
+  ['POST', '/api/import/file', NONE], // Task 4: the import key's file upload
 ];
 
 /** A route as an anchored pattern over the decoded path. */

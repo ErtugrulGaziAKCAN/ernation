@@ -60,5 +60,46 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["PageRoom", "Files"] },
     { "tag": "v2", "new_sqlite_classes": ["Workspace"] }
-  ]
+  ],
+  // Staging (Plan 8 Task 12, F38): the import's staging check (docs/TASIMA.md §3) on its own Worker
+  // `ernation-staging` with its own D1 `ernation-staging`, OAuth KV and SqlRunner Worker
+  // (`ernation-sql-staging`, wrangler.sql.jsonc `env.staging`), so nothing it does reaches production
+  // data. Deployed by hand only (`--env staging`), never by Workers Builds; no cron. vars, D1, KV,
+  // Durable Object bindings and rate limits are not inherited by an environment, so they are restated
+  // here; the DO migrations, build and rules are inherited. The two TASK13_* ids are placeholders the
+  // controller fills in Task 13 once the owner approves creating the D1 and the KV namespace (the
+  // commands are in docs/TASIMA.md §3); until then `--env staging` cannot deploy.
+  "env": {
+    "staging": {
+      "name": "ernation-staging",
+      "vars": { "WORKSPACE_TZ": "Europe/Istanbul", "ENVIRONMENT": "staging" },
+      // No cron: the trash purge and session cleanup are production's.
+      "triggers": { "crons": [] },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "ernation-staging",
+          "database_id": "TASK13_STAGING_D1_ID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "TASK13_STAGING_KV_ID" }],
+      "durable_objects": {
+        "bindings": [
+          { "name": "PAGE_ROOM", "class_name": "PageRoom" },
+          { "name": "FILES", "class_name": "Files" },
+          { "name": "WORKSPACE", "class_name": "Workspace" },
+          { "name": "SQL_RUNNER", "class_name": "SqlRunner", "script_name": "ernation-sql-staging" }
+        ]
+      },
+      // Its own counter space: staging calls never count against production's limit.
+      "ratelimits": [{ "name": "API_LIMIT", "namespace_id": "1002", "simple": { "limit": 180, "period": 60 } }],
+      "assets": {
+        "directory": "../web/dist",
+        "binding": "ASSETS",
+        "not_found_handling": "single-page-application",
+        "run_worker_first": ["/api/*", "/auth/*", "/v1/*", "/mcp", "/mcp/*", "/authorize", "/token", "/register", "/.well-known/*"]
+      }
+    }
+  }
 }

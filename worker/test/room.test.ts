@@ -374,7 +374,8 @@ describe('PageRoom review fixes', () => {
     // markdown and text are about 4,000 characters a paragraph each; the search body is cut to 100,000.
     expect(json + 2 * 150 * 4_000 + 100_000).toBeGreaterThan(1_800_000);
     expect(flushStatements(env.DB, 'p', blocks, newClock())).toEqual([]);
-    expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(1);
+    // The maintenance guard, then the page's UPDATE (P8-R101).
+    expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(2);
   });
 
   it('a failing D1 copy is its own state: retried by the alarm with a backoff up to 15 min until it lands, never "too large"; snapshots retry on their own', async () => {
@@ -484,7 +485,7 @@ describe('PageRoom review fixes', () => {
       expect(inst.isReadOnly(conn(ALI))).toBe(true);
       // A late joiner is told at once.
       const sent = vi.spyOn(inst, 'sendCustomMessage');
-      inst.onConnect(conn(ALI), { request: joinRequest(ALI) });
+      await inst.onConnect(conn(ALI), { request: joinRequest(ALI) });
       expect(sent).toHaveBeenCalledWith(expect.anything(), JSON.stringify({ type: 'too_large' }));
       // Even a server-side write is not copied over the unreadable D1 value.
       writeBlocks(inst.document, md('Üstüne yazma.'), 'replace', { uid: ALI });
@@ -700,10 +701,11 @@ describe('the container block index (Plan 7 Task 5, migration 0030)', () => {
       return { baseline, add, inside, removed };
     });
     console.log(`BLOCK_INDEX_FLUSH ${JSON.stringify(measured)}`);
-    expect(measured.inside.statements).toBe(1);
-    // The copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
-    expect(measured.add.statements).toBe(3);
-    expect(measured.removed.statements).toBe(2);
+    // Each copy starts with the maintenance guard (P8-R101): one statement more than its writes.
+    expect(measured.inside.statements).toBe(2);
+    // The guard, the copy, the insert and the read of ids another page owns (P7-R104: the first owner keeps an id).
+    expect(measured.add.statements).toBe(4);
+    expect(measured.removed.statements).toBe(3);
     // One row over the copy's own writes: an insert counts the row and its two indexes, a delete the row (measured).
     expect(measured.add.written - measured.inside.written).toBe(BLOCK_INDEX_INSERT_WRITES);
     expect(measured.removed.written - measured.inside.written).toBe(1);

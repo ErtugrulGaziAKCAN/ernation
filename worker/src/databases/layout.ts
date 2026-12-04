@@ -3,6 +3,7 @@ import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // The row page layout (spec §4, Plan 5 Task 9): `databases.layout`, written only by the Workspace
@@ -39,14 +40,16 @@ export async function setLayout(
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   const [read] = await d1.batch([
     d1.prepare(
-      `SELECT p.kind, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views_version
+      `SELECT p.kind, p.trashed_at, p.locked, p.import_run, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views_version
        FROM pages p LEFT JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
     ).bind(dbId, by.id),
   ]);
-  type Read = { kind: string; trashed_at: number | null; locked: number; r: number; schema: string | null; views_version: number | null };
+  type Read = { kind: string; trashed_at: number | null; locked: number; import_run: string | null; r: number; schema: string | null; views_version: number | null };
   const page = read?.results[0] as Read | undefined;
   if (!page || page.r <= 0 || page.trashed_at !== null) return refuse(404, 'page_not_found');
   if (page.kind !== 'database' || page.schema === null) return refuse(400, 'not_a_database');
+  const locked = guardWritable(store, [dbId], [], [page]);
+  if (locked) return locked;
   if (page.r < EDIT) return refuse(403, 'forbidden');
   if (page.locked) return refuse(409, 'page_locked');
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return refuse(400, 'invalid_request');

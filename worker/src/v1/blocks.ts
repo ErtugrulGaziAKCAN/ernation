@@ -1,6 +1,7 @@
 import { atLeast, fromNotionBlocks, fromNotionBlockUpdate, uuidOf, type Block, type BlockTimes, type ErrorCode, type Level } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { resolveBlockUploads } from './file-uploads';
+import { requireNotImported } from '../import/lock';
 import { hidesTemplates, levelFrom, principalsOfMemberships, rankOnPageSql, templateFreeSql } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
@@ -39,6 +40,8 @@ type PageRow = {
   id: string; is_page: number; kind: string; title: string; parent_kind: string; parent_id: string | null; trashed_at: number | null; locked: number;
   template: number; under_template: number; space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; grants: string; members: string; parent_seen: number; has_body: number;
+  /** Plan 8's import lock: set while the page belongs to the open Notion import run. */
+  import_run: string | null;
 };
 
 /**
@@ -57,7 +60,7 @@ function locateStmt(db: D1Database, me: AuthUser, id: string, parent: boolean): 
     .prepare(
       `SELECT p.id, p.id = ?1 AS is_page, p.kind, p.title, p.parent_kind, p.parent_id, p.trashed_at, p.locked, p.template, p.under_template,
               p.space_kind, p.space_id, p.acl_id, (t.id IS NOT NULL) AS ts_exists, t.archived_at AS ts_archived_at,
-              p.created_at, p.created_by, p.edited_at, p.edited_by,
+              p.created_at, p.created_by, p.edited_at, p.edited_by, p.import_run,
               (SELECT json_group_array(json_array(g.principal, g.level)) FROM acl_grants g WHERE g.acl_id = p.acl_id) AS grants,
               (SELECT json_group_array(json_array(m.teamspace_id, m.role)) FROM teamspace_members m WHERE m.user_id = ?2) AS members,
               ${seen} AS parent_seen, COALESCE(length(CAST(p.content_json AS BLOB)), 0) > 2 AS has_body
@@ -73,7 +76,8 @@ type Located = { pageId: string; isPage: boolean; row: PageRow };
  * Block `id`'s page with the caller's level: 404 `block_not_found` when they cannot see it (or it is
  * missing, or template content for a token, P7-R68). `write`: also a live page, `edit_content`
  * (403), a template's body only from the web session, not a database (400
- * `database_has_no_content`), not locked (409 `page_locked`), as every content write.
+ * `database_has_no_content`), not locked (409 `page_locked`), not imported (409 `import_locked`,
+ * Plan 8), as every content write.
  */
 async function located(c: Context<AppEnv>, me: AuthUser, id: string, opts: { write?: boolean; parent?: boolean } = {}): Promise<Located> {
   const row = await locateStmt(c.env.DB, me, id, opts.parent === true).first<PageRow>();
@@ -84,6 +88,8 @@ async function located(c: Context<AppEnv>, me: AuthUser, id: string, opts: { wri
   const template = row.template === 1 || row.under_template === 1;
   if (level === 'none' || (template && hidesTemplates(me))) return fail(404, 'block_not_found');
   if (opts.write) {
+    // A page of the open Notion import run is read-only (Plan 8 F6): 409 import_locked, which /v1 answers as 403.
+    requireNotImported(row);
     if (row.trashed_at !== null) fail(404, 'block_not_found');
     if (template && !atLeast(level, 'edit')) fail(403, 'forbidden');
     if (!atLeast(level, 'edit_content')) fail(403, 'forbidden');

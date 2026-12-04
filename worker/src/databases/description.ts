@@ -11,6 +11,7 @@ import {
 import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { bumpSeqUnlessRow, insertChangesSql } from '../changes';
+import { importLocked, isImportLocked } from '../import/lock';
 import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
@@ -119,7 +120,7 @@ export type DescribeAnswer = { description: InlineContent[] | null; schema_versi
 
 const EDIT = rankOf('edit');
 
-type DescribeRead = { kind: string; trashed_at: number | null; locked: number; template: number; under_template: number; r: number; description: string | null; schema_version: number };
+type DescribeRead = { kind: string; trashed_at: number | null; locked: number; template: number; under_template: number; import_run: string | null; r: number; description: string | null; schema_version: number };
 
 /**
  * Writes database `dbId`'s description for `by` (`edit`, unlocked, live; a token or AI caller
@@ -132,7 +133,7 @@ export async function describeDatabase(d1: D1Database, by: Caller, dbId: string,
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   const read = await d1
     .prepare(
-      `SELECT p.kind, p.trashed_at, p.locked, p.template, p.under_template, ${rankOnPageSql('p', '?2')} AS r, d.description, d.schema_version
+      `SELECT p.kind, p.trashed_at, p.locked, p.template, p.under_template, p.import_run, ${rankOnPageSql('p', '?2')} AS r, d.description, d.schema_version
        FROM pages p LEFT JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
     )
     .bind(dbId, by.id)
@@ -140,6 +141,8 @@ export async function describeDatabase(d1: D1Database, by: Caller, dbId: string,
   if (!read || read.r <= 0 || read.trashed_at !== null) return refuse(404, 'page_not_found');
   if (by.noTemplates && (read.template || read.under_template)) return refuse(404, 'page_not_found');
   if (read.kind !== 'database') return refuse(400, 'not_a_database');
+  // A database of the open Notion import run is read-only (Plan 8 F6): 409 import_locked, before the rank the lock capped at view.
+  if (isImportLocked(read)) return importLocked();
   if (read.r < EDIT) return refuse(403, 'forbidden');
   if (read.locked) return refuse(409, 'page_locked');
   if (input.if_schema_version !== undefined && input.if_schema_version !== read.schema_version) {

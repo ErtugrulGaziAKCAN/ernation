@@ -26,6 +26,8 @@ export type RoomClient = {
   ws: WebSocket;
   /** Parsed `__YPS:` messages from the room, in arrival order. */
   custom: { type: string }[];
+  /** Every frame in arrival order: `custom:<type>`, `sync`, `awareness`. */
+  frames: string[];
   /** The close code and reason once the room closed the socket. */
   closed: { code: number; reason: string } | null;
   /** Resolves once the room answered this client's sync step 1. */
@@ -75,6 +77,7 @@ export function attach(ws: WebSocket, doc: Y.Doc = new Y.Doc()): RoomClient {
     awareness,
     ws,
     custom: [],
+    frames: [],
     closed: null,
     synced: new Promise<void>((r) => (resolveSynced = r)),
     sendAwareness(state = { user: { name: 'Deneme' } }) {
@@ -111,11 +114,16 @@ export function attach(ws: WebSocket, doc: Y.Doc = new Y.Doc()): RoomClient {
   ws.addEventListener('message', (event) => {
     const data = event.data;
     if (typeof data === 'string') {
-      if (data.startsWith(CUSTOM)) client.custom.push(JSON.parse(data.slice(CUSTOM.length)) as { type: string });
+      if (data.startsWith(CUSTOM)) {
+        const m = JSON.parse(data.slice(CUSTOM.length)) as { type: string };
+        client.custom.push(m);
+        client.frames.push(`custom:${m.type}`);
+      }
       return;
     }
     const decoder = decoding.createDecoder(new Uint8Array(data as ArrayBuffer));
     const kind = decoding.readVarUint(decoder);
+    client.frames.push(kind === MESSAGE_SYNC ? 'sync' : 'awareness');
     if (kind === MESSAGE_SYNC) {
       const e = encoding.createEncoder();
       encoding.writeVarUint(e, MESSAGE_SYNC);

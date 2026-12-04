@@ -119,3 +119,27 @@ describe('sidebar drag and drop', () => {
     expect(favoriteAfter(['x', 'y', 'z'], 'x', 'z', 'after')).toBe('z');
   });
 });
+
+describe('pages of the open Notion import (Plan 8 Task 1)', () => {
+  const im = buildModel({
+    ...tree,
+    pages: [
+      page('n', TS, 'teamspace', 'a3', { imported: true, level: 'view' }),
+      page('n-1', 'n', 'page', 'a0', { imported: true, level: 'view' }),
+      page('q', TS, 'teamspace', 'a4'),
+    ],
+    favorites: [],
+    shared: [],
+  });
+
+  it('nothing drops into an imported page or next to its children; an imported page does not move', () => {
+    expect(dropOnPage(im, 'q', 'n', 'inside')).toBeNull();
+    expect(dropOnPage(im, 'q', 'n-1', 'after')).toBeNull();
+    expect(dropOnPage(im, 'n', 'q', 'after')).toBeNull();
+    expect(dropOnPage(im, 'n-1', 'q', 'inside')).toBeNull();
+  });
+
+  it('an ordinary page still drops next to an imported one at the top of its teamspace', () => {
+    expect(dropOnPage(im, 'q', 'n', 'before')).toEqual({ parent: { kind: 'teamspace', id: TS }, after: null });
+  });
+});

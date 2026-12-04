@@ -1,4 +1,4 @@
-import { Ban, CloudOff, RefreshCw, TriangleAlert } from 'lucide-react';
+import { Ban, CloudOff, RefreshCw, TriangleAlert, Wrench } from 'lucide-react';
 import { useT } from '../i18n';
 import type { RoomView } from '../page/page-state';
 
@@ -7,6 +7,7 @@ import type { RoomView } from '../page/page-state';
 // page is too large, or the access ended (close 4403; final, no reconnecting). A room that needs a
 // newer editor (close 4426, P6-R77) says the tab reloads (editor/update-reload.ts), with a Reload
 // button for when it does not (it reloaded less than a minute ago).
+// During the owner's maintenance (close 1013, P8-R105) it says so in place of reconnecting.
 
 export function StatusBanner({ room }: { room: RoomView }) {
   const m = useT();
@@ -31,10 +32,21 @@ export function StatusBanner({ room }: { room: RoomView }) {
   }
   return (
     <>
-      {room.status === 'reconnecting' && (
+      {room.maintenance ? (
+        <div className="editor-banner" role="status" data-testid="room-maintenance">
+          <Wrench size={16} aria-hidden />
+          <span>{m.editor.maintenance}</span>
+        </div>
+      ) : room.status === 'reconnecting' && (
         <div className="editor-banner" role="status" data-testid="room-reconnecting">
           <CloudOff size={16} aria-hidden />
           <span>{m.editor.reconnecting}</span>
+        </div>
+      )}
+      {room.droppedOffline && (
+        <div className="editor-banner" role="status" data-testid="room-offline-dropped">
+          <TriangleAlert size={16} aria-hidden />
+          <span>{m.editor.offlineDropped}</span>
         </div>
       )}
       {room.tooLarge && (

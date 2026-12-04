@@ -1,11 +1,20 @@
 import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-pool-workers';
 import { build } from 'esbuild';
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
 const migrations = await readD1Migrations('./migrations');
+
+// The planner-trap audit (test/planner-audit.test.ts, Plan 8 Task 12): `migrate rehearse-sql` sets
+// PLANNER_AUDIT_D1 to the full local rehearsal's tables (one JSON file a table, named in foreign-key
+// order, in the private run folder); they reach the test as the PLANNER_AUDIT_SEED binding. Unset (CI),
+// the audit builds its invented fixture.
+const auditDir = process.env.PLANNER_AUDIT_D1;
+const auditSeed = auditDir
+  ? readdirSync(auditDir).filter((f) => f.endsWith('.json')).sort().map((f) => readFileSync(join(auditDir, f), 'utf8'))
+  : null;
 
 // The `ernation-sql` Worker (wrangler.sql.jsonc; review round 3 P7-R110): SqlRunner lives in its own
 // script, which the main Worker binds by `script_name`. The tests run it as an auxiliary Miniflare
@@ -50,6 +59,7 @@ export default defineConfig({
           // round 3 dropped this line with the config's rewrite: every test file's first wake then ran
           // the backfill passes beside the tests (their D1 calls landing in measured windows).
           BACKFILL_AUTOSTART: 'off',
+          ...(auditSeed ? { PLANNER_AUDIT_SEED: auditSeed } : {}),
         },
         // The suite calls far more than 180 times a minute with one token; the limit itself is
         // tested with a counting stub in place of API_LIMIT (v1-door.test.ts).

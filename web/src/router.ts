@@ -81,8 +81,8 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
   if (!path.includes('#') && location.pathname + location.search === path) return;
   // The same page without a query: a page address keeps its view and peek (`?v=`, `?peek=`, Plan 5).
   if (path.startsWith('/p/') && !path.includes('?') && !path.includes('#') && location.pathname === path) return;
-  if (opts.replace) history.replaceState(entry(depth()), '', path);
-  else history.pushState(entry(depth() + 1), '', path);
+  if (opts.replace) history.replaceState(entry(depth(), history.state), '', path);
+  else history.pushState(entry(depth() + 1, history.state), '', path);
   notify();
 }
 
@@ -91,7 +91,11 @@ const depth = () => {
   const d = (history.state as { ernDepth?: unknown } | null)?.ernDepth;
   return typeof d === 'number' ? d : 0;
 };
-const entry = (ernDepth: number) => ({ ernDepth });
+/** A history entry of the app: its depth, and what else the app keeps in the state (the stale-reload guard's `ernStaleAt`, room-epoch.ts). */
+const entry = (ernDepth: number, old: unknown) => {
+  const at = (old as { ernStaleAt?: unknown } | null)?.ernStaleAt;
+  return typeof at === 'number' ? { ernDepth, ernStaleAt: at } : { ernDepth };
+};
 
 /** ⌘[: the previous address of the app; at the first one it stays (no leaving for the site before). */
 export function back() {

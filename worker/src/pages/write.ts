@@ -3,7 +3,7 @@ import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import { isAgent, type AuthUser } from '../auth/session';
 import {
-  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, templateFreeSql, UUID, type PageAccess,
+  aclRankSql, checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, templateFreeSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
@@ -11,6 +11,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
+import { requireNotImported } from '../import/lock';
 import { pageDetailWithBacklinksSql } from './backlinks';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
@@ -93,7 +94,7 @@ export function pageIcon(v: unknown): string | null {
   return iconOf(v);
 }
 
-/** A page cover value, or null; 400 invalid_cover otherwise (callers that check a write before making it, Plan 7 P7-R64). */
+/** A page cover value, or null (removes it); 400 invalid_cover otherwise (callers that check a write before making it, Plan 7 P7-R64; the Notion import checks its covers with it). */
 export function pageCover(v: unknown): string | null {
   return coverOf(v);
 }
@@ -574,7 +575,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}${agentTemplateRule(me)}`).bind(id, me.id, now),
     db.prepare(`${SUBTREE} ${bumpDatabasesSql('SELECT id FROM sub', 'EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)')}`).bind(id, now),
     db.prepare(
-      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
+      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
@@ -655,6 +656,7 @@ export async function restorePage(
 
 type PageTarget = {
   under_tpl: number;
+  import_run: string | null;
   kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null;
 };
 
@@ -726,7 +728,7 @@ export async function movePage(
   const targetStmt =
     parent.kind === 'page'
       ? db.prepare(
-          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, tp.import_run, ${rankOnPageSql('tp', '?2')} AS r, ${UNDER_TEMPLATE_SQL('tp')} AS under_tpl,
                   (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
            FROM pages tp WHERE tp.id = ?1`,
         ).bind(parent.id, me.id)
@@ -743,7 +745,7 @@ export async function movePage(
     parent.kind === 'page'
       ? [
           templateRoomStmt(db, parent.id),
-          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`).bind(id),
+          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`).bind(id),
           templateRoomStmt(db, id),
         ]
       : [];
@@ -755,6 +757,8 @@ export async function movePage(
   // Out of a template's tree or into one: template content, never an agent's (P6-R68).
   requireTemplateWrite(me, moving);
   const { page } = moving;
+  // Nothing moves out of a page of the open import run (Plan 8 F6) …
+  requireNotImported({ import_run: page.parent_import_run });
   // A template belongs to its database (Plan 6 Task 8): it never leaves it.
   if (page.kind === 'row' && page.template) fail(400, 'template_not_movable');
   const t = parent.kind === 'page' ? (extra[0]?.results[0] as PageTarget | undefined) : undefined;
@@ -762,6 +766,8 @@ export async function movePage(
     if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
     // Into a template's tree: no such target for a token caller (P7-R68).
     if (t.under_tpl && isAgent(me)) fail(404, 'page_not_found');
+    // … nor into one (its rank is capped at view: the lock answers first).
+    requireNotImported(t);
     if (t.r < EDIT) fail(403, 'forbidden');
   }
   const into = parent.kind === 'page' && t!.kind === 'database';
@@ -938,7 +944,7 @@ export async function movePage(
         UNION ALL SELECT c.id, c.kind, c.template, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END, CASE WHEN ur.tpl = 1 OR ur.t = 1 THEN 1 ELSE 0 END
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v, under_template = ur.t FROM ur
-      WHERE pages.id = ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
+      WHERE pages.id = +ur.id AND (pages.under_row <> ur.v OR pages.under_template <> ur.t) AND ${MARK}`, p),
   );
   // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
   // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
@@ -1119,7 +1125,7 @@ export type PurgedRow = { id: string; db: string };
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
  */
-function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
+export function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
   const s = (sql: string) => db.prepare(sql).bind(...binds);
   return [
     s(`SELECT id, parent_id AS db FROM pages WHERE kind = 'row' AND id IN (${set})`),
@@ -1168,7 +1174,8 @@ export async function purgeTrash(db: D1Database, now: number): Promise<{ rows: P
  * refused (413 purge_too_large) and stays for the cron, which deletes it 30 days after it was
  * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write ~5,050 rows (the
  * page, its index entries and FTS row, its queue row and its index entry; its history, files and
- * favorites add theirs) and read ~60,000 (each statement walks the set again).
+ * favorites add theirs) and read ~69,300 (each statement walks the set again; the "nothing below is live" check reads the subtree's own
+ * pages, Plan 8 Task 12).
  */
 export const PURGE_MAX_PAGES = 1000;
 /** Rows a subtree walk yields at most: one past the cap, so an oversize subtree shows as such and nothing walks further. */
@@ -1186,7 +1193,7 @@ const purgeSubtree = (rootIf: string) => `WITH RECURSIVE
     sp(prop) AS MATERIALIZED (SELECT json_extract(d.schema, '$.sub_items.parent') FROM databases d, root WHERE root.kind = 'row' AND d.page_id = root.parent_id),
     item(id, up) AS MATERIALIZED (
       SELECT r.id, (SELECT json_extract(k.value, '$[0]') FROM json_each(r.props) k, sp WHERE k.key = sp.prop)
-      FROM root, pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
+      FROM root CROSS JOIN pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
       LIMIT ${WALK}),
     items(id) AS (SELECT id FROM root UNION SELECT i.id FROM item i JOIN items ON i.up = items.id LIMIT ${WALK}),
     walk(id) AS (SELECT id FROM items UNION SELECT c.id FROM pages c JOIN walk ON c.parent_id = walk.id AND c.parent_kind IN ('page', 'database') LIMIT ${WALK}),
@@ -1216,10 +1223,10 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
   // batch, so their SQL refuses a template root itself (final review F2: a token's 404 had purged it).
   const tokenRule = isAgent(me) ? ` AND ${templateFreeSql('r')}` : '';
   const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}${tokenRule}`);
-  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
+  const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND +s.trashed_at IS NULL)`;
   // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
   const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)
-      GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${rankOnPageSql('d', '?3')} < ${rankOf('full')})`;
+      GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${aclRankSql('d', '?3')} < ${rankOf('full')})`;
   // The subtree is walked twice at most (the check and the queueing); every later statement reads
   // the queue rows this batch wrote (queued_at = now), and only while the page itself is among them.
   const marked = `EXISTS (SELECT 1 FROM room_purge_queue mk WHERE mk.page_id = ?1 AND mk.queued_at = ?2)`;
@@ -1251,7 +1258,9 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
     ).bind(id, now),
     ...purgeStatements(db, set, [id, now], now),
   ]);
-  if (!access || access.level !== 'full') fail(404, 'page_not_found');
+  if (!access || access.readLevel !== 'full') fail(404, 'page_not_found');
+  // A page of the open import run is never deleted (Plan 8 F25): the batch's guard (hasFullSql) held it already.
+  requireNotImported(access.page);
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   const check = extra[1]?.results[0] as { n: number; live: number; blocked: number } | undefined;

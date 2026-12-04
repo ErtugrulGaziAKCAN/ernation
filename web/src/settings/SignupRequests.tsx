@@ -7,7 +7,9 @@ import type { Change } from './Members';
 
 // Kişiler › Katılma istekleri: the people who signed up and wait for approval.
 // Each row has the role to give (the owner may also pick membership admin) and
-// Onayla / Reddet; rejecting deletes the account and asks first.
+// Onayla / Reddet; rejecting deletes the account and asks first. A request that
+// took over a person of the Notion import says so; rejecting it turns that
+// entry back into the account-less person instead of deleting it.
 
 const date = (ms: number) => formatDate(ms, { dateStyle: 'medium' });
 
@@ -29,6 +31,11 @@ export function SignupRequests({ rows, meRole, change }: { rows: Signup[]; meRol
               <span className="settings-list-detail">{[s.email, m.settings.requestedOn(date(s.created_at))].join(' · ')}</span>
             </span>
             <span className="ts-badge signup-via">{s.via === 'google' ? m.settings.verifiedByGoogle : m.settings.emailNotVerified}</span>
+            {s.claimed && (
+              <span className="ts-badge signup-via" data-testid="signup-claimed">
+                {m.settings.claimsImported}
+              </span>
+            )}
             <select
               className="settings-select"
               aria-label={m.settings.roleOfRequest(s.name)}
@@ -60,7 +67,9 @@ export function SignupRequests({ rows, meRole, change }: { rows: Signup[]; meRol
       {rejecting && (
         <Modal label={m.settings.rejectTitle} onClose={() => setRejecting(null)} className="narrow">
           <div className="modal-body settings-form">
-            <p className="settings-row-hint">{m.settings.rejectText(rejecting.name, rejecting.email)}</p>
+            <p className="settings-row-hint">
+              {(rejecting.claimed ? m.settings.rejectClaimText : m.settings.rejectText)(rejecting.name, rejecting.email)}
+            </p>
             <div className="settings-form-actions">
               <button type="button" className="secondary-button small" onClick={() => setRejecting(null)}>
                 {m.settings.cancel}

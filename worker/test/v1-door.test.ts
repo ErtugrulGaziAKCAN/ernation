@@ -130,8 +130,8 @@ describe('the error object', () => {
   });
   const call = async (path: string) => stub.request(path, { headers: { authorization: `Bearer ${await mint(owner, 'Stub')}`, 'notion-version': V } }, env);
 
-  it("a 423 import_locked from a route → {code: 'restricted_resource', status: 423, ernation_code: 'import_locked'}", async () => {
-    await notionError(await call('/import'), 423, 'restricted_resource', 'import_locked');
+  it("a 423 import_locked from a route → {code: 'restricted_resource', status: 403, ernation_code: 'import_locked'} (Plan 8 F36, P7-R45)", async () => {
+    await notionError(await call('/import'), 403, 'restricted_resource', 'import_locked');
   });
 
   it('a 409 page_locked → conflict_error with ernation_code page_locked', async () => {

@@ -29,11 +29,14 @@ export type TreePage = {
   space_kind: 'teamspace' | 'private';
   space_id: string | null;
   level: Level;
+  /** Made by the open Notion import (Plan 8): read-only (`level` at most view) until the move ends. */
+  imported?: boolean;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
 export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; max_file_mb?: number; pending_signups?: number | null };
 /** GET /api/signups rows: people waiting for approval. */
-export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number };
+/** `claimed`: the request took over a person of the Notion import (a placeholder; rejecting turns it back). */
+export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number; claimed?: boolean };
 export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };
@@ -108,6 +111,24 @@ export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
 
+/** The Notion import run (Plan 8): opened once, closed for good at cutover. */
+/** `closing`: a close started and did not finish; "Taşımayı bitir" again finishes it (P8-R73). */
+/** `discarding`/`discarded`: the owner threw the open run away (Plan 8 Task 12); a discarded run never reopens, a new one may start. */
+export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed' | 'discarding' | 'discarded'; created_at: number; closed_at?: number | null };
+/** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
+export type ImportStatus = {
+  run: ImportRun | null;
+  counts: { users: number; teamspaces: number; pages: number; databases: number; rows: number; threads: number; files: number };
+  files_bytes: number;
+  locked_pages: number;
+  /** After close: the relation ids it dropped (their row never arrived), kept on the run; null before (Plan 8 Task 4). */
+  relations_dropped: ImportDropped | null;
+};
+/** What a close dropped: the count, and the first 200 as `{ row, property, id }`. */
+export type ImportDropped = { count: number; items: { row: string; property: string; id: string }[] };
+/** A new import key: shown once (the server keeps only its SHA-256). */
+export type ImportKey = { key: string; key_expires_at: number };
+
 /** GET /api/pages/:id/share; `teamspace` and `pending` only for callers with full access. */
 export type ShareState = {
   custom: boolean;
@@ -130,6 +151,8 @@ export type ThreadWire = {
 };
 /** GET /api/users/manage rows (owner and membership admins). */
 export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; title: string; icon: string | null; level: Level }[] };
+/** GET /api/users/manage `placeholders` (owner only): people of the Notion import without an account, with the email each waits for. */
+export type ImportedPerson = { id: string; name: string; claim_email?: string | null; role: Role };
 /** GET /api/invites rows. */
 export type PendingInvite = {
   id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
@@ -174,6 +197,8 @@ export type DatabaseInfo = {
   description?: InlineContent[] | null;
   /** In the trash (a trashed database stays readable). */
   trashed?: boolean;
+  /** Made by the open Notion import (Plan 8): read-only until the move ends. */
+  imported?: boolean;
   /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
   in_page?: boolean;
   /**
@@ -296,6 +321,8 @@ export type RowProperties = {
   titles?: Record<string, string>;
   /** Relation property → its database, for relations whose database the schema leaves unnamed but which hold rows the reader sees (F19). */
   relation_targets?: Record<string, string>;
+  /** Names of the people the row names whom the reader may not list (as a query's `people`). */
+  people?: Record<string, string>;
 };
 /** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
 export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };
@@ -482,7 +509,7 @@ export const api = {
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
   /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
   search: (input: SearchInput, signal?: AbortSignal) => request<SearchResult>('POST', '/api/search', input, signal),
-  managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
+  managedUsers: () => request<{ users: ManagedPerson[]; placeholders?: ImportedPerson[] }>('GET', '/api/users/manage'),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
   invite: (email: string, role: Role) => request<{ url: string }>('POST', '/auth/invite', { email, role }).then((r) => r.url),
@@ -494,6 +521,24 @@ export const api = {
   workspaceUsage: () => request<WorkspaceUsage>('GET', '/api/workspace/usage'),
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
+  importStatus: () => request<ImportStatus>('GET', '/api/import/status'),
+  openImport: () => request<ImportKey & { run: ImportRun }>('POST', '/api/import/runs', {}),
+  newImportKey: (run: string) => request<ImportKey>('POST', `/api/import/runs/${run}/keys`, {}),
+  closeImport: (run: string) => request<{ run: ImportRun }>('POST', `/api/import/runs/${run}/close`, {}),
+  /** One step of throwing the open run away; call again until `done` (Plan 8 Task 12). */
+  /**
+   * One step of the discard (Plan 8 Task 12); call again until `done`. `paused`: the day's D1 budget
+   * for it is spent; the next call after `resume_at` (00:00 UTC) goes on where it stopped (P8-R105).
+   * `rooms_more`: more rooms are left than `rooms_left` counts.
+   */
+  discardImport: (run: string) =>
+    request<{ done: boolean; paused?: boolean; resume_at?: number; pages_left: number; rooms_left: number; rooms_more?: boolean; deleted: number; drained: number }>('POST', `/api/import/runs/${run}/discard`, {}),
+  /** One step of the room reset after a D1 restore (maintenance on); call again until `done`. The server keeps its place (P8-R101). */
+  resetRooms: () => request<{ done: boolean; cursor: string | null; reset: number }>('POST', '/api/workspace/rooms/reset', {}),
+  maintenance: () => request<{ on: boolean }>('GET', '/api/workspace/maintenance'),
+  setMaintenance: (on: boolean) => request<{ on: boolean }>('POST', '/api/workspace/maintenance', { on }),
+  /** One step of the chunk reconcile after a D1 restore (maintenance on); call again until `done`. */
+  reconcileFiles: () => request<{ done: boolean; scanned: number; deleted: number }>('POST', '/api/workspace/files/reconcile', {}),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),

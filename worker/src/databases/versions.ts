@@ -1,5 +1,5 @@
 import { hiddenPageIds, maskHiddenIds, normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, searchPropsText, type PropertyDef, type Schema } from '@ernation/shared';
-import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { filesStub } from '../files/files-do';
@@ -11,6 +11,7 @@ import { ok, refuse, type DbResult } from './result';
 import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
+import { guardWritable } from '../import/lock';
 import { idsOf, unseenStatement } from './views';
 
 // Database versions (spec §4, Plan 4 Task 9; P4-R15, P4-R16, P4-R18, P4-R44). A version of a
@@ -280,9 +281,9 @@ function rowRanksStatement(d1: D1Database, by: Caller, dbId: string, withProps =
 }
 type RankedRow = { id: string; trashed_at: number | null; acl_id: string; locked: number; r: number; props?: string | null };
 
-const accessStatement = (d1: D1Database, by: Caller, id: string) =>
-  d1.prepare(`SELECT p.kind, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(id, by.id);
-type Access = { kind: string; trashed_at: number | null; locked: number; r: number };
+const accessStatement = (d1: D1Database, by: Caller, id: string, read = false) =>
+  d1.prepare(`SELECT p.kind, p.trashed_at, p.locked, p.import_run, ${read ? aclRankSql('p', '?2') : rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(id, by.id);
+type Access = { kind: string; trashed_at: number | null; locked: number; import_run: string | null; r: number };
 
 /**
  * GET /api/pages/:id/history/:vid of a database (`edit`, P4-R16): `{ schema, views, rows: [{ id,
@@ -297,7 +298,8 @@ type Access = { kind: string; trashed_at: number | null; locked: number; r: numb
 export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   if (!UUID.test(vid)) return refuse(404, 'version_not_found');
-  const res = await ctx.d1.batch([accessStatement(ctx.d1, by, dbId), rowRanksStatement(ctx.d1, by, dbId), ...versionStatements(ctx.d1, dbId, vid), tombstonesStatement(ctx.d1, dbId)]);
+  // A read: the rank without the import cap (P8-R74).
+  const res = await ctx.d1.batch([accessStatement(ctx.d1, by, dbId, true), rowRanksStatement(ctx.d1, by, dbId), ...versionStatements(ctx.d1, dbId, vid), tombstonesStatement(ctx.d1, dbId)]);
   const access = res[0]?.results[0] as Access | undefined;
   if (!access || access.r <= 0) return refuse(404, 'page_not_found');
   if (access.kind !== 'database') return refuse(400, 'not_a_database');
@@ -410,6 +412,8 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const access = res[0]?.results[0] as Access | undefined;
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'database') return refuse(400, 'not_a_database');
+  const locked = guardWritable(store, [dbId], [], [access]);
+  if (locked) return locked;
   if (access.r < EDIT) return refuse(403, 'forbidden');
   if (access.locked) return refuse(409, 'page_locked');
   if (needEdges) store.setEdges((res[3]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
@@ -603,9 +607,9 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
         `WITH RECURSIVE sub(id) AS (
            SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND c.parent_kind = 'page'
            UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
-         UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND ${MARK}`,
+         UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND ${MARK}`,
       ).bind(list, txn.now),
-      d1.prepare(`UPDATE pages SET trashed_at = ?2, dbv = ${version(dbId)} WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at IS NULL AND ${MARK}`).bind(list, txn.now),
+      d1.prepare(`UPDATE pages SET trashed_at = ?2, dbv = ${version(dbId)} WHERE id IN (SELECT value FROM json_each(?1)) AND +trashed_at IS NULL AND ${MARK}`).bind(list, txn.now),
     );
   }
   const rowIds = [...txn.staged.keys(), ...toTrash];

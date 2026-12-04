@@ -247,6 +247,24 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // The Notion import (Plan 8 Task 1: worker/src/import)
+  import_key_invalid: 'İçe aktarma anahtarı geçersiz ya da süresi dolmuş.',
+  import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
+  import_open: 'Açık bir taşıma zaten var.',
+  import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  maintenance: 'ErNation bakımda: değişiklikler kısa bir süre kaydedilemez; okumak serbest. Bakım bitince yeniden deneyin.',
+  maintenance_required: 'Bu işlem yalnız bakım kipi açıkken yapılır (Ayarlar › Notion\'dan taşıma › Bakım).',
+  import_discarded: 'Bu taşıma atıldı; yeniden açılamaz. Yeni bir taşıma başlatılabilir.',
+  import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
+  import_retry: 'Taşıma adımı yazılamadı; aynı isteği yeniden gönderin.',
+  import_file_pending: 'Bu dosyanın yüklemesi sürüyor; biraz sonra yeniden gönderin.',
+  // Import batches (Plan 8 Task 3: worker/src/import/apply.ts); the first three are per-record result codes.
+  import_target_exists: 'Bu kimlikte ErNation\'da oluşturulmuş bir sayfa var; taşıma onu değiştirmez.',
+  import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',
+  import_parent_forbidden: 'Bu kaydın üst öğesi bu taşımaya ait değil.',
+  import_batch_too_large: 'İçe aktarma parçası çok büyük ({max}).',
+  import_move_cycle: 'Bu taşıma bir sayfayı kendi altına taşırdı.',
+
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',
   template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',
@@ -285,6 +303,10 @@ export const ERRORS = {
   invalid_reaction: 'Tepki geçersiz.',
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
+
+  // Notion import (Plan 8: worker/src/import)
+  invalid_import_record: 'İçe aktarma kaydı geçersiz: {reason}.',
+  placeholder_not_shareable: 'Bu kişinin henüz hesabı yok; önce davet edin.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

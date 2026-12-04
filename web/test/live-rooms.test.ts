@@ -46,6 +46,10 @@ vi.mock('../src/editor/room', async (orig) => {
         ended,
         pending,
         unsynced: pending,
+        // Plan 8's stale room (4410): never stale here.
+        stale: real.createStore(false),
+        dropped: real.createStore(false),
+        ackDropped() {},
         loaded: new Promise<void>((r) => (loaded = r)),
         keepsLocal: () => pending.get(),
         rereadLocal: () => (fake.rereads++, fake.onReread()),

@@ -1,10 +1,15 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Level, Schema } from '@ernation/shared';
+import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/shared';
 import { templateFreeSql, UUID } from '../acl/acl';
 import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
-import { DbCacheStore, type DbCache, type Ensured } from './cache';
+import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
+import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
+import { roomStub } from '../rooms/page-room';
+import { MAINTENANCE_RETRY_MS, maintenanceOn } from '../maintenance';
+import { parts, SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
+import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows, sqlSnapshot, type SqlSnapshot } from './query';
@@ -65,6 +70,59 @@ const HOUR_MS = 3_600_000;
 const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
+/** Relation ids a close drops that its answer names (the count is whole). */
+const CLOSE_DROPPED_LISTED = 200;
+/** Relation ids one round of the close's drop reads at most (its read and write stay bounded: review round 2). */
+const CLOSE_DROP_ROUND = 2_000;
+
+/** What a close dropped (P8-R92 F3): kept on the run row (`import_runs.relations_dropped`). */
+export type DroppedRelations = { count: number; items: { row: string; property: string; id: string }[] };
+
+/**
+ * The close's drop of relation ids that name no page at all, in the rows (live or in the trash) of
+ * databases `dbs` (P8-R92: settle keeps them while the run is open, as their targets may still load),
+ * added to `report`. In rounds of at most CLOSE_DROP_ROUND ids: one D1 read, then one batch that moves
+ * each affected database's version once, writes the cleaned values with that version as `dbv` (the
+ * rows-version trigger stays off) in parameters of at most ~900 KB (`parts`), and stores the report on
+ * the run row (review round 2). Safe to run again: a retry finds nothing left and the report stands.
+ */
+async function dropMissingRelations(d1: D1Database, runId: string, dbs: string[], report: DroppedRelations): Promise<number> {
+  let dropped = 0;
+  for (;;) {
+    const found = await d1.prepare(
+      `SELECT p.id AS row, p.parent_id AS db, p.props AS props, x.key AS property, v.value AS id
+       FROM pages p, json_each(p.props) x, json_each(x.value) v
+       WHERE p.parent_id IN (SELECT value FROM json_each(?1)) AND p.kind = 'row' AND x.type = 'array'
+         AND x.key IN (SELECT r.value ->> '$.id' FROM databases d, json_each(d.schema, '$.properties') r WHERE d.page_id = p.parent_id AND r.value ->> '$.type' = 'relation')
+         AND NOT EXISTS (SELECT 1 FROM pages t WHERE t.id = v.value)
+       ORDER BY p.id LIMIT ?2`,
+    ).bind(JSON.stringify(dbs), CLOSE_DROP_ROUND).all<{ row: string; db: string; props: string; property: string; id: string }>();
+    if (found.results.length === 0) return dropped;
+    const rows = new Map<string, { db: string; props: Record<string, unknown> }>();
+    for (const f of found.results) {
+      let r = rows.get(f.row);
+      if (!r) rows.set(f.row, (r = { db: f.db, props: JSON.parse(f.props) as Record<string, unknown> }));
+      const cur = r.props[f.property];
+      if (!Array.isArray(cur)) continue;
+      const list = cur.filter((x) => x !== f.id);
+      if (list.length > 0) r.props[f.property] = list;
+      else delete r.props[f.property];
+    }
+    report.count += found.results.length;
+    for (const f of found.results) if (report.items.length < CLOSE_DROPPED_LISTED) report.items.push({ row: f.row, property: f.property, id: f.id });
+    await d1.batch([
+      d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify([...new Set([...rows.values()].map((r) => r.db))])),
+      ...parts([...rows].map(([id, r]) => ({ id, p: r.props }))).map((part) =>
+        d1.prepare(`UPDATE pages SET props = json(j.value -> '$.p'), dbv = (SELECT version FROM databases WHERE page_id = pages.parent_id)
+          FROM json_each(?1) j WHERE pages.id = (j.value ->> '$.id') AND +pages.kind = 'row'`).bind(part)),
+      d1.prepare(`UPDATE import_runs SET relations_dropped = ?2 WHERE id = ?1`).bind(runId, JSON.stringify(report)),
+    ]);
+    dropped += found.results.length;
+  }
+}
+
+/** Imported databases a close reads and snapshots at a time (the cache is trimmed between, P8-R73). */
+const IMPORT_CLOSE_CHUNK = 4;
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
@@ -109,12 +167,27 @@ export class Workspace extends DurableObject {
   importRowsPerHour = IMPORT_ROWS_PER_HOUR;
   /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
   formRowsPerHour = FORM_ROWS_PER_HOUR;
+  /** The next importClose calls that fail before doing anything (tests of a close retried, P8-R73). */
+  importCloseFailures = 0;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
   /** Bytes of page bodies one backfill step reads (BACKFILL_BATCH_BYTES; tests lower it). */
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
+  /**
+   * The record bytes an import call takes before it defers the rest (F29). Counted in bytes, not
+   * time (P8-R82: Workers' clock does not move while the DO computes); IMPORT_TAKE_BYTES (1 MB) in
+   * production (P8-R85), so the cap fires; tests change it.
+   */
+  importTakeBytes = IMPORT_TAKE_BYTES;
+  /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
+  importFault: string | null = null;
+  /** Tests only: runs between an import batch's plan and its write batch (a close racing the batch). */
+  importBeforeWrite: (() => Promise<void>) | null = null;
+  /** Formula steps and rows one settle step may take (SETTLE_STEPS, SETTLE_ROWS: F16; tests lower them). */
+  settleSteps = SETTLE_STEPS;
+  settleRows = SETTLE_ROWS;
   /** The block_index pass's daily container budget (shared with the rooms' baselines; tests set a small one). */
   blockIndexDayContainers = BLOCK_INDEX_DAY_CONTAINERS;
 
@@ -504,12 +577,12 @@ export class Workspace extends DurableObject {
 
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
-    return this.lockFor(by, [input.host, input.database], () => createLinkedView(this.d1, by, input));
+    return this.lockFor(by, [input.host, input.database], () => createLinkedView(this.d1, by, input, this.cache));
   }
 
   /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
   deleteLinkedView(by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
-    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at));
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at, this.cache));
   }
 
   /**
@@ -517,7 +590,7 @@ export class Workspace extends DurableObject {
    * back; its ref block in the parent's body changes type through the parent's room.
    */
   inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
-    return this.lockFor(by, [dbId], () => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+    return this.lockFor(by, [dbId], () => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline, this.cache));
   }
 
   /**
@@ -574,6 +647,13 @@ export class Workspace extends DurableObject {
   async alarm(): Promise<void> {
     const now = Date.now();
     expireLive(this.ctx, now, this.liveMax);
+    // The owner's maintenance (P8-R105): due versions, the relation cleanup, the backfill and the
+    // recomputes all write D1 from this cache, which a restore made stale; they wait (one meta read),
+    // the alarm looking again in MAINTENANCE_RETRY_MS. The reset's dropCache clears the cache first.
+    if (await maintenanceOn(this.d1)) {
+      await this.ctx.storage.setAlarm(now + MAINTENANCE_RETRY_MS);
+      return;
+    }
     const ctx = this.rowsCtx();
     await this.lock(async () => {
       await this.snapshotsDue(ctx, now);
@@ -1180,6 +1260,32 @@ export class Workspace extends DurableObject {
    * alarm with the pending recompute's backoff (30 s doubling up to 15 min, at most RETRY_MAX_TRIES
    * times, then logged and left pending; P4-R61 N4), and every later purge retries what is pending.
    */
+  /** Forgets these databases (an import discard deleted them, P8-R101): a later use reads them afresh. */
+  forget(dbIds: string[]): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      let n = 0;
+      for (const id of dbIds) {
+        if (!this.cache.get(id)) continue;
+        this.cache.evict(id);
+        n++;
+      }
+      return { databases: n };
+    });
+  }
+
+  /**
+   * Forgets every cached database (Plan 8 Task 12, P8-R97: the room reset after a D1 Time Travel). The
+   * cache trusts `databases.version` to only grow; a restore moves D1 back below the cached versions,
+   * so the next use must read each database afresh. Under the lock, so no call sees half a cache.
+   */
+  dropCache(): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      const ids = [...this.cache.all()].map((d) => d.id);
+      for (const id of ids) this.cache.evict(id);
+      return { databases: ids.length };
+    });
+  }
+
   purgedRows(rows: { id: string; db: string }[]): Promise<{ databases: number; pending: boolean }> {
     return this.lock(async () => {
       const sql = this.ctx.storage.sql;
@@ -1242,6 +1348,177 @@ export class Workspace extends DurableObject {
     }
     this.cache.trim(this.cache.component(changed));
     return { databases: changed.length, pending: false };
+  }
+
+  /**
+   * The close of Notion import run `runId` (Plan 8 Task 1, F8), after its D1 batch cleared
+   * `pages.import_run`: the marker leaves this cache (every cached database and row of the run), the
+   * open tables of the run's databases hear of it, and each imported database gets one baseline
+   * version (history `format = 'database'`, F9: the import wrote none while it ran), credited to the
+   * run's owner. The run's databases come from `import_items` (D1 no longer marks them). Rooms learn
+   * at their next access recheck (ROOM_RECHECK_MS). Answers how many databases and versions.
+   * Safe to run again (the close's retry, P8-R73): a database whose last version is its current one
+   * gets none, and the databases are read and snapshotted a few at a time, the cache trimmed between.
+   */
+  async importClose(runId: string): Promise<{ databases: number; versions: number; relations_dropped: DroppedRelations }> {
+    if (this.importCloseFailures > 0) {
+      this.importCloseFailures--;
+      throw new Error('importClose failed (test)');
+    }
+    return this.lock(async () => {
+      for (const db of this.cache.all()) {
+        if (db.page.import_run === runId) db.page.import_run = null;
+        for (const row of db.rows.values()) if (row.import_run === runId) delete row.import_run;
+      }
+      const found = await this.d1
+        .prepare(`SELECT i.target_id AS id, r.created_by AS owner FROM import_items i JOIN import_runs r ON r.id = i.run_id WHERE i.run_id = ?1 AND i.kind = 'database'`)
+        .bind(runId)
+        .all<{ id: string; owner: string }>();
+      const ids = found.results.map((r) => r.id);
+      // What an earlier try of this close dropped stands (a retry answers it again: review round 2).
+      const stored = await this.d1.prepare('SELECT relations_dropped AS r FROM import_runs WHERE id = ?1').bind(runId).first<{ r: string | null }>();
+      const dropped: DroppedRelations = stored?.r ? (JSON.parse(stored.r) as DroppedRelations) : { count: 0, items: [] };
+      if (ids.length === 0) return { databases: 0, versions: 0, relations_dropped: dropped };
+      const ctx = this.rowsCtx();
+      const owner = found.results[0]!.owner;
+      const sql = this.ctx.storage.sql;
+      let versions = 0;
+      for (let i = 0; i < ids.length; i += IMPORT_CLOSE_CHUNK) {
+        const chunk = ids.slice(i, i + IMPORT_CLOSE_CHUNK);
+        // Relation ids that never arrived (P8-R92): settle kept them while the run was open; now they go, reported.
+        const gone = await dropMissingRelations(this.d1, runId, chunk, dropped);
+        if (gone > 0) for (const id of chunk) this.cache.evict(id);
+        const before = new Map(chunk.map((id) => [id, lastSnapshotVersion(sql, id)]));
+        const done = await writeSnapshots(ctx, sql, chunk.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
+        for (const [id, v] of done) {
+          if (v === null) continue;
+          if (before.get(id) !== v) versions++;
+          markSnapshotted(sql, id, v);
+        }
+        for (const id of chunk) {
+          const v = this.cache.get(id)?.version;
+          if (v !== undefined) notify(this.ctx, id, 'changed', v);
+        }
+        this.cache.trim(new Set());
+      }
+      return { databases: ids.length, versions, relations_dropped: dropped };
+    });
+  }
+
+  /**
+   * POST /api/import/batch (Plan 8 Task 3, import/apply.ts): the import records of run `runId` as
+   * NDJSON, the request body stream as the Worker received it (F41: the Worker never reads it). The
+   * stream is read and its lines parsed, with page bodies' markdown and search text made, before the
+   * lock (the team's database work waits only for the reads, checks and write: P8-R82); more than
+   * IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS lines or IMPORT_MAX_STATEMENTS estimated statements is
+   * 413 import_batch_too_large. The one write path that skips the import lock (`guardWritable`): the
+   * import key is the only writer of imported content. No `reconcile`, no `noteWrites` (F9): the
+   * cache takes the written rows in place, `computed` waits for settle (Task 4), and no database
+   * version is scheduled. Answers the batch's JSON (`ImportAnswer`).
+   */
+  async importBatch(runId: string, body: ReadableStream<Uint8Array>): Promise<DbResult<string>> {
+    const started = Date.now();
+    const raw = await readLines(body);
+    if (raw === null) return refuse(413, 'import_batch_too_large', { max: IMPORT_MAX_BATCH_BYTES });
+    const lines = parseLines(raw);
+    const tooLarge = batchRefusal(lines);
+    if (tooLarge) return tooLarge;
+    return this.lock(async () => {
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault, rooms: this.importRooms(runId), beforeWrite: this.importBeforeWrite });
+      if (!r.ok) return r;
+      this.learnImport(runId, r.news);
+      return ok(JSON.stringify(r.answer));
+    });
+  }
+
+  /**
+   * POST /api/import/settle/:dbId (Plan 8 Task 4, import/settle.ts): one settle step of the run's
+   * database `dbId`: its formulas and rollups row by row through the engine `reconcile` uses, at most
+   * `settleSteps` formula steps, `settleRows` rows or SETTLE_WALL_MS, resumed from `cursor`. Answers
+   * `{ done, cursor, rows_written, steps_used, wall_ms, problems }` as JSON. Under the plain lock (the
+   * import key is no token caller); the cache takes the computed values in place.
+   */
+  importSettle(runId: string, dbId: string, cursor: string | null): Promise<DbResult<string>> {
+    const started = Date.now();
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await settleStep(ctx, runId, dbId, cursor, { steps: this.settleSteps, rows: this.settleRows, started });
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * GET /api/import/values/:dbId (Plan 8 Task 4, F31): one page of the run's database `dbId`'s rows
+   * for the verify report, with volatile formulas computed at `at` in `tz` when `at` is given.
+   */
+  importValues(runId: string, dbId: string, opts: { cursor: string; at: number | null; tz: string | null }): Promise<DbResult<string>> {
+    void runId;
+    return this.lock(async () => {
+      const r = await valuesPage(this.rowsCtx(), dbId, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /**
+   * The rooms of the import's pages (Task 4): a changed body (`PageRoom.importContent`) and a page's
+   * threads (`threadOp` mode `import`, at level `full` as the run's owner: the import key is no
+   * person and no token, so no connection, no notification budget), each one call on a plain stub.
+   */
+  private importRooms(runId: string): ImportRooms {
+    const env = this.env as unknown as Env;
+    return {
+      content: (page, blocks, by, at, item) => roomStub(env, page).importContent(blocks, { id: by }, { pageId: page, editedAt: at, run: runId, item }),
+      threads: async (page, op) => (await roomStub(env, page).threadOp(op, { id: SYSTEM.id, name: '', level: 'full' }, page)) as ThreadImportResult,
+    };
+  }
+
+  /**
+   * What an import batch wrote, into the cache without a recompute (F9): a cached database whose
+   * version was the one the batch read takes its written rows in place (their `computed` as cached:
+   * D1's is untouched) and the new version, so the next `ensure` reads nothing of them and no
+   * catch-up computes them before settle; a database whose schema was written leaves the cache (its
+   * relation edges follow). Open tables of the written databases hear of it.
+   */
+  private learnImport(runId: string, news: CacheNews): void {
+    for (const [id, schema] of news.schemas) {
+      this.cache.evict(id);
+      this.cache.setTargets(id, schema);
+    }
+    for (const [id, rows] of news.rows) {
+      const db = this.cache.get(id);
+      const v = news.versions.get(id);
+      if (!db) continue;
+      // A cached database the batch did not read (a row moved out of it, Task 10 review M7) or one
+      // that moved on meanwhile: read again from D1 rather than kept stale.
+      if (!v || v.before === null || db.version !== v.before) {
+        this.cache.evict(id);
+        continue;
+      }
+      for (const c of rows.written) {
+        // A row inserted under a trashed database is in the trash: no live row of the cache.
+        if (c.tr !== null) {
+          this.cache.dropRow(db, c.id);
+          continue;
+        }
+        const old = db.rows.get(c.id);
+        const row = rowOf(
+          {
+            id: c.id, title: c.title, icon: c.icon, cover: c.cover, position: c.position, created_at: c.ca, created_by: c.cb, edited_at: c.ea, edited_by: c.eb,
+            unique_num: c.n, props: c.props, computed: null, acl_id: c.acl_id, props_edited_at: c.pe, trashed_at: null, dbv: v.after, locked: c.locked,
+            template: 0, import_run: runId,
+          },
+          db.schema,
+        );
+        this.cache.setRow(db, old ? { ...row, computed: old.computed } : row);
+      }
+      for (const t of rows.trashed) this.cache.dropRow(db, t);
+      db.version = v.after;
+      db.next_unique_id = v.next;
+    }
+    for (const [id, v] of news.versions) if (v.after > 0) notify(this.ctx, id, news.schemas.has(id) ? 'schema' : 'changed', v.after);
+    this.cache.trim(new Set());
   }
 
   /**

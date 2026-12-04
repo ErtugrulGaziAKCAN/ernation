@@ -18,6 +18,7 @@ import { insertChangesSql } from '../changes';
 import { targetsOfSchema, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { formulaTypes } from './schema-ops';
+import { guardWritable } from '../import/lock';
 import { noTemplatesFor, type Caller } from './stub';
 
 // View sets (spec §4, Plan 5 Task 1), written only by the Workspace DO under its lock: a
@@ -171,17 +172,19 @@ export async function updateViews(
     const known = cachedTargets(store, dbId);
     const res = await d1.batch([
       d1.prepare(
-        `SELECT p.kind, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views, d.views_version
+        `SELECT p.kind, p.trashed_at, p.locked, p.import_run, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views, d.views_version
          FROM pages p LEFT JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
       ).bind(dbId, by.id),
       // The stored ids the caller gets masked (P5-R41: an update keeps them).
       d1.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', by.role)).bind(dbId, by.id),
       ...(known ? [] : [d1.prepare(targetSchemasSql('?1')).bind(dbId)]),
     ]);
-    type DbRead = { kind: string; trashed_at: number | null; locked: number; r: number; schema: string | null; views: string | null; views_version: number | null };
+    type DbRead = { kind: string; trashed_at: number | null; locked: number; import_run: string | null; r: number; schema: string | null; views: string | null; views_version: number | null };
     const page = res[0]?.results[0] as DbRead | undefined;
     if (!page || page.r <= 0 || page.trashed_at !== null) return refuse(404, 'page_not_found');
     if (page.kind !== 'database' || page.schema === null) return refuse(400, 'not_a_database');
+    const locked = guardWritable(store, [dbId], [], [page]);
+    if (locked) return locked;
     if (page.r < EDIT) return refuse(403, 'forbidden');
     if (page.locked) return refuse(409, 'page_locked');
     const schema = parseSchema(page.schema);
@@ -219,7 +222,7 @@ export async function updateViews(
   if (!UUID.test(linkId)) return refuse(404, 'page_not_found');
   const res = await d1.batch([
     d1.prepare(
-      `SELECT l.views, l.version, l.database_id, l.host_id, h.locked AS h_locked, h.trashed_at AS h_trashed, ${rankOnPageSql('h', '?2')} AS hr,
+      `SELECT l.views, l.version, l.database_id, l.host_id, h.locked AS h_locked, h.trashed_at AS h_trashed, h.import_run, ${rankOnPageSql('h', '?2')} AS hr,
               dp.trashed_at AS d_trashed, ${rankOnPageSql('dp', '?2')} AS dr, d.schema, d.views_version, NOT ${templateFreeSql('dp')} AS d_tpl
        FROM linked_views l JOIN pages h ON h.id = l.host_id JOIN pages dp ON dp.id = l.database_id JOIN databases d ON d.page_id = l.database_id
        WHERE l.id = ?1 AND l.deleted_at IS NULL`,
@@ -228,13 +231,16 @@ export async function updateViews(
     d1.prepare(hiddenViewIdsSql('linked_views l', 'l.id = ?1', 'l.views', by.role)).bind(linkId, by.id),
   ]);
   type LinkRead = {
-    views: string; version: number; database_id: string; host_id: string; h_locked: number; h_trashed: number | null; hr: number;
+    views: string; version: number; database_id: string; host_id: string; h_locked: number; h_trashed: number | null; import_run: string | null; hr: number;
     d_trashed: number | null; dr: number; schema: string; views_version: number; d_tpl: number;
   };
   const l = res[0]?.results[0] as LinkRead | undefined;
   // A host or database the caller cannot see answers as a link that does not exist (neither is named).
   // A link showing template content does not exist for a token (P7-R68, final review F2).
   if (!l || l.hr <= 0 || l.dr <= 0 || l.h_trashed !== null || l.d_trashed !== null || (l.d_tpl && noTemplatesFor(by))) return refuse(404, 'page_not_found');
+  // A link's views live on its host: a host of the open import run is read-only (Plan 8 F6); a link of an imported database elsewhere is not.
+  const hostLocked = guardWritable(store, [], [], [l]);
+  if (hostLocked) return hostLocked;
   if (l.hr < EDIT) return refuse(403, 'forbidden');
   if (l.h_locked) return refuse(409, 'page_locked');
   const schema = parseSchema(l.schema);
@@ -289,7 +295,7 @@ export type NewLink = { host: string; block: string; database: string; copy_from
  * database (otherwise the database's first view). Needs `edit` on the host (unlocked, live) and
  * `view` on the database (live); at most 50 links on a host. Answers `{ link }`.
  */
-export async function createLinkedView(d1: D1Database, by: Caller, input: NewLink): Promise<DbResult<string>> {
+export async function createLinkedView(d1: D1Database, by: Caller, input: NewLink, store?: DbCacheStore): Promise<DbResult<string>> {
   const { host, block, database } = input;
   if (!UUID.test(host) || !UUID.test(database)) return refuse(404, 'page_not_found');
   const copyFrom = input.copy_from !== undefined && UUID.test(input.copy_from) ? input.copy_from : null;
@@ -297,7 +303,7 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const res = await d1.batch([
     d1.prepare(`SELECT ${linkJsonSql('l')} AS j, l.database_id, l.deleted_at FROM linked_views l WHERE l.host_id = ?1 AND l.block_id = ?3`).bind(host, by.id, block),
     d1.prepare(
-      `SELECT p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1 AND deleted_at IS NULL) AS n FROM pages p WHERE p.id = ?1`,
+      `SELECT p.trashed_at, p.locked, p.import_run, ${rankOnPageSql('p', '?2')} AS r, (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1 AND deleted_at IS NULL) AS n FROM pages p WHERE p.id = ?1`,
     ).bind(host, by.id),
     d1.prepare(
       `SELECT p.kind, p.trashed_at, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
@@ -310,7 +316,7 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
     // The database's relation targets: the copied views are normalized with formula result types (review M1).
     d1.prepare(targetSchemasSql('?1')).bind(database),
   ]);
-  const h = res[1]?.results[0] as { trashed_at: number | null; locked: number; r: number; n: number } | undefined;
+  const h = res[1]?.results[0] as { trashed_at: number | null; locked: number; import_run: string | null; r: number; n: number } | undefined;
   const d = res[2]?.results[0] as { kind: string; trashed_at: number | null; r: number; schema: string; views: string } | undefined;
   if (!h || h.r <= 0 || h.trashed_at !== null || !d || d.kind !== 'database' || d.r < VIEW || d.trashed_at !== null) return refuse(404, 'page_not_found');
   // An existing link is answered unchanged, even on a host locked since (review M5).
@@ -321,6 +327,8 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
     return ok(`{"link":${maskViewsIn(existing.j, idsOf(res[4]))}}`);
   }
   if (existing && existing.database_id !== database) return refuse(409, 'page_conflict');
+  const locked = guardWritable(store, [], [], [h]);
+  if (locked) return locked;
   if (h.r < EDIT) return refuse(403, 'forbidden');
   if (h.locked) return refuse(409, 'page_locked');
   if (h.n >= MAX_LINKED_VIEWS_PER_HOST) return refuse(400, 'linked_view_limit', { max: MAX_LINKED_VIEWS_PER_HOST });
@@ -400,14 +408,14 @@ async function reviveLink(d1: D1Database, by: Caller, input: NewLink, unseen: Re
  * host (unlocked, live); no such live row, or a host the caller cannot see → 404 page_not_found.
  * Logs one 'schema' change on the host. One D1 call. Answers `{ ok: true }`.
  */
-export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
+export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }, store?: DbCacheStore): Promise<DbResult<string>> {
   if (!UUID.test(linkId) || !UUID.test(at.host)) return refuse(404, 'page_not_found');
   const now = Date.now();
   // A link showing template content does not exist for a token (P7-R68, final review F2).
   const free = noTemplatesFor(by) ? ` AND EXISTS (SELECT 1 FROM pages t WHERE t.id = l.database_id AND ${templateFreeSql('t')})` : '';
   const mine = `l.id = ?1 AND l.block_id = ?4 AND l.host_id = ?5 AND l.deleted_at IS NULL${free}`;
   const res = await d1.batch([
-    d1.prepare(`SELECT h.trashed_at, h.locked, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE ${mine}`)
+    d1.prepare(`SELECT h.trashed_at, h.locked, h.import_run, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE ${mine}`)
       .bind(linkId, by.id, now, at.block, at.host),
     // The change first: it reads the link the update below marks.
     d1.prepare(
@@ -421,8 +429,10 @@ export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: strin
       `UPDATE linked_views SET deleted_at = ?3 WHERE id IN (SELECT l.id FROM linked_views l WHERE ${mine} AND ${hostEditSql('l.host_id')})`,
     ).bind(linkId, by.id, now, at.block, at.host),
   ]);
-  const h = res[0]?.results[0] as { trashed_at: number | null; locked: number; hr: number } | undefined;
+  const h = res[0]?.results[0] as { trashed_at: number | null; locked: number; import_run: string | null; hr: number } | undefined;
   if (!h || h.hr <= 0 || h.trashed_at !== null) return refuse(404, 'page_not_found');
+  const locked = guardWritable(store, [], [], [h]);
+  if (locked) return locked;
   if (h.hr < EDIT) return refuse(403, 'forbidden');
   if (h.locked) return refuse(409, 'page_locked');
   if ((res[2]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');

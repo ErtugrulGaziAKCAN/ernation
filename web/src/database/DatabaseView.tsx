@@ -160,6 +160,9 @@ export function DatabaseView({
   const peekSource = useMemo((): PeekSource => ({ store, mode: () => store.getState().view?.open_in ?? 'side', root: () => viewRoot.current }), [store]);
   useEffect(() => registerPeekSource(peekSource), [peekSource]);
   const state = useDbState(store);
+  // People cells name the people the reader may not list (placeholders of the Notion import, people
+  // who left) from the answer's `people`; the pickers keep `ctx.users` (the listable set) only.
+  const viewCtx = useMemo((): CellCtx => ({ ...ctx, names: state.people }), [ctx, state.people]);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
   const shownView = state.view?.id ?? null;
   useLayoutEffect(() => {
@@ -379,7 +382,7 @@ export function DatabaseView({
         {version ? (
           <DatabasePreview version={version} />
         ) : state.view?.type === 'chart' ? (
-          <ChartView store={store} state={state} schema={info.schema} canEdit={canEditViews} ctx={ctx} />
+          <ChartView store={store} state={state} schema={info.schema} canEdit={canEditViews} ctx={viewCtx} />
         ) : state.view?.type === 'gallery' ? (
           <Gallery
             key={state.view.id}
@@ -388,7 +391,7 @@ export function DatabaseView({
             schema={info.schema}
             store={store}
             state={state}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             canEditView={canEditViews}
@@ -411,21 +414,21 @@ export function DatabaseView({
             state={state}
             schema={info.schema}
             properties={properties}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             canEditView={canEditViews}
             onOpenRow={openRow}
           />
         ) : state.view?.type === 'list' ? (
-          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={ctx} writable={live} canAddRows={canAddRows} onOpenRow={openRow} />
+          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={viewCtx} writable={live} canAddRows={canAddRows} onOpenRow={openRow} />
         ) : state.view?.type === 'calendar' ? (
           <CalendarView
             key={state.view.id}
             store={store}
             state={state}
             schema={info.schema}
-            ctx={ctx}
+            ctx={viewCtx}
             canEditView={canEditViews}
             canAddRows={canAddRows}
             writable={live}
@@ -435,7 +438,7 @@ export function DatabaseView({
           />
         ) : state.view?.type === 'form' ? (
           live ? (
-            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={ctx} />
+            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={viewCtx} />
           ) : null
         ) : (
           <Table
@@ -444,7 +447,7 @@ export function DatabaseView({
             schema={info.schema}
             store={store}
             state={state}
-            ctx={ctx}
+            ctx={viewCtx}
             writable={live}
             canAddRows={canAddRows}
             edit={edit}

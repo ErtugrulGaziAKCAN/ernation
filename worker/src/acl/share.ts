@@ -41,7 +41,8 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   ).bind(pageId, Date.now());
   const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
   const access = liveLevel(found, 'view');
-  const { page, grants, principals, level } = access;
+  // What the menu shows is a read: the level without the import cap (P8-R74); every change is refused.
+  const { page, grants, principals, readLevel: level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.
@@ -150,9 +151,10 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   const userId = raw.startsWith('u:') ? raw.slice(2) : null;
   if (userId !== null && !UUID.test(userId)) fail(400, 'invalid_person');
 
+  // An enabled account, or a placeholder of the Notion import (named in content, but no account yet).
   const lookup = email
-    ? db.prepare('SELECT id, status FROM users WHERE email = ? AND disabled_at IS NULL').bind(email)
-    : db.prepare('SELECT id, status FROM users WHERE id = ? AND disabled_at IS NULL').bind(userId ?? '');
+    ? db.prepare('SELECT id, status, placeholder FROM users WHERE email = ? AND (disabled_at IS NULL OR placeholder = 1)').bind(email)
+    : db.prepare('SELECT id, status, placeholder FROM users WHERE id = ? AND (disabled_at IS NULL OR placeholder = 1)').bind(userId ?? '');
   const pending = db.prepare(
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
@@ -162,8 +164,10 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending, before]);
   const shareable = requireGrantable(access);
   const { page } = shareable;
-  const found = extra[0]?.results[0] as { id: string; status: string } | undefined;
+  const found = extra[0]?.results[0] as { id: string; status: string; placeholder: number } | undefined;
   if (found?.status === 'pending') fail(409, 'account_pending_approval');
+  // A placeholder is never a new share target: it gets access by being invited and claimed.
+  if (found?.placeholder) fail(400, 'placeholder_not_shareable');
   const isPrivate = page.space_kind === 'private';
 
   let principal: string;

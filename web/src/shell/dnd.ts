@@ -28,8 +28,10 @@ export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zo
   if (!target || (rowDb === null && !m.byId.has(dragged))) return null;
   // Not onto itself, not below itself (no cycle).
   if (isWithin(m, targetId, dragged)) return null;
+  // Content of the open Notion import (Plan 8) neither moves nor takes pages, until the move ends.
+  if (m.byId.get(dragged)?.imported || (rowDb !== null && m.byId.get(rowDb)?.imported)) return null;
   if (zone === 'inside') {
-    if (target.kind !== 'page' && target.kind !== 'database') return null;
+    if ((target.kind !== 'page' && target.kind !== 'database') || target.imported) return null;
     // A row is in its own database already.
     if (target.id === rowDb) return null;
     return { parent: { kind: 'page', id: targetId }, after: undefined };
@@ -37,6 +39,7 @@ export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zo
   const parent = parentRefOf(target);
   const key = parentKeyOf(target);
   if (!parent || !key) return null;
+  if (parent.kind === 'page' && m.byId.get(parent.id)?.imported) return null;
   if (zone === 'after') return { parent, after: targetId };
   const siblings = childrenOf(m, key).filter((p) => p.id !== dragged);
   const i = siblings.findIndex((p) => p.id === targetId);
@@ -46,6 +49,8 @@ export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zo
 /** Dropping a page (or, with `rowDb`, a row) on a teamspace row or the Private header: to the end of that space's top level. */
 export function dropOnSpace(m: Model, dragged: string, parent: ParentRef, rowDb: string | null = null): MoveTarget | null {
   if (rowDb === null && !m.byId.has(dragged)) return null;
+  // Content of the open Notion import (Plan 8) does not move until the move ends.
+  if (m.byId.get(dragged)?.imported || (rowDb !== null && m.byId.get(rowDb)?.imported)) return null;
   return { parent, after: undefined };
 }
 

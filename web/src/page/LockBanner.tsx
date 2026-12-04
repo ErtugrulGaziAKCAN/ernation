@@ -11,8 +11,20 @@ import { savePage, unlockForMe } from './page-state';
 // A database's variant (Plan 5 Task 9, F32), under its title: views and properties cannot change
 // while rows stay editable, which the server enforces; only full access unlocks it here.
 
-export function LockBanner({ page, database = false }: { page: PageDetail; database?: boolean }) {
+// The import variant (Plan 8 Task 1): a page, database or row the open Notion import made is
+// read-only for everyone until the move ends (the server answers 409 import_locked); nothing here
+// unlocks it.
+
+export function LockBanner({ page, database = false, imported = false }: { page: PageDetail; database?: boolean; imported?: boolean }) {
   const m = useT();
+  if (imported) {
+    return (
+      <div className="editor-banner lock-banner" role="status" data-testid="import-banner">
+        <Lock size={16} aria-hidden />
+        <span className="lock-banner-text">{m.editor.imported}</span>
+      </div>
+    );
+  }
   if (database) {
     return (
       <div className="editor-banner lock-banner" role="status" data-testid="lock-banner">

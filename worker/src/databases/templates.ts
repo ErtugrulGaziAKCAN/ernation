@@ -63,6 +63,7 @@ import {
   type RowsCtx,
   type Txn,
 } from './rows';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // Database templates (Plan 6 Task 8, parity §2.15; spec §4), inside the Workspace DO's lock. A
@@ -109,6 +110,11 @@ async function databaseFor(ctx: RowsCtx, by: Caller, dbId: string, min: number) 
   const { access, ensured, comp } = await read(ctx, by, dbId, [dbId], []);
   if (!access || access.r <= 0 || access.trashed_at !== null) return stop(refuse(404, 'page_not_found'));
   if (access.kind !== 'database') return stop(refuse(400, 'not_a_database'));
+  // A write on a database of the open import run (Plan 8 F6); listing its templates is a read.
+  if (min > VIEW) {
+    const locked = guardWritable(ctx.store, [dbId], [], [access]);
+    if (locked) return stop(locked as ReturnType<typeof refuse>);
+  }
   if (access.r < min) return stop(refuse(403, 'forbidden'));
   const full = await complete(ctx, ensured, comp, [dbId]);
   const db = ctx.store.get(dbId);
@@ -417,6 +423,8 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, tplId, cached ? [cached.db.id] : [], others);
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'row' || !access.parent_id || !access.template) return refuse(404, 'page_not_found');
+    const imported = guardWritable(ctx.store, [access.parent_id], [tplId], [access]);
+    if (imported) return imported;
     if (access.r < EDIT) return refuse(403, 'forbidden');
     if (access.locked) return refuse(409, 'page_locked');
     const dbId = access.parent_id;
@@ -554,6 +562,8 @@ export function applyTemplate(
     ]);
     if (!access || access.r <= 0 || access.trashed_at !== null || access.template) return refuse(404, 'page_not_found');
     if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+    const locked = guardWritable(ctx.store, [access.parent_id], [rowId], [access]);
+    if (locked) return locked;
     if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
     if (access.locked) return refuse(409, 'page_locked');
     const body0 = others[0]?.results[0] as { content_json: string | null; body_at: number } | undefined;
@@ -638,7 +648,7 @@ export function applyTemplate(
       if (!w.ok) {
         // The copied sub-pages go to the trash with the failed body, so a retry starts clean.
         const copies = [...plan.map.values()].filter((id) => id !== rowId);
-        if (copies.length) await ctx.d1.prepare('UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at IS NULL').bind(JSON.stringify(copies), Date.now()).run();
+        if (copies.length) await ctx.d1.prepare('UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT value FROM json_each(?1)) AND +trashed_at IS NULL').bind(JSON.stringify(copies), Date.now()).run();
         if (w.code === 'page_conflict') return refuse(409, 'row_not_empty');
         return refuse(w.code === 'page_content_full' ? 413 : 409, w.code === 'page_content_full' ? 'page_content_full' : 'content_save_retry');
       }

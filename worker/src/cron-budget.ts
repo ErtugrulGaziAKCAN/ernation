@@ -14,6 +14,8 @@ export const CRON_SUBREQUESTS = 50;
  */
 export const CRON_D1_CALLS = {
   // The trash purge: its D1 batch and the Workspace DO call that drops its rows from relations.
+  // The owner's maintenance flag (P8-R105): read first; while it is on no job runs.
+  maintenance: 1,
   trash: 2, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
   // The weekly linked-view cleanup (Mondays; counted every day, so a Monday run fits too).
   linkedViews: LINKED_CLEANUP_D1_CALLS,

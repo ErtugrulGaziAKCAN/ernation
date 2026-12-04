@@ -1,6 +1,6 @@
 import { maskBlocks, refIdsOf, type Block } from '@ernation/shared';
 import { Hono } from 'hono';
-import { hidesTemplates, rankOnPageSql, templateFreeSql } from '../acl/acl';
+import { aclRankSql, hidesTemplates, rankOnPageSql, templateFreeSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { langOf, visibleIds } from '../content/content';
@@ -59,7 +59,7 @@ WITH pg AS MATERIALIZED (
   SELECT p.id, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
   FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}
 ),
-acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
+acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
 SELECT json_object('previews', COALESCE(json_group_array(json_object('id', x.id, 'edited_at', x.edited_at, 'blocks', json(x.blocks))), json('[]'))) AS answer
 FROM (
   SELECT pg.id, pg.edited_at,

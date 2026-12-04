@@ -3,6 +3,7 @@ import { HTTPException } from 'hono/http-exception';
 import { UUID } from '../acl/acl';
 import { movePage, type Moved, type Mover, type RowMove } from '../pages/write';
 import { isRow } from './cache';
+import { guardWritable } from '../import/lock';
 import { ok, refuse, type DbResult } from './result';
 import type { RowsCtx } from './rows';
 
@@ -65,6 +66,10 @@ export async function movePageRows(
   const dbs = [hint.into, hint.out].filter((x): x is string => typeof x === 'string' && UUID.test(x));
   if (dbs.length === 0) return refuse(409, 'page_conflict');
   await ctx.store.ensure(dbs);
+  // The import lock's DO choke point (Plan 8 F6): nothing moves into or out of a database of the
+  // open import run, nor a row of one (movePage checks the pages against D1 again below).
+  const locked = guardWritable(ctx.store, dbs, [id]);
+  if (locked) return locked;
   const rows: RowMove = {};
   if (hint.into) {
     const db = ctx.store.get(hint.into);

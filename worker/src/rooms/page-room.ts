@@ -12,16 +12,18 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
-import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, runThreadImport, runThreadOp, type ThreadActor, type ThreadImportOp, type ThreadImportResult, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
-import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { checkRoomAccessAndMaintenance, checkRoomAccessMany, EPOCH_HEADER, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { blockIndexStatements, indexOutcome, indexStateChanged, type IndexState, type IndexStatements } from './block-index';
 import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { fileSigner, type FileSigner } from '../files/signed';
 import { placementChanged, placementStatement, type PlacementState } from './db-parent';
 import { copyFits, flushStatements } from './flush';
-import { refStateChanged, refStatements, writerKey, type RefState } from './refs';
+import { MAINTENANCE_ABORT_SQL } from '../maintenance';
+import { ROOM_PENDING } from '../import/apply';
+import { importLinkStatements, refStateChanged, refStatements, writerKey, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
@@ -53,6 +55,8 @@ const LOAD = Symbol('load');
 const RENAME = Symbol('rename');
 /** Transaction origin of the room's own comment-thread writes (threadOp): no content edit. */
 const THREAD_OP = Symbol('threads');
+/** Transaction origin of the Notion import's body (importContent): D1 holds it already, no version (F42). */
+const IMPORT = Symbol('import');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
@@ -119,6 +123,9 @@ export type WriteContentRequest = {
   /** Refuse with `page_conflict` when the content changed after this time (ms). */
   ifUnchangedSince?: number;
 };
+
+/** What PageRoom.importContent answers (Plan 8 Task 4). */
+export type ImportContentResult = { ok: true; rows_written?: number } | { ok: false; code: 'page_not_found' | 'page_content_frozen' | 'invalid_content' | 'content_too_large' | 'content_save_retry' | 'import_closed' };
 
 export type WriteContentResult =
   | { ok: true; editedAt: number }
@@ -457,7 +464,8 @@ export class PageRoom extends YServer {
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
       // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
-      if (origin === THREAD_OP) return;
+      // Nor is the import's body (importContent): D1 holds it already and it is no version (F42).
+      if (origin === THREAD_OP || origin === IMPORT) return;
       const uid = this.editor ?? originUid(origin);
       // Who wrote, with the agent connection a server-side write came through: their mentions use its
       // budget (P7-C1). A socket is always a web session's (P7-R113).
@@ -527,7 +535,7 @@ export class PageRoom extends YServer {
    * content or presence is sent. Then the library's sync start, plus the "too large" state for
    * a client joining late.
    */
-  onConnect(connection: Connection, ctx: ConnectionContext): void {
+  async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
     const identity = parseIdentity(ctx.request.headers.get(IDENTITY_HEADER));
     if (!identity) {
       closeQuietly(connection, 1008, 'identity_required');
@@ -541,6 +549,44 @@ export class PageRoom extends YServer {
       return;
     }
     connection.setState(identity);
+    // Until the epoch check passed, nothing this connection sends is read (P8-R83).
+    this.unverified.add(connection.id);
+    // The hello: the first message on every socket, before the sync starts. The epoch is read for
+    // each connection (P8-R76), so a room that stays awake through a bump tells the new one: one
+    // meta lookup per connection, none per wake.
+    let roomsEpoch: string;
+    let maintenance = false;
+    try {
+      // The epoch and the owner's maintenance flag (P8-R101) in one read.
+      const rows = (await this.roomEnv.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('rooms_epoch', 'maintenance')`).all<{ key: string; value: string }>()).results;
+      roomsEpoch = rows.find((r) => r.key === 'rooms_epoch')?.value ?? '0';
+      maintenance = rows.some((r) => r.key === 'maintenance' && r.value === '1');
+    } catch (e) {
+      // Without the epoch a device copy could not be judged: the client reconnects and asks again.
+      this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
+      this.unverified.delete(connection.id);
+      closeQuietly(connection, 1011, 'epoch_unreadable');
+      return;
+    }
+    // While the owner rolls the workspace back no room takes a connection (P8-R101): 1013 "try again later".
+    if (maintenance) {
+      this.unverified.delete(connection.id);
+      closeQuietly(connection, 1013, 'maintenance');
+      return;
+    }
+    // The epoch the client's document was loaded under (P8-R83): `new` is an empty document, any
+    // other value must be this room's epoch; a client that says nothing (a bundle from before the
+    // epoch existed) is served only while the epoch is still 0. Closed before the room reads or
+    // applies a sync message, so a stale client can never write.
+    const claimed = ctx.request.headers.get(EPOCH_HEADER);
+    if (claimed === null ? roomsEpoch !== '0' : claimed !== 'new' && claimed !== roomsEpoch) {
+      this.unverified.delete(connection.id);
+      closeQuietly(connection, 4410, 'stale');
+      return;
+    }
+    this.unverified.delete(connection.id);
+    if (connection.readyState !== OPEN) return;
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', roomsEpoch }));
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
     // A frozen room takes no edits from anyone (isReadOnly): a writer is told so, until a restore thaws it.
@@ -566,6 +612,7 @@ export class PageRoom extends YServer {
       return;
     }
     const id = connection.id;
+    if (this.unverified.has(id)) return;
     const waiting = this.queues.get(id);
     if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
       this.handleMessage(connection, message);
@@ -594,6 +641,9 @@ export class PageRoom extends YServer {
       for (const c of all) if (!held.has(c.id) && current(c)) yield c;
     })();
   }
+
+  /** Connections whose epoch check is still running: their messages are not read (P8-R83). */
+  private unverified = new Set<string>();
 
   private everyone(): Iterable<Connection> {
     return super.getConnections();
@@ -649,10 +699,19 @@ export class PageRoom extends YServer {
   private async recheckNow(connections: Connection[], allowed: Set<string>): Promise<void> {
     const at = Date.now();
     let results: Awaited<ReturnType<typeof checkRoomAccessMany>> | null = null;
+    let maintenance = false;
     try {
-      results = await checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential));
+      ({ results, maintenance } = await checkRoomAccessAndMaintenance(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential)));
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
+    }
+    // The owner's maintenance (P8-R101): open connections close at their recheck; they come back after it.
+    if (maintenance) {
+      for (const c of connections) {
+        this.held.delete(c.id);
+        if (c.readyState === OPEN) closeQuietly(c, 1013, 'maintenance');
+      }
+      return;
     }
     connections.forEach((c, i) => {
       const updates = this.held.get(c.id) ?? [];
@@ -1043,7 +1102,8 @@ export class PageRoom extends YServer {
       } else {
         try {
           // A page purged meanwhile gets no orphan history row.
-          await db.batch([db.prepare(
+          // Refused while the owner's maintenance is on (P8-R105): a post-bookmark body never lands as a version.
+          await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), db.prepare(
             `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
              SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
           ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
@@ -1493,7 +1553,8 @@ export class PageRoom extends YServer {
       try {
         const idx = blockIndexStatements(db, this.name, next, null);
         // Within the day's index budget (P7-R98 F7); past it, a later read or copy tries again.
-        const out = indexOutcome(await db.batch(idx.statements), idx, 0);
+        // Refused while the owner's maintenance is on (P8-R105): the room's document may be post-bookmark.
+        const out = indexOutcome(await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), ...idx.statements]), idx, 1);
         owned = out.owned;
         if (out.held) this.saveIndex(next.filter((id) => !owned.includes(id)));
       } catch (e) {
@@ -1520,7 +1581,8 @@ export class PageRoom extends YServer {
     const remap = (table: string) =>
       db.prepare(`UPDATE ${table} SET block_id = (SELECT j.value FROM json_each(?2) j WHERE j.key = ${table}.block_id) WHERE page_id = ?1 AND block_id IN (SELECT key FROM json_each(?2))`).bind(this.name, JSON.stringify(map));
     try {
-      await db.batch([remap('comment_threads'), remap('comments')]);
+      // Refused while the owner's maintenance is on (P8-R105).
+      await db.batch([db.prepare(MAINTENANCE_ABORT_SQL), remap('comment_threads'), remap('comments')]);
     } catch (e) {
       this.warnOnce('ROOM_RENAME_FAILED', errorKind(e));
       return false;
@@ -1810,24 +1872,125 @@ export class PageRoom extends YServer {
    * Worker checked the caller's level on the live page (`by.level`). Like `writeContent`, the
    * caller uses a plain stub and the room names itself from `pageId`.
    */
-  async threadOp(op: ThreadOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult> {
+  async threadOp(op: ThreadOp | ThreadImportOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult | ThreadImportResult> {
     const own = this.ctx.id.name;
     if (typeof pageId !== 'string' || (own !== undefined && own !== pageId)) return { ok: false, status: 404, code: 'page_not_found' };
     await this.setName(pageId);
-    const run = this.running.then(async (): Promise<ThreadOpResult> => {
+    const run = this.running.then(async (): Promise<ThreadOpResult | ThreadImportResult> => {
       if (this.purged) return { ok: false, status: 404, code: 'page_not_found' };
-      return runThreadOp({
+      const room = {
         doc: this.document,
         db: this.roomEnv.DB,
         pageId: this.name,
-        apply: (fn) => {
+        apply: (fn: () => void) => {
           this.document.transact(fn, THREAD_OP);
           if (this.localDirty) this.saveLocal();
         },
-      }, op, by);
+      };
+      // Mode `import` (Plan 8 Task 4): the Notion import's threads of this page, from the Workspace DO.
+      return op.op === 'import' ? runThreadImport(room, op, by) : runThreadOp(room, op, by);
     });
     this.running = run.catch(() => {});
     return run;
+  }
+
+  /**
+   * The Notion import's body of this page (Plan 8 Task 4, F37, F42): the import key is the page's
+   * only writer while its run is open, so neither the page lock nor the `import_run` lock applies.
+   * The room seeds from D1 when cold (onLoad), then, in its run queue:
+   * 1. the blocks are checked as `writeContent` checks them (`invalid_content`, `content_too_large`);
+   * 2. D1 first: one batch writes the page's copy (`flushStatements`, its edit time and author the
+   *    record's: Notion's) and its links (`page_links`, no notification); a failure answers
+   *    `content_save_retry` and the document is untouched;
+   * 3. one Yjs transaction replaces the body (`writeBlocks` mode `replace`; the `threads` map is
+   *    another root and stays), which open editors get as an update. It is no content edit: no D1 copy
+   *    is due after it and no version snapshot is scheduled (F42). The room's state is stored at once.
+   * `opts.pageId`: the room's name (the caller uses a plain stub, as for `writeContent`); `opts.run`:
+   * the open import run the page belongs to (nothing is written otherwise: `import_closed`, P8-R92 F5);
+   * `opts.item`: the record's `import_items` key, marked room-pending with the copy (P8-R92 F1).
+   */
+  async importContent(blocks: Block[], by: { id: string }, opts: { pageId: string; editedAt?: number; run: string; item?: string }): Promise<ImportContentResult> {
+    const own = this.ctx.id.name;
+    if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return { ok: false, code: 'page_not_found' };
+    await this.setName(opts.pageId);
+    const run = this.running.then(async (): Promise<ImportContentResult> => {
+      if (this.purged) return { ok: false, code: 'page_not_found' };
+      if (typeof opts.run !== 'string' || opts.run === '') return { ok: false, code: 'import_closed' };
+      if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+      const parsed = Array.isArray(blocks) ? parseBlocks(blocks) : null;
+      if (parsed === null || structureProblem(parsed) !== null) return { ok: false, code: 'invalid_content' };
+      // What the document will hold: an empty body is one empty paragraph (writeBlocks), so D1 gets the same.
+      const list = parsed.length > 0 ? parsed : (parseBlocks([{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [], children: [] }]) ?? []);
+      const at = typeof opts.editedAt === 'number' && Number.isSafeInteger(opts.editedAt) && opts.editedAt >= 0 ? opts.editedAt : Date.now();
+      const db = this.roomEnv.DB;
+      // The copy lands only while the page is the open run's (P8-R92 F5): after close nothing is written.
+      const copy = flushStatements(db, this.name, list, { ...this.clock, lastEditAt: at, lastEditBy: by.id }, { run: opts.run });
+      if (copy.length === 0) return { ok: false, code: 'content_too_large' };
+      const refs = blockRefs(list, this.name);
+      const pages = [...refs.pages].sort();
+      // The record's item is room-pending until the DO stores its hash (P8-R92 F1): if this room fails
+      // after its D1 write, the resend brings the body here again instead of reading D1 as done.
+      const mark = typeof opts.item === 'string'
+        ? [db.prepare(`UPDATE import_items SET hash = ?3 WHERE source_id = ?1 AND run_id = ?2 AND EXISTS (SELECT 1 FROM pages WHERE id = ?4 AND import_run = ?2)
+            AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'open')`).bind(opts.item, opts.run, ROOM_PENDING, this.name)]
+        : [];
+      // Plan 7's block index (P8-R93): the body's containers are this page's (the DO gave fresh ids to
+      // those another page owned), the ones that went leave; while the page is the open run's.
+      const containers = containerIds(list);
+      const ownRun = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND import_run = ?3) AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?3 AND state = 'open')`;
+      const indexes = [
+        db.prepare(`DELETE FROM block_index WHERE page_id = ?1 AND block_id NOT IN (SELECT value FROM json_each(?2)) AND ${ownRun}`).bind(this.name, JSON.stringify(containers), opts.run),
+        ...(containers.length
+          ? [db.prepare(`INSERT INTO block_index (block_id, page_id) SELECT value, ?1 FROM json_each(?2) WHERE ${ownRun} ON CONFLICT (block_id) DO NOTHING`).bind(this.name, JSON.stringify(containers), opts.run)]
+          : []),
+      ];
+      let written: D1Result[];
+      try {
+        written = await db.batch([...copy, ...importLinkStatements(db, this.name, pages, opts.run), ...mark, ...indexes]);
+      } catch (e) {
+        this.warnOnce('ROOM_IMPORT_COPY_FAILED', errorKind(e));
+        return { ok: false, code: TOO_BIG.test(e instanceof Error ? e.message : '') ? 'content_too_large' : 'content_save_retry' };
+      }
+      // The page's UPDATE is the copy's last statement (its first refuses the batch during maintenance).
+      if ((written[copy.length - 1]?.meta.changes ?? 0) === 0) {
+        const state = await db.prepare(`SELECT (SELECT state FROM import_runs WHERE id = ?1) AS state, (SELECT import_run FROM pages WHERE id = ?2) AS run`)
+          .bind(opts.run, this.name).first<{ state: string | null; run: string | null }>();
+        return { ok: false, code: state?.state !== 'open' || state?.run !== opts.run ? 'import_closed' : 'page_not_found' };
+      }
+      // A resend after this room already took the body (its item hash was not stored) changes nothing here.
+      let same = false;
+      try {
+        same = JSON.stringify(readBlocks(this.document)) === JSON.stringify(list);
+      } catch {
+        same = false;
+      }
+      if (!same) {
+        try {
+          this.importWrite(list);
+        } catch (e) {
+          // D1 holds the body, this room does not: the record's item stays room-pending and the resend comes here again (P8-R92 F1).
+          this.warnOnce('ROOM_IMPORT_WRITE_FAILED', errorKind(e));
+          return { ok: false, code: 'content_save_retry' };
+        }
+      }
+      const c = this.clock;
+      if (at >= c.lastEditAt) {
+        c.lastEditAt = at;
+        c.lastEditBy = by.id;
+      }
+      // The body's links and mentions are what D1 now holds: the next copy notifies none of them.
+      this.saveRefs({ pages, users: refs.users.map((u) => `${u.block}:${u.user}`) });
+      this.saveIndex(containers);
+      this.saveLocal();
+      return { ok: true, rows_written: written.reduce((n, r) => n + (r.meta.rows_written ?? 0), 0) };
+    });
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  /** The import's Yjs write of a body (one transaction, origin IMPORT); a test seam for a room that fails after its D1 write. */
+  importWrite(list: Block[]): void {
+    writeBlocks(this.document, list, 'replace', IMPORT);
   }
 
   /**
@@ -2085,11 +2248,13 @@ export class PageRoom extends YServer {
    * (A timer would answer cleanly but runs only when the next request wakes the object: that
    * request would be the one aborted.)
    */
-  async purge(opts: { reset?: boolean } = {}): Promise<void> {
+  async purge(opts: { reset?: boolean; stale?: boolean } = {}): Promise<void> {
     this.purged = true;
     for (const c of this.everyone()) {
       try {
-        c.close(4404, 'page_deleted');
+        // `stale` (the owner's room reset, P8-R101): the page lives on; its clients drop their copy and reload (4410).
+        if (opts.stale) c.close(4410, 'stale');
+        else c.close(4404, 'page_deleted');
       } catch {
         // already closing
       }

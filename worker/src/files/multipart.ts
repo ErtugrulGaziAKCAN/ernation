@@ -18,6 +18,8 @@ export type FilePart = {
   /** The most bytes the file can hold: Content-Length less the envelope (it is 2 bytes shorter when the body ends with a line break). */
   size: number;
   body: ReadableStream<Uint8Array>;
+  /** The text fields before the file part (`name="…"` → its value as UTF-8), within the HEAD_BYTES read. */
+  fields: Record<string, string>;
 };
 
 const enc = new TextEncoder();
@@ -76,17 +78,23 @@ export async function filePart(request: Request, contentLength: number): Promise
   let head: Uint8Array = enc.encode('\r\n');
   let at = 0;
   let found: { type: string | null; start: number } | null = null;
+  const fields: Record<string, string> = {};
+  /** The field whose value runs from `start` up to the next delimiter. */
+  let field: { name: string; start: number } | null = null;
   for (;;) {
     // Each part: a delimiter, its line break, its headers up to a blank line.
     const d = find(head, delimiter, at);
     const end = d < 0 ? -1 : find(head, enc.encode('\r\n\r\n'), d + delimiter.length);
     if (d >= 0 && end >= 0) {
+      if (field) fields[field.name] = dec.decode(head.subarray(field.start, d));
+      field = null;
       const text = dec.decode(head.subarray(d + delimiter.length, end)).replace(/^\r\n/, '');
       const h = partHeaders(text);
       if (h.name === 'file') {
         found = { type: h.type, start: end + 4 };
         break;
       }
+      if (h.name !== null) field = { name: h.name, start: end + 4 };
       at = end + 4;
       continue;
     }
@@ -140,5 +148,5 @@ export async function filePart(request: Request, contentLength: number): Promise
     },
   });
   // The bytes already read past the headers are checked like the rest (the first pull sees them with the next chunk, or at the end).
-  return { type: found.type, size, body };
+  return { type: found.type, size, body, fields };
 }

@@ -258,6 +258,10 @@ const API: Record<string, Case[]> = {
     { byId: (id) => rest('GET', `/api/files/${id}/${crypto.randomUUID()}`) },
     { byId: (id) => rest('GET', `/api/files/${tc.template}/${id}`), other: 'file' },
   ],
+  // Plan 8: the import routes refuse a token whatever the id names (401 import_key_invalid / 403 import_session_required).
+  'GET /api/import/values/:dbId': [{ byId: (id) => rest('GET', `/api/import/values/${id}`) }],
+  'POST /api/import/settle/:dbId': [{ byId: (id) => rest('POST', `/api/import/settle/${id}`, {}) }],
+  'POST /api/import/runs/:id/close': [{ byId: (id) => rest('POST', `/api/import/runs/${id}/close`, {}) }],
   'POST /api/linked-views': [{ byId: (id) => rest('POST', '/api/linked-views', { host: plain, block: crypto.randomUUID(), database: id }) }],
   // Final review F2 (P7-R113): every other route a token can reach that names or lists pages.
   'POST /api/pages/previews': [{ byId: (id) => rest('POST', '/api/pages/previews', { ids: [id] }) }],
@@ -333,6 +337,19 @@ const API_OUTSIDE: Record<string, 'session' | string> = {
   'GET /api/inbox/count': 'session',
   'POST /api/inbox/read': 'session',
   'POST /api/inbox/archive': 'session',
+  'GET /api/workspace/maintenance': 'session',
+  'POST /api/workspace/maintenance': 'session',
+  'POST /api/workspace/rooms/reset': 'session',
+  'POST /api/workspace/files/reconcile': 'session',
+  'POST /api/import/runs': 'session',
+  'POST /api/import/runs/:id/keys': 'session',
+  'POST /api/import/runs/:id/discard': 'session',
+  'GET /api/import/status': 'session',
+  'GET /api/import/manifest': 'the import key only (a token gets 401 import_key_invalid); the run’s own items',
+  'POST /api/import/notion': 'the import key only (a token gets 401 import_key_invalid); reads the run’s own items back',
+  'POST /api/import/file': 'the import key only (a token gets 401 import_key_invalid); a file of the run',
+  'POST /api/import/users': 'the import key only (a token gets 401 import_key_invalid); people of the run',
+  'POST /api/import/batch': 'the import key only (a token gets 401 import_key_invalid); the run’s records',
 };
 
 /**
@@ -371,6 +388,13 @@ const DO_ROUTES: Record<string, string[] | string> = {
   submitForm: ['POST /api/databases/:id/forms/:viewId/responses'],
   writeValues: ['PATCH /api/pages/:id/properties'],
   moveRows: ['POST /api/databases/:id/rows/move'],
+  // Plan 8: the Notion import. Its key is no token caller (no AuthUser, no Caller): the template rule never applies to it.
+  importBatch: 'POST /api/import/batch: the import key’s writer of the run’s records (no Caller, the plain lock)',
+  importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
+  dropCache: 'POST /api/workspace/rooms/reset: the owner’s web session (a token gets 403 workspace_session_required); writes nothing',
+  forget: 'POST /api/import/runs/:id/discard: the owner’s web session (a token gets 403 import_session_required); writes nothing',
+  importSettle: 'POST /api/import/settle/:dbId: the import key only (a token gets 401 import_key_invalid)',
+  importValues: 'GET /api/import/values/:dbId: the import key only (a token gets 401 import_key_invalid)',
   // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.
   movePage: ['POST /api/pages/:id/move'],
   sql: 'MCP query mode sql (the MCP census: query)',
@@ -379,7 +403,7 @@ const DO_ROUTES: Record<string, string[] | string> = {
 const DO_PRIVATE = new Set([
   'lock', 'lockFor', 'importRefusal', 'formRefusal', 'noteForm', 'duplicateRefusal', 'noteDuplicate', 'countingCtx', 'recomputeAfter', 'rowsCtx',
   'dependantTypes', 'announce', 'noteWrites', 'schedule', 'markPending', 'rearmPending', 'backfillStep', 'snapshotsDue', 'copyOpts', 'afterWrite',
-  'afterBypass', 'runCleanup', 'scheduleNow', 'sqlCall',
+  'afterBypass', 'runCleanup', 'scheduleNow', 'learnImport', 'importRooms', 'sqlCall',
 ]);
 
 const MCP: Record<string, Case[]> = {

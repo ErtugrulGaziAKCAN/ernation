@@ -5,7 +5,8 @@ import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
 import { isAgent, requireUser, sessionToken } from '../auth/session';
 import type { AppEnv } from '../env';
-import { IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
+import { EPOCH_HEADER, IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
+import { isImportLocked } from '../import/lock';
 import { room } from './page-room';
 
 // The live editor's WebSocket (spec §9): GET /api/rooms/:id upgrades to the page's room after
@@ -35,6 +36,9 @@ function forwarded(request: Request, identity: RoomIdentity): Request {
   }
   headers.set(IDENTITY_HEADER, identityHeader(identity));
   const url = new URL(request.url);
+  // Only a plain token passes: it is compared, never stored or echoed.
+  const epoch = url.searchParams.get('epoch');
+  if (epoch !== null && /^[0-9A-Za-z]{1,20}$/.test(epoch)) headers.set(EPOCH_HEADER, epoch);
   url.search = '';
   return new Request(url, { headers });
 }
@@ -70,7 +74,10 @@ rooms.get('/:id', async (c) => {
   const identity: RoomIdentity = {
     uid: me.id,
     name: me.name,
-    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template),
+    write:
+      roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template)
+      // A page of the open import run is read-only (Plan 8 F6); the room's rechecks read it capped at view.
+      && !isImportLocked(access.page),
     credential: { kind: 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
     schema,

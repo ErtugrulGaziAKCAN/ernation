@@ -1,3 +1,4 @@
+import { maintenanceOn } from '../maintenance';
 import {
   foldCase,
   type Capability,
@@ -616,6 +617,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       kind: page.kind,
       locked: page.locked === 1,
       level,
+      // Made by the open Notion import (Plan 8): read-only until the move ends.
+      ...(page.import_run !== null ? { imported: true } : {}),
       url: pageUrl(origin, page.id),
       space,
       breadcrumb: trail,
@@ -985,7 +988,8 @@ const queryTool: ToolDef<typeof QUERY_IN> = {
         : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
     // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
     const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database!), viewStmt);
-    const { page, level } = requireLive(access, 'view');
+    // A read: the reader's level without the import cap (P8-R74).
+    const { page, readLevel: level } = requireLive(access, 'view');
     // A database under a template (P6-R68) is template content: not found, as the DO says too (P7-R57).
     if (page.template || page.under_template) fail(404, 'page_not_found');
     if (page.kind !== 'database') fail(400, 'not_a_database');
@@ -1200,8 +1204,9 @@ function rollupTargets(schema: Schema, changes: Change[], ids: Ids): string[] {
  * The free plan allows 50 subrequests (D1 and Durable Object calls) per request (spec §12). Tools
  * that take several steps plan theirs and refuse up front beyond this. The 10 kept back cover what
  * the plans do not count: the connection's authentication (the token or grant read and the
- * person, ~2–3), resolveIds' row-address read (1, only when an argument is an address) and
- * update-database's access read (1); keep that reserve honest when a plan changes. The D1 calls a
+ * person, ~2–3), a write tool's read of the owner's maintenance flag (1, `runValidated`, P8-R101),
+ * resolveIds' row-address read (1, only when an argument is an address) and update-database's access
+ * read (1): ~6 of 10; keep that reserve honest when a plan changes. The D1 calls a
  * Durable Object makes inside one call (about 4–6 per updateSchema) run under that DO
  * invocation's own subrequest limit, not this request's: each DO call counts once here.
  */
@@ -1524,6 +1529,8 @@ const listUsersTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   inputSchema: z.object({}),
   annotations: { readOnlyHint: true },
   // Emails only with read_user_email (a token's user capability; sessions and OAuth hold it): usersJson leaves them out.
+  // Placeholders of the Notion import never appear (disabled, so outside listableUserSql): a person
+  // named in imported content is no one to share with or mention until they claim it.
   run: async ({ db, me }) => new RawJson(await usersJson(db, me)),
 };
 
@@ -1757,6 +1764,8 @@ async function errorResult(e: HTTPException, extra: Record<string, unknown> = {}
 export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, args: unknown): Promise<ToolResult> {
   try {
     if (tool.capability !== null) requireCapability(ctx.me, tool.capability);
+    // The owner's maintenance (P8-R101): a tool that writes waits; reads go on. One D1 read.
+    if (tool.annotations.readOnlyHint !== true && (await maintenanceOn(ctx.db))) fail(503, 'maintenance');
     return text(await tool.run(ctx, args as never));
   } catch (e) {
     if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });

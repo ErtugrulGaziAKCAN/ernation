@@ -540,9 +540,9 @@ describe('presence and forwarded requests', () => {
       const seen = inst as unknown as { seen: { url: string; headers: string[]; id: string }[] };
       seen.seen = [];
       const real = inst.onConnect.bind(inst);
-      inst.onConnect = (connection, ctx) => {
+      inst.onConnect = async (connection, ctx) => {
         seen.seen.push({ url: ctx.request.url, headers: [...ctx.request.headers.keys()], id: connection.id });
-        real(connection, ctx);
+        await real(connection, ctx);
       };
     });
     const c = await connectRoom(page, {
@@ -555,7 +555,7 @@ describe('presence and forwarded requests', () => {
     expect(seen).toHaveLength(1);
     expect(new URL(seen[0]!.url).search).toBe('');
     expect(seen[0]!.id).not.toBe('secilmis-kimlik');
-    for (const h of seen[0]!.headers) expect(h === 'upgrade' || h === 'x-ern-identity' || h.startsWith('sec-websocket-'), h).toBe(true);
+    for (const h of seen[0]!.headers) expect(h === 'upgrade' || h === 'x-ern-identity' || h === 'x-ern-epoch' || h.startsWith('sec-websocket-'), h).toBe(true);
     c.close();
   });
 });

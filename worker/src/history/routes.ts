@@ -2,7 +2,7 @@ import { MAX_CONTENT_JSON_BYTES, type Level } from '@ernation/shared';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import { Hono } from 'hono';
-import { checkLevel, pageAccess, type PageAccess } from '../acl/acl';
+import { checkLevel, checkReadLevel, pageAccess, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser, type AuthUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
@@ -115,7 +115,8 @@ export async function listVersions(
   ).bind(pageId, before, limit + 1);
   const { access, extra } = await pageAccess(db, me, pageId, [rows]);
   if (opts.agent) agentPage(access);
-  const checked = checkLevel(access, levelFor(access));
+  // A read: the import lock caps writes only (P8-R74).
+  const checked = checkReadLevel(access, levelFor(access));
   const found = (extra[0]?.results ?? []) as VersionRow[];
   const shown = found.slice(0, limit);
   return {
@@ -143,7 +144,7 @@ history.get('/:id/history/:vid', async (c) => {
   const vid = c.req.param('vid');
   const db = c.env.DB;
   const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? snapshotChunks(db, vid, pageId) : []);
-  const { page } = checkLevel(access, levelFor(access));
+  const { page } = checkReadLevel(access, levelFor(access));
   if (page.kind === 'database') {
     if (!UUID.test(vid)) fail(404, 'version_not_found');
     return c.body(unwrap(await workspace(c.env).versionPreview(callerOf(me), page.id, vid)), 200, {

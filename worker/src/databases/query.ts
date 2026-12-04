@@ -1456,6 +1456,16 @@ function groupTitles(
   return out;
 }
 
+/** Names of the people `rows` name that the reader may not list (a row read's `people`, F29, P4-R65). */
+function namesOf(schema: Schema, rows: CachedRow[], vis: Visibility, users: ReadonlyMap<string, { name: string }>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const id of personIdsOf(schema, rows)) {
+    const u = users.get(id);
+    if (u && !vis.listable(id)) out[id] = u.name;
+  }
+  return out;
+}
+
 /**
  * Names of the people a query's answer names that the reader may not list (F29, P4-R65): person
  * group keys (people, author and person-valued computed groupings) and the person values of the
@@ -1562,8 +1572,12 @@ async function pickRows(
   }
   const acls = new Set<string>();
   const people = new Set<string>();
+  // A member's or admin's listable set is the active accounts the DO holds; a guest's people are
+  // asked, so the answer can name the ones they may not list (F29, as a query does; Plan 8).
+  if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
   for (const p of picked) {
     for (const id of emailsReadOf(store, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) people.add(id);
+    if (!agent) for (const id of vis.unnamed(personIdsOf(p.db.schema, [p.row]))) people.add(id);
     acls.add(p.db.page.acl_id);
     for (const t of targetsOf(p.db.schema)) {
       const acl = store.get(t)?.page.acl_id;
@@ -1646,7 +1660,12 @@ export function readRows(
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
     const shown = out as { values: Record<string, unknown> }[];
     const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
-    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, shown, titles), ...(targets ? { relation_targets: targets } : {}) } : {};
+    // `people`: names of the people the rows name whom the reader may not list (placeholders of the
+    // Notion import, people who left), as a query's answer has them.
+    const related =
+      common.format === 'ids'
+        ? { titles: relatedTitles(db.schema, shown, titles), people: namesOf(db.schema, picked.map((x) => x.s.row), vis, computer.users), ...(targets ? { relation_targets: targets } : {}) }
+        : {};
     return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
   });
 }

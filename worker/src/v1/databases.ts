@@ -1,5 +1,6 @@
 import { atLeast, fromNotionPropertyInput, fromRichText, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type NotionCtx, type RichInline, type PageMeta, type PropertyInput } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
+import { requireNotImported } from '../import/lock';
 import { checkLevel, pageAccess, rankOnPageSql, type PageAccess } from '../acl/acl';
 import { fail, jsonBody } from '../auth/http';
 import type { AuthUser } from '../auth/session';
@@ -299,6 +300,8 @@ v1Databases.patch('/:id', async (c) => {
   const edits = named || describes || inline !== undefined;
   // A database's lock and trash need `full` (P5-R71), the rest `edit`; a trashed one takes nothing
   // but its restore; a locked one takes edits only with its unlock.
+  // A database of the open Notion import run is read-only (Plan 8 F6): 409 import_locked, before the level the lock capped at view.
+  requireNotImported(access.page);
   if (!atLeast(access.level, trash !== undefined || lock !== undefined ? 'full' : 'edit')) fail(403, 'forbidden');
   if (access.page.trashed_at !== null && trash !== false && (edits || lock !== undefined)) fail(404, 'page_not_found');
   if (access.page.locked && lock !== false && edits) fail(409, 'page_locked');

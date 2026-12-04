@@ -204,3 +204,31 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   const seq = more ? r.last! : Math.max(r.top, since);
   return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"top":${r.top},"more":${more},"inbox":${inbox},"changes":${r.rows}}`;
 }
+
+/**
+ * A new change-log epoch (a random v4 UUID, as migration 0001 made the first): every client and the
+ * Web Atlas read their tree from scratch once, at their next /api/changes poll (the epoch it answers
+ * differs from theirs). Used where a change reaches more pages than the log can name, such as the
+ * close of the Notion import (Plan 8 F8); it writes no change row. `guard`: SQL over ?2.. (`guardBinds`)
+ * that must hold, so it rides in a batch with the write it belongs to.
+ */
+export const bumpEpoch = (db: D1Database, guard = '1', guardBinds: unknown[] = []) =>
+  db.prepare(`UPDATE meta SET value = ?1 WHERE key = 'epoch' AND (${guard})`).bind(crypto.randomUUID(), ...guardBinds);
+
+/**
+ * The rooms epoch's runbook statement (docs/TASIMA.md §7.2): a fresh random 16-hex value, as
+ * bumpRoomsEpoch sets it, for `wrangler d1 execute` after a D1 Time Travel restore.
+ */
+export const ROOMS_EPOCH_SQL = `UPDATE meta SET value = lower(hex(randomblob(8))) WHERE key = 'rooms_epoch'`;
+
+/**
+ * Moves the rooms epoch (`meta.rooms_epoch`, Plan 8 Task 5) to a fresh random 16-hex value, while
+ * `guard` holds (its binds start at ?2). Never `+1` (Plan 9 pre-flight F2, P9-R57): after a D1 Time
+ * Travel rewind a `+1` lands on a value that device copies made after the rewound moment already
+ * carry, and their stale edits would sync back in; a random value is one no copy has. Never '0'
+ * (the legacy, unstamped copy). Rooms and clients compare epochs as strings only.
+ */
+export function bumpRoomsEpoch(db: D1Database, guard = '1', guardBinds: unknown[] = []): D1PreparedStatement {
+  const value = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return db.prepare(`UPDATE meta SET value = ?1 WHERE key = 'rooms_epoch' AND (${guard})`).bind(value === '0000000000000000' ? '0000000000000001' : value, ...guardBinds);
+}

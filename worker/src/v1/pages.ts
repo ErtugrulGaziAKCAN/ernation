@@ -20,6 +20,7 @@ import { resolveBlockUploads, resolveFileUploads, resolveImageUpload } from './f
 import { copyFits } from '../rooms/flush';
 import { newBlocksRefused } from '../rooms/block-plan';
 import { sendPageMeta } from '../rooms/page-room';
+import { requireNotImported } from '../import/lock';
 import { blocksIn } from './blocks';
 import { resolveDatabase } from './databases';
 import { v1Json, v1User } from './door';
@@ -448,6 +449,8 @@ v1Pages.patch('/:id', async (c) => {
     // A trashed page takes writes only once it comes back; a template's only from the web session.
     if (m.trashed_at !== null && !restoring) fail(404, 'page_not_found');
     requireTemplateWrite(me, access);
+    // A page of the open Notion import run is read-only (Plan 8 F6): 409 import_locked, before the level the lock capped at view.
+    requireNotImported(access.page);
     if (pageWrite && !atLeast(level, 'edit')) fail(403, 'forbidden');
     if (rowWrite && !atLeast(level, 'edit_content')) fail(403, 'forbidden');
     if ((restoring || trashing) && !atLeast(level, isRow ? 'edit_content' : 'full')) fail(403, 'forbidden');
