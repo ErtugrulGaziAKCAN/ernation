@@ -6,6 +6,7 @@
 // past the comparison: the report holds ids only.
 import { cleanName, instantOfWall, readRichText, stripInvisible, type Computed, type DateValue, type InlineContent, type RichTextRefs } from '@ernation/shared';
 import { mapOptionId } from '../transform/options';
+import { rawInline, rawTitle, type RawRefs } from './raw';
 
 /** A canonical value: JSON-like, `{ d: [start, end] }` for a date, null for empty. */
 export type Canon = null | boolean | number | string | { d: [number | string, number | string | null] } | { err: string } | Canon[] | { [k: string]: Canon };
@@ -96,6 +97,8 @@ export type NormalizeCtx = {
   refs: RichTextRefs;
   /** Notion option id → ErNation option id (default: mapOptionId, F2). */
   option?: (id: string) => string;
+  /** The raw reader's references (P8-R99): rich text read from Notion's JSON, not through readRichText. */
+  raw?: RawRefs;
 };
 
 const optionOf = (ctx: NormalizeCtx, id: string) => (ctx.option ?? mapOptionId)(id);
@@ -115,6 +118,7 @@ export function notionValue(type: string, raw: Record<string, unknown>, items: o
     case 'title':
     case 'rich_text': {
       const rt = items ? items.map((i) => (i as Record<string, unknown>)[type]) : v;
+      if (ctx.raw) return type === 'title' ? rawTitle(rt, ctx.raw) : rawInline(rt, ctx.raw);
       const inline = readRichText(rt, ctx.refs);
       // ErNation keeps a title without control and format characters (cleanLabel): the same text.
       return type === 'title' ? nonEmpty(stripInvisible(canonText(canonInline(inline))).trim()) : canonInline(inline);

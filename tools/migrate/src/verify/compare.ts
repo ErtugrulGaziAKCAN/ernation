@@ -21,6 +21,7 @@ import type { NotionClient } from '../notion/client';
 import { REPORT_KEYS, ReportSink, kindFor, type ReportClass, type ReportItem, type ReportKey } from '../report-keys';
 import { OWN_DATA_SOURCE, formulaTokens, propertyNames } from '../transform/formula';
 import { ernationComputed, ernationValue, notionComputed, notionValue, sameCanon, type Canon, type NormalizeCtx } from './normalize';
+import { commentFiles, expectedObjects, iconFile, propertyFiles, rawBodyText, syncedOriginals, treeFiles, type Overrides, type RawRefs } from './raw';
 
 export type DiffKind = 'missing' | 'extra' | 'value' | 'computed' | 'text_length' | 'count' | 'file' | 'comment' | 'unique_id' | 'author' | 'time';
 
@@ -296,23 +297,45 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     }
   }
 
-  const migrated = new Set(records.filter((r) => r.kind === 'page' || r.kind === 'database' || r.kind === 'row').map((r) => (r as { id: string }).id));
+  // The Notion side from the raw extract (P8-R99, review 3): what ErNation must hold, body text, files and rich text.
+  const expected_ = expectedObjects(dir, inventory);
+  const expected = expected_;
+  const rawRefs: RawRefs = {
+    user: (id) => people.get(id) ?? null,
+    page: (id) => expected.kinds.has(id) || expected.aliases.has(id),
+    resolve: (id) => expected.aliases.get(id) ?? id,
+    origin: target,
+    tz: TZ,
+  };
   const nctx: NormalizeCtx = {
     people,
-    refs: { user: (id) => people.get(id) ?? null, page: (id) => migrated.has(id), origin: target, tz: TZ },
+    refs: { user: rawRefs.user, page: rawRefs.page, resolve: rawRefs.resolve, origin: target, tz: TZ },
+    raw: rawRefs,
   };
+  const rawDatabases = readDir<{ id: string; icon?: unknown; cover?: unknown }>(dir, 'databases');
+  const originals = syncedOriginals(readDir<unknown>(dir, 'blocks').values());
+  const overrides = (inventory.overrides ?? {}) as Overrides;
+  /** Whether a report item names this object: its loss is that item's (counted there). */
+  const reported = new Set(items.filter((i) => REPORT_KEYS[i.what] !== 'mapped').map((i) => i.object));
 
-  // --- objects: every record is in the manifest; nothing is there that no record made ------------
+  // --- objects: every page, database and row Notion has live is in the manifest, and nothing else ---
   const kinds = new Map<string, string>();
   const trashedIds = new Set<string>();
   for (const r of sent) {
     if (r.kind === 'trash') trashedIds.add(r.id);
-    // A row sent as a stub first and whole later is one object.
-    if ((r.kind !== 'page' && r.kind !== 'database' && r.kind !== 'row' && r.kind !== 'thread') || kinds.has(r.id)) continue;
+    // Comment threads by their records (their comments are counted from the raw extract below).
+    if (r.kind !== 'thread' || kinds.has(r.id)) continue;
     kinds.set(r.id, r.kind);
     const m = manifest.get(r.id);
-    count(`${r.kind}s`, 1, m && m.kind === r.kind ? 1 : 0);
-    if (!m || m.kind !== r.kind) diffs.push({ ...(r.kind === 'row' ? { row: r.id, database: r.db } : { page: r.id }), kind: 'missing', notion: r.kind, ernation: m?.kind ?? null });
+    count('threads', 1, m && m.kind === r.kind ? 1 : 0);
+    if (!m || m.kind !== r.kind) diffs.push({ page: r.id, kind: 'missing', notion: r.kind, ernation: m?.kind ?? null });
+  }
+  for (const [id, kind] of expected.kinds) {
+    kinds.set(id, kind);
+    const m = manifest.get(id);
+    const ok = m !== undefined && m.kind === kind;
+    count(`${kind}s`, 1, ok ? 1 : 0);
+    if (!ok && !reported.has(id)) diffs.push({ ...(kind === 'row' ? { row: id } : { page: id }), kind: 'missing', notion: kind, ernation: m?.kind ?? null });
   }
   for (const id of trashedIds) if (!manifest.has(id)) diffs.push({ page: id, kind: 'missing', notion: 'trash', ernation: null });
   for (const m of back.manifest) {
@@ -321,37 +344,37 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     }
   }
 
-  // --- bodies, threads, files per page ------------------------------------------------------------
-  const filesOf = new Map<string, Set<string>>();
-  for (const r of records) {
-    const page = filePage(r);
-    if (page === null) continue;
-    for (const k of fileKeys(r)) {
-      const e = fileIndex[k];
-      if (!e || typeof e.sha !== 'string' || typeof e.size !== 'number') continue;
-      filesOf.set(page, (filesOf.get(page) ?? new Set()).add(k));
-    }
-  }
-  for (const r of sent) {
-    if (r.kind !== 'page' && r.kind !== 'row' && r.kind !== 'database') continue;
-    const m = manifest.get(r.id);
+  // --- bodies, threads, files per page: body text and files read from Notion's own JSON -------------
+  const cut = new Set(items.filter((i) => i.what === 'content:cut' && /^\d+$/.test(i.detail ?? '')).map((i) => i.object));
+  for (const [id, kind] of expected.kinds) {
+    const m = manifest.get(id);
     if (!m) continue;
-    if (r.kind !== 'database') {
+    const tree = expected.bodies.get(id);
+    const page = pages.get(id);
+    if (kind !== 'database') {
       compared.bodies++;
-      const want = Array.from(blocksToSearchText((r.content ?? []) as Block[])).length;
-      if (m.content_chars !== want) diffs.push({ page: r.id, kind: 'text_length', notion: want, ernation: m.content_chars });
+      // A body the import cut (content:cut) is that item's difference.
+      if (!cut.has(id)) {
+        const want = Array.from(rawBodyText(tree ?? [], rawRefs, overrides, originals)).length;
+        if (m.content_chars !== want) diffs.push({ page: id, kind: 'text_length', notion: want, ernation: m.content_chars });
+      }
     }
-    const keys = filesOf.get(r.id) ?? new Set<string>();
-    const bytes = [...keys].reduce((n, k) => n + (fileIndex[k]!.size ?? 0), 0);
+    const keys = new Set<string>();
+    if (tree) treeFiles(tree, originals, keys);
+    const own = (page ?? rawDatabases.get(id)) as { icon?: unknown; cover?: unknown; properties?: unknown } | undefined;
+    for (const k of [iconFile(own?.icon), iconFile(own?.cover)]) if (k) keys.add(k);
+    if (kind === 'row') propertyFiles(own?.properties, keys);
+    commentFiles(comments.get(id), keys);
+    const bytes = [...keys].reduce((n, k) => n + (fileIndex[k]?.size ?? 0), 0);
     count('files', keys.size, m.files ?? 0);
     count('bytes', bytes, m.bytes ?? 0);
-    if ((m.files ?? 0) !== keys.size || (m.bytes ?? 0) !== bytes) diffs.push({ page: r.id, kind: 'file', notion: { files: keys.size, bytes }, ernation: { files: m.files, bytes: m.bytes } });
-    const listed = comments.get(r.id) ?? [];
+    if ((m.files ?? 0) !== keys.size || (m.bytes ?? 0) !== bytes) diffs.push({ page: id, kind: 'file', notion: { files: keys.size, bytes }, ernation: { files: m.files, bytes: m.bytes } });
+    const listed = comments.get(id) ?? [];
     const threads = new Set(listed.map((c) => c.discussion_id)).size;
     count('threads_open', threads, m.threads ?? 0);
     count('comments', listed.length, m.comments ?? 0);
     if ((m.threads ?? 0) !== threads || (m.comments ?? 0) !== listed.length) {
-      diffs.push({ page: r.id, kind: 'comment', notion: { threads, comments: listed.length }, ernation: { threads: m.threads, comments: m.comments } });
+      diffs.push({ page: id, kind: 'comment', notion: { threads, comments: listed.length }, ernation: { threads: m.threads, comments: m.comments } });
     }
   }
 
@@ -480,7 +503,7 @@ export async function compare(dir: string, target: string, key: string, opts: Co
     const db = r.id;
     const schema = schemas.get(db)!;
     const ds = dsOfDb(db);
-    const expected = rowsOf.get(db) ?? [];
+    const expected = (expected_.rowsOf.get(ds) ?? []).map((id) => ({ id }));
     if (!manifest.has(db)) {
       count(`rows:${db}`, expected.length, 0);
       continue;
