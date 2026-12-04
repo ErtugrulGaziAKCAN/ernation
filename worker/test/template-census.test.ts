@@ -283,6 +283,8 @@ const DO_ROUTES: Record<string, string[] | string> = {
   // Plan 8: the Notion import. Its key is no token caller (no AuthUser, no Caller): the template rule never applies to it.
   importBatch: 'POST /api/import/batch: the import key’s writer of the run’s records (no Caller, the plain lock)',
   importClose: 'POST /api/import/runs/:id/close: the owner’s web session (a token gets 403 import_session_required)',
+  dropCache: 'POST /api/workspace/rooms/reset: the owner’s web session (a token gets 403 workspace_session_required); writes nothing',
+  forget: 'POST /api/import/runs/:id/discard: the owner’s web session (a token gets 403 import_session_required); writes nothing',
   importSettle: 'POST /api/import/settle/:dbId: the import key only (a token gets 401 import_key_invalid)',
   importValues: 'GET /api/import/values/:dbId: the import key only (a token gets 401 import_key_invalid)',
   // Into or out of a database (Plan 7 Task 4b): the Worker's movePage hands the move to the DO after its own checks.

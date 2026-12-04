@@ -1,3 +1,4 @@
+import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn } from '../maintenance';
 import type { Context } from 'hono';
 import { bytesEqual, fromHex, sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
@@ -48,7 +49,9 @@ export async function requireImportKey(c: Context<AppEnv>): Promise<ImportCaller
   const live = `k.key_hash = ?1 AND k.revoked_at IS NULL AND k.expires_at > ?2
     AND EXISTS (SELECT 1 FROM import_runs r WHERE r.id = k.run_id AND r.state = 'open')
     AND EXISTS (SELECT 1 FROM users u WHERE u.role = 'owner' AND u.disabled_at IS NULL)`;
-  const [, found] = await c.env.DB.batch([
+  // The import's writes wait while the owner's maintenance is on (P8-R101): the flag rides in this round trip.
+  const write = maintenanceApplies(c.req.method, c.req.path);
+  const [, found, flag] = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE import_keys AS k SET last_used_at = ?2 WHERE ${live} AND (k.last_used_at IS NULL OR k.last_used_at < ?3)`,
     ).bind(hash, now, now - USED_AFTER_MS),
@@ -58,9 +61,11 @@ export async function requireImportKey(c: Context<AppEnv>): Promise<ImportCaller
                        (SELECT u.id FROM users u WHERE u.role = 'owner' AND u.disabled_at IS NULL ORDER BY u.created_at, u.id LIMIT 1)) AS owner
        FROM import_keys k WHERE ${live}`,
     ).bind(hash, now),
+    ...(write ? [c.env.DB.prepare(MAINTENANCE_SQL)] : []),
   ]);
   const row = found?.results[0] as { key_hash: string; run_id: string; owner: string } | undefined;
   if (!row || !bytesEqual(fromHex(row.key_hash), fromHex(hash))) fail(401, 'import_key_invalid');
+  if (write && maintenanceIn(flag)) fail(503, 'maintenance');
   return { runId: row.run_id, ownerId: row.owner };
 }
 

@@ -358,7 +358,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   const all = JSON.stringify([rowId, ...below]);
   const [first] = await d1.batch([
     d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND kind = 'row' AND trashed_at IS NULL AND ${rowRightSql('pages')}`).bind(rowId, by.id, now),
-    d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id IN (SELECT value FROM json_each(?1)) AND id <> ?4 AND kind = 'row' AND trashed_at IS NULL AND ${rowRightSql('pages')}
+    d1.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id IN (SELECT value FROM json_each(?1)) AND id <> ?4 AND kind = 'row' AND +trashed_at IS NULL AND ${rowRightSql('pages')}
       AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?4 AND r.trashed_at = ?3)`).bind(all, by.id, now, rowId),
     // Pages under the trashed rows go with them.
     d1.prepare(
@@ -366,7 +366,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
          SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND c.parent_kind = 'page'
            AND EXISTS (SELECT 1 FROM pages t WHERE t.id = c.parent_id AND t.trashed_at = ?2)
          UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
-       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`,
+       UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL`,
     ).bind(all, now),
     // meta.seq stays: rows and the pages under them are not in the sidebar (P4-R83 I5).
     d1.prepare(trashChangesSql(by)).bind(all, by.id, now),
@@ -463,7 +463,7 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     d1.prepare(`UPDATE pages SET trashed_at = NULL, edited_at = ?4, edited_by = ?2 WHERE id = ?1 AND kind = 'row' AND trashed_at = ?3 AND ${rowRightSql('pages')}
       AND EXISTS (SELECT 1 FROM pages d WHERE d.id = pages.parent_id AND d.trashed_at IS NULL)`).bind(rowId, by.id, stamp, now),
     // The rows that came back (the pages under them are not in the tree: no rows of their own).
-    d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL`, by))
+    d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND +p.trashed_at IS NULL`, by))
       .bind(all, by.id, now),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');

@@ -607,9 +607,9 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
         `WITH RECURSIVE sub(id) AS (
            SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT value FROM json_each(?1)) AND c.parent_kind = 'page'
            UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
-         UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL AND ${MARK}`,
+         UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND +trashed_at IS NULL AND ${MARK}`,
       ).bind(list, txn.now),
-      d1.prepare(`UPDATE pages SET trashed_at = ?2, dbv = ${version(dbId)} WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at IS NULL AND ${MARK}`).bind(list, txn.now),
+      d1.prepare(`UPDATE pages SET trashed_at = ?2, dbv = ${version(dbId)} WHERE id IN (SELECT value FROM json_each(?1)) AND +trashed_at IS NULL AND ${MARK}`).bind(list, txn.now),
     );
   }
   const rowIds = [...txn.staged.keys(), ...toTrash];

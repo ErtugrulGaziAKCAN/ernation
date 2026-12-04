@@ -1,3 +1,4 @@
+import { maintenanceOn } from '../maintenance';
 import {
   foldCase,
   type Capability,
@@ -1203,8 +1204,9 @@ function rollupTargets(schema: Schema, changes: Change[], ids: Ids): string[] {
  * The free plan allows 50 subrequests (D1 and Durable Object calls) per request (spec §12). Tools
  * that take several steps plan theirs and refuse up front beyond this. The 10 kept back cover what
  * the plans do not count: the connection's authentication (the token or grant read and the
- * person, ~2–3), resolveIds' row-address read (1, only when an argument is an address) and
- * update-database's access read (1); keep that reserve honest when a plan changes. The D1 calls a
+ * person, ~2–3), a write tool's read of the owner's maintenance flag (1, `runValidated`, P8-R101),
+ * resolveIds' row-address read (1, only when an argument is an address) and update-database's access
+ * read (1): ~6 of 10; keep that reserve honest when a plan changes. The D1 calls a
  * Durable Object makes inside one call (about 4–6 per updateSchema) run under that DO
  * invocation's own subrequest limit, not this request's: each DO call counts once here.
  */
@@ -1762,6 +1764,8 @@ async function errorResult(e: HTTPException, extra: Record<string, unknown> = {}
 export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, args: unknown): Promise<ToolResult> {
   try {
     if (tool.capability !== null) requireCapability(ctx.me, tool.capability);
+    // The owner's maintenance (P8-R101): a tool that writes waits; reads go on. One D1 read.
+    if (tool.annotations.readOnlyHint !== true && (await maintenanceOn(ctx.db))) fail(503, 'maintenance');
     return text(await tool.run(ctx, args as never));
   } catch (e) {
     if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });

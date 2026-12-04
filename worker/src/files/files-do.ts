@@ -199,6 +199,17 @@ export class Files extends DurableObject {
     return this.ctx.storage.sql.exec('UPDATE chunks SET page_id = ? WHERE file_id IN (SELECT value FROM json_each(?)) RETURNING i', toPageId, JSON.stringify(fileIds)).toArray().length;
   }
 
+  /**
+   * The ids of the files this shard holds chunks of, after `after` in id order, at most `limit`
+   * (Plan 8 Task 12: the owner's chunk reconcile after a D1 restore). Reads the chunk key index.
+   */
+  async listFiles(after: string, limit: number): Promise<string[]> {
+    return this.ctx.storage.sql
+      .exec<{ file_id: string }>('SELECT DISTINCT file_id FROM chunks WHERE file_id > ? ORDER BY file_id LIMIT ?', after, Math.max(1, Math.min(limit, 1000)))
+      .toArray()
+      .map((r) => r.file_id);
+  }
+
   /** Deletes the chunks of these files (expired staged uploads: the daily cron); the number of chunks deleted. */
   async deleteFiles(fileIds: string[]): Promise<number> {
     if (fileIds.length === 0) return 0;

@@ -1,6 +1,7 @@
 import { ALL_CAPABILITIES, isCapability, type Capability } from '@ernation/shared';
 import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
+import { MAINTENANCE_SQL, maintenanceApplies, maintenanceIn } from '../maintenance';
 import type { AppEnv } from '../env';
 import { apiCapability } from '../v1/api-capability';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
@@ -107,9 +108,9 @@ export function sessionToken(c: Context): string | null {
  * days when it was last moved over an hour ago (`slid` then says the cookie must be re-sent).
  * One D1 round trip. Disabled users and expired sessions give null.
  */
-async function sessionLookup(db: D1Database, hash: string): Promise<{ user: (StatusUser & { inbox_seq: number }) | null; slid: boolean }> {
+async function sessionLookup(db: D1Database, hash: string, withMaintenance = false): Promise<{ user: (StatusUser & { inbox_seq: number }) | null; slid: boolean; maintenance: boolean }> {
   const now = Date.now();
-  const [slide, found] = await db.batch([
+  const [slide, found, flag] = await db.batch([
     db.prepare(
       `UPDATE sessions SET last_seen_at = ?2, expires_at = ?3
        WHERE token_hash = ?1 AND expires_at > ?2 AND last_seen_at < ?4
@@ -119,9 +120,11 @@ async function sessionLookup(db: D1Database, hash: string): Promise<{ user: (Sta
       `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL`,
     ).bind(hash, now),
+    // A write reads the maintenance flag in the same round trip (maintenance.ts, P8-R101).
+    ...(withMaintenance ? [db.prepare(MAINTENANCE_SQL)] : []),
   ]);
   const user = (found?.results[0] as (StatusUser & { inbox_seq: number }) | undefined) ?? null;
-  return { user, slid: user !== null && (slide?.meta.changes ?? 0) > 0 };
+  return { user, slid: user !== null && (slide?.meta.changes ?? 0) > 0, maintenance: maintenanceIn(flag) };
 }
 
 /**
@@ -133,16 +136,16 @@ export async function userFromSessionHash(db: D1Database, hash: string): Promise
 }
 
 /** The signed-in user from session token `token`; re-sends the cookie when the session slid. */
-async function userFromSession(c: Context<AppEnv>, token: string): Promise<(StatusUser & { inbox_seq: number }) | null> {
-  const { user, slid } = await sessionLookup(c.env.DB, await sha256Hex(token));
+async function userFromSession(c: Context<AppEnv>, token: string, withMaintenance = false): Promise<{ user: (StatusUser & { inbox_seq: number }) | null; maintenance: boolean }> {
+  const { user, slid, maintenance } = await sessionLookup(c.env.DB, await sha256Hex(token), withMaintenance);
   if (slid) setSessionCookie(c, token);
-  return user;
+  return { user, maintenance };
 }
 
 /** The signed-in user from the session cookie alone (an Authorization header is ignored), or null. */
 export async function userFromSessionCookie(c: Context<AppEnv>): Promise<StatusUser | null> {
   const token = sessionToken(c);
-  return token ? userFromSession(c, token) : null;
+  return token ? (await userFromSession(c, token)).user : null;
 }
 
 const BEARER = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]) (ern_[A-Za-z0-9_-]{43})$/; // scheme case-insensitive (RFC 7235), token exact
@@ -158,8 +161,13 @@ const USED_AFTER_MS = 60_000;
  * once a minute. Shared by the REST API and the MCP connector.
  */
 export async function userFromTokenHash(db: D1Database, hash: string): Promise<AuthUser | null> {
+  return (await tokenLookup(db, hash, false)).user;
+}
+
+/** userFromTokenHash, with the maintenance flag read in the same round trip for a write (P8-R101). */
+export async function tokenLookup(db: D1Database, hash: string, withMaintenance: boolean): Promise<{ user: AuthUser | null; maintenance: boolean }> {
   const now = Date.now();
-  const [, found] = await db.batch([
+  const [, found, flag] = await db.batch([
     db.prepare(
       `UPDATE api_tokens SET last_used_at = ?2
        WHERE token_hash = ?1 AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?3)
@@ -169,16 +177,21 @@ export async function userFromTokenHash(db: D1Database, hash: string): Promise<A
       `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq, t.label, t.id AS token_id, t.capabilities FROM api_tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
     ).bind(hash),
+    ...(withMaintenance ? [db.prepare(MAINTENANCE_SQL)] : []),
   ]);
+  const maintenance = maintenanceIn(flag);
   const row = found?.results[0] as (StatusUser & { inbox_seq: number; label: string; token_id: string | null; capabilities: string }) | undefined;
-  if (!row) return null;
+  if (!row) return { user: null, maintenance };
   const { label, token_id, capabilities, ...user } = row;
   return {
-    ...user,
-    via: 'token',
-    tokenLabel: label,
-    capabilities: parseCapabilities(capabilities),
-    ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}),
+    user: {
+      ...user,
+      via: 'token',
+      tokenLabel: label,
+      capabilities: parseCapabilities(capabilities),
+      ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}),
+    },
+    maintenance,
   };
 }
 
@@ -205,17 +218,22 @@ export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boo
     return cached;
   }
   const header = c.req.header('authorization');
+  // A write reads the maintenance flag with the credential (one round trip, P8-R101).
+  const write = maintenanceApplies(c.req.method, c.req.path);
   let user: AuthUser | null = null;
+  let maintenance = false;
   if (header !== undefined) {
     const token = bearerToken(header);
     if (token === null && OAUTH_BEARER.test(header)) fail(403, 'connector_only');
-    user = token !== null ? await userFromTokenHash(c.env.DB, await sha256Hex(token)) : null;
+    if (token !== null) ({ user, maintenance } = await tokenLookup(c.env.DB, await sha256Hex(token), write));
   } else {
     const token = sessionToken(c);
-    const s = token ? await userFromSession(c, token) : null;
-    user = s && { ...s, via: 'session', capabilities: ALL_CAPABILITIES };
+    const s = token ? await userFromSession(c, token, write) : null;
+    if (s) maintenance = s.maintenance;
+    user = s?.user ? { ...s.user, via: 'session', capabilities: ALL_CAPABILITIES } : null;
   }
   if (!user) fail(401, 'session_required');
+  if (write && maintenance) fail(503, 'maintenance');
   if (user.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
   // The rate limit may now count this credential as one that authenticates (rate-limit.ts).
   if (user.via === 'token' && user.status === 'active' && c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true;

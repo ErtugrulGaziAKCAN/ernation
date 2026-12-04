@@ -6,7 +6,17 @@ Notion çalışma alanını ErNation'a bir kez taşıyan yerel komut satırı ar
 npm run migrate -w tools/migrate -- <komut> --run <ad> [--target local|staging|production]
 ```
 
-Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. `extract`, `load`, `delta` ve `clean` çalışır; `preflight`, `verify` ve `rehearse-sql` Plan 8'in sonraki görevlerinde gelir (şimdilik 69 koduyla çıkarlar).
+Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `close-report`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. `verify` Plan 8 Task 11'de gelir (şimdilik 69 koduyla çıkar). Canlıya almanın bütün adımları: `docs/TASIMA.md`.
+
+## Ön denetim (`preflight`)
+
+`preflight` yüklemenin karşılaşacağı her reddi yüklemeden önce bulur ve hepsini birlikte yazar (`report/preflight.json`; yalnız kimlikler, adlar ve sayılar). Sırayla: anahtar zinciri kayıtları; Notion anahtarının bir entegrasyon (bot) olduğu ve kişilerin e-postasını okuyabildiği; envanterin her kökünün okunabildiği (okunamayan kök "Bu sayfayı entegrasyona bağlayın: ••• › Bağlantılar › ErNation taşıma" ile listelenir; bağlı ama envanterde olmayan üst düzey sayfa yalnız uyarıdır); her kökün sahibi (etkin bir ErNation hesabı ya da `people.json`'da kabul edilmiş yer tutucu); kişiler (`POST /api/import/users` `dry_run`: hiçbir şey yazılmaz; eşleşmeyen ya da onay bekleyen kişi denetimi geçirmez, e-postasıyla birebir eşleşmeyenler listelenir); şemalar (yüklemenin seçtiği veritabanları: bağlı Notion veritabanları bağlı görünümdür, veritabanı sayılmaz; şemalar bağlı bileşenleriyle birlikte doğrulanır, formüller katı denetimden geçer ve okumanın satırlarında ortak formül motoruyla çalıştırılır: çalışırken hata veren formül veritabanı, alan, hata kodu ve hücre sayısıyla listelenir, metni asla; benzersiz kimlik önekleri geçerli ve tek; okumanın dışındaki ilişkiler uyarıdır); 20.000 karakteri aşan metin değerleri; görünümler (REST görünüm ucu yoksa envanter her veritabanının ve bağlı görünümün görünümünü taşımalı); `maxFileMb`'yi aşan dosyalar; hedefte açık bir taşıma; tahmin (D1'e yazılacak satır ve `writeBudget` ile gün sayısı, Notion ve blok yorumu çağrıları) ve dosyaların iki katı boş disk. Şema, değer ve dosya denetimleri bitmiş bir okuma ister; okumadan önce bunu söylerler (önce `extract`, sonra yeniden `preflight`). Bütün denetimler geçince 0, biri geçmezse 2 ile çıkar. Çıktıda kişi ve dosya adı yoktur, yalnız kimlikler, sayılar ve boyutlar; kimliklerin kime ait olduğu `report/preflight-people.json`'dadır (çalıştırma klasörü). Hedefte açık gördüğü taşımayı `map/import-run.json`'a yazar: `close-report` başka bir taşımanın kapatma yanıtını (örneğin staging'inkini) reddeder.
+
+`inventory.json` yokken `preflight` Notion'un okuyabildiklerinden `inventory.draft.json` yazar (üst düzey sayfa ve veritabanları, sahibi oluşturan kişi; `space` "DOLDURUN" metniyle) ve başlıklarla kişi adlarını `inventory.draft-notes.json`'a koyar. REST API'nin vermediği teamspace'ler, üyeler, yerler, paylaşımlar, favoriler, şablonlu veritabanları ve tam genişlik sayfalar sahip ya da denetleyici (Notion MCP, salt okuma) tarafından doldurulur; araç soru sormaz.
+
+## Planlayıcı denetimi (`rehearse-sql`)
+
+`rehearse-sql` yerel provanın D1'ini (`--state <klasör>`, varsayılan `<çalıştırma>/local-state`: yerel Worker'ın `--persist-to` klasörü) tablo tablo `rehearsal-d1/`'e kopyalar (FTS, D1'in kendi tabloları ve kimlik özeti tutan tablolar hariç; BLOB'lar onaltılık), sonra `npm run test:planner-audit -w worker`'ı `PLANNER_AUDIT_D1` ile çalıştırır. Her ifadenin okuduğu satırı, alt ağacını ve sınırını yazar; sınırı aşan ifadeyi adıyla listeler ve 1 ile çıkar (`report/planner-audit.json`).
 
 ## Yükleme (`load`) ve fark (`delta`)
 
@@ -70,6 +80,7 @@ Her anahtar isteğe bağlıdır; bilinmeyen anahtar ya da geçersiz değer `conf
 | `blockComments` | `auto` | Satırlardaki blok yorumları: `auto`, `all`, `none` |
 | `blockCommentCallCap` | 30.000 | `auto`'da blok yorumu çağrısı üst sınırı |
 | `maxFileMb` | 20 | Kopyalanan en büyük dosya (≤ 100 MB) |
+| `uidPrefixes` | boş | Notion veritabanı kimliği → kullanıcının seçtiği benzersiz kimlik öneki (preflight'ın listelediği geçersiz ya da tekrarlanan önekler için) |
 
 Bütçe: `d1WriteBudget` verilmemişse `min(70.000, 100.000 − otherWritesPerDay − 10.000)`. Yazılan satırlar UTC gününe göre `ledger.jsonl`'da sayılır. Hesaplamalar (settle) 00:00–07:00 (Europe/Istanbul) penceresinde çalışır.
 

@@ -7,6 +7,7 @@ import type { Env } from '../env';
 import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
 import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews, type ImportRooms } from '../import/apply';
 import { roomStub } from '../rooms/page-room';
+import { MAINTENANCE_RETRY_MS, maintenanceOn } from '../maintenance';
 import { parts, SETTLE_ROWS, SETTLE_STEPS, settleStep, valuesPage } from '../import/settle';
 import type { ThreadImportResult } from '../comments/thread-ops';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
@@ -646,6 +647,13 @@ export class Workspace extends DurableObject {
   async alarm(): Promise<void> {
     const now = Date.now();
     expireLive(this.ctx, now, this.liveMax);
+    // The owner's maintenance (P8-R105): due versions, the relation cleanup, the backfill and the
+    // recomputes all write D1 from this cache, which a restore made stale; they wait (one meta read),
+    // the alarm looking again in MAINTENANCE_RETRY_MS. The reset's dropCache clears the cache first.
+    if (await maintenanceOn(this.d1)) {
+      await this.ctx.storage.setAlarm(now + MAINTENANCE_RETRY_MS);
+      return;
+    }
     const ctx = this.rowsCtx();
     await this.lock(async () => {
       await this.snapshotsDue(ctx, now);
@@ -1250,6 +1258,32 @@ export class Workspace extends DurableObject {
    * alarm with the pending recompute's backoff (30 s doubling up to 15 min, at most RETRY_MAX_TRIES
    * times, then logged and left pending; P4-R61 N4), and every later purge retries what is pending.
    */
+  /** Forgets these databases (an import discard deleted them, P8-R101): a later use reads them afresh. */
+  forget(dbIds: string[]): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      let n = 0;
+      for (const id of dbIds) {
+        if (!this.cache.get(id)) continue;
+        this.cache.evict(id);
+        n++;
+      }
+      return { databases: n };
+    });
+  }
+
+  /**
+   * Forgets every cached database (Plan 8 Task 12, P8-R97: the room reset after a D1 Time Travel). The
+   * cache trusts `databases.version` to only grow; a restore moves D1 back below the cached versions,
+   * so the next use must read each database afresh. Under the lock, so no call sees half a cache.
+   */
+  dropCache(): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      const ids = [...this.cache.all()].map((d) => d.id);
+      for (const id of ids) this.cache.evict(id);
+      return { databases: ids.length };
+    });
+  }
+
   purgedRows(rows: { id: string; db: string }[]): Promise<{ databases: number; pending: boolean }> {
     return this.lock(async () => {
       const sql = this.ctx.storage.sql;

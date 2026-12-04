@@ -626,6 +626,17 @@
   font-size: var(--menu-text-size);
   font-variant-numeric: tabular-nums;
 }
+.settings-import-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-import-json {
+  min-height: 120px;
+  font-family: var(--font-mono);
+  font-size: var(--ui-small);
+  resize: vertical;
+}
 .settings-import-command {
   padding: 1px 4px;
   border-radius: 4px;
