@@ -1,6 +1,6 @@
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
-import { beforeAll, describe, expect, it } from 'vitest';
-import { bumpSeq, insertChangesSql } from '../src/changes';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { bumpSeq, CHANGE_KINDS, insertChangesSql } from '../src/changes';
 import worker from '../src/index';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
@@ -361,4 +361,68 @@ describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
     expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: row.id, kind: 'row' }]);
     expect(r.text).not.toContain(db.id);
   });
+});
+
+// P7-R107, P7-R108 (Atlas's sync contract): a restore moves edited_at as an edit does (Notion
+// parity), its entry names the row's data source; every answer carries the log's raw top (`top`)
+// beside `seq`, so a client sees a rollback (a D1 restore drops the top below what it saw); and every
+// kind the log holds is one of the contract's list (spec §8, CHANGE_KINDS), which Atlas's mock is made from.
+describe('restores, the raw top and the kinds (P7-R107, P7-R108)', () => {
+  const fixtures = dbHelpers(() => ({ owner, teamspace: ts }));
+  const logTop = async () => Number(await env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM changes').first('s'));
+  const edited = async (id: string) => env.DB.prepare('SELECT edited_at, edited_by FROM pages WHERE id = ?').bind(id).first<{ edited_at: number; edited_by: string }>();
+
+  it('restoring a page moves its edited_at and edited_by, as an edit does', async () => {
+    const page = await create(owner, { kind: 'teamspace', id: ts }, 'Geri gelen sayfa');
+    await env.DB.prepare('UPDATE pages SET edited_at = 1000, edited_by = ? WHERE id = ?').bind(owner.id, page).run();
+    await ok(api(owner, 'DELETE', `/api/pages/${page}`));
+    const before = Date.now();
+    await ok(api(alice, 'POST', `/api/pages/${page}/restore`, {}));
+    const e = (await edited(page))!;
+    expect(e.edited_at).toBeGreaterThanOrEqual(before);
+    expect(e.edited_by).toBe(alice.id);
+  });
+
+  it('restoring a row moves its edited_at; its rows=1 entry is a row entry naming the data source', async () => {
+    const db = await fixtures.newDb(owner, 'Geri gelen satırlar', [], [[alice, 'edit_content']]);
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, db.id).run();
+    const [row] = await rows(owner, db.id, [{ title: 'Satır' }]);
+    await ok(api(owner, 'DELETE', `/api/pages/${row.id}`));
+    await env.DB.prepare('UPDATE pages SET edited_at = 1000 WHERE id = ?').bind(row.id).run();
+    const since = await logTop();
+    const before = Date.now();
+    await ok(api(alice, 'POST', `/api/pages/${row.id}/restore`, {}));
+    const e = (await edited(row.id))!;
+    expect(e.edited_at).toBeGreaterThanOrEqual(before);
+    expect(e.edited_by).toBe(alice.id);
+    const r = await api(alice, 'GET', `/api/changes?since=${since}&rows=1`);
+    expect(r.body.changes).toContainEqual({ seq: expect.any(Number), page_id: row.id, kind: 'row', ds });
+    // The row page reads the new time on /v1 too.
+    const token = await mintToken(alice);
+    const res = await SELF.fetch(`${ORIGIN}/v1/pages/${row.id}`, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } });
+    expect(Date.parse(((await res.json()) as { last_edited_time: string }).last_edited_time)).toBeGreaterThanOrEqual(before - 1000);
+  });
+
+  it('every answer carries `top`, the raw top it follows; after a rollback it is below what the client saw while `seq` is not', async () => {
+    await create(owner, { kind: 'teamspace', id: ts }, 'Tepe');
+    // rows=1 follows the log's top; the default poll meta.seq (equal here: the last write was a page's).
+    const tops: Record<string, number> = { '': await top(), '&rows=1': await logTop() };
+    for (const [q, t] of Object.entries(tops)) {
+      const r = await api(owner, 'GET', `/api/changes?since=0${q}`);
+      expect(r.body.top, q).toBe(t);
+      // A D1 restore (Time Travel) drops the log below a client's cursor: `seq` answers the cursor, `top` the truth.
+      const saw = t + 50;
+      const back = await api(owner, 'GET', `/api/changes?since=${saw}${q}`);
+      expect(back.body.seq, q).toBe(saw);
+      expect(back.body.top, q).toBe(t);
+      expect(back.body.top, q).toBeLessThan(saw);
+    }
+  });
+});
+
+afterAll(async () => {
+  // Every kind this file's writes logged is in the contract's list (P7-R108).
+  const kinds = (await env.DB.prepare(`SELECT DISTINCT CASE WHEN substr(kind, 1, 5) = 'left:' THEN 'left' ELSE kind END AS k FROM changes`).all<{ k: string }>()).results.map((r) => r.k);
+  for (const k of kinds) expect(CHANGE_KINDS, k).toContain(k);
 });

@@ -51,6 +51,13 @@ export function insertChangesSql(select: string, by: Writer): string {
 export type ChangeRow = [pageId: string, kind: string, aclId: string];
 
 /**
+ * Every kind the change log holds (the contract of spec §8, P7-R108; Atlas's mock is made from this
+ * list): when each is written is in the spec. `left` is stored as `left:<database id>` and answered
+ * as `left`.
+ */
+export const CHANGE_KINDS = ['create', 'update', 'move', 'gone', 'trash', 'restore', 'acl', 'favorite', 'workspace', 'row', 'computed', 'schema', 'left'] as const;
+
+/**
  * A statement appending `rows` by writer `by` (actor and connection) while
  * `guard` (SQL over `guardBinds` as ?1..?n) holds. Rows are bound after the
  * guard's parameters.
@@ -129,6 +136,12 @@ export const CHANGES_PAGE = 1000;
  * with `to_ds`, mirrors it there; `page_id` is "" when the reader cannot see the row now (a sweep).
  * The default poll answers `{ seq, page_id, kind: 'left' }` only.
  *
+ * `top` (P7-R108): the raw top this mode follows, in every answer beside `seq`: `rows=1` the log's
+ * `MAX(seq)`, the default poll meta.seq (both already read: no extra row). `seq` never goes below
+ * the client's `since`; `top` does when the log was rolled back (a D1 restore, Time Travel), so a
+ * client that sees `top < since` refetches from scratch (the runbook bumps the epoch with every
+ * restore too, docs/KURULUM.md).
+ *
  * Template content (P7-R68): the `rows=1` mode, and any poll by a token caller
  * (`noTemplates`), leaves out every entry of a template page or a page under
  * one, as of a page that does not exist. A web session's default poll keeps them.
@@ -189,7 +202,7 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   const r = row!;
   const more = r.n === CHANGES_PAGE;
   const seq = more ? r.last! : Math.max(r.top, since);
-  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"inbox":${inbox},"changes":${r.rows}}`;
+  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"top":${r.top},"more":${more},"inbox":${inbox},"changes":${r.rows}}`;
 }
 
 /**
