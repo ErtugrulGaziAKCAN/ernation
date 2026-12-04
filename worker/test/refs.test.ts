@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { writeBlocks, type Block, type Level } from '@ernation/shared';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import type { AuthUser } from '../src/auth/session';
 import type { Workspace } from '../src/databases/workspace-do';
@@ -131,6 +131,66 @@ describe('mentions in the body notify through the D1 copy', () => {
       await flush(inst);
     });
     expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.block_id])).toEqual([[bea.id, ali.id, 'm1'], [bea.id, ali.id, 'm4']]);
+  });
+
+  it('a mention is credited to the writer whose update added it, not to the window\'s first typist (P6-R78)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [cem, 'edit_content'], [bea, 'view']]);
+    await inRoom(page, async (inst) => {
+      // Ali types first in the window; Cem then mentions Bea; Ali types again. One flush.
+      append(inst, ali, para('a1', text('Ali önce yazdı')));
+      append(inst, cem, para('c1', text('Cem: '), userMention(bea, 'Bea')));
+      append(inst, ali, para('a2', text('Ali yine yazdı')));
+      expect(inst.clock.flushActors).toEqual([ali.id, cem.id]);
+      await flush(inst);
+      // Bea read it. Both mention Bea in their own blocks, Cem first, in the next window: the first new block is Cem's.
+      await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?1 AND page_id = ?2').bind(bea.id, page).run();
+      append(inst, cem, para('c2', text('Cem tekrar '), userMention(bea)));
+      append(inst, ali, para('a3', text('Ali de '), userMention(bea)));
+      await flush(inst);
+    });
+    expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id, n.block_id])).toEqual([[bea.id, cem.id, 'c1'], [bea.id, cem.id, 'c2']]);
+  });
+
+  it('the author of a mention is kept across a failed copy, in the stored clock (P6-R78)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [cem, 'edit_content'], [bea, 'view']]);
+    await inRoom(page, async (inst) => {
+      append(inst, ali, para('k1', text('Ali önce')));
+      append(inst, cem, para('k2', userMention(bea)));
+      // The copy fails (D1 unreachable): the window's authors go back into the clock.
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      holder.env = {
+        ...real,
+        DB: new Proxy(real.DB, {
+          get(target, k) {
+            if (k === 'batch') return async () => { throw new Error('D1 down'); };
+            const v = Reflect.get(target, k);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        }),
+      };
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      expect((await flush(inst)).flushed).toBe(false);
+      warn.mockRestore();
+      holder.env = real;
+      expect(inst.clock.copyFailures).toBe(1);
+      expect(Object.values(inst.clock.mentionBy)).toEqual([cem.id]);
+      inst.clock.copyRetryAt = null; // the retry is due
+      expect(JSON.parse(JSON.stringify(inst.clock)).mentionBy).toEqual(inst.clock.mentionBy);
+      expect((await flush(inst)).flushed).toBe(true);
+      expect(inst.clock.mentionBy).toEqual({});
+    });
+    expect((await noticesOn(page)).map((n) => [n.user_id, n.actor_id])).toEqual([[bea.id, cem.id]]);
+  });
+
+  it('a person who mentions themself is not notified, even when someone else wrote in the window (P6-R78)', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'edit_content']]);
+    await inRoom(page, async (inst) => {
+      append(inst, ali, para('o1', text('Ali yazdı')));
+      append(inst, bea, para('o2', text('Not: '), userMention(bea)));
+      await flush(inst);
+    });
+    expect(await noticesOn(page)).toEqual([]);
   });
 
   it('a person who mentions themself alone in the window is not notified', async () => {

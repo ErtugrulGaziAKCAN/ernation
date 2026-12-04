@@ -161,6 +161,37 @@ function awarenessIdsOf(c: Connection): number[] {
   return Array.isArray(ids) ? (ids as number[]) : [];
 }
 
+/** Mention authors a room keeps per D1 copy window at most (one entry per `<block>:<user>` key). */
+const MAX_MENTION_AUTHORS = 500;
+
+/**
+ * Records `uid` as the author of every user mention transaction `tr` inserted (P6-R78), by the
+ * `<block>:<user>` key blockRefs gives it: the mention elements among the items the transaction
+ * added (its clocks past `beforeState`), with their block, the nearest `blockContainer` (its id).
+ */
+function recordMentionAuthors(doc: Y.Doc, tr: Y.Transaction, uid: string, into: Record<string, string>): void {
+  for (const [client, after] of tr.afterState) {
+    const before = tr.beforeState.get(client) ?? 0;
+    if (after <= before) continue;
+    const structs = doc.store.clients.get(client);
+    if (!structs) continue;
+    for (let i = Y.findIndexSS(structs, before); i < structs.length && structs[i]!.id.clock < after; i++) {
+      const s = structs[i];
+      if (!(s instanceof Y.Item) || s.deleted || !(s.content instanceof Y.ContentType)) continue;
+      const el = s.content.type;
+      if (!(el instanceof Y.XmlElement) || el.nodeName !== 'mention') continue;
+      const user = el.getAttribute('id');
+      if ((el.getAttribute('kind') ?? 'user') !== 'user' || typeof user !== 'string' || user === '') continue;
+      let block: Y.AbstractType<unknown> | null = el.parent;
+      while (block && !(block instanceof Y.XmlElement && block.nodeName === 'blockContainer')) block = block.parent;
+      const id = block instanceof Y.XmlElement ? block.getAttribute('id') : undefined;
+      if (typeof id !== 'string') continue;
+      const k = `${id}:${user}`;
+      if (k in into || Object.keys(into).length < MAX_MENTION_AUTHORS) into[k] = uid;
+    }
+  }
+}
+
 /** Sends, ignoring a socket that is closing. */
 function sendQuietly(connection: Connection, m: Uint8Array | string): void {
   try {
@@ -377,6 +408,13 @@ export class PageRoom extends YServer {
     // Registered before the library's broadcast (onStart runs onLoad first): connections whose
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
+    // Who added each user mention (P6-R78): the mention elements a writer's transaction inserted.
+    this.document.on('afterTransaction', (tr: Y.Transaction) => {
+      const origin = tr.origin;
+      if (origin === SEED || origin === LOAD || origin === THREAD_OP) return;
+      const uid = this.editor ?? originUid(origin);
+      if (uid !== null) recordMentionAuthors(this.document, tr, uid, this.clock.mentionBy);
+    });
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
       this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
@@ -891,9 +929,11 @@ export class PageRoom extends YServer {
       const covered = this.updates;
       // The editors of this window: back into the clock unless the copy lands (F19).
       const actors = c.flushActors;
+      const authors = c.mentionBy;
       c.flushActors = [];
+      c.mentionBy = {};
       const prevRefs = this.refState();
-      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true);
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, authors, now, opts.quiet === true);
       if (out === null) {
         tooLarge = true;
         copy = 'refused';
@@ -927,7 +967,10 @@ export class PageRoom extends YServer {
           }
         }
       }
-      if (!flushed) c.flushActors = [...new Set([...actors, ...c.flushActors])];
+      if (!flushed) {
+        c.flushActors = [...new Set([...actors, ...c.flushActors])];
+        c.mentionBy = { ...authors, ...c.mentionBy };
+      }
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -992,10 +1035,10 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
-   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by their `authors`, else `actors`; none
    * when `quiet`) ride in the same batch; `refs` is what to store once it landed.
    */
-  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean): { statements: D1PreparedStatement[]; refs: RefState } | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], authors: Record<string, string>, now: number, quiet: boolean): { statements: D1PreparedStatement[]; refs: RefState } | null {
     let statements: D1PreparedStatement[];
     let blocks: Block[];
     try {
@@ -1009,7 +1052,7 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet, authors });
     return { statements: [...statements, ...refs.statements], refs: refs.next };
   }
 

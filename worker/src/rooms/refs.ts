@@ -25,10 +25,11 @@ const sameList = (a: string[], b: string[]) => a.length === b.length && a.every(
  * - mentions: a user whose `<block>:<user>` key is new and whose number of mentioning blocks grew
  *   (so a body rewritten with new block ids, as an AI's markdown write does, or a mention moved to
  *   another block, notifies nobody again) gets one `mention` (the first new block and its text),
- *   through `recipientsSql`. Its actor is the first of `actors` (the room's `flushActors`) other than
- *   that user: a person mentioned by someone else is notified even when they typed in the same window
- *   (F19); one who is the window's only editor is not. `prev` null (a baseline) or `quiet` (a version
- *   restore brings back old text) notifies nobody.
+ *   through `recipientsSql`. Its actor is the author of the update that added that block's mention
+ *   (`authors`, the room's `mentionBy`, P6-R78), so a person mentioned by someone else is notified even
+ *   when they typed in the same window (F19), and one who mentions themself is not. Without an author
+ *   (a clock stored before P6-R78) it is the first of `actors` (the room's `flushActors`) other than that
+ *   user. `prev` null (a baseline) or `quiet` (a version restore brings back old text) notifies nobody.
  * Nothing changed: no statement (the copy stays at its 3 rows written).
  */
 export function refStatements(
@@ -37,7 +38,7 @@ export function refStatements(
   refs: BlockRefs,
   prev: RefState,
   actors: string[],
-  opts: { now?: number; quiet?: boolean } = {},
+  opts: { now?: number; quiet?: boolean; authors?: Readonly<Record<string, string>> } = {},
 ): { statements: D1PreparedStatement[]; next: RefState } {
   const pages = [...refs.pages].sort();
   const next = { pages, users: refs.users.map(key) };
@@ -69,8 +70,9 @@ export function refStatements(
     for (const m of refs.users) {
       if (told.has(m.user) || before.has(key(m)) || (now.get(m.user) ?? 0) <= (was.get(m.user) ?? 0)) continue;
       told.add(m.user);
-      const actor = actors.find((a) => a !== m.user);
-      if (actor === undefined) continue;
+      const author = opts.authors?.[key(m)];
+      const actor = author ?? actors.find((a) => a !== m.user);
+      if (actor === undefined || actor === m.user) continue;
       notices.push({ user: m.user, page: pageId, actor, snippet: snippetOf(m.text), block: m.block });
     }
     statements.push(...noticeStatements(db, 'mention', notices, opts.now ?? Date.now()));
