@@ -64,6 +64,45 @@ const PERSON_TYPES: ReadonlySet<string> = new Set(['people', 'created_by', 'last
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
+const safeDecode = (s: string) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+};
+
+/** Stands in for a people filter's "me" through fromNotionFilter (ids only); never a real user id. */
+const ME_STAND_IN = 'ffffffff-ffff-4fff-bfff-ffffffffffff';
+
+/** A mapped filter with the stand-in id put back as "me". */
+function withMe(f: unknown): unknown {
+  if (Array.isArray(f)) return f.map(withMe);
+  if (!isObj(f)) return f === ME_STAND_IN ? 'me' : f;
+  return Object.fromEntries(Object.entries(f).map(([k, v]) => [k, withMe(v)]));
+}
+
+const SORTS: readonly string[] = ['manual', 'ascending', 'descending'];
+
+/**
+ * A grouping as the REST views endpoint really gives it (`{ type: <property type>, property_id,
+ * group_by: 'option' | 'group', sort: { type }, hide_empty_groups }`) or in the shape above → the
+ * shape above; null when it names no property.
+ */
+function readGroup(g: unknown): GroupSpec | null {
+  if (!isObj(g) || typeof g.property_id !== 'string') return null;
+  const by = g.group_by === 'option' || g.group_by === 'group' ? g.group_by : g.type === 'option' || g.type === 'group' ? g.type : undefined;
+  const sort = typeof g.sort === 'string' ? g.sort : isObj(g.sort) ? g.sort.type : undefined;
+  const hide = typeof g.hide_empty === 'boolean' ? g.hide_empty : typeof g.hide_empty_groups === 'boolean' ? g.hide_empty_groups : undefined;
+  return {
+    property_id: g.property_id,
+    ...(by ? { type: by } : {}),
+    ...(typeof sort === 'string' && SORTS.includes(sort) ? { sort: sort as GroupSpec['sort'] } : {}),
+    ...(hide !== undefined ? { hide_empty: hide } : {}),
+    ...(Array.isArray(g.groups) ? { groups: g.groups as GroupSpec['groups'] } : {}),
+  };
+}
+
 function mcpGroup(v: unknown): GroupSpec | null {
   if (!isObj(v) || typeof v.property !== 'string') return null;
   return {
@@ -110,6 +149,8 @@ export function fromMcpView(def: unknown): NotionView | null {
 /** Resolves property and option references (ids or Notion names) against the ErNation schema. */
 class Refs {
   private readonly byId: Map<string, PropertyDef>;
+  /** By the id URL-decoded: REST views name properties decoded (`=XF:`), the schema keeps them encoded (`%3DXF%3A`). */
+  private readonly byDecodedId: Map<string, PropertyDef>;
   /** Notion users the views named (filters, group keys). */
   readonly seenPeople = new Set<string>();
   /** Notion users named since the last clear that the people map does not have. */
@@ -119,12 +160,13 @@ class Refs {
     private readonly ctx: Pick<TransformCtx, 'options' | 'people'>,
   ) {
     this.byId = new Map(schema.properties.map((p) => [p.id, p]));
+    this.byDecodedId = new Map(schema.properties.map((p) => [safeDecode(p.id), p]));
   }
 
   prop(ref: unknown): PropertyDef | null {
     if (typeof ref !== 'string') return null;
     const name = cleanName(ref);
-    return this.byId.get(ref) ?? this.schema.properties.find((p) => p.name === name) ?? null;
+    return this.byId.get(ref) ?? this.byDecodedId.get(safeDecode(ref)) ?? this.schema.properties.find((p) => p.name === name) ?? null;
   }
 
   /** An option of `prop` by Notion's id, ErNation's id or its (cleaned) name. */
@@ -159,6 +201,9 @@ class Refs {
 
   /** A Notion user's ErNation id (as a people value holds it); an unmapped one as written (and noted). `user://<id>` is the MCP form. */
   person(ref: string): string {
+    // Notion's "me" (the viewer) is ErNation's too: it names nobody to map. fromNotionFilter takes
+    // ids only (the /v1 API's rule), so it rides as a stand-in id and comes back as "me" (withMe).
+    if (ref === 'me') return ME_STAND_IN;
     const id = ref.replace(/^user:\/\//, '');
     this.seenPeople.add(id);
     const mapped = this.ctx.people.get(id);
@@ -179,7 +224,8 @@ class Refs {
     return this.option(prop, value)?.id ?? this.ctx.options.get(value) ?? value;
   }
 
-  group(spec: GroupSpec | null | undefined): { group_by: { property: string; by?: 'group' } | null; settings: GroupSettings | undefined } {
+  group(raw: unknown): { group_by: { property: string; by?: 'group' } | null; settings: GroupSettings | undefined } {
+    const spec = readGroup(raw);
     const prop = spec ? this.prop(spec.property_id) : null;
     if (!spec || !prop) return { group_by: null, settings: undefined };
     const by = prop.type === 'status' && spec.type === 'group' ? 'group' : undefined;
@@ -215,7 +261,10 @@ export function viewUsers(views: object[] | null, source: 'rest' | 'mcp', schema
   return [...refs.seenPeople].map((id) => ({ object: 'user' as const, id }));
 }
 
-const readableGroup = (v: NotionView, refs: Refs) => !!(v.configuration?.group_by && refs.prop(v.configuration.group_by.property_id));
+const readableGroup = (v: NotionView, refs: Refs) => {
+  const g = readGroup(v.configuration?.group_by);
+  return !!(g && refs.prop(g.property_id));
+};
 
 /** A deterministic view id for a database's default view (rerunning the transform gives the same record). */
 function defaultViewId(owner: string): string {
@@ -229,7 +278,7 @@ function viewInput(v: NotionView, type: FullView['type'], schema: Schema, refs: 
   if (v.filter !== undefined && v.filter !== null) {
     const r = fromNotionFilter(schema, refs.filter(v.filter));
     if (!r.ok) return null;
-    filter = r.filter;
+    filter = withMe(r.filter) as typeof r.filter;
   }
   const rawSorts = (v.sorts ?? []).map((s) => (isObj(s) && 'property' in s ? { ...s, property: refs.prop(s.property)?.id ?? s.property } : s));
   const sorts = fromNotionSorts(schema, rawSorts);
