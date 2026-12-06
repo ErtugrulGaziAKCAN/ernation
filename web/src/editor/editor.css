@@ -1344,6 +1344,34 @@
   cursor: auto;
   user-select: text;
 }
+/* An inline table or board scrolls across the page's empty sides (Notion's way): its scroller reaches
+   the frame's edges (page-bleed.ts measures them) and its first column stays in line with the text.
+   Not inside columns, where it would cover the next column. */
+.page-frame .ern-editor .ern-db-block .board-scroll {
+  margin-left: calc(-1 * var(--db-bleed-start, 0px));
+  margin-right: calc(-1 * var(--db-bleed-end, 0px));
+  padding-left: var(--db-bleed-start, 0px);
+  padding-right: var(--db-bleed-pad, 0px);
+}
+.page-frame .ern-editor .ern-db-block .db-scroll {
+  margin-left: calc(-1 * (var(--db-gutter-width) + var(--db-bleed-start, 0px)));
+  margin-right: calc(-1 * var(--db-bleed-end, 0px));
+  padding-left: var(--db-bleed-start, 0px);
+  padding-right: var(--db-bleed-pad, 0px);
+}
+.page-frame .ern-editor .bn-block-column .ern-db-block .board-scroll {
+  margin-left: 0;
+  margin-right: 0;
+  padding-left: 0;
+  padding-right: 0;
+}
+.page-frame .ern-editor .bn-block-column .ern-db-block .db-scroll {
+  margin-left: calc(-1 * var(--db-gutter-width));
+  margin-right: 0;
+  padding-left: 0;
+  padding-right: 0;
+}
+
 /* "Tablo veritabanına çevriliyor… (200/1000)": above the toasts while a table becomes a database. */
 .ern-conversion {
   position: fixed;
