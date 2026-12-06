@@ -112,6 +112,11 @@
 .ern-thread .bn-thread-comment:has(> .bn-resolved-text) {
   display: none;
 }
+/* A tooltip drawn inside a comment (its reaction, resolve and ⋯ buttons) keeps the tooltip's light
+   text: BlockNote's `.bn-thread-comment p` colour would make it the same dark grey as its background. */
+.ern-editor .bn-thread-comment .bn-tooltip .mantine-Text-root {
+  color: inherit;
+}
 
 /* The comment editor body: BlockNote's editor and the attach button. */
 .ern-comment-editor {

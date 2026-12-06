@@ -238,6 +238,12 @@ test('reply, react 👍, resolve; re-open from the thread menu', async () => {
   // 👍 on the owner's comment (BlockNote's reaction picker).
   const ownerComment = thread.locator('.bn-thread-comment', { hasText: 'Bu kısmı netleştirelim' });
   await ownerComment.hover();
+  // Its tooltip is readable: light text on the dark tooltip, not the comment's text colour.
+  await ownerComment.getByRole('button', { name: 'Tepki ekle' }).first().hover();
+  const tip = member.locator('[role="tooltip"]', { hasText: 'Tepki ekle' });
+  await expect(tip).toBeVisible();
+  const [tipText, tipBg] = await tip.evaluate((t) => [getComputedStyle(t.querySelector('p')!).color, getComputedStyle(t.querySelector('.bn-tooltip')!).backgroundColor]);
+  expect(tipText, 'tooltip text colour').not.toBe(tipBg);
   await ownerComment.getByRole('button', { name: 'Tepki ekle' }).first().click();
   const picker = member.locator('.bn-emoji-picker-popover');
   await expect(picker).toBeVisible();
