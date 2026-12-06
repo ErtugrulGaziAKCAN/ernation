@@ -109,6 +109,52 @@ describe('transformViews', () => {
     expect(transformViews([BOARD_MCP], 'mcp', schema, ctx, DB_TASKS)).toEqual(transformViews([BOARD_REST], 'rest', schema, ctx, DB_TASKS));
   });
 
+  it('a board as the REST endpoint really gives it: decoded property ids, group_by/sort/hide_empty_groups', () => {
+    const { ctx, schema } = setup();
+    const real = {
+      ...BOARD_REST,
+      filter: { property: 'pr@c', number: { greater_than: 100 } },
+      sorts: [{ property: 'pr@c', direction: 'ascending' }],
+      configuration: {
+        type: 'board',
+        group_by: { type: 'status', property_id: 'st1', group_by: 'option', sort: { type: 'ascending' }, property_name: 'Durum', hide_empty_groups: true },
+        properties: [
+          { property_id: 'title', property_name: 'Ad', visible: true },
+          { property_id: 'nt:x', property_name: 'Notlar', visible: false },
+          { property_id: 'pr@c', property_name: 'Fiyat', visible: true, width: 120 },
+        ],
+      },
+    };
+    const [view, ...rest] = transformViews([real], 'rest', schema, ctx, DB_TASKS);
+    expect(rest).toEqual([]);
+    expect(view).toMatchObject({
+      type: 'board',
+      filter: { property: 'pr%40c', condition: 'greater_than', value: 100 },
+      sorts: [{ property: 'pr%40c', direction: 'ascending' }],
+      group_by: { property: 'st1' },
+      group_settings: { hide_empty: true, sort: 'ascending' },
+      order: ['title', 'nt%3Ax', 'pr%40c'],
+      hidden: ['nt%3Ax'],
+      widths: { 'pr%40c': 120 },
+    });
+    expect(reports(ctx, 'view:')).toEqual([]);
+  });
+
+  it('a REST status board grouped by its three groups reads group_by: group', () => {
+    const { ctx, schema } = setup();
+    const byGroup = { ...BOARD_REST, filter: null, configuration: { group_by: { type: 'status', property_id: 'st1', group_by: 'group', sort: { type: 'manual' }, hide_empty_groups: false } } };
+    const [view] = transformViews([byGroup], 'rest', schema, ctx, DB_TASKS);
+    expect(view).toMatchObject({ group_by: { property: 'st1', by: 'group' }, group_settings: { sort: 'manual', hide_empty: false } });
+  });
+
+  it('a people filter on "me" keeps "me" (the viewer), with no person to map', () => {
+    const { ctx, schema } = setup();
+    const mine = { object: 'view', id: VIEW, name: 'Bana atananlar', type: 'table', filter: { and: [{ property: 'pp1', people: { contains: 'me' } }] }, sorts: [] };
+    const [view] = transformViews([mine], 'rest', schema, ctx, DB_TASKS);
+    expect(view).toMatchObject({ name: 'Bana atananlar', filter: { and: [{ property: 'pp1', condition: 'contains', value: 'me' }] } });
+    expect(reports(ctx, 'view:')).toEqual([]);
+  });
+
   it('a status board by group keeps the group keys', () => {
     const { ctx, schema } = setup();
     const byGroup = { ...BOARD_REST, filter: null, configuration: { group_by: { property_id: 'st1', type: 'group', groups: [{ value: 'Complete', hidden: true }, { value: 'To-do' }, { value: 'In progress' }] } } };
