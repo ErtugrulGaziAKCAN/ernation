@@ -14,18 +14,31 @@ export async function phoneContext(browser: Browser, opts: { storageState?: stri
     locale: opts.locale ?? 'tr-TR',
     ...(opts.storageState ? { storageState: opts.storageState } : {}),
   });
-  // Linux WebKit (the CI runner) drops a `Secure` cookie set over http://localhost, so the session the login
-  // sets never reaches the next request. The live site is HTTPS, where Safari keeps it: on the test server
-  // the auth responses hand their cookies over without the flag.
+  // Linux WebKit (the CI runner) drops a `Secure` cookie set over http://localhost, whether the server or a
+  // fulfilled route sets it, so the session the login sets never reaches the next request. The live site is
+  // HTTPS, where Safari keeps it. On the test server the auth responses' cookies go straight into the context
+  // without the flag, before the page sees the response.
   if (webkit) {
     await ctx.route('**/auth/**', async (route) => {
       const res = await route.fetch({ maxRedirects: 0 });
-      const headers = res.headersArray().filter((h) => h.name.toLowerCase() !== 'set-cookie');
-      const cookies = res.headersArray().filter((h) => h.name.toLowerCase() === 'set-cookie');
+      const all = res.headersArray();
+      const cookies = all.filter((h) => h.name.toLowerCase() === 'set-cookie').map((h) => h.value);
       if (cookies.length === 0) return route.fulfill({ response: res });
-      const flat = Object.fromEntries(headers.map((h) => [h.name, h.value]));
-      flat['set-cookie'] = cookies.map((h) => h.value.replace(/;\s*Secure/gi, '')).join('\n');
-      return route.fulfill({ response: res, headers: flat });
+      for (const line of cookies) {
+        const [pair, ...attrs] = line.split(';').map((p) => p.trim());
+        const at = pair!.indexOf('=');
+        const name = pair!.slice(0, at);
+        const attr = (key: string) => attrs.find((a) => a.toLowerCase().startsWith(`${key}=`))?.slice(key.length + 1);
+        if (attr('max-age') === '0') {
+          await ctx.clearCookies({ name });
+          continue;
+        }
+        await ctx.addCookies([
+          { name, value: pair!.slice(at + 1), domain: new URL(route.request().url()).hostname, path: attr('path') ?? '/', httpOnly: true, secure: false, sameSite: 'Lax' },
+        ]);
+      }
+      const headers = Object.fromEntries(all.filter((h) => h.name.toLowerCase() !== 'set-cookie').map((h) => [h.name, h.value]));
+      return route.fulfill({ response: res, headers });
     });
   }
   return ctx;
