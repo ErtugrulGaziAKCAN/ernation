@@ -180,4 +180,55 @@ describe('a property whose type changes (finding 8)', () => {
   });
 });
 
+describe('the comments panel on a phone', () => {
+  it('on a phone the panel is a modal dialog and focus returns to the opener on close', async () => {
+    const { stubMedia } = await import('./media-stub');
+    const restore = stubMedia({ phone: true });
+    fake.state.threads = new Map<string, unknown>([['t-page', thread('t-page', { anchor: 'page' })]]);
+    fake.state.threadPositions = new Map();
+    const opener = document.createElement('button');
+    opener.textContent = 'Yorumlar';
+    const host = document.createElement('div');
+    document.body.append(opener, host);
+    opener.focus();
+    const editor = { prosemirrorView: null, onChange: () => () => undefined };
+    const root = createRoot(document.createElement('div'));
+    act(() => root.render(createElement(CommentsPanel, { pageId: 'p-5', editor: editor as never, body: null, host, onClose: () => undefined })));
+    const panel = host.querySelector<HTMLElement>('[data-testid="comments-panel"]')!;
+    expect(panel.getAttribute('role')).toBe('dialog');
+    expect(panel.getAttribute('aria-modal')).toBe('true');
+    expect(panel.hasAttribute('data-layer')).toBe(true);
+    expect(document.activeElement).toBe(panel);
+    // Tab from the last control wraps to the first, and Shift+Tab from the first to the last.
+    const controls = [...panel.querySelectorAll<HTMLElement>('button, select')];
+    controls[controls.length - 1]!.focus();
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    act(() => void document.activeElement!.dispatchEvent(tab));
+    expect(tab.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(controls[0]);
+    act(() => root.unmount());
+    expect(document.activeElement).toBe(opener);
+    restore();
+    opener.remove();
+    host.remove();
+  });
+
+  it('at desktop width the panel is not a modal', async () => {
+    const { stubMedia } = await import('./media-stub');
+    const restore = stubMedia({ phone: false });
+    fake.state.threads = new Map();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const editor = { prosemirrorView: null, onChange: () => () => undefined };
+    const root = createRoot(document.createElement('div'));
+    act(() => root.render(createElement(CommentsPanel, { pageId: 'p-6', editor: editor as never, body: null, host, onClose: () => undefined })));
+    const panel = host.querySelector<HTMLElement>('[data-testid="comments-panel"]')!;
+    expect(panel.hasAttribute('data-layer')).toBe(false);
+    expect(panel.getAttribute('role')).toBeNull();
+    act(() => root.unmount());
+    restore();
+    host.remove();
+  });
+});
+
 void useSyncExternalStore;

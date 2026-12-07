@@ -1982,6 +1982,15 @@ export const tr = {
     unmatched: 'Eşleşmeyen sütunlar atlanır.',
     appendOnly: 'Var olan satırlar değişmez; yalnız yeni satırlar eklenir.',
   },
+  // The phone layout (mobile web plan): sheets, the drawer and the compact header.
+  phone: {
+    back: 'Geri',
+    commentsCount: (n: number) => (n ? `Yorumlar (${n})` : 'Yorumlar'),
+    openMenu: 'Menüyü aç',
+    closeMenu: 'Menüyü kapat',
+    openMenuUnread: (n: number) => `Menüyü aç, ${n} okunmamış`,
+    close: 'Kapat',
+  },
 };
 
 export type Messages = typeof tr;

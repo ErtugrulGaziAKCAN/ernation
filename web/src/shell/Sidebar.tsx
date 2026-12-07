@@ -1,4 +1,4 @@
-import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Import, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Import, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2, X } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
@@ -9,6 +9,7 @@ import { openImport } from '../io/import-ui';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage, useCreatingPage } from './actions';
+import { closeDrawer } from './drawer-store';
 import { InboxPanel } from './InboxPanel';
 import { useInbox } from '../inbox/inbox-store';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
@@ -29,10 +30,12 @@ import { workspaceLabel } from '../settings/settings-model';
 // Ayarlar (the settings window), İçe aktar (not for guests), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: {
-  user: User; model: Model; activePageId: string | null; floating?: boolean; onEnter?: () => void; onLeave?: () => void;
+  user: User; model: Model; activePageId: string | null; variant?: 'docked' | 'floating' | 'drawer'; onEnter?: () => void; onLeave?: () => void;
 }) {
   const m = useT();
-  const { user, model, activePageId, floating, onEnter, onLeave } = props;
+  const { user, model, activePageId, variant = 'docked', onEnter, onLeave } = props;
+  const floating = variant === 'floating';
+  const drawer = variant === 'drawer';
   const { width } = sidebarLayout.use();
   const [panel, setPanel] = useState<{ kind: 'workspace' | 'trash' | 'inbox'; anchor: HTMLElement } | null>(null);
   // A second press on the button that opened a panel closes it.
@@ -63,10 +66,10 @@ export function Sidebar(props: {
 
   return (
     <nav
-      className={`sidebar${floating ? ' floating' : ''}`}
+      className={`sidebar${floating ? ' floating' : ''}${drawer ? ' in-drawer' : ''}`}
       data-testid="sidebar"
       aria-label={m.appName}
-      style={{ width }}
+      style={drawer ? undefined : { width }}
       onMouseEnter={floating ? onEnter : undefined}
       onMouseLeave={floating ? onLeave : undefined}
     >
@@ -84,7 +87,11 @@ export function Sidebar(props: {
             </span>
             <ChevronDown size={14} className="workspace-caret" />
           </button>
-          {floating ? (
+          {drawer ? (
+            <button type="button" className="icon-button collapse-button" aria-label={m.phone.closeMenu} onClick={closeDrawer}>
+              <X size={18} />
+            </button>
+          ) : floating ? (
             // The peeked sidebar docks again from here (Notion's "keep open").
             <button
               type="button"
@@ -176,7 +183,7 @@ export function Sidebar(props: {
         </div>
       </div>
 
-      {!floating && <ResizeHandle />}
+      {variant === 'docked' && <ResizeHandle />}
       {panel?.kind === 'workspace' && <WorkspaceMenu anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
       {panel?.kind === 'trash' && <TrashPanel anchor={panel.anchor} model={model} onClose={() => setPanel(null)} />}
       {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}

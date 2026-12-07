@@ -1,8 +1,10 @@
 # AGENTS.md — developing ErNation with an AI agent
 
-ErNation is a free, team-only Notion clone: a Cloudflare Worker (Hono) on the free plan with D1, a React web app served as the Worker's static assets, and later an Electron shell. This file is for AI agents (Claude Code, Codex, Cursor, …) that change this repository. To *use* ErNation from an AI (the MCP connector), see [docs/AI-KULLANIM.md](docs/AI-KULLANIM.md).
+ErNation is a free, team-only Notion clone: a Cloudflare Worker (Hono) on the free plan with D1, a React web app served as the Worker's static assets, and an Electron shell (Mac/Windows) that loads the same web app. This file is for AI agents (Claude Code, Codex, Cursor, …) that change this repository. To *use* ErNation from an AI (the MCP connector), see [docs/AI-KULLANIM.md](docs/AI-KULLANIM.md).
 
 Conversation with the owner is in Turkish; code, comments, commit messages and this file are in English.
+
+**Three surfaces, one change.** Every update ships at once to the web app on desktop browsers, the Mac/Windows app and phone browsers (below 768 px, app-like). Design, build and test each change for all three; a UI change is not done until it also works on a phone (see "UI rules" → "Every update covers phones too").
 
 ## Where things are
 
@@ -47,7 +49,7 @@ npm run dist:mac --prefix desktop   # / dist:win: local unsigned builds into des
 sh desktop/scripts/release.sh --dry-run   # prints the next version and asset names; CI publishes on push to main under desktop/
 ```
 
-Before every commit: `npm test`, `npm run typecheck`, `npm run build -w web` and `npm run e2e` must pass. The e2e run fails on any console error or any HTTP answer ≥ 400 that a spec did not list as expected (`createWatch` in `e2e/helpers.ts`): add a narrow allow-list entry only for an answer the test provokes on purpose. When the app-wide UI sweep exists (`npm run sweep`, Plan 1 Task 18), run it for UI changes and add new screens to `e2e/sweep/screens.ts`.
+Before every commit: `npm test`, `npm run typecheck`, `npm run build -w web` and `npm run e2e` must pass (`npm run e2e` includes the `phone` project: `e2e/phone-*.spec.ts`). The e2e run fails on any console error or any HTTP answer ≥ 400 that a spec did not list as expected (`createWatch` in `e2e/helpers.ts`): add a narrow allow-list entry only for an answer the test provokes on purpose. When the app-wide UI sweep exists (`npm run sweep`, Plan 1 Task 18), run it for UI changes and add new screens to `e2e/sweep/screens.ts`.
 
 Work test-first: write the failing test, run it and see it fail for the right reason, then implement.
 
@@ -73,6 +75,8 @@ Work test-first: write the failing test, run it and see it fail for the right re
 
 - Every UI string exists in both `web/src/i18n/tr.ts` (which sets the shape) and `web/src/i18n/en.ts`; a new server error code goes into `shared/src/errors.ts` (Turkish) and `en.ts` `errors` (English). `web/test/i18n.test.ts` checks the shapes match.
 - Colours, sizes and spacing come from CSS variables in `web/src/theme.css` (values from the parity spec's "Görsel tasarım değerleri"); never hard-code a colour in a component. Text must pass WCAG 2.1 AA in light and dark (`web/test/contrast.test.ts`; add new foreground/background pairs to `web/test/contrast-lib.ts`).
+- **Phone layout.** One breakpoint: `web/src/ui/viewport.ts` (`PHONE_QUERY` `(max-width: 767px)` for layout, `TOUCH_QUERY` for touch affordances). CSS writes the literal query, in one `/* ---------- Phone (≤ 767 px) ---------- */` section at the end of each file; `web/test/phone-breakpoint.test.ts` fails on any other phone-range `max-width`. Desktop (≥ 768 px) and the Electron app (`minWidth: 900`) must look exactly as before; phone specs are `e2e/phone-*.spec.ts` (project `phone`).
+- **Every update covers phones too.** The web app, the Mac/Windows app (it loads the same web app) and phone browsers ship from one change, so a UI change is done only when it also works on a phone (390×844): it opens and works without hover, touch targets are at least 44 px, nothing overflows the screen (menus and dialogs open as sheets through `ui/Popover.tsx` / `ui/Modal.tsx`), and a `e2e/phone-*.spec.ts` test covers it (new or extended). A change that should not appear on phones says so in its PR and hides itself with `PHONE_QUERY`.
 - The look follows Notion, but never Notion's name, logo, icons or code. Icons are Lucide; fonts are openly licensed.
 
 ## The editor schema version

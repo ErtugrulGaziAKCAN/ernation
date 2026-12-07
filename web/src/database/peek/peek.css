@@ -118,3 +118,13 @@
 .peek-comments-host > .comments-panel {
   height: 100%;
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The row's comments panel is a full-screen sheet (comments/comments.css): the row keeps its whole width. */
+  .peek-center[data-comments='open'] .peek-body,
+  .peek-side[data-comments='inside'] .peek-body {
+    margin-right: 0;
+  }
+}

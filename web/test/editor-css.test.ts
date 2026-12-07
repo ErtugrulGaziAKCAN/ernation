@@ -75,8 +75,8 @@ describe('editor stylesheet', () => {
     }
   });
 
-  it('stacks columns under 600 px', () => {
-    const narrow = /@media\s*\(max-width:\s*600px\)\s*\{([\s\S]*?)\n\}/.exec(editor)?.[1] ?? '';
+  it('stacks columns on a phone (≤ 767 px)', () => {
+    const narrow = /@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*?)\n\}/.exec(editor)?.[1] ?? '';
     expect(rulesFor(narrow, '.bn-block-column-list').join(';')).toMatch(/flex-direction:\s*column/);
   });
 });

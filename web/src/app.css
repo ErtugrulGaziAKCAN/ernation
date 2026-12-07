@@ -13,6 +13,11 @@ body,
   margin: 0;
 }
 
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   font-family: var(--font-sans);
   font-size: var(--body-size);
@@ -30,6 +35,7 @@ button {
   border: 0;
   padding: 0;
   cursor: pointer;
+  touch-action: manipulation;
 }
 button:disabled {
   cursor: default;
@@ -59,6 +65,9 @@ body.resizing {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
+  /* The notch and the rounded corners (0 on a desktop); bottom insets are added by the sheets, the drawer and the keyboard bar. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 .app-body {
   position: relative;
@@ -76,6 +85,7 @@ body.resizing {
 }
 .boot {
   height: 100vh;
+  height: 100dvh;
   background: var(--bg);
 }
 
@@ -1731,4 +1741,146 @@ body.resizing {
   height: var(--control-height-small);
   padding: 0 10px;
   gap: 6px;
+}
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* 16 px keeps iOS from zooming in on focus. !important: most field classes set their own 14 px with a selector this one cannot outrank. */
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
+  textarea,
+  select {
+    font-size: max(var(--phone-input-size), 1em) !important;
+  }
+  .bn-editor[contenteditable] {
+    font-size: max(var(--phone-input-size), 1em);
+  }
+  .menu-item {
+    min-height: var(--touch-target);
+  }
+  /* Overrides the 900 px rule above. */
+  .page-frame {
+    padding: 0 var(--phone-page-padding);
+  }
+  /* The sidebar as a drawer (shell/PhoneDrawer.tsx). Closed: off screen, and hidden once the slide ends, so nothing reaches it. */
+  .drawer {
+    position: fixed;
+    z-index: 1400;
+    inset: 0 auto 0 0;
+    width: var(--drawer-width);
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
+    background: var(--sidebar-bg);
+    box-shadow: var(--shadow-menu);
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform var(--drawer-duration) ease-out,
+      visibility 0s linear var(--drawer-duration);
+    /* Vertical scrolling is the browser's; the horizontal swipe that closes it is ours (ui/swipe.ts). */
+    touch-action: pan-y;
+    outline: none;
+  }
+  .drawer.open {
+    transform: none;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+  .drawer-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 1390;
+    background: var(--modal-backdrop);
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity var(--drawer-duration) ease-out,
+      visibility 0s linear var(--drawer-duration);
+  }
+  .drawer-scrim.open {
+    opacity: 1;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+  .sidebar.in-drawer {
+    width: 100%;
+    box-shadow: none;
+  }
+  /* The close button has no hover to appear on. */
+  .sidebar.in-drawer .collapse-button {
+    opacity: 1;
+  }
+  /* The Inbox's unread dot on ☰. */
+  .drawer-button {
+    position: relative;
+  }
+  .drawer-button.unread::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  /* The compact header (shell/PhoneTopbar.tsx): ☰, back, icon + title on one line, the eye, ⋯. */
+  .phone-topbar {
+    gap: 0;
+    padding: 0 4px;
+  }
+  .phone-topbar .icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .phone-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    font-size: var(--body-size);
+    font-weight: 600;
+  }
+  .phone-title-icon {
+    display: flex;
+    flex: none;
+    color: var(--icon-secondary);
+  }
+  .phone-title-text {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .phone-readonly {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    color: var(--icon-secondary);
+  }
+  /* No room beside the page for the comments panel: it is a sheet (comments/comments.css). */
+  .main:has(> .comments-panel) .page-scroll {
+    margin-right: 0;
+  }
+}
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  /* No rubber-band or pull-to-refresh on the page itself (touch devices only: on a desktop browser the rule changed scrolling enough to break the collab offline e2e). */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+  /* Scrollers do not chain their scroll to the page behind them. */
+  .page-scroll,
+  .sidebar-scroll,
+  .popover,
+  .modal-body,
+  .comments-panel-list {
+    overscroll-behavior: contain;
+  }
 }

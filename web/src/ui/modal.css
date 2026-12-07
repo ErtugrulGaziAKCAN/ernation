@@ -75,3 +75,43 @@
   right: 10px;
   z-index: 1;
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* A window is the whole screen: search, settings, import/export, teamspace windows. */
+  .modal-backdrop {
+    padding: 0;
+    align-items: stretch;
+  }
+  .modal {
+    width: 100vw;
+    max-height: none;
+    height: 100vh;
+    height: 100dvh;
+    border-radius: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .modal-head {
+    min-height: var(--touch-target);
+    padding-top: calc(12px + env(safe-area-inset-top));
+  }
+  .modal.bare {
+    padding-top: env(safe-area-inset-top);
+  }
+  .modal-close {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  /* A confirm is a bottom sheet of its own height. */
+  .modal-backdrop:has(.modal.narrow) {
+    align-items: flex-end;
+  }
+  .modal.narrow {
+    width: 100vw;
+    height: auto;
+    max-height: 85vh;
+    max-height: var(--sheet-max-height);
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+  }
+}

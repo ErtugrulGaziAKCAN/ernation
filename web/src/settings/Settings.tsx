@@ -15,6 +15,7 @@ import { TeamspacesList } from './TeamspacesList';
 import { Tokens } from './Tokens';
 import { WorkspaceGeneral } from './WorkspaceGeneral';
 import './settings.css';
+import { PHONE_QUERY } from '../ui/viewport';
 
 // Notion's settings window: a list on the left (the account on top, then
 // Hesap: Hesabım, Tercihler, Bağlantılar; Çalışma alanı: Genel (the owner
@@ -23,10 +24,10 @@ import './settings.css';
 // right. Guests get the account part only.
 // The list is a vertical tablist (↑/↓, Home/End); the window is a Modal
 // (focus trap, Escape, focus back to the opener). In a phone-sized window
-// (settings.css, ≤ 600 px) the list is a strip of tabs above the section, a
+// (settings.css, ≤ 767 px, the phone range) the list is a strip of tabs above the section, a
 // horizontal tablist (←/→ as well).
 
-const NARROW = '(max-width: 600px)';
+const NARROW = PHONE_QUERY;
 const narrowNow = () => typeof matchMedia === 'function' && matchMedia(NARROW).matches;
 const onNarrow = (l: () => void) => {
   if (typeof matchMedia !== 'function') return () => {};

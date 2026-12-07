@@ -17,12 +17,16 @@ import { openFind } from '../editor/FindBar';
 import { copyLink, createPage, openPage, toggleTheme } from './actions';
 import { DesktopUpdateBar } from './DesktopUpdateBar';
 import { Sidebar } from './Sidebar';
+import { PhoneDrawer } from './PhoneDrawer';
+import { toggleDrawer } from './drawer-store';
+import { isPhone, useIsPhone } from '../ui/viewport';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
 import { ignoresRepeat, modalBlocks, shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
+import { PhoneTopbar } from './PhoneTopbar';
 import { startTreeSync, useTree } from './tree-store';
 import { refTitles } from '../editor/blocks/ref-titles-store';
 import { ancestors, type Model } from './tree-model';
@@ -126,6 +130,8 @@ export function Shell({ user }: { user: User }) {
   const { tabs, activeId } = useTabs();
   const tree = useTree();
   const layout = sidebarLayout.use();
+  // A phone (≤ 767 px): the sidebar is a drawer behind the header's ☰ and there is no tab strip (the desktop preference is read, never written).
+  const phone = useIsPhone();
   const peek = usePeek(layout.collapsed);
   const importOpen = useImportRequest() !== null;
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0]!;
@@ -237,7 +243,10 @@ export function Shell({ user }: { user: User }) {
         store.newTab();
         if (inDesktopApp()) openSearch({ mode: 'new_tab', tabOpened: true });
       } else if (key === 'w' && !e.shiftKey) store.close(store.getState().activeId);
-      else if (e.key === '\\' || e.code === 'Backslash') sidebarLayout.set((l) => ({ ...l, collapsed: !l.collapsed }));
+      else if (e.key === '\\' || e.code === 'Backslash') {
+        if (isPhone()) toggleDrawer();
+        else sidebarLayout.set((l) => ({ ...l, collapsed: !l.collapsed }));
+      }
       else return;
       e.preventDefault();
     };
@@ -247,26 +256,31 @@ export function Shell({ user }: { user: User }) {
 
   return (
     <div className="app">
-      <Tabs model={model} />
+      {!phone && <Tabs model={model} />}
       <DesktopUpdateBar />
       <div className="app-body">
-        {!layout.collapsed && model && <Sidebar user={user} model={model} activePageId={active.pageId} />}
-        {layout.collapsed && (
+        {phone && model && <PhoneDrawer user={user} model={model} activePageId={active.pageId} />}
+        {!phone && !layout.collapsed && model && <Sidebar user={user} model={model} activePageId={active.pageId} />}
+        {!phone && layout.collapsed && (
           <div className="sidebar-peek-edge" data-testid="sidebar-peek-edge" aria-hidden onMouseEnter={peek.show} onMouseLeave={peek.hide} />
         )}
-        {layout.collapsed && peek.open && model && (
-          <Sidebar user={user} model={model} activePageId={active.pageId} floating onEnter={peek.show} onLeave={peek.hide} />
+        {!phone && layout.collapsed && peek.open && model && (
+          <Sidebar user={user} model={model} activePageId={active.pageId} variant="floating" onEnter={peek.show} onLeave={peek.hide} />
         )}
         <main className="main" data-testid="main">
-          <Topbar
-            model={model}
-            page={page}
-            meId={user.id}
-            sidebarCollapsed={layout.collapsed}
-            onExpandSidebar={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
-            onPeek={peek.show}
-            onPeekEnd={peek.hide}
-          />
+          {phone ? (
+            <PhoneTopbar model={model} page={page} meId={user.id} />
+          ) : (
+            <Topbar
+              model={model}
+              page={page}
+              meId={user.id}
+              sidebarCollapsed={layout.collapsed}
+              onExpandSidebar={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
+              onPeek={peek.show}
+              onPeekEnd={peek.hide}
+            />
+          )}
           {tree.status === 'error' && !model && (
             <div className="state-view">
               <div className="empty-title">{tree.error}</div>

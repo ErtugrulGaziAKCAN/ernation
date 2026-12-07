@@ -3,6 +3,7 @@ import { useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
 import { useT } from '../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
+import { useIsPhone } from '../ui/viewport';
 import { copyLink, duplicatePage, openPage, setFavorite, trashPage } from './actions';
 import { MovePicker } from './MovePicker';
 import { RenamePopover } from './RenamePopover';
@@ -19,13 +20,16 @@ export function RowMenu(props: {
   meId: string;
   onClose: () => void;
   placement?: 'bottom-start' | 'bottom-end';
+  /** Items before Favorite: the phone header's Paylaş, Yorumlar and Geçmiş. */
+  lead?: ReactNode;
   /** Items only the top bar's page menu has (Tam genişlik). */
   extra?: ReactNode;
   /** The top bar's page menu: "Çoğalt" opens the copy. */
   inTopbar?: boolean;
 }) {
   const m = useT();
-  const { anchor, page, model, meId, onClose, placement, extra, inTopbar } = props;
+  const phone = useIsPhone();
+  const { anchor, page, model, meId, onClose, placement, lead, extra, inTopbar } = props;
   const [mode, setMode] = useState<'menu' | 'rename' | 'move'>('menu');
   const favorite = model.favorites.includes(page.id);
   const run = (fn: () => void) => () => {
@@ -37,6 +41,12 @@ export function RowMenu(props: {
   if (mode === 'move') return <MovePicker anchor={anchor} page={page} model={model} meId={meId} onClose={onClose} />;
   return (
     <Popover anchor={anchor} onClose={onClose} role="menu" label={page.title || m.untitled} width={260} placement={placement}>
+      {lead && (
+        <>
+          {lead}
+          <MenuDivider />
+        </>
+      )}
       <MenuItem
         icon={favorite ? <StarOff size={16} /> : <Star size={16} />}
         label={favorite ? m.rowMenu.unfavorite : m.rowMenu.favorite}
@@ -58,12 +68,17 @@ export function RowMenu(props: {
           {extra}
         </>
       )}
-      <MenuDivider />
-      <MenuItem
-        icon={<ArrowUpRight size={16} />}
-        label={m.rowMenu.openInNewTab}
-        onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
-      />
+      {/* There is no tab strip on a phone. */}
+      {!phone && (
+        <>
+          <MenuDivider />
+          <MenuItem
+            icon={<ArrowUpRight size={16} />}
+            label={m.rowMenu.openInNewTab}
+            onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
+          />
+        </>
+      )}
     </Popover>
   );
 }

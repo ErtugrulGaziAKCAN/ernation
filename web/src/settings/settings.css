@@ -453,15 +453,15 @@
   }
 }
 
-/* A phone-sized window (down to 375 px, Plan 6 Task 13): as Notion's narrow settings, the list
+/* A phone-sized window (up to 767 px, the phone range; down to 375 px, Plan 6 Task 13): as Notion's narrow settings, the list
    becomes a strip of tabs above the section. What the section's own width needs (rows, the People
    toolbar, the tables) follows the section, not the window: see the container rules below. */
-@media (max-width: 600px) {
+@media (max-width: 767px) {
+  /* Full screen, as every window on a phone (ui/modal.css); the visible height, not 100vh under the browser's toolbar. */
   .modal.settings-modal {
-    width: calc(100vw - 16px);
-    height: calc(100vh - 16px);
-    /* The visible height on mobile browsers (100vh runs under their toolbar). */
-    height: calc(100dvh - 16px);
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
   }
   .settings {
     flex-direction: column;
@@ -469,9 +469,9 @@
   .settings-nav {
     flex-direction: row;
     width: auto;
-    /* The window's close button sits at the strip's right end: the strip stops before it, so no
-       tab scrolls under it. */
-    margin-right: 44px;
+    /* The window's close button (a 44 px touch target, 10 px from the corner) sits at the strip's right end: the strip stops
+       before it, so no tab scrolls under it. */
+    margin-right: calc(var(--touch-target) + 20px);
     padding: 6px 8px;
     overflow-x: auto;
     overflow-y: hidden;

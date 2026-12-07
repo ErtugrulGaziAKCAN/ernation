@@ -8,11 +8,12 @@ import { describe, expect, it } from 'vitest';
 // browser fetch before the app runs (`<script type="module">`, `<link rel="modulepreload">`, boot.js).
 // first-load.test.ts keeps the editor's libraries out of it by import path; this keeps its size in
 // check. It builds the bundle (vite, ~2 s) into a temporary folder and fails above FIRST_LOAD_MAX.
+// The mobile web plan's phone layout (viewport hooks, sheets, swipe, drawer, phone header, comments sheet) takes it from 1,280,000 to 1,300,000.
 // Plan 9 (Ayarlar > Yedekler, workspace export) took it from 1,265,000 to 1,280,000 (measured 1,272,884 after merging Plan 8 into Plan 9).
 // Plan 8's rooms epoch and device-copy judging (room-epoch.ts, room.ts) take the limit from 1,250,000 to
 // 1,265,000 (measured 1,250,441 after merging Plan 7 into Plan 8). Measured at 1,196,276 bytes for Plan 6 (index 727 KB, TabStrip 224 KB, unsynced 142 KB, yjs 86 KB).
 
-export const FIRST_LOAD_MAX = 1_280_000;
+export const FIRST_LOAD_MAX = 1_300_000;
 const WEB = new URL('..', import.meta.url).pathname;
 
 /** The scripts index.html loads before the app runs, as paths under the build folder. */
@@ -35,9 +36,9 @@ describe('the first load in bytes', () => {
     const html = `<script src="/boot.js"></script><script type="module" crossorigin src="/assets/index-a.js"></script>
       <link rel="modulepreload" crossorigin href="/assets/react-b.js"><link rel="stylesheet" href="/assets/index-c.css">
       <link rel="modulepreload" crossorigin href="/assets/react-b.js">`;
-    const sizes: Record<string, number> = { 'boot.js': 1_000, 'assets/index-a.js': 1_000_000, 'assets/react-b.js': 279_000 };
-    expect(firstLoad(html, (s) => sizes[s]!)).toEqual({ bytes: 1_280_000, scripts: ['boot.js', 'assets/index-a.js', 'assets/react-b.js'], fits: true });
-    sizes['assets/react-b.js'] = 279_001;
+    const sizes: Record<string, number> = { 'boot.js': 1_000, 'assets/index-a.js': 1_000_000, 'assets/react-b.js': 299_000 };
+    expect(firstLoad(html, (s) => sizes[s]!)).toEqual({ bytes: 1_300_000, scripts: ['boot.js', 'assets/index-a.js', 'assets/react-b.js'], fits: true });
+    sizes['assets/react-b.js'] = 299_001;
     expect(firstLoad(html, (s) => sizes[s]!).fits).toBe(false);
   });
 

@@ -24,6 +24,7 @@ import { TrashBanner } from './TrashBanner';
 import { PageIcon } from './PageIcon';
 import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 import { usePageBleed } from './page-bleed';
+import { useIsPhone } from '../ui/viewport';
 
 // A page: cover, icon, editable title (placeholder "Adsız") and the live body editor. Cover,
 // lock and the view options (Stil, Küçük metin, Tam genişlik) come from GET /api/pages/:id and
@@ -58,7 +59,7 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
   const [picker, setPicker] = useState<{ kind: 'emoji' | 'cover'; anchor: HTMLElement } | null>(null);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const [frameEl, setFrameEl] = useState<HTMLDivElement | null>(null);
-  usePageBleed(frameEl);
+  usePageBleed(frameEl, { off: useIsPhone() });
   const finding = useFindOpen() === page.id && !embedded;
   // "Yorum ekle" among the title's hover controls (Plan 6 Task 5): a new page discussion, for readers who may comment.
   const commentable = useCommentPage(page.id).commentable && !!detail && detail.comments_top !== 'off' && page.kind !== 'database';

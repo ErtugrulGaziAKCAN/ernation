@@ -102,6 +102,9 @@ export function back() {
   if (depth() > 0) history.back();
 }
 
+/** True when the app has an address of its own behind this one (so `back()` goes somewhere). */
+export const canGoBack = (): boolean => depth() > 0;
+
 /** ⌘]: the next address, when back went there before (nothing otherwise). */
 export function forward() {
   history.forward();

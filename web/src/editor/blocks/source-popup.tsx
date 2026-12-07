@@ -43,7 +43,7 @@ export function SourcePopup(props: {
     }
   };
   return (
-    <Popover anchor={props.anchor} onClose={close} width={420} label={props.label} className="ern-source-popup">
+    <Popover anchor={props.anchor} onClose={close} width={420} sheet="none" label={props.label} className="ern-source-popup">
       <textarea
         ref={ref}
         className={`ern-source-input${props.mono === false ? '' : ' mono'}`}

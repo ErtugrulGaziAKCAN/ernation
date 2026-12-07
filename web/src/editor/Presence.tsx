@@ -137,7 +137,7 @@ export function Presence({ pageId }: { pageId: string }) {
         </button>
       )}
       {list && more.length > 0 && (
-        <Popover anchor={list} placement="bottom-end" label={m.presence.others} onClose={() => setList(null)}>
+        <Popover anchor={list} placement="bottom-end" label={m.presence.others} sheet="none" onClose={() => setList(null)}>
           <ul className="presence-list" data-testid="presence-more-list">
             {more.map((p) => (
               <li key={p.uid}>
