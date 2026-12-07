@@ -215,6 +215,10 @@ test('tap a block, tap its handle: the block menu opens as a sheet', async () =>
   await expect(sheet).toBeVisible();
   await expect(sheet.getByRole('menuitem', { name: 'Yukarı taşı' })).toBeVisible();
   expect(await smallTargets(sheet.getByRole('menu'))).toEqual([]);
+  // No on-screen keyboard over the sheet and no keyboard shortcuts on a phone.
+  await expect(sheet.getByRole('textbox', { name: 'Eylem ara…' })).not.toBeFocused();
+  await expect(sheet.getByRole('menuitem', { name: 'Çoğalt' })).not.toContainText(/⌘|Ctrl/);
+  await expect(sheet.getByRole('menuitem', { name: 'Sil' })).toHaveText('Sil');
   await page.keyboard.press('Escape');
   await expect(sheet).toHaveCount(0);
 });
