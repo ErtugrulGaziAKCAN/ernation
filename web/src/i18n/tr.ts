@@ -902,6 +902,8 @@ export const tr = {
       turnInto: 'Dönüştür',
       copyLink: 'Bloğa bağlantı kopyala',
       moveTo: 'Taşı',
+      moveUp: 'Yukarı taşı',
+      moveDown: 'Aşağı taşı',
       color: 'Renk',
       textColors: 'Metin rengi',
       backgrounds: 'Arka plan rengi',

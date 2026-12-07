@@ -1148,6 +1148,8 @@ export const en: Messages = {
       turnInto: 'Turn into',
       copyLink: 'Copy link to block',
       moveTo: 'Move to',
+      moveUp: 'Move up',
+      moveDown: 'Move down',
       color: 'Color',
       textColors: 'Text color',
       backgrounds: 'Background color',

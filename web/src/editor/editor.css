@@ -1506,6 +1506,10 @@
   .ern-editor .bn-block-column {
     padding: 0;
   }
+  /* The gutter is the page padding (16 px): the handle lies in it; the "+" would be off screen, and the keyboard bar has one. */
+  .ern-editor.bn-mantine .bn-side-menu .ern-side-add {
+    display: none;
+  }
   /* The formatting bar on the on-screen keyboard's top edge (KeyboardBar.tsx; --kb-inset: ui/visual-viewport.ts). */
   .kb-bar {
     position: fixed;
@@ -1560,6 +1564,7 @@
   }
   /* The block handle starts a drag after a long press: no callout or text selection on it (touch-action keeps the page scrollable). */
   .ern-editor.bn-mantine .bn-side-menu .ern-side-handle {
+    min-height: var(--touch-target);
     -webkit-touch-callout: none;
     user-select: none;
   }

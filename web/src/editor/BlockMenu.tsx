@@ -1,6 +1,6 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
-import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MessageSquare, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MessageSquare, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { errorText } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
@@ -11,8 +11,10 @@ import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { normalizeForSearch } from '@ernation/shared';
 import { useT, type Messages } from '../i18n';
 import { menuMove } from '../ui/menu-keys';
+import { isPhone, useIsTouch } from '../ui/viewport';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
 import {
+  canMoveBlock,
   canTurnInto,
   COLORS,
   copyBlockLink,
@@ -21,6 +23,7 @@ import {
   editorHost,
   focusTextLater,
   isRefDatabase,
+  moveBlockBy,
   setBlockColor,
   turnTableIntoDatabase,
   TURN_INTO,
@@ -161,6 +164,8 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const platform = currentPlatform();
   const [query, setQuery] = useState('');
   const [sub, setSub] = useState<{ kind: 'turnInto' | 'color'; anchor: HTMLElement } | null>(null);
+  // On touch a block cannot be dragged reliably: the menu moves it up and down instead.
+  const touch = useIsTouch() || isPhone();
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   // Every hook runs above: a collaborator may delete the block while its menu is open.
@@ -280,6 +285,12 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
           ))}
           {comment && <MenuItem icon={comment.icon} label={comment.label} hint={comment.hint} onSelect={done(comment.run)} />}
           <MenuItem icon={<Link size={16} />} label={t.copyLink} hint={actions[2]!.hint} onSelect={done(actions[2]!.run)} />
+          {editable && touch && (
+            <>
+              <MenuItem icon={<ArrowUp size={16} />} label={t.moveUp} disabled={!canMoveBlock(editor, blockId, 'up')} onSelect={done(() => moveBlockBy(editor, blockId, 'up'))} />
+              <MenuItem icon={<ArrowDown size={16} />} label={t.moveDown} disabled={!canMoveBlock(editor, blockId, 'down')} onSelect={done(() => moveBlockBy(editor, blockId, 'down'))} />
+            </>
+          )}
           {actions[3] && <MenuItem icon={<CornerUpRight size={16} />} label={t.moveTo} hint={actions[3].hint} onSelect={() => (onClose(), actions[3]!.run())} />}
           {editable && colorful && (
             <>

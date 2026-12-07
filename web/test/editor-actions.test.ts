@@ -18,7 +18,7 @@ const tree = vi.hoisted(() => ({ byId: new Map<string, { parent_id: string; pare
 vi.mock('../src/shell/tree-store', () => ({ refreshTree: vi.fn(async () => {}), treeModel: () => tree }));
 vi.mock('../src/ui/toast', () => ({ toast: vi.fn() }));
 
-const { duplicateBlock, insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
+const { canMoveBlock, duplicateBlock, insertChildPage, moveBlockBy, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
 const { toast } = await import('../src/ui/toast');
 const { messages } = await import('../src/i18n');
 
@@ -59,6 +59,16 @@ function fakeEditor(blocks: B[]) {
       return made;
     },
     getNextBlock: (id: string) => blocks[blocks.findIndex((b) => b.id === id) + 1],
+    getPrevBlock: (id: string) => blocks[blocks.findIndex((b) => b.id === id) - 1],
+    // BlockNote moves the block the caret is in; here, among the top-level blocks.
+    moveBlocksUp() {
+      const i = blocks.findIndex((b) => b.id === this.cursor);
+      if (i > 0) blocks.splice(i - 1, 2, blocks[i]!, blocks[i - 1]!);
+    },
+    moveBlocksDown() {
+      const i = blocks.findIndex((b) => b.id === this.cursor);
+      if (i >= 0 && i < blocks.length - 1) blocks.splice(i, 2, blocks[i + 1]!, blocks[i]!);
+    },
     schema: { blockSchema: { paragraph: { content: 'inline' }, subpage: { content: 'none' } } },
     cursor: '',
     setTextCursorPosition(id: string) {
@@ -144,6 +154,33 @@ describe('child pages', () => {
     expect(api.trashPage).toHaveBeenCalledWith('child');
     expect(blocks).toEqual([para('a', 'Sayfa olacak', [para('c1', 'Bir')])]);
     expect(toast).toHaveBeenCalledWith('Kaydedilemedi');
+  });
+});
+
+describe('move up and down (the block menu on touch)', () => {
+  it('move up on the second block swaps it with the first', () => {
+    const blocks = [para('a', 'Bir'), para('b', 'İki'), para('c', 'Üç')];
+    const editor = fakeEditor(blocks);
+    moveBlockBy(editor as never, 'b', 'up');
+    expect(blocks.map((b) => b.id)).toEqual(['b', 'a', 'c']);
+    expect(editor.cursor).toBe('b');
+  });
+
+  it('move down on the second block swaps it with the third', () => {
+    const blocks = [para('a', 'Bir'), para('b', 'İki'), para('c', 'Üç')];
+    moveBlockBy(fakeEditor(blocks) as never, 'b', 'down');
+    expect(blocks.map((b) => b.id)).toEqual(['a', 'c', 'b']);
+  });
+
+  it('move up is disabled on the first block, move down on the last, and neither does anything there', () => {
+    const blocks = [para('a', 'Bir'), para('b', 'İki')];
+    const editor = fakeEditor(blocks);
+    expect(canMoveBlock(editor as never, 'a', 'up')).toBe(false);
+    expect(canMoveBlock(editor as never, 'a', 'down')).toBe(true);
+    expect(canMoveBlock(editor as never, 'b', 'down')).toBe(false);
+    moveBlockBy(editor as never, 'a', 'up');
+    moveBlockBy(editor as never, 'b', 'down');
+    expect(blocks.map((b) => b.id)).toEqual(['a', 'b']);
   });
 });
 

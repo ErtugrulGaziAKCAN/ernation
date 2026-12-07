@@ -106,6 +106,19 @@ function withoutIds(blocks: Block[]): Omit<Block, 'id'>[] {
   return blocks.map(({ id: _id, children, ...rest }) => ({ ...rest, children: withoutIds(children) as Block[] }));
 }
 
+/** Whether the block has a neighbour to move past: not the first block of the page for "up", not the last for "down". */
+export function canMoveBlock(editor: AnyEditor, id: string, direction: 'up' | 'down'): boolean {
+  return !!(direction === 'up' ? editor.getPrevBlock(id) : editor.getNextBlock(id));
+}
+
+/** "Yukarı taşı" / "Aşağı taşı" (the block menu on touch, where a block cannot be dragged reliably): BlockNote's own move, so other people see an ordinary edit. */
+export function moveBlockBy(editor: AnyEditor, id: string, direction: 'up' | 'down') {
+  if (!editor.getBlock(id) || !canMoveBlock(editor, id, direction)) return;
+  editor.setTextCursorPosition(id);
+  if (direction === 'up') editor.moveBlocksUp();
+  else editor.moveBlocksDown();
+}
+
 export function deleteBlock(editor: AnyEditor, id: string) {
   if (editor.getBlock(id)) editor.removeBlocks([id]);
 }

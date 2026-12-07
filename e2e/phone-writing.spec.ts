@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { devices, expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { anyRow, apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 import { phoneContext, phoneSignIn, showSidebar, smallTargets } from './phone-helpers';
 
@@ -40,7 +40,8 @@ test.beforeAll(async ({ browser }) => {
   meId = (await apiIn<{ user: { id: string } }>(page, 'GET', '/auth/me')).user.id;
   ts = (await apiIn<{ teamspace: { id: string } }>(page, 'POST', '/api/teamspaces', { name: `Yazı Ekibi ${Date.now().toString(36)}`, access: 'open' }))
     .teamspace.id;
-  deskCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  // A mouse and a wide window, whatever device the project emulates.
+  deskCtx = await browser.newContext({ ...devices['Desktop Chrome'], locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
   desk = await deskCtx.newPage();
   watch(desk, 'desk');
   await signInViaUi(desk, MEMBER);
@@ -182,4 +183,66 @@ test('Bitti hides the bar', async () => {
   await expect(bar(page)).toBeVisible();
   await bar(page).getByRole('button', { name: 'Bitti' }).tap();
   await expect(bar(page)).toHaveCount(0);
+});
+
+// ---------- Task 2.3: block handle on tap, block moves on touch ----------
+
+/** The text of each block, without the remote cursors' name tags that sit inside it. */
+const blockTexts = async (p: Page) =>
+  bodyOf(p)
+    .locator('.bn-block-content .bn-inline-content')
+    .evaluateAll((els) =>
+      els.map((el) => {
+        const copy = el.cloneNode(true) as HTMLElement;
+        copy.querySelectorAll('.bn-collaboration-cursor__base').forEach((n) => n.remove());
+        return copy.textContent ?? '';
+      }),
+    );
+
+test('tap a block, tap its handle: the block menu opens as a sheet', async () => {
+  const id = await newPage(`Tutamaç ${Date.now().toString(36)}`, 'Birinci blok\n\nİkinci blok');
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'İkinci' }).tap();
+  const handle = page.getByRole('button', { name: /^Sürükleyin ya da menü/ });
+  await expect(handle).toBeVisible();
+  const box = (await handle.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+  // 44 px tall; the gutter beside the text is only the page padding (16 px) wide, so it stays 24 px wide.
+  expect(box.height).toBeGreaterThanOrEqual(44 - 0.5);
+  await handle.tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByRole('menuitem', { name: 'Yukarı taşı' })).toBeVisible();
+  expect(await smallTargets(sheet.getByRole('menu'))).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+});
+
+test('Aşağı taşı moves the block and a desktop member sees the new order', async () => {
+  const id = await newPage(`Taşıma ${Date.now().toString(36)}`, 'Alfa\n\nBeta\n\nGama');
+  await open(page, id);
+  await open(desk, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Alfa' }).tap();
+  // The bar's block menu is the path that never depends on the gutter handle.
+  await bar(page).getByRole('button', { name: 'Blok menüsü' }).tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.getByRole('menuitem', { name: 'Yukarı taşı' })).toBeDisabled();
+  await sheet.getByRole('menuitem', { name: 'Aşağı taşı' }).tap();
+  await expect(sheet).toHaveCount(0);
+  await expect.poll(() => blockTexts(page)).toEqual(expect.arrayContaining(['Beta']));
+  const order = async (p: Page) => (await blockTexts(p)).filter((t) => ['Alfa', 'Beta', 'Gama'].includes(t));
+  await expect.poll(() => order(page)).toEqual(['Beta', 'Alfa', 'Gama']);
+  await expect.poll(() => order(desk)).toEqual(['Beta', 'Alfa', 'Gama']);
+});
+
+test('at 1280 px the block menu has no move items', async () => {
+  const id = await newPage(`Masaüstü menü ${Date.now().toString(36)}`, 'Alfa\n\nBeta');
+  await open(desk, id);
+  await bodyOf(desk).locator('.bn-inline-content', { hasText: 'Beta' }).hover();
+  await desk.getByRole('button', { name: /^Sürükleyin ya da menü/ }).click();
+  const menu = desk.getByRole('menu', { name: 'Blok menüsü' });
+  await expect(menu.getByRole('menuitem', { name: 'Sil' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: /taşı$/ })).toHaveCount(0);
+  await desk.keyboard.press('Escape');
 });
