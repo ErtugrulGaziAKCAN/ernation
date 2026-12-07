@@ -485,3 +485,101 @@
   color: var(--danger-text);
   font-size: var(--ui-small);
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The view bar is two rows: the tabs (one row that scrolls sideways) over the tools. */
+  .db-toolbar.db-view-bar {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 0;
+  }
+  .db-view-bar .db-tabs {
+    flex: 1 1 100%;
+    align-items: center;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .db-view-bar .db-tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .db-view-bar .db-tablist {
+    flex: none;
+  }
+  .db-view-bar .db-tab {
+    scroll-snap-align: start;
+    max-width: none;
+  }
+  .db-view-bar .db-tab-button {
+    height: var(--touch-target);
+    padding: 0 10px;
+  }
+  /* Tapping the shown tab opens its menu: the small "⋯" beside it is not needed. */
+  .db-view-bar .db-tab-menu {
+    display: none;
+  }
+  .db-view-bar .db-tab-more {
+    height: var(--touch-target);
+    padding: 0 12px;
+  }
+  .db-view-bar .db-tab-add.icon-button {
+    flex: none;
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  /* Tools: icon buttons at the left, "Yeni" at the end. */
+  .db-view-bar .db-tools {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+    gap: 0;
+    min-width: 0;
+  }
+  .db-view-bar .db-tool.icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .db-view-bar .db-new-split {
+    margin-left: auto;
+  }
+  .db-view-bar .primary-button.db-new,
+  .db-view-bar .primary-button.db-new-more {
+    height: var(--touch-target);
+  }
+  .db-view-bar .primary-button.db-new {
+    padding: 0 14px;
+  }
+  .db-view-bar .primary-button.db-new-more {
+    width: var(--touch-target);
+  }
+  /* The search field takes the row once it is open; 16 px so the browser does not zoom into it. */
+  .db-search-box {
+    flex: 1;
+    min-width: 0;
+    height: var(--touch-target);
+    padding: 0 4px 0 12px;
+  }
+  .db-search-input {
+    flex: 1;
+    width: auto;
+    font-size: var(--phone-input-size);
+  }
+  .db-search-clear.icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  /* The filter and sort sheets: their fields and pickers are finger-sized, and stack in a column. */
+  .sheet-layer .popover.sheet :is(.db-rule-select.text-input, .db-rule-input.text-input, .db-rule-pick, .db-search.text-input) {
+    min-height: var(--touch-target);
+    height: auto;
+  }
+  .sheet-layer .popover.sheet .db-rule-select.text-input {
+    max-width: none;
+  }
+  .sheet-layer .popover.sheet .db-rule-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

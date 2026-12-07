@@ -7,6 +7,22 @@ export type TableSizes = { title: number; col: number; add: number; gutter: numb
 
 export const DEFAULT_SIZES: TableSizes = { title: 280, col: 200, add: 48, gutter: 24, indent: 24, row: 33 };
 
+/** On a phone the first (title) column is drawn at most this wide, so a second column shows beside it. */
+export const PHONE_TITLE_COL = 160;
+
+/**
+ * The drawn column widths, how many columns stay frozen and where each starts (px from the table's
+ * left edge). On a phone the first column is capped at PHONE_TITLE_COL and only it is frozen; the
+ * view's saved widths and freezing are not changed. Elsewhere the widths are used as they are.
+ */
+export function tableLayout(saved: number[], frozenSetting: number, sizes: TableSizes, phone: boolean) {
+  const widths = phone && saved.length > 0 ? saved.map((w, i) => (i === 0 ? Math.min(w, PHONE_TITLE_COL) : w)) : saved;
+  const frozen = Math.min(phone ? Math.min(frozenSetting, 1) : frozenSetting, widths.length);
+  const lefts = widths.reduce<number[]>((acc, w, i) => [...acc, (acc[i] ?? sizes.gutter) + w], [sizes.gutter]);
+  const tableWidth = sizes.gutter + widths.reduce((a, b) => a + b, 0) + sizes.add;
+  return { widths, frozen, lefts, tableWidth };
+}
+
 /** The theme.css token of each size. */
 export const SIZE_TOKENS: Record<keyof TableSizes, string> = {
   title: '--db-title-col-width',
