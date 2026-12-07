@@ -433,6 +433,10 @@
     scroll-padding-inline: var(--phone-page-padding);
     overscroll-behavior-x: contain;
   }
+  /* While a card is held the board follows the finger freely (it scrolls near its sides); it snaps again on drop. */
+  .board.dragging .board-scroll {
+    scroll-snap-type: none;
+  }
   .board .board-col-head,
   .board .board-cell {
     flex: 0 0 var(--phone-board-column);

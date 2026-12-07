@@ -1,6 +1,6 @@
 import type { PropertyDef } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
-import { cardDrop, columnDrop, columnSettings, keyTarget, type BoardCard, type BoardState } from '../src/database/board/board-dnd';
+import { cardDrop, columnDrop, columnSettings, keyTarget, LONG_PRESS_MS, touchPress, TOUCH_SLOP_PX, type BoardCard, type BoardState } from '../src/database/board/board-dnd';
 
 // Board drag and drop (Plan 5 Task 6): where a dropped card lands (after which visible card, from
 // which column into which), refusals before any request (a sorted column, a group the move cannot
@@ -130,5 +130,18 @@ describe('columnDrop', () => {
     const settings = { hidden: ['eng'], hide_empty: false, sort: 'ascending' as const, manual: ['eng', 'tmm'], colored: true };
     // The new manual order: the columns drawn, then keys only the old order held (a hidden column).
     expect(columnSettings(settings, ['sry', 'bsl', 'tmm'])).toEqual({ ...settings, sort: 'manual', manual: ['sry', 'bsl', 'tmm', 'eng'] });
+  });
+});
+
+describe('touchPress (a finger on a board card)', () => {
+  it('a long press starts the drag, a swipe before it scrolls, a short still press waits', () => {
+    expect(LONG_PRESS_MS).toBeGreaterThanOrEqual(400);
+    expect(LONG_PRESS_MS).toBeLessThanOrEqual(500);
+    expect(touchPress(100, 0)).toBe('wait');
+    expect(touchPress(100, TOUCH_SLOP_PX)).toBe('wait');
+    expect(touchPress(100, TOUCH_SLOP_PX + 1)).toBe('scroll');
+    expect(touchPress(LONG_PRESS_MS - 1, 40)).toBe('scroll');
+    expect(touchPress(LONG_PRESS_MS, 3)).toBe('drag');
+    expect(touchPress(LONG_PRESS_MS + 200, 3)).toBe('drag');
   });
 });

@@ -201,6 +201,41 @@ test('a board swipe snaps to the next column', async () => {
   expect(await page.locator('.board-ghost').count()).toBe(0);
 });
 
+test('a long press on a board card picks it up and moves it to another column', async () => {
+  await open(db, views.board);
+  await expect(page.getByTestId('board-card').first()).toBeVisible({ timeout: 15_000 });
+  const first = page.getByTestId('board-column').first().getByTestId('board-card').first();
+  const title = (await first.locator('.board-card-name').textContent())!.trim();
+  const id = (await apiIn<{ rows: { id: string }[] }>(page, 'POST', `/api/databases/${db}/query`, { filter: { property: 'title', condition: 'equals', value: title }, page_size: 1 })).rows[0]!.id;
+  const before = (await apiIn<{ rows: { values: Record<string, unknown> }[] }>(page, 'POST', `/api/databases/${db}/query`, { ids: [id] })).rows[0]!.values[props['Durum']!];
+  const box = (await first.boundingBox())!;
+  const second = (await page.getByTestId('board-column').nth(1).boundingBox())!;
+  const cdp = await ctx.newCDPSession(page);
+  const touch = (type: string, x?: number, y?: number) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: x === undefined ? [] : [{ x, y: y! }] } as never);
+  const x0 = box.x + box.width / 2;
+  const y0 = box.y + box.height / 2;
+  // A quick swipe first: it scrolls the board and picks nothing up.
+  await touch('touchStart', x0, y0);
+  for (let i = 1; i <= 4; i++) await touch('touchMove', x0 - i * 20, y0);
+  await touch('touchEnd');
+  await expect(page.locator('.board-ghost')).toHaveCount(0);
+  await page.getByTestId('board-column').first().evaluate((el) => el.closest('.board-scroll')!.scrollTo({ left: 0, behavior: 'instant' }));
+  // A press held for 600 ms picks the card up (a copy follows the finger); dropped on the next column it moves there.
+  const b2 = (await first.boundingBox())!;
+  const x1 = b2.x + b2.width / 2;
+  const y1 = b2.y + b2.height / 2;
+  await touch('touchStart', x1, y1);
+  await page.waitForTimeout(600);
+  const tx = Math.min(405, second.x + 20);
+  for (let i = 1; i <= 8; i++) await touch('touchMove', x1 + ((tx - x1) * i) / 8, y1 + 4);
+  await expect(page.locator('.board-ghost')).toHaveCount(1);
+  await touch('touchEnd');
+  await expect
+    .poll(async () => (await apiIn<{ rows: { values: Record<string, unknown> }[] }>(page, 'POST', `/api/databases/${db}/query`, { ids: [id] })).rows[0]!.values[props['Durum']!])
+    .not.toBe(before);
+  await cdp.detach();
+});
+
 test('a gallery of small cards shows two per row at 412 px', async () => {
   await open(db, views.gallery);
   await expect(page.getByTestId('gallery-card').first()).toBeVisible({ timeout: 15_000 });
