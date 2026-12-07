@@ -36,6 +36,14 @@ function apply() {
   root.classList.add('theme-switching');
   root.dataset.theme = dark ? 'dark' : 'light';
   requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove('theme-switching')));
+  applyThemeColor();
+}
+
+/** The browser's status bar / installed-app title bar follows the page background (<meta name="theme-color">). */
+export function applyThemeColor() {
+  const meta = document.querySelector('meta[name="theme-color"]');
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  if (meta && bg) meta.setAttribute('content', bg);
 }
 
 export function initTheme() {

@@ -404,3 +404,14 @@ test('a new page discussion can be written and sent with the on-screen keyboard 
   await expect(watcher.getByTestId('page-discussion').getByTestId('comment-thread')).toContainText('Telefondan yazılan genel not', { timeout: 10_000 });
   await member.close();
 });
+
+test('GET /manifest.webmanifest answers 200 with a manifest content type', async () => {
+  const res = await page.request.get('/manifest.webmanifest');
+  expect(res.status()).toBe(200);
+  expect(res.headers()['content-type']).toMatch(/manifest\+json|application\/json/);
+  expect((await res.json()).display).toBe('standalone');
+  // The page links it and its theme colour is the light page colour.
+  await page.goto('/');
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#ffffff');
+});
