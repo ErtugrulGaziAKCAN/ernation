@@ -85,8 +85,8 @@ test('settings from 375 px to the full window: the People toolbar and every row 
       const box = (await win.boundingBox())!;
       expect(box.x, at).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width, at).toBeLessThanOrEqual(width);
-      if (width === 375) {
-        // A phone: the list is a strip of tabs above the section, and the arrows move along it.
+      if (width <= 767) {
+        // A phone (the phone range is ≤ 767 px, mobile web plan Task 1.2): the list is a strip of tabs above the section, and the arrows move along it.
         await expect(nav).toHaveAttribute('aria-orientation', 'horizontal');
         const navBox = (await nav.boundingBox())!;
         const panelBox = (await panel.boundingBox())!;
