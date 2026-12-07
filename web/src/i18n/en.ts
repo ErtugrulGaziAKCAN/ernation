@@ -2178,5 +2178,10 @@ export const en: Messages = {
     closeMenu: 'Close menu',
     openMenuUnread: (n: number) => `Open menu, ${n} unread`,
     close: 'Close',
+    keyboardBar: 'Formatting',
+    done: 'Done',
+    indent: 'Indent',
+    outdent: 'Outdent',
+    mention: 'Mention',
   },
 };

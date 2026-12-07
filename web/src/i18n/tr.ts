@@ -1990,6 +1990,11 @@ export const tr = {
     closeMenu: 'Menüyü kapat',
     openMenuUnread: (n: number) => `Menüyü aç, ${n} okunmamış`,
     close: 'Kapat',
+    keyboardBar: 'Biçimlendirme',
+    done: 'Bitti',
+    indent: 'Girintile',
+    outdent: 'Girintiyi azalt',
+    mention: 'Bahset',
   },
 };
 

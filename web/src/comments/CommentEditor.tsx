@@ -23,6 +23,7 @@ import { useEditorPage } from '../editor/blocks/page-ref';
 import { MentionMenus } from '../editor/mention-menus';
 import { FLOATING_LAYER } from '../editor/SlashMenu';
 import { uploadFile } from '../editor/uploads';
+import { useIsPhone } from '../ui/viewport';
 
 // The comment editors' body (Plan 6 Task 4): BlockNote's composer, reply box and comment edit all
 // draw `Comments.Editor` from the components context; this one is Mantine's with what comments
@@ -104,6 +105,8 @@ export function CommentBodyEditor(props: { className?: string; autoFocus?: boole
   const { editor, editable } = props;
   const pageId = useEditorPage();
   const theme = useResolvedTheme();
+  // On a phone the selection toolbar collides with the native selection callout; a comment box has none (the page body has the keyboard bar).
+  const phone = useIsPhone();
   useCommentEditorName(editor, editable);
   // BlockNote makes the comment editors itself (with no upload hook): pasted and dropped files upload as the comment's.
   useEffect(() => {
@@ -136,7 +139,7 @@ export function CommentBodyEditor(props: { className?: string; autoFocus?: boole
         formattingToolbar={false}
         emojiPicker={false}
       >
-        <FormattingToolbarController formattingToolbar={CommentToolbar} floatingUIOptions={FLOATING_LAYER} />
+        {!(phone && editable) && <FormattingToolbarController formattingToolbar={CommentToolbar} floatingUIOptions={FLOATING_LAYER} />}
         {editable && <MentionMenus comment />}
       </BlockNoteView>
       {editable && pageId && <AttachButton editor={editor} pageId={pageId} />}

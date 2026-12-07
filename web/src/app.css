@@ -1880,6 +1880,10 @@ body.resizing {
   .main:has(> .comments-panel) .page-scroll {
     margin-right: 0;
   }
+  /* While the keyboard bar shows, the last line can scroll above it and the keyboard. */
+  .main:has(.kb-bar) .page-scroll {
+    padding-bottom: calc(var(--kb-bar-height) + var(--kb-inset));
+  }
 }
 
 /* ---------- Touch (hover: none) and (pointer: coarse) ---------- */

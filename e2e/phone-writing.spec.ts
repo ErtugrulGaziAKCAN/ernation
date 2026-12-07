@@ -87,3 +87,99 @@ test('Add icon / Add cover are visible on an empty page', async () => {
   await expect(page.getByRole('button', { name: 'Kapak ekle' })).toBeVisible();
   expect(await page.locator('.page-controls').evaluate((el) => getComputedStyle(el).opacity)).toBe('1');
 });
+
+// ---------- Task 2.2: the keyboard bar ----------
+
+const bar = (p: Page) => p.getByTestId('keyboard-bar');
+
+/** Puts a DOM selection over `word` inside the block showing it (what a long press and the selection handles make). */
+async function selectWord(p: Page, word: string) {
+  const line = bodyOf(p).locator('.bn-inline-content', { hasText: word }).first();
+  await line.tap();
+  await line.evaluate((el, w) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf(w);
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + w.length);
+      const sel = getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(r);
+      return;
+    }
+  }, word);
+}
+
+test('tapping into the body shows the keyboard bar at the viewport bottom', async () => {
+  const id = await newPage(`Klavye çubuğu ${Date.now().toString(36)}`, 'Birinci satır\n\nİkinci satır');
+  await open(page, id);
+  await expect(bar(page)).toHaveCount(0);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Birinci' }).tap();
+  await expect(bar(page)).toBeVisible();
+  const vp = page.viewportSize()!;
+  const box = (await bar(page).boundingBox())!;
+  expect(Math.round(box.y + box.height)).toBe(vp.height);
+  expect(Math.round(box.width)).toBe(vp.width);
+  expect(await smallTargets(bar(page))).toEqual([]);
+  await expect(bar(page).getByRole('button', { name: 'Kalın' })).toBeVisible();
+});
+
+test('the bar follows a simulated visualViewport', async ({ browser }) => {
+  const id = await newPage(`Görünür alan ${Date.now().toString(36)}`, 'Bir satır');
+  const ctx2 = await phoneContext(browser, { storageState: undefined });
+  const p = await ctx2.newPage();
+  watch(p, 'phone');
+  await p.addInitScript(() => {
+    // The keyboard, as iOS Safari reports it: only the visual viewport shrinks.
+    // (innerHeight is not final yet when init scripts run, so the height is read on demand.)
+    const vv = new EventTarget() as EventTarget & { shrink: number };
+    vv.shrink = 0;
+    Object.defineProperties(vv, {
+      height: { get: () => window.innerHeight - vv.shrink },
+      width: { get: () => window.innerWidth },
+      offsetTop: { value: 0 },
+      offsetLeft: { value: 0 },
+      scale: { value: 1 },
+    });
+    Object.defineProperty(window, 'visualViewport', { value: vv, configurable: true });
+    (window as unknown as { __vv: typeof vv }).__vv = vv;
+  });
+  await phoneSignIn(p, OWNER);
+  await open(p, id);
+  await bodyOf(p).locator('.bn-inline-content', { hasText: 'Bir satır' }).tap();
+  await expect(bar(p)).toBeVisible();
+  const vp = p.viewportSize()!;
+  await p.evaluate(() => {
+    const vv = (window as unknown as { __vv: EventTarget & { shrink: number } }).__vv;
+    vv.shrink = 300;
+    vv.dispatchEvent(new Event('resize'));
+  });
+  await expect.poll(async () => Math.round(((await bar(p).boundingBox())!).y + (await bar(p).boundingBox())!.height)).toBe(vp.height - 300);
+  expect(await p.evaluate(() => document.documentElement.style.getPropertyValue('--kb-inset'))).toBe('300px');
+  await ctx2.close();
+});
+
+test('select a word, tap Kalın: the text is bold and a desktop member sees it bold', async () => {
+  const id = await newPage(`Kalın ${Date.now().toString(36)}`, 'Kalın yapılacak kelime burada');
+  await open(page, id);
+  await open(desk, id);
+  await selectWord(page, 'yapılacak');
+  await expect(bar(page)).toBeVisible();
+  await bar(page).getByRole('button', { name: 'Kalın' }).tap();
+  await expect(bodyOf(page).locator('strong', { hasText: 'yapılacak' })).toBeVisible();
+  await expect(bar(page).getByRole('button', { name: 'Kalın' })).toHaveAttribute('aria-pressed', 'true');
+  // The bar never took the focus: the text still has it, so the keyboard would stay up.
+  expect(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="editor-body"]'))).toBe(true);
+  await expect(bodyOf(desk).locator('strong', { hasText: 'yapılacak' })).toBeVisible();
+});
+
+test('Bitti hides the bar', async () => {
+  const id = await newPage(`Bitti ${Date.now().toString(36)}`, 'Bir satır daha');
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Bir satır' }).tap();
+  await expect(bar(page)).toBeVisible();
+  await bar(page).getByRole('button', { name: 'Bitti' }).tap();
+  await expect(bar(page)).toHaveCount(0);
+});

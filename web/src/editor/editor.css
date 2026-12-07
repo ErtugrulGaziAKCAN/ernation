@@ -1506,6 +1506,44 @@
   .ern-editor .bn-block-column {
     padding: 0;
   }
+  /* The formatting bar on the on-screen keyboard's top edge (KeyboardBar.tsx; --kb-inset: ui/visual-viewport.ts). */
+  .kb-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--kb-inset);
+    z-index: 1400;
+    display: flex;
+    align-items: center;
+    height: calc(var(--kb-bar-height) + env(safe-area-inset-bottom));
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    background: var(--menu-bg);
+    box-shadow: var(--shadow-menu);
+    scrollbar-width: none;
+  }
+  .kb-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .kb-button {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: var(--touch-target);
+    height: var(--kb-bar-height);
+    border-radius: var(--radius-control);
+    color: var(--icon-secondary);
+    touch-action: manipulation;
+  }
+  .kb-button[aria-pressed='true'] {
+    background: var(--button-hover);
+    color: var(--text);
+  }
+  .kb-button:disabled {
+    opacity: 0.4;
+  }
 }
 
 /* ---------- Touch (hover: none) and (pointer: coarse) ---------- */

@@ -53,12 +53,14 @@ import { acquireRoom, openFresh, releaseRoom, setRoomsOwner } from './live-rooms
 import { noteStaleReload, shouldReloadForStale } from './room-epoch';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
+import { KeyboardBar } from './KeyboardBar';
 import { LegacyCopyNotice } from './LegacyCopyView';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
 import { panelUploads, uploadFile } from './uploads';
 import { toast } from '../ui/toast';
+import { useIsPhone } from '../ui/viewport';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
 // room types into one Yjs document; other people's cursors show their name while they are
@@ -270,6 +272,9 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
     [room, locale, threadStore],
   );
   created.current = editor as unknown as AnyEditor;
+  // On a phone the keyboard bar replaces the selection toolbar (which collides with the native selection callout) while the body is editable.
+  const phone = useIsPhone();
+  const live = editable && synced && !state.room.ended;
   const historyOpen = useHistoryOpen(pageId) && historyAllowed(state) && synced;
   const commentsPanelOpen = useCommentsOpen(pageId);
   const commentsInMargin = useCommentPage(pageId).margin;
@@ -356,7 +361,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
       <EditorPageContext.Provider value={pageId}>
         <BlockNoteView
           editor={editor}
-          editable={editable && synced && !state.room.ended}
+          editable={live}
           theme={theme}
           className="ern-editor"
           slashMenu={false}
@@ -370,7 +375,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           <SlashMenu />
           <MentionMenus />
           <EmojiPickerController triggerCharacter=":" floatingUIOptions={SUGGESTION_LAYER} />
-          <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
+          {!(phone && live) && <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />}
           <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
           <ComponentsContext.Provider value={commentComponents}>
@@ -382,6 +387,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           </ComponentsContext.Provider>
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
+        {phone && live && <KeyboardBar editor={editor as unknown as AnyEditor} />}
         <ConversionStatus />
         <MediaPanel editor={editor as unknown as AnyEditor} />
         {historyOpen && <HistoryPanel editor={editor as unknown as AnyEditor} onClose={() => closeHistory(pageId)} />}
