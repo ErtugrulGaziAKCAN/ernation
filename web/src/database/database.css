@@ -427,11 +427,6 @@ th.db-td {
 .gallery-item {
   position: relative;
 }
-@media (hover: none) {
-  .db-row-more {
-    display: inline-flex;
-  }
-}
 .db-tr.drop-before > td:not(.db-gutter),
 .db-tr.drop-before > th {
   box-shadow: inset 0 2px 0 var(--accent);
@@ -1738,4 +1733,26 @@ a.db-embed-title:hover,
   font-size: 14px;
   line-height: 1.5;
   resize: vertical;
+}
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  /* Actions that a pointer reveals by hovering are always there; a pointer-only control (the column's resize edge) is not. */
+  .db-row-more {
+    display: inline-flex;
+  }
+  .db-open-row,
+  .db-row-handle,
+  .db-tgroup-hide,
+  .db-calc.unset .db-calc-name {
+    visibility: visible;
+  }
+  .prop-comment-button[data-count='0'],
+  .db-description-edit-button {
+    opacity: 1;
+  }
+  .db-col-resize {
+    display: none;
+  }
 }

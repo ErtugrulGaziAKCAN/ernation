@@ -1507,3 +1507,22 @@
     padding: 0;
   }
 }
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  /* Tools a pointer reveals by hovering a block are always there; the media frame's drag handles need a pointer. */
+  .ern-editor .ern-code-tool,
+  .ern-editor .ern-media-expand,
+  .ern-editor .ern-button-gear {
+    opacity: 1;
+  }
+  .ern-editor .ern-resize-handle {
+    display: none;
+  }
+  /* The block handle starts a drag after a long press: no callout or text selection on it (touch-action keeps the page scrollable). */
+  .ern-editor.bn-mantine .bn-side-menu .ern-side-handle {
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+}
