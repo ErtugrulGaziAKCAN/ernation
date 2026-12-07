@@ -108,8 +108,27 @@ async function topbarAction(page: Page, m: Messages, action: 'share' | 'history'
 }
 
 /** The signed-in app on a non-page path ("/"), loaded: the sidebar is there. */
+const forgetTabsArmed = new WeakSet<Page>();
+/** The next document this page loads starts with no saved tabs (`ern.tabs`, shell/tabs-store.ts). */
+async function forgetTabsOnNextLoad(page: Page) {
+  if (!forgetTabsArmed.has(page)) {
+    forgetTabsArmed.add(page);
+    await page.addInitScript(() => {
+      if (window.name !== 'sweep-forget-tabs') return;
+      window.name = '';
+      localStorage.removeItem('ern.tabs');
+    });
+  }
+  await page.evaluate(() => void (window.name = 'sweep-forget-tabs')).catch(() => {});
+}
+
 async function app(page: Page, path: string) {
   if (path.startsWith('/p/')) throw new Error(`app(${path}): open a page with seededPage() or notFoundPage()`);
+  // On load "/" reopens the saved active tab's page (shell/Shell.tsx), and that late move closes whatever the
+  // screen has just opened (the drawer, a window). A screen that asks for "/" gets home: the tabs an earlier
+  // screen left are forgotten as the new document starts, before the app reads them (the old document may
+  // still write them back while it unloads, so removing them from it is not enough).
+  if (path === '/') await forgetTabsOnNextLoad(page);
   await page.goto(path);
   await appLoaded(page);
 }

@@ -14,34 +14,39 @@ export async function phoneContext(browser: Browser, opts: { storageState?: stri
     locale: opts.locale ?? 'tr-TR',
     ...(opts.storageState ? { storageState: opts.storageState } : {}),
   });
-  // Linux WebKit (the CI runner) drops a `Secure` cookie set over http://localhost, whether the server or a
-  // fulfilled route sets it, so the session the login sets never reaches the next request. The live site is
-  // HTTPS, where Safari keeps it. On the test server the auth responses' cookies go straight into the context
-  // without the flag, before the page sees the response.
-  if (webkit) {
-    await ctx.route('**/auth/**', async (route) => {
-      const res = await route.fetch({ maxRedirects: 0 });
-      const all = res.headersArray();
-      const cookies = all.filter((h) => h.name.toLowerCase() === 'set-cookie').map((h) => h.value);
-      if (cookies.length === 0) return route.fulfill({ response: res });
-      for (const line of cookies) {
-        const [pair, ...attrs] = line.split(';').map((p) => p.trim());
-        const at = pair!.indexOf('=');
-        const name = pair!.slice(0, at);
-        const attr = (key: string) => attrs.find((a) => a.toLowerCase().startsWith(`${key}=`))?.slice(key.length + 1);
-        if (attr('max-age') === '0') {
-          await ctx.clearCookies({ name });
-          continue;
-        }
-        await ctx.addCookies([
-          { name, value: pair!.slice(at + 1), domain: new URL(route.request().url()).hostname, path: attr('path') ?? '/', httpOnly: true, secure: false, sameSite: 'Lax' },
-        ]);
-      }
-      const headers = Object.fromEntries(all.filter((h) => h.name.toLowerCase() !== 'set-cookie').map((h) => [h.name, h.value]));
-      return route.fulfill({ response: res, headers });
-    });
-  }
+  await keepSessionCookie(ctx);
   return ctx;
+}
+
+/**
+ * Linux WebKit (the CI runner) drops a `Secure` cookie set over http://localhost, whether the server or a
+ * fulfilled route sets it, so the session a login sets never reaches the next request. The live site is
+ * HTTPS, where Safari keeps it. On the phone-webkit project the auth responses' cookies go straight into the
+ * context without the flag, before the page sees the response. Every context a phone spec opens calls this.
+ */
+export async function keepSessionCookie(ctx: BrowserContext) {
+  if (test.info().project.name !== 'phone-webkit') return;
+  await ctx.route('**/auth/**', async (route) => {
+    const res = await route.fetch({ maxRedirects: 0 });
+    const all = res.headersArray();
+    const cookies = all.filter((h) => h.name.toLowerCase() === 'set-cookie').map((h) => h.value);
+    if (cookies.length === 0) return route.fulfill({ response: res });
+    for (const line of cookies) {
+      const [pair, ...attrs] = line.split(';').map((p) => p.trim());
+      const at = pair!.indexOf('=');
+      const name = pair!.slice(0, at);
+      const attr = (key: string) => attrs.find((a) => a.toLowerCase().startsWith(`${key}=`))?.slice(key.length + 1);
+      if (attr('max-age') === '0') {
+        await ctx.clearCookies({ name });
+        continue;
+      }
+      await ctx.addCookies([
+        { name, value: pair!.slice(at + 1), domain: new URL(route.request().url()).hostname, path: attr('path') ?? '/', httpOnly: true, secure: false, sameSite: 'Lax' },
+      ]);
+    }
+    const headers = Object.fromEntries(all.filter((h) => h.name.toLowerCase() !== 'set-cookie').map((h) => [h.name, h.value]));
+    return route.fulfill({ response: res, headers });
+  });
 }
 
 /** Signs in through the login form and waits for the app's main area (the sidebar is a drawer on a phone). */
@@ -89,8 +94,12 @@ export async function showSidebar(page: Page) {
   // The drawer's sidebar is in the page but hidden while closed: only a visible one counts.
   await sidebar.filter({ visible: true }).or(opener).first().waitFor();
   if (await sidebar.isVisible()) return;
-  await opener.click();
-  await expect(sidebar).toBeVisible();
+  // The drawer closes on every route change (shell/PhoneDrawer.tsx): a tap that lands while the app is still
+  // moving from '/' to its first page is undone, so tap again until it stays open.
+  await expect(async () => {
+    if (!(await sidebar.isVisible())) await opener.click();
+    await expect(sidebar).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 15_000 });
 }
 
 /** A touch swipe on `target` as Pointer Events (what ui/swipe.ts listens to): from `from` to `to` px offsets inside its box. */

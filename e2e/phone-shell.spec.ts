@@ -1,6 +1,6 @@
 import { devices, expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { anyRow, apiIn, createWatch, MEMBER, OWNER } from './helpers';
-import { phoneContext, phoneSignIn, showSidebar, swipe } from './phone-helpers';
+import { phoneContext, phoneSignIn, showSidebar, swipe, keepSessionCookie } from './phone-helpers';
 
 // Mobile web plan, Phase 1: the shell on a phone (Chromium emulating a Pixel 7, 412 px wide). The
 // project signs in as the owner of the run and works in its own teamspace; createWatch fails the
@@ -31,6 +31,7 @@ async function privatePage(title: string): Promise<string> {
 /** A signed-in desktop Chromium window of the given size (a mouse, no touch). */
 async function desktopWindow(browser: Browser, width: number, height: number) {
   const context = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width, height }, locale: 'tr-TR' });
+  await keepSessionCookie(context);
   const win = await context.newPage();
   watch(win, 'phone');
   await phoneSignIn(win, OWNER);
@@ -384,6 +385,7 @@ test('a new page discussion can be written and sent with the on-screen keyboard 
   const id = await privatePage(`Tartışılacak ${Date.now().toString(36)}`);
   // Share it with the member so a desktop browser can watch.
   const member = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  await keepSessionCookie(member);
   const watcher = await member.newPage();
   watch(watcher, 'phone');
   await phoneSignIn(watcher, MEMBER);

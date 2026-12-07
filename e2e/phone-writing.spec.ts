@@ -1,6 +1,6 @@
 import { devices, expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { anyRow, apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
-import { phoneContext, phoneSignIn, showSidebar, smallTargets } from './phone-helpers';
+import { phoneContext, phoneSignIn, showSidebar, smallTargets, keepSessionCookie } from './phone-helpers';
 
 // Mobile web plan, Phase 2: writing on a phone (Chromium emulating a Pixel 7, 412 px wide, touch).
 // The owner works on the phone; a member in a desktop window is the second peer who sees what the
@@ -42,6 +42,7 @@ test.beforeAll(async ({ browser }) => {
     .teamspace.id;
   // A mouse and a wide window, whatever device the project emulates.
   deskCtx = await browser.newContext({ ...devices['Desktop Chrome'], locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  await keepSessionCookie(deskCtx);
   desk = await deskCtx.newPage();
   watch(desk, 'desk');
   await signInViaUi(desk, MEMBER);

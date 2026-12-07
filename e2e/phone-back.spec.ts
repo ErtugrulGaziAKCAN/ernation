@@ -1,7 +1,7 @@
 import { devices, expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { seedViewsDb } from './database-fixtures';
 import { anyRow, apiIn, createWatch, OWNER } from './helpers';
-import { phoneContext, phoneSignIn } from './phone-helpers';
+import { phoneContext, phoneSignIn, keepSessionCookie } from './phone-helpers';
 
 // Mobile web plan, Task 4.5: on a phone the browser's / Android's Back closes the top overlay (the
 // drawer, a bottom sheet, a full-screen panel) like a native app. An open overlay owns one history
@@ -153,6 +153,7 @@ test('the row peek still closes with Back, and the comments over it close first'
 
 test('at desktop width no overlay adds a history entry', async ({ browser }) => {
   const context = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  await keepSessionCookie(context);
   const win = await context.newPage();
   watch(win, 'phone');
   await phoneSignIn(win, OWNER);
