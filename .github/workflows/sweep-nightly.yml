@@ -1,6 +1,6 @@
 name: UI sweep (full)
 # The app-wide UI sweep's full matrix: every screen × light/dark × tr/en ×
-# 1280×800, 1440×900, 1920×1080 (e2e/sweep). CI runs the reduced matrix on
+# 1280×800, 1440×900, 1920×1080 and the phones 390×844, 412×915 (e2e/sweep). CI runs the reduced matrix on
 # every push; this runs all of it nightly and on demand, in 6 shards like CI's
 # (every cell, every 6th screen: SWEEP_SLICE), merged into one summary page.
 on:

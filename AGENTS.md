@@ -40,7 +40,8 @@ npm run typecheck           # tsc for worker and web
 npm test -w worker -- room  # one worker suite by file name (here the page room: room.test.ts, room-schedule.test.ts)
 npm run build -w web        # the web bundle (wrangler also runs it before dev/deploy)
 npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
-npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html
+E2E_WEBKIT=1 npm run e2e -- --project=phone-webkit   # the phone specs on WebKit with iPhone emulation (CI job e2e-webkit; needs `npx playwright install webkit`)
+npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 desktop sizes and 2 phone sizes → e2e/.sweep/index.html
 npm run dev                 # wrangler dev for manual checks
 npm ci --prefix desktop     # the desktop shell has its own lockfile
 npm test --prefix desktop   # desktop unit tests (node --test)

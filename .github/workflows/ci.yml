@@ -107,8 +107,34 @@ jobs:
             e2e/.report
             e2e/.results
           retention-days: 7
+  # The phone specs (e2e/phone-*.spec.ts) once more on WebKit with iPhone emulation (project phone-webkit, E2E_WEBKIT=1):
+  # Safari's engine behaves differently from Chromium for keyboards, viewport units and touch. The setup chain still runs
+  # in Chromium, so both browsers install. Part of the required `e2e` check below.
+  e2e-webkit:
+    name: e2e (phone, WebKit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm run e2e -- --project=phone-webkit
+        env:
+          E2E_WEBKIT: '1'
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-report-webkit
+          path: |
+            e2e/.report
+            e2e/.results
+          retention-days: 7
   e2e:
-    needs: e2e-shard
+    needs: [e2e-shard, e2e-webkit]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -118,7 +144,8 @@ jobs:
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
-  # The app-wide UI sweep (e2e/sweep), reduced on every push: every screen × light/dark × tr/en at 1440×900.
+  # The app-wide UI sweep (e2e/sweep), reduced on every push: every screen × light/dark × tr/en at 1440×900, plus the
+  # phone cell light-tr-390x844 (touch, isMobile; desktop-only screens skip it, phone-only screens run only there).
   # 4 shards, each on its own runner with its own seeded local D1: every cell, every 4th screen (SWEEP_SLICE).
   # The full matrix (three sizes) runs nightly: .github/workflows/sweep-nightly.yml.
   sweep-shard:
