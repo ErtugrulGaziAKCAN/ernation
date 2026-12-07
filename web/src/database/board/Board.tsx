@@ -257,7 +257,8 @@ export function Board(props: {
     return { column: inside.dataset.group ?? '', index, ...(inside.dataset.lane !== undefined ? { swimlane: inside.dataset.lane } : {}) };
   };
   const startCardDrag = (e: PointerEvent<HTMLDivElement>, r: ListRow) => {
-    if (e.button !== 0 || !movable(r.id) || (e.target as HTMLElement).closest('a, input, [data-row-more]')) return;
+    // A finger on a card scrolls the board sideways (snapping column to column); it never drags the card.
+    if (e.pointerType === 'touch' || e.button !== 0 || !movable(r.id) || (e.target as HTMLElement).closest('a, input, [data-row-more]')) return;
     const key = entryKey(r);
     const box = e.currentTarget.getBoundingClientRect();
     const start = { x: e.clientX, y: e.clientY };
@@ -298,7 +299,7 @@ export function Board(props: {
   // Dragging a column by its header (`edit`): the view's manual order.
   const [colDrag, setColDrag] = useState<ColumnDrag | null>(null);
   const startColumnDrag = (e: PointerEvent<HTMLElement>, key: string) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === 'touch' || e.button !== 0) return;
     const start = e.clientX;
     let active = false;
     let index: number | null = null;

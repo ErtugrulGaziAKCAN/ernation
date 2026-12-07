@@ -424,9 +424,32 @@
   color: var(--text-secondary);
   font-size: var(--ui-small);
 }
-@media (max-width: 600px) {
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* One column fills most of the screen and snaps into place; the next one peeks in at the edge. */
+  .board-scroll {
+    scroll-snap-type: x mandatory;
+    scroll-padding-inline: var(--phone-page-padding);
+    overscroll-behavior-x: contain;
+  }
+  .board .board-col-head,
+  .board .board-cell {
+    flex: 0 0 var(--phone-board-column);
+    width: var(--phone-board-column);
+    scroll-snap-align: start;
+  }
+  .board-hidden,
+  .board-truncated {
+    scroll-snap-align: start;
+  }
+  /* The list's row: properties under the title. */
   .db-list-row {
     flex-wrap: wrap;
+    min-height: var(--touch-target);
+  }
+  .db-list-open {
+    min-height: var(--touch-target);
   }
   .db-list-props {
     max-width: 100%;

@@ -12,7 +12,6 @@ const REPO = new URL('../../', import.meta.url);
 const LEGACY: Record<string, number[]> = {
   'app.css': [900],
   'settings/settings.css': [720],
-  'database/board/board.css': [600],
   'database/peek/peek.css': [900],
 };
 

@@ -103,6 +103,7 @@
   --phone-title-size: 30px;
   --phone-title-line: 38px;
   --phone-input-size: 16px;
+  --phone-board-column: 85vw;
   --touch-target: 44px;
   --drawer-width: min(86vw, 340px);
   --sheet-radius: 12px;
