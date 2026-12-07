@@ -366,5 +366,16 @@
     width: var(--touch-target);
     height: var(--touch-target);
   }
+  /* The composer and the floating thread are docked to the screen's width above the keyboard (editor.css, data-float). */
+  [data-float='composer'] .ern-text-composer,
+  [data-float='composer'] .bn-thread,
+  [data-float='thread'] .ern-thread,
+  [data-float='thread'] .bn-thread {
+    width: 100% !important;
+    max-width: none !important;
+    box-sizing: border-box;
+    box-shadow: none;
+    border-radius: inherit;
+  }
 }
 

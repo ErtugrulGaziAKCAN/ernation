@@ -1506,4 +1506,126 @@
   .ern-editor .bn-block-column {
     padding: 0;
   }
+  /* Menus and boxes that open at the caret take the lower part of the screen, on the keyboard bar: a sheet that can never fall off the edge.
+     !important beats Floating UI's inline position and transform; the selection toolbar and the side menu stay where BlockNote puts them. */
+  [data-float='suggestion'],
+  [data-float='composer'],
+  [data-float='thread'],
+  [data-float='link'] {
+    --float-max-height: min(50dvh, calc(var(--vv-height, 100dvh) - 120px));
+    position: fixed !important;
+    inset: auto 0 calc(var(--kb-inset) + var(--kb-bar-height)) 0 !important;
+    transform: none !important;
+    width: auto !important;
+    max-height: var(--float-max-height);
+    overflow-y: auto;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+    background: var(--menu-bg);
+    box-shadow: var(--shadow-menu);
+  }
+  [data-float='suggestion'] .ern-slash-menu,
+  [data-float='suggestion'] .bn-suggestion-menu {
+    width: 100%;
+    max-height: var(--float-max-height) !important;
+    border-radius: inherit;
+    box-shadow: none;
+  }
+  /* The ":" emoji picker (a virtualised grid whose sizes are inline variables): as wide as the screen, 44 px rows, 9 columns of 43 px. */
+  [data-float='suggestion'] .bn-frimousse-picker {
+    --frimousse-row-height: var(--touch-target) !important;
+    --frimousse-viewport-width: 100vw !important;
+    --frimousse-viewport-height: calc(var(--float-max-height) - 8px) !important;
+    width: 100%;
+  }
+  [data-float='suggestion'] .bn-frimousse-emoji {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+    height: var(--touch-target);
+  }
+  /* The link and date forms in a sheet: room at the edges, 44 px fields and buttons. */
+  .ern-link-form,
+  .ern-date-form {
+    padding: 8px 16px;
+    gap: 8px;
+  }
+  .ern-link-form .text-input,
+  .ern-date-form .text-input,
+  .ern-link-form button,
+  .ern-date-form button {
+    min-height: var(--touch-target);
+  }
+  .ern-link-form .text-input,
+  .ern-date-form .text-input {
+    flex: 1;
+    min-width: 0;
+  }
+  .ern-link-form button,
+  .ern-date-form button {
+    flex: none;
+    min-width: var(--touch-target);
+    padding: 0 12px;
+  }
+  /* The gutter is the page padding (16 px): the handle lies in it; the "+" would be off screen, and the keyboard bar has one. */
+  .ern-editor.bn-mantine .bn-side-menu .ern-side-add {
+    display: none;
+  }
+  /* The formatting bar on the on-screen keyboard's top edge (KeyboardBar.tsx; --kb-inset: ui/visual-viewport.ts). */
+  .kb-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--kb-inset);
+    z-index: 1400;
+    display: flex;
+    align-items: center;
+    height: calc(var(--kb-bar-height) + env(safe-area-inset-bottom));
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    background: var(--menu-bg);
+    box-shadow: var(--shadow-menu);
+    scrollbar-width: none;
+  }
+  .kb-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .kb-button {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: var(--touch-target);
+    height: var(--kb-bar-height);
+    border-radius: var(--radius-control);
+    color: var(--icon-secondary);
+    touch-action: manipulation;
+  }
+  .kb-button[aria-pressed='true'] {
+    background: var(--button-hover);
+    color: var(--text);
+  }
+  .kb-button:disabled {
+    opacity: 0.4;
+  }
+}
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  /* Tools a pointer reveals by hovering a block are always there; the media frame's drag handles need a pointer. */
+  .ern-editor .ern-code-tool,
+  .ern-editor .ern-media-expand,
+  .ern-editor .ern-button-gear {
+    opacity: 1;
+  }
+  .ern-editor .ern-resize-handle {
+    display: none;
+  }
+  /* The block handle starts a drag after a long press: no callout or text selection on it (touch-action keeps the page scrollable). */
+  .ern-editor.bn-mantine .bn-side-menu .ern-side-handle {
+    min-height: var(--touch-target);
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
 }

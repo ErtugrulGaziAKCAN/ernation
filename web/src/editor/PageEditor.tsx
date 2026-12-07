@@ -17,6 +17,7 @@ import {
   useCreateBlockNote,
 } from '@blocknote/react';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { TextSelection } from 'prosemirror-state';
 import { api, type PageDetail, type TreePage } from '../api';
 import { bodyCommentTarget, selectBlockText, startTextComment } from '../comments/anchors';
 import { BlockComments, type BlockCommentsOpen } from '../comments/BlockComments';
@@ -52,13 +53,15 @@ import { allowReload, markUnsynced } from '../page/unsynced';
 import { acquireRoom, openFresh, releaseRoom, setRoomsOwner } from './live-rooms';
 import { noteStaleReload, shouldReloadForStale } from './room-epoch';
 import type { Room } from './room';
-import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
+import { FLOATING_LAYER, floatingLayer, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
+import { KeyboardBar } from './KeyboardBar';
 import { LegacyCopyNotice } from './LegacyCopyView';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
 import { panelUploads, uploadFile } from './uploads';
 import { toast } from '../ui/toast';
+import { useIsPhone } from '../ui/viewport';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
 // room types into one Yjs document; other people's cursors show their name while they are
@@ -83,6 +86,12 @@ import { toast } from '../ui/toast';
 // Plan 6 Task 5 adds what is not on the text (comments/PageComments.tsx): the comments panel, the
 // page discussion, property comments and the margin threads; the floating thread is not used while
 // the panel is open or the threads sit in the margin (they show the selected thread there).
+
+// Each floating element names its kind (data-float): the phone rules dock some above the keyboard (editor.css).
+const LINK_LAYER = floatingLayer('link');
+const SIDE_LAYER = floatingLayer('side');
+const COMPOSER_LAYER = floatingLayer('composer');
+const THREAD_LAYER = floatingLayer('thread');
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -270,6 +279,9 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
     [room, locale, threadStore],
   );
   created.current = editor as unknown as AnyEditor;
+  // On a phone the keyboard bar replaces the selection toolbar (which collides with the native selection callout) while the body is editable.
+  const phone = useIsPhone();
+  const live = editable && synced && !state.room.ended;
   const historyOpen = useHistoryOpen(pageId) && historyAllowed(state) && synced;
   const commentsPanelOpen = useCommentsOpen(pageId);
   const commentsInMargin = useCommentPage(pageId).margin;
@@ -283,6 +295,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
     });
   }, [editor]);
 
+  const menuSelection = useRef<{ from: number; to: number } | null>(null);
   // What the menus and shortcuts open: the pickers and menus drawn below.
   useEffect(() => {
     const ed = editor as unknown as AnyEditor;
@@ -294,7 +307,16 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
       openLinkedView: (blockId, anchor) => setPopup({ kind: 'linkedView', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
       openBlockMenu: (blockId, anchor) => setPopup({ kind: 'blockMenu', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
       openDatePicker: () => setPopup({ kind: 'date', anchor: caretRect(ed) }),
-      openToolbarMenu: (menu) => setPopup(menu),
+      openToolbarMenu: (menu) => {
+        const { from, to } = ed.prosemirrorState.selection;
+        menuSelection.current = from === to ? null : { from, to };
+        setPopup(menu);
+      },
+      restoreSelection: () => {
+        const r = menuSelection.current;
+        menuSelection.current = null;
+        if (r && r.to <= ed.prosemirrorState.doc.content.size) ed.prosemirrorView.dispatch(ed.prosemirrorState.tr.setSelection(TextSelection.create(ed.prosemirrorState.doc, r.from, r.to)));
+      },
       openPastedUrl: (pasted) => setPopup({ kind: 'paste', pasted, anchor: caretRect(ed), pageId: pageIdOfUrl(pasted.url, location.origin) }),
       comments: {
         can: () => canCommentNow.current,
@@ -356,7 +378,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
       <EditorPageContext.Provider value={pageId}>
         <BlockNoteView
           editor={editor}
-          editable={editable && synced && !state.room.ended}
+          editable={live}
           theme={theme}
           className="ern-editor"
           slashMenu={false}
@@ -370,18 +392,19 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           <SlashMenu />
           <MentionMenus />
           <EmojiPickerController triggerCharacter=":" floatingUIOptions={SUGGESTION_LAYER} />
-          <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
-          <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
-          <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
+          {!(phone && live) && <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />}
+          <LinkToolbarController floatingUIOptions={LINK_LAYER} />
+          <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={SIDE_LAYER} />
           <ComponentsContext.Provider value={commentComponents}>
-            {canComment && <TextComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
-            {floatingThread && <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />}
+            {canComment && <TextComposerController floatingComposer={TextComposer} floatingUIOptions={COMPOSER_LAYER} />}
+            {floatingThread && <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={THREAD_LAYER} />}
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
             <PageComments pageId={pageId} editor={editor as unknown as AnyEditor} body={body} frame={frame} detail={detail} synced={synced} />
           </ComponentsContext.Provider>
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
+        {phone && live && <KeyboardBar editor={editor as unknown as AnyEditor} />}
         <ConversionStatus />
         <MediaPanel editor={editor as unknown as AnyEditor} />
         {historyOpen && <HistoryPanel editor={editor as unknown as AnyEditor} onClose={() => closeHistory(pageId)} />}

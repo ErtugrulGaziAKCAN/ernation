@@ -902,6 +902,8 @@ export const tr = {
       turnInto: 'Dönüştür',
       copyLink: 'Bloğa bağlantı kopyala',
       moveTo: 'Taşı',
+      moveUp: 'Yukarı taşı',
+      moveDown: 'Aşağı taşı',
       color: 'Renk',
       textColors: 'Metin rengi',
       backgrounds: 'Arka plan rengi',
@@ -1990,6 +1992,11 @@ export const tr = {
     closeMenu: 'Menüyü kapat',
     openMenuUnread: (n: number) => `Menüyü aç, ${n} okunmamış`,
     close: 'Kapat',
+    keyboardBar: 'Biçimlendirme',
+    done: 'Bitti',
+    indent: 'Girintile',
+    outdent: 'Girintiyi azalt',
+    mention: 'Bahset',
   },
 };
 

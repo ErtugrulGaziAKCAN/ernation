@@ -1,6 +1,6 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
-import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MessageSquare, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MessageSquare, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { errorText } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
@@ -11,8 +11,10 @@ import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { normalizeForSearch } from '@ernation/shared';
 import { useT, type Messages } from '../i18n';
 import { menuMove } from '../ui/menu-keys';
+import { isPhone, useIsTouch } from '../ui/viewport';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
 import {
+  canMoveBlock,
   canTurnInto,
   COLORS,
   copyBlockLink,
@@ -21,6 +23,7 @@ import {
   editorHost,
   focusTextLater,
   isRefDatabase,
+  moveBlockBy,
   setBlockColor,
   turnTableIntoDatabase,
   TURN_INTO,
@@ -161,7 +164,11 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const platform = currentPlatform();
   const [query, setQuery] = useState('');
   const [sub, setSub] = useState<{ kind: 'turnInto' | 'color'; anchor: HTMLElement } | null>(null);
+  // On touch a block cannot be dragged reliably: the menu moves it up and down instead.
+  const touch = useIsTouch() || isPhone();
   const searchRef = useRef<HTMLInputElement>(null);
+  // A phone has no keyboard shortcuts to show.
+  const key = (label: string) => (touch ? undefined : label);
   const listRef = useRef<HTMLDivElement>(null);
   // Every hook runs above: a collaborator may delete the block while its menu is open.
   // Drawn from the document as it is now; every action reads it again when it runs.
@@ -177,11 +184,11 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   if (!block) return null;
   const host = editorHost(editor);
   const actions: Action[] = [
-      { key: 'delete', label: t.delete, icon: <Trash2 size={16} />, hint: DELETE_KEY, run: () => deleteBlock(editor, blockId) },
-      { key: 'duplicate', label: t.duplicate, icon: <Copy size={16} />, hint: shortcutLabel(platform, { mod: true, key: 'D' }), run: () => void duplicateBlock(editor, blockId) },
-      { key: 'copyLink', label: t.copyLink, icon: <Link size={16} />, hint: shortcutLabel(platform, { alt: true, shift: true, key: 'L' }), run: () => void copyBlockLink(editor, blockId) },
+      { key: 'delete', label: t.delete, icon: <Trash2 size={16} />, hint: key(DELETE_KEY), run: () => deleteBlock(editor, blockId) },
+      { key: 'duplicate', label: t.duplicate, icon: <Copy size={16} />, hint: key(shortcutLabel(platform, { mod: true, key: 'D' })), run: () => void duplicateBlock(editor, blockId) },
+      { key: 'copyLink', label: t.copyLink, icon: <Link size={16} />, hint: key(shortcutLabel(platform, { alt: true, shift: true, key: 'L' })), run: () => void copyBlockLink(editor, blockId) },
     ...(editor.isEditable && host
-        ? [{ key: 'moveTo', label: t.moveTo, icon: <CornerUpRight size={16} />, hint: shortcutLabel(platform, { mod: true, shift: true, key: 'P' }), run: () => host.openMove(blockId, anchor instanceof HTMLElement ? anchor : null) }]
+        ? [{ key: 'moveTo', label: t.moveTo, icon: <CornerUpRight size={16} />, hint: key(shortcutLabel(platform, { mod: true, shift: true, key: 'P' })), run: () => host.openMove(blockId, anchor instanceof HTMLElement ? anchor : null) }]
         : []),
   ];
   // Database conversions (Plan 5 Task 10): a table into a database, an inline database into a full
@@ -195,7 +202,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
       : [];
   // "Yorum" (Plan 6 Task 4): also for a reader who may comment but not edit.
   const comment: Action | null = host?.comments?.can()
-    ? { key: 'comment', label: m.comments.comment, icon: <MessageSquare size={16} />, hint: shortcutLabel(platform, { mod: true, shift: true, key: 'M' }), run: () => host.comments!.onBlock(blockId) }
+    ? { key: 'comment', label: m.comments.comment, icon: <MessageSquare size={16} />, hint: key(shortcutLabel(platform, { mod: true, shift: true, key: 'M' })), run: () => host.comments!.onBlock(blockId) }
     : null;
   const turnable = canTurnInto(block);
   const colorful = hasColors(editor, block);
@@ -242,7 +249,8 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
       <div className="ern-block-menu-search">
         <input
           ref={searchRef}
-          autoFocus
+          // On touch, focusing the search would raise the on-screen keyboard over the sheet.
+          autoFocus={!touch}
           className="text-input"
           aria-label={t.search}
           placeholder={t.search}
@@ -270,7 +278,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
         )
       ) : (
         <>
-          {editable && <MenuItem icon={<Trash2 size={16} />} label={t.delete} hint={DELETE_KEY} onSelect={done(actions[0]!.run)} />}
+          {editable && <MenuItem icon={<Trash2 size={16} />} label={t.delete} hint={key(DELETE_KEY)} onSelect={done(actions[0]!.run)} />}
           {editable && <MenuItem icon={<Copy size={16} />} label={t.duplicate} hint={actions[1]!.hint} onSelect={done(actions[1]!.run)} />}
           {editable && turnable && (
             <SubmenuItem icon={<Repeat2 size={16} />} label={t.turnInto} open={sub?.kind === 'turnInto'} onOpen={(el) => setSub({ kind: 'turnInto', anchor: el })} />
@@ -280,6 +288,12 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
           ))}
           {comment && <MenuItem icon={comment.icon} label={comment.label} hint={comment.hint} onSelect={done(comment.run)} />}
           <MenuItem icon={<Link size={16} />} label={t.copyLink} hint={actions[2]!.hint} onSelect={done(actions[2]!.run)} />
+          {editable && touch && (
+            <>
+              <MenuItem icon={<ArrowUp size={16} />} label={t.moveUp} disabled={!canMoveBlock(editor, blockId, 'up')} onSelect={done(() => moveBlockBy(editor, blockId, 'up'))} />
+              <MenuItem icon={<ArrowDown size={16} />} label={t.moveDown} disabled={!canMoveBlock(editor, blockId, 'down')} onSelect={done(() => moveBlockBy(editor, blockId, 'down'))} />
+            </>
+          )}
           {actions[3] && <MenuItem icon={<CornerUpRight size={16} />} label={t.moveTo} hint={actions[3].hint} onSelect={() => (onClose(), actions[3]!.run())} />}
           {editable && colorful && (
             <>

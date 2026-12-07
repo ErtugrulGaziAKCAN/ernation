@@ -37,6 +37,8 @@ export type EditorHost = {
   openDatePicker(): void;
   /** The selection toolbar's Dönüştür / Bağlantı / Renk menus. */
   openToolbarMenu(menu: ToolbarMenu): void;
+  /** Puts back the text selection a toolbar menu was opened on (touch browsers collapse it when the menu takes the focus). */
+  restoreSelection?(): void;
   /** The menu after a bare web address was pasted. */
   openPastedUrl(pasted: PastedUrl): void;
   /** Comments (Plan 6 Task 4): the entry points of the toolbar, the block menu, the media toolbar and ⌘⇧M. */
@@ -104,6 +106,19 @@ export function blockText(block: Block): string {
 /** A copy of blocks without their ids (BlockNote gives the copies new ones). */
 function withoutIds(blocks: Block[]): Omit<Block, 'id'>[] {
   return blocks.map(({ id: _id, children, ...rest }) => ({ ...rest, children: withoutIds(children) as Block[] }));
+}
+
+/** Whether the block has a neighbour to move past: not the first block of the page for "up", not the last for "down". */
+export function canMoveBlock(editor: AnyEditor, id: string, direction: 'up' | 'down'): boolean {
+  return !!(direction === 'up' ? editor.getPrevBlock(id) : editor.getNextBlock(id));
+}
+
+/** "Yukarı taşı" / "Aşağı taşı" (the block menu on touch, where a block cannot be dragged reliably): BlockNote's own move, so other people see an ordinary edit. */
+export function moveBlockBy(editor: AnyEditor, id: string, direction: 'up' | 'down') {
+  if (!editor.getBlock(id) || !canMoveBlock(editor, id, direction)) return;
+  editor.setTextCursorPosition(id);
+  if (direction === 'up') editor.moveBlocksUp();
+  else editor.moveBlocksDown();
 }
 
 export function deleteBlock(editor: AnyEditor, id: string) {

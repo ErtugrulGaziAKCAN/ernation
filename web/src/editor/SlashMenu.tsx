@@ -12,19 +12,32 @@ import { filterSlash, readSlashUse, recordSlashUse, slashItems, type SlashItem }
 // list draws the "@" and "[[" menus (mention-menus.tsx).
 
 /**
- * BlockNote's floating menus and toolbars are layers like our popovers (`data-layer`, ui/layers.ts):
- * they open over the text on purpose, and a popover opened from one stays on top of it.
+ * The kind of a floating element of the editor, written as `data-float` on it: the phone rules
+ * (editor.css) dock the ones that take the lower part of the screen above the keyboard (the menus a
+ * typed character opens, the link toolbar, the comment composer and thread) and leave the side menu
+ * and the selection toolbar where BlockNote puts them.
  */
-export const FLOATING_LAYER = { elementProps: { 'data-layer': '' } as HTMLAttributes<HTMLDivElement> };
+export type FloatKind = 'suggestion' | 'toolbar' | 'link' | 'side' | 'composer' | 'thread';
 
 /**
- * The menus a typed character opens ("/", "@", "[[", ":"): shown in full at once. Floating UI
+ * BlockNote's floating menus and toolbars are layers like our popovers (`data-layer`, ui/layers.ts):
+ * they open over the text on purpose, and a popover opened from one stays on top of it.
+ *
+ * `instant`: the menus a typed character opens ("/", "@", "[[", ":") are shown in full at once. Floating UI
  * otherwise draws them transparent and fades them in from the next animation frame; a page that
  * gets no frame then (a background tab or window, a main thread busy right after the body took the
  * focus) left the "/" typed as text with no menu to see, and only the next "/" showed one (Plan 6
  * Task 13, the smoke's finding 5). Notion's menus appear at once too.
  */
-export const SUGGESTION_LAYER = { ...FLOATING_LAYER, useTransitionStylesProps: { initial: {}, duration: 0 } };
+export function floatingLayer(kind: FloatKind, opts: { instant?: boolean } = {}) {
+  return {
+    elementProps: { 'data-layer': '', 'data-float': kind } as HTMLAttributes<HTMLDivElement>,
+    ...(opts.instant ? { useTransitionStylesProps: { initial: {}, duration: 0 } } : {}),
+  };
+}
+
+export const FLOATING_LAYER = floatingLayer('toolbar');
+export const SUGGESTION_LAYER = floatingLayer('suggestion', { instant: true }) as ReturnType<typeof floatingLayer> & { useTransitionStylesProps: { initial: {}; duration: number } };
 
 /** A row of a suggestion menu: its heading when it starts a group, and what it does. */
 export type MenuEntry = {

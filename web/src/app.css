@@ -1758,6 +1758,21 @@ body.resizing {
   .menu-item {
     min-height: var(--touch-target);
   }
+  /* 44 px hit areas (WCAG 2.5.5 and the platform guidelines): the glyph stays 16–18 px, the box grows. */
+  .icon-button,
+  .row-button,
+  .workspace-button,
+  .crumb,
+  .page-control,
+  .cover-button,
+  .collapse-button {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+  }
+  .page-controls {
+    height: auto;
+    flex-wrap: wrap;
+  }
   /* Overrides the 900 px rule above. */
   .page-frame {
     padding: 0 var(--phone-page-padding);
@@ -1865,6 +1880,19 @@ body.resizing {
   .main:has(> .comments-panel) .page-scroll {
     margin-right: 0;
   }
+  /* Pickers in a sheet are as wide as the screen: the emoji and icon grid is fluid, the cells are 44 px tall. */
+  .emoji-grid {
+    grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  }
+  .emoji-cell,
+  .icon-cell {
+    width: auto;
+    height: var(--touch-target);
+  }
+  /* While the keyboard bar shows, the last line can scroll above it and the keyboard. */
+  .main:has(.kb-bar) .page-scroll {
+    padding-bottom: calc(var(--kb-bar-height) + var(--kb-inset));
+  }
 }
 
 /* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
@@ -1882,5 +1910,40 @@ body.resizing {
   .modal-body,
   .comments-panel-list {
     overscroll-behavior: contain;
+  }
+  /* What a pointer reveals by hovering is always there; what needs a pointer (the sidebar's resize and peek edges) is not. */
+  .collapse-button,
+  .cover-controls,
+  .page-controls {
+    opacity: 1;
+  }
+  .tab-close,
+  .page-row:hover .row-icon-glyph,
+  .teamspace-row:hover .row-icon-glyph {
+    visibility: visible;
+  }
+  .row-actions {
+    display: flex;
+  }
+  .sidebar-resize,
+  .sidebar-peek-edge {
+    display: none;
+  }
+  /* The disclosure chevron sits beside the page icon instead of replacing it on hover. */
+  .page-row .row-icon,
+  .teamspace-row .row-icon {
+    width: auto;
+    gap: 2px;
+  }
+  .page-row .row-chevron,
+  .teamspace-row .row-chevron {
+    position: static;
+    display: flex;
+    flex: none;
+    /* A 44 px hit area on a 24 px layout box: the side margins let it overlap the icon beside it. */
+    width: var(--touch-target);
+    height: var(--touch-target);
+    margin: 0 -10px;
+    order: -1;
   }
 }

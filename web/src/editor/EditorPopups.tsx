@@ -8,6 +8,7 @@ import { useTree } from '../shell/tree-store';
 import { MenuItem, Popover, type Anchor } from '../ui/Popover';
 import {
   applyTextColor,
+  editorHost,
   COLORS,
   conversionNow,
   insertLinkedView,
@@ -82,6 +83,7 @@ function TextColorMenu({ editor, anchor, m, onClose }: { editor: AnyEditor; anch
   const pick = (c: TextColor) => {
     onClose();
     editor.focus();
+    editorHost(editor)?.restoreSelection?.();
     applyTextColor(editor, c);
   };
   const name = (c: TextColor) =>
@@ -128,6 +130,7 @@ function LinkEditor({ editor, anchor, m, onClose }: { editor: AnyEditor; anchor:
     const v = url.trim();
     onClose();
     editor.focus();
+    editorHost(editor)?.restoreSelection?.();
     const href = linkHref(v);
     if (href) editor.createLink(href);
   };

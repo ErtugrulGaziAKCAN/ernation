@@ -260,3 +260,14 @@
   justify-content: center;
   color: var(--icon-secondary);
 }
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  .inbox-actions {
+    display: flex;
+  }
+  .inbox-time {
+    visibility: hidden;
+  }
+}

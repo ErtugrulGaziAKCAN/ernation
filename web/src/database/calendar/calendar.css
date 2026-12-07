@@ -314,3 +314,11 @@
   font-size: var(--ui-small);
   text-align: left;
 }
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  .cal-add {
+    opacity: 1;
+  }
+}
