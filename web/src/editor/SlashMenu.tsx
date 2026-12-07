@@ -8,7 +8,7 @@ import { filterSlash, readSlashUse, recordSlashUse, slashItems, type SlashItem }
 // in the gutter) lists the blocks and actions in groups with headings; each row is 46 px with
 // an icon box, the title and a gray line; typing filters (slash-items.ts); "Sonuç yok" when
 // nothing matches. The list is BlockNote's suggestion menu, so the caret stays in the text:
-// ↑/↓ move the highlighted row (aria-activedescendant), Enter picks it, Esc closes. The same
+// ↑/↓ move the highlighted row (aria-activedescendant), Enter or Tab picks it, Esc closes. The same
 // list draws the "@" and "[[" menus (mention-menus.tsx).
 
 /**
@@ -58,9 +58,37 @@ function SlashIcon({ item }: { item: SlashItem }) {
   return <Icon size={20} strokeWidth={1.6} aria-hidden />;
 }
 
+/**
+ * Tab picks the highlighted row, as Enter does (BlockNote's menus know Enter only): without it,
+ * Tab went on to the editor, which nested the block or, in a comment box, moved the focus away
+ * with the menu still open. It listens where BlockNote's own menu keys do, on the editor before
+ * ProseMirror; with no row (or Shift, a modifier, an IME composition) Tab keeps its usual job.
+ */
+function usePickOnTab(items: MenuEntry[], selectedIndex: number | undefined, onItemClick: ((item: MenuEntry) => void) | undefined) {
+  const editor = useBlockNoteEditor();
+  const latest = useRef({ items, selectedIndex, onItemClick });
+  latest.current = { items, selectedIndex, onItemClick };
+  useEffect(() => {
+    const el = editor.domElement;
+    if (!el) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+      const { items: rows, selectedIndex: at, onItemClick: pick } = latest.current;
+      const item = at === undefined ? undefined : rows[at];
+      if (!item || !pick) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      pick(item);
+    };
+    el.addEventListener('keydown', onKey, true);
+    return () => el.removeEventListener('keydown', onKey, true);
+  }, [editor]);
+}
+
 /** The suggestion list: grouped rows, the highlighted one scrolled into view. */
 export function SuggestionList({ items, selectedIndex, onItemClick, label, empty }: SuggestionMenuProps<MenuEntry> & { label: string; empty: string }) {
   const list = useRef<HTMLDivElement>(null);
+  usePickOnTab(items, selectedIndex, onItemClick);
   useEffect(() => {
     const row = list.current?.querySelector(`#bn-suggestion-menu-item-${selectedIndex}`);
     row?.scrollIntoView({ block: 'nearest' });

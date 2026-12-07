@@ -82,7 +82,7 @@ async function open(page: Page, id: string) {
   await page.goto(`/p/${id}`);
   await expect(editorOf(page)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
 }
-type Wire = { id: string; resolved: boolean; metadata: Record<string, unknown>; comments: { id: string; userId: string; body?: unknown; reactions: { emoji: string; userIds: string[] }[]; metadata: { author: { name: string } } }[]; quote?: string };
+type Wire = { id: string; resolved: boolean; metadata: Record<string, unknown>; comments: { id: string; userId: string; createdAt: string; body?: unknown; reactions: { emoji: string; userIds: string[] }[]; metadata: { author: { name: string } } }[]; quote?: string };
 /** A thread as the server keeps it (GET /api/pages/:id/threads/:t). */
 const threadOf = (page: Page, pageId: string, threadId: string) => apiIn<{ thread: Wire }>(page, 'GET', `/api/pages/${pageId}/threads/${threadId}`).then((r) => r.thread);
 /** The thread whose commented text holds `text` (another person's cursor inside the text splits its marks). */
@@ -235,6 +235,10 @@ test('reply, react 👍, resolve; re-open from the thread menu', async () => {
   await member.keyboard.press('Enter');
   await expect(thread).toContainText('Tamam, yarın bakarım');
   await expect.poll(async () => (await threadOf(owner, main, first)).comments.length).toBe(2);
+  // Each comment shows its time of day next to its date ("7 Ara 14:05").
+  const sent = (await threadOf(owner, main, first)).comments[1]!.createdAt;
+  const hhmm = new Intl.DateTimeFormat('tr', { hour: 'numeric', minute: '2-digit' }).format(new Date(sent));
+  await expect(thread.locator('.bn-thread-comment', { hasText: 'Tamam, yarın bakarım' })).toContainText(hhmm);
   // 👍 on the owner's comment (BlockNote's reaction picker).
   const ownerComment = thread.locator('.bn-thread-comment', { hasText: 'Bu kısmı netleştirelim' });
   await ownerComment.hover();
@@ -311,8 +315,11 @@ test('@ in a comment lists people; the sent comment shows the mention chip', asy
   await expect(menu.getByRole('option', { name: MEMBER.name, exact: true })).toBeVisible();
   // People and pages only in a comment: no dates.
   await expect(menu.getByRole('option', { name: 'Bugün' })).toHaveCount(0);
-  await menu.getByRole('option', { name: MEMBER.name, exact: true }).click();
+  // Tab picks the highlighted person, as Enter does (focus stays in the box).
+  await expect(menu.getByRole('option', { name: MEMBER.name, exact: true })).toHaveAttribute('aria-selected', 'true');
+  await owner.keyboard.press('Tab');
   await expect(box.getByTestId('mention')).toContainText(MEMBER.name);
+  await expect(box).toBeFocused();
   await owner.keyboard.type('bakar mısın?');
   await owner.keyboard.press('Enter');
   await expect(composer(owner)).toHaveCount(0);
