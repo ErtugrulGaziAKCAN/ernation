@@ -50,7 +50,7 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
   };
 
   return (
-    <Popover anchor={anchor} onClose={onClose} placement="right-start" width={414} label={m.trash.title} className="trash-panel">
+    <Popover anchor={anchor} onClose={onClose} placement="right-start" width={414} label={m.trash.title} sheet="full" className="trash-panel">
       <input autoFocus className="text-input" placeholder={m.trash.filter} aria-label={m.trash.filter} value={q} onChange={(e) => setQ(e.target.value)} />
       <div className="trash-list">
         {error && <div className="menu-empty">{error}</div>}

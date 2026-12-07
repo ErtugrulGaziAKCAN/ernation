@@ -1,5 +1,5 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { apiIn, createWatch, OWNER } from './helpers';
+import { devices, expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { anyRow, apiIn, createWatch, OWNER } from './helpers';
 import { phoneContext, phoneSignIn, showSidebar, swipe } from './phone-helpers';
 
 // Mobile web plan, Phase 1: the shell on a phone (Chromium emulating a Pixel 7, 412 px wide). The
@@ -13,6 +13,7 @@ test.describe.configure({ mode: 'serial' });
 let ctx: BrowserContext;
 let page: Page;
 let ts = '';
+let meId = '';
 
 async function newPage(title: string): Promise<string> {
   return (
@@ -23,12 +24,26 @@ async function newPage(title: string): Promise<string> {
   ).page.id;
 }
 
+async function privatePage(title: string): Promise<string> {
+  return (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'private', id: meId }, title })).page.id;
+}
+
+/** A signed-in desktop Chromium window of the given size (a mouse, no touch). */
+async function desktopWindow(browser: Browser, width: number, height: number) {
+  const context = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width, height }, locale: 'tr-TR' });
+  const win = await context.newPage();
+  watch(win, 'phone');
+  await phoneSignIn(win, OWNER);
+  return { context, win };
+}
+
 test.beforeAll(async ({ browser }) => {
   test.setTimeout(120_000);
   ctx = await phoneContext(browser);
   page = await ctx.newPage();
   watch(page, 'phone');
   await phoneSignIn(page, OWNER);
+  meId = (await apiIn<{ user: { id: string } }>(page, 'GET', '/auth/me')).user.id;
   ts = (await apiIn<{ teamspace: { id: string } }>(page, 'POST', '/api/teamspaces', { name: `Telefon Ekibi ${Date.now().toString(36)}`, access: 'closed' }))
     .teamspace.id;
 });
@@ -120,4 +135,89 @@ test('quick find opens full screen and a result opens the page', async () => {
   await dialog.locator('.search-item', { hasText: `${word} aranan sayfa` }).click();
   await expect(page).toHaveURL(new RegExp(`/p/${id}`));
   await expect(dialog).toHaveCount(0);
+});
+
+test('at 412 px the sidebar is hidden and ☰ opens it as a drawer', async () => {
+  await page.goto('/');
+  const sidebar = page.getByTestId('sidebar');
+  const opener = page.getByTestId('drawer-button');
+  await expect(opener).toBeVisible();
+  await expect(sidebar).toBeHidden();
+  await expect(page.getByRole('tablist', { name: 'Sekmeler' })).toHaveCount(0);
+  await opener.click();
+  await expect(sidebar).toBeVisible();
+  await expect(page.locator('.drawer')).toHaveAttribute('role', 'dialog');
+  await expect(page.getByTestId('main')).toHaveAttribute('inert', '');
+  // After its slide-in: at the left edge, 86 % of the screen but at most 340 px wide.
+  await expect.poll(async () => Math.round((await page.locator('.drawer').boundingBox())!.x)).toBe(0);
+  expect(Math.round((await page.locator('.drawer').boundingBox())!.width)).toBe(Math.min(Math.round(412 * 0.86), 340));
+});
+
+test('Escape closes the drawer and focus returns to ☰; the closed drawer is inert', async () => {
+  await page.goto('/');
+  const opener = page.getByTestId('drawer-button');
+  await opener.click();
+  await expect(page.getByTestId('sidebar')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('sidebar')).toBeHidden();
+  await expect(opener).toBeFocused();
+  await expect(page.locator('.drawer')).toHaveAttribute('inert', '');
+  await expect(page.getByTestId('main')).not.toHaveAttribute('inert', '');
+  // A tap on the dimmed page closes it too.
+  await opener.click();
+  await expect(page.getByTestId('sidebar')).toBeVisible();
+  await page.locator('.drawer-scrim').click({ position: { x: 395, y: 400 } });
+  await expect(page.getByTestId('sidebar')).toBeHidden();
+});
+
+test('picking a page closes the drawer and opens the page', async () => {
+  const title = `Çekmece sayfası ${Date.now().toString(36)}`;
+  const id = await privatePage(title);
+  await page.goto('/');
+  await showSidebar(page);
+  await anyRow(page, title).first().click();
+  await expect(page).toHaveURL(new RegExp(`/p/${id}`));
+  await expect(page.getByTestId('sidebar')).toBeHidden();
+});
+
+test('the Inbox opens full screen from the drawer', async () => {
+  await page.goto('/');
+  await showSidebar(page);
+  await page
+    .getByTestId('sidebar')
+    .getByRole('button', { name: /^Gelen Kutusu/ })
+    .click();
+  const sheet = page.locator('.sheet-layer .popover.sheet.full');
+  await expect(sheet).toBeVisible();
+  const vp = page.viewportSize()!;
+  await expect.poll(async () => Math.round((await sheet.boundingBox())!.height)).toBe(vp.height);
+  // One Escape closes the sheet alone; the drawer under it stays.
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByTestId('sidebar')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('sidebar')).toBeHidden();
+});
+
+test('a desktop Chromium window 700 px wide gets the drawer and Escape closes it', async ({ browser }) => {
+  const { context, win } = await desktopWindow(browser, 700, 800);
+  await expect(win.getByTestId('sidebar')).toBeHidden();
+  await win.getByTestId('drawer-button').click();
+  await expect(win.getByTestId('sidebar')).toBeVisible();
+  // A mouse: hover-only controls keep working (the touch query is false).
+  expect(await win.evaluate(() => matchMedia('(hover: none) and (pointer: coarse)').matches)).toBe(false);
+  await win.keyboard.press('Escape');
+  await expect(win.getByTestId('sidebar')).toBeHidden();
+  await context.close();
+});
+
+test('at 1280 px the docked sidebar and tab strip are unchanged', async ({ browser }) => {
+  const { context, win } = await desktopWindow(browser, 1280, 800);
+  await expect(win.getByTestId('sidebar')).toBeVisible();
+  await expect(win.getByRole('tablist', { name: 'Sekmeler' })).toBeVisible();
+  await expect(win.getByTestId('drawer-button')).toHaveCount(0);
+  await expect(win.locator('.drawer')).toHaveCount(0);
+  const box = (await win.getByTestId('sidebar').boundingBox())!;
+  expect(Math.round(box.width)).toBe(270);
+  await context.close();
 });

@@ -48,7 +48,8 @@ export async function smallTargets(scope: Locator, min = 44): Promise<string[]> 
 export async function showSidebar(page: Page) {
   const sidebar = page.getByTestId('sidebar');
   const opener = page.getByRole('button', { name: /^Menüyü aç/ });
-  await sidebar.or(opener).first().waitFor();
+  // The drawer's sidebar is in the page but hidden while closed: only a visible one counts.
+  await sidebar.filter({ visible: true }).or(opener).first().waitFor();
   if (await sidebar.isVisible()) return;
   await opener.click();
   await expect(sidebar).toBeVisible();

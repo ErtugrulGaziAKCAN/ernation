@@ -17,6 +17,8 @@ import { PageIcon } from '../page/PageIcon';
 import { useOffTreeChain } from './off-tree';
 import { currentUser } from '../me';
 import { ExportDialog } from '../io/ExportDialog';
+import { useIsPhone } from '../ui/viewport';
+import { DrawerButton } from './DrawerButton';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
@@ -31,6 +33,7 @@ export function Topbar(props: {
 }) {
   const m = useT();
   const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek, onPeekEnd } = props;
+  const phone = useIsPhone();
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [share, setShare] = useState<HTMLElement | null>(null);
   const [customize, setCustomize] = useState(false);
@@ -56,7 +59,8 @@ export function Topbar(props: {
 
   return (
     <header className="topbar" data-testid="topbar">
-      {sidebarCollapsed && (
+      {phone && <DrawerButton />}
+      {!phone && sidebarCollapsed && (
         <button
           type="button"
           className="icon-button"

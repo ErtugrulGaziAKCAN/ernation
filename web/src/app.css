@@ -1775,4 +1775,65 @@ body.resizing {
   .page-frame {
     padding: 0 var(--phone-page-padding);
   }
+  /* The sidebar as a drawer (shell/PhoneDrawer.tsx). Closed: off screen, and hidden once the slide ends, so nothing reaches it. */
+  .drawer {
+    position: fixed;
+    z-index: 1400;
+    inset: 0 auto 0 0;
+    width: var(--drawer-width);
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
+    background: var(--sidebar-bg);
+    box-shadow: var(--shadow-menu);
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform var(--drawer-duration) ease-out,
+      visibility 0s linear var(--drawer-duration);
+    /* Vertical scrolling is the browser's; the horizontal swipe that closes it is ours (ui/swipe.ts). */
+    touch-action: pan-y;
+    outline: none;
+  }
+  .drawer.open {
+    transform: none;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+  .drawer-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 1390;
+    background: var(--modal-backdrop);
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity var(--drawer-duration) ease-out,
+      visibility 0s linear var(--drawer-duration);
+  }
+  .drawer-scrim.open {
+    opacity: 1;
+    visibility: visible;
+    transition-delay: 0s;
+  }
+  .sidebar.in-drawer {
+    width: 100%;
+    box-shadow: none;
+  }
+  /* The close button has no hover to appear on. */
+  .sidebar.in-drawer .collapse-button {
+    opacity: 1;
+  }
+  /* The Inbox's unread dot on ☰. */
+  .drawer-button {
+    position: relative;
+  }
+  .drawer-button.unread::after {
+    content: '';
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
 }

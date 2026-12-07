@@ -109,6 +109,7 @@
   --sheet-max-height: 85dvh;
   --kb-bar-height: 44px;
   --kb-inset: 0px;
+  --drawer-duration: 220ms;
 
   /* Databases (Plan 4 Task 10; parity §3.1 and §3.3 "32–36 px / 5–8 px": topluluk, ölçülemedi in Plan 5 Task 5) */
   --db-text-size: 14px;
@@ -406,5 +407,6 @@
     --transition-fast: 0ms;
     --menu-duration: 0ms;
     --menu-scale-from: 1;
+    --drawer-duration: 0ms;
   }
 }

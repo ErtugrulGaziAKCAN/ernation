@@ -1984,6 +1984,9 @@ export const tr = {
   },
   // The phone layout (mobile web plan): sheets, the drawer and the compact header.
   phone: {
+    openMenu: 'Menüyü aç',
+    closeMenu: 'Menüyü kapat',
+    openMenuUnread: (n: number) => `Menüyü aç, ${n} okunmamış`,
     close: 'Kapat',
   },
 };

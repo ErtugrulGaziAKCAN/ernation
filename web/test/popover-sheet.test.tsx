@@ -30,7 +30,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 const tick = () => act(() => void vi.advanceTimersByTime(5));
-const down = (el: Element) => act(() => void el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true })));
+const down = (el: Element) => act(() => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
 const key = (k: string, target: Element = document.activeElement ?? document.body) =>
   act(
     () =>

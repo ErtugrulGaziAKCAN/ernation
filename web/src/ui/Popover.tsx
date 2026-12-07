@@ -154,7 +154,7 @@ export function Popover(props: {
   if (phone) {
     return createPortal(
       <div ref={ref} data-layer="" tabIndex={-1} onKeyDown={onKeyDown} className="sheet-layer">
-        <div className="sheet-backdrop" aria-hidden onPointerDown={onClose} />
+        <div className="sheet-backdrop" aria-hidden onClick={onClose} />
         <div ref={setPanel} className={`popover sheet${sheet === 'full' ? ' full' : ''} ${className ?? ''}`}>
           <div ref={setHead} className="sheet-head">
             <span className="sheet-grab" aria-hidden />
@@ -163,7 +163,7 @@ export function Popover(props: {
               <X size={18} />
             </button>
           </div>
-          <div role={role} aria-modal={role === 'dialog' ? true : undefined} aria-label={label} className="sheet-body">
+          <div role={role} aria-label={label} className="sheet-body">
             {children}
           </div>
         </div>

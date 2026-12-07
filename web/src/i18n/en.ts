@@ -2172,6 +2172,9 @@ export const en: Messages = {
   },
   // The phone layout (mobile web plan): sheets, the drawer and the compact header.
   phone: {
+    openMenu: 'Open menu',
+    closeMenu: 'Close menu',
+    openMenuUnread: (n: number) => `Open menu, ${n} unread`,
     close: 'Close',
   },
 };

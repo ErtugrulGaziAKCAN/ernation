@@ -70,7 +70,7 @@ export function InboxPanel({ anchor, user, onClose }: { anchor: Anchor; user: Us
 
   const groups = items ? groupByPage(items) : [];
   return (
-    <Popover anchor={anchor} onClose={onClose} placement="right-start" width={420} label={m.inbox.title} className="inbox-panel">
+    <Popover anchor={anchor} onClose={onClose} placement="right-start" width={420} label={m.inbox.title} sheet="full" className="inbox-panel">
       <div className="inbox-head">
         <span className="inbox-title">{m.inbox.title}</span>
         <button

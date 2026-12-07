@@ -3,6 +3,7 @@ import { useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
 import { useT } from '../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
+import { useIsPhone } from '../ui/viewport';
 import { copyLink, duplicatePage, openPage, setFavorite, trashPage } from './actions';
 import { MovePicker } from './MovePicker';
 import { RenamePopover } from './RenamePopover';
@@ -25,6 +26,7 @@ export function RowMenu(props: {
   inTopbar?: boolean;
 }) {
   const m = useT();
+  const phone = useIsPhone();
   const { anchor, page, model, meId, onClose, placement, extra, inTopbar } = props;
   const [mode, setMode] = useState<'menu' | 'rename' | 'move'>('menu');
   const favorite = model.favorites.includes(page.id);
@@ -58,12 +60,17 @@ export function RowMenu(props: {
           {extra}
         </>
       )}
-      <MenuDivider />
-      <MenuItem
-        icon={<ArrowUpRight size={16} />}
-        label={m.rowMenu.openInNewTab}
-        onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
-      />
+      {/* There is no tab strip on a phone. */}
+      {!phone && (
+        <>
+          <MenuDivider />
+          <MenuItem
+            icon={<ArrowUpRight size={16} />}
+            label={m.rowMenu.openInNewTab}
+            onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
+          />
+        </>
+      )}
     </Popover>
   );
 }
