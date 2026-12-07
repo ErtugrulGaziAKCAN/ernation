@@ -23,3 +23,5 @@ AI ile kullanma (Claude, Claude Code, Codex, Cursor bağlayıcısı): [docs/AI-K
 ```
 
 Bu repoda AI ajanıyla geliştirme kuralları: [AGENTS.md](AGENTS.md).
+
+Her güncelleme aynı anda üç yerde çalışır: bilgisayar tarayıcısı, Mac/Windows uygulaması ve telefon tarayıcısı. Bir arayüz değişikliği telefonda da (390×844) denenip çalışmadan bitmiş sayılmaz; kuralları AGENTS.md'de "UI rules" altında.
