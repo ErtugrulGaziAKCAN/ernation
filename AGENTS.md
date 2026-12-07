@@ -40,7 +40,8 @@ npm run typecheck           # tsc for worker and web
 npm test -w worker -- room  # one worker suite by file name (here the page room: room.test.ts, room-schedule.test.ts)
 npm run build -w web        # the web bundle (wrangler also runs it before dev/deploy)
 npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
-npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html
+E2E_WEBKIT=1 npm run e2e -- --project=phone-webkit   # the phone specs on WebKit with iPhone emulation (CI job e2e-webkit; needs `npx playwright install webkit`)
+npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 desktop sizes and 2 phone sizes → e2e/.sweep/index.html
 npm run dev                 # wrangler dev for manual checks
 npm ci --prefix desktop     # the desktop shell has its own lockfile
 npm test --prefix desktop   # desktop unit tests (node --test)
@@ -88,6 +89,8 @@ Rooms refuse editors older than the page schema (P6-R77). y-prosemirror deletes 
 Device copies (IndexedDB, `page/unsynced.ts` `localCopyName`) carry the version in their name (`ern-v<N>-page-…`), so a newer editor never shares a copy with an older one (P6-R79). A copy an older version wrote is **never merged** into a room or a live document (P6-R80): an older editor deletes what it cannot show, and part of such a change leaves blocks a newer editor deletes whole. If the page's unsynced mark names it, it is kept read-only for recovery (`keepForRecovery`; the page shows a notice that opens `editor/LegacyCopyView.tsx`, which renders it from its own Y.Doc; "Sil" deletes it with the mark); otherwise it is deleted unread. Rooms never broadcast to a connection without the current version. The 4400 backoff (`shared/src/rooms/refusals.ts`) ends only after the room accepted a write or a socket stayed open 10 s, never on a sync reply.
 
 **Roll forward, never roll back the Worker** once content of a newer schema exists (comments, buttons): the older bundle it serves would strip that content.
+
+**No service worker.** Rooms refuse old bundles, so a worker caching `index.html` or bundles would keep serving an older editor (the mobile plan R5). The home-screen app is only `web/public/manifest.webmanifest` plus the meta tags in `web/index.html`; `web/test/manifest.test.ts` fails if `serviceWorker.register` appears in `web/src`.
 
 ## Reading the tree
 

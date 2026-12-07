@@ -10,6 +10,8 @@ import { commentPage, useCommentPage } from './comment-state';
 import { CommentThread } from './CommentThread';
 import { useThreadFocus } from './NewThread';
 import { tabbables } from '../ui/layers';
+import { useOverlayHistory } from '../ui/overlay-history';
+import { panelTag, phonePanelAttrs } from '../ui/phone-panel';
 import { tabWrap } from '../ui/menu-keys';
 import { useIsPhone } from '../ui/viewport';
 import { filterThreads, isOrphaned, orderThreads, threadAuthors, type OrderContext } from './panel-model';
@@ -94,8 +96,10 @@ export function revealAnchor(editor: AnyEditor, body: HTMLElement | null, pageId
 type Status = 'open' | 'resolved';
 
 export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId: string; editor: AnyEditor; body: HTMLElement | null; host: HTMLElement; onClose: () => void }) {
+  useOverlayHistory(true, onClose); // phone: full screen, Back closes it
   const m = useT();
   const phone = useIsPhone();
+  const Panel = panelTag(phone);
   const mp = m.commentsPanel;
   const ext = useExtension(CommentsExtension);
   const threads = useThreads();
@@ -207,15 +211,7 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
   };
 
   return createPortal(
-    <aside
-      ref={panel}
-      className="comments-panel"
-      aria-label={mp.title}
-      tabIndex={-1}
-      data-testid="comments-panel"
-      onKeyDown={onKey}
-      {...(phone ? { 'data-layer': '', role: 'dialog', 'aria-modal': true } : {})}
-    >
+    <Panel ref={panel} className="comments-panel" aria-label={mp.title} tabIndex={-1} data-testid="comments-panel" onKeyDown={onKey} {...phonePanelAttrs(phone)}>
       <header className="comments-panel-head">
         <h2 className="comments-panel-title">{mp.title}</h2>
         <button type="button" className="icon-button" aria-label={mp.close} title={mp.close} data-testid="comments-panel-close" onClick={onClose}>
@@ -261,7 +257,7 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
           )}
         </InEditorUi>
       </div>
-    </aside>,
+    </Panel>,
     host,
   );
 }

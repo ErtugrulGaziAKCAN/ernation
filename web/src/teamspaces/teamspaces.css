@@ -230,3 +230,13 @@
 .nav-row.muted {
   color: var(--sidebar-section);
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+@media (max-width: 767px) {
+  /* A member's name or email wraps rather than cuts: a phone row has no room to spare and no hover to reveal the rest. */
+  .ts-member-name,
+  .ts-member-email {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

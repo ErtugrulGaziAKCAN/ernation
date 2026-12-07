@@ -10,6 +10,14 @@
     <link rel="icon" href="/icon-512.png" type="image/png" sizes="512x512" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
+    <!-- Installable app (no service worker: rooms refuse old bundles, see the mobile plan R5). The
+         theme-color is the light --bg of theme.css; src/theme.ts keeps it equal to the theme on screen. -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="ErNation" />
     <!-- Theme and language before the first paint (same rules as src/theme.ts and src/i18n/index.ts),
          so dark mode does not flash white and <html lang> is right from the start. A file, not an
          inline script: the page's Content-Security-Policy (public/_headers) runs no inline script. -->

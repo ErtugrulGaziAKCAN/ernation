@@ -498,6 +498,12 @@
   .settings-content {
     padding: 16px;
   }
+  /* A person's name and email wrap rather than cut: a phone row has no room to spare and no hover to reveal the rest. */
+  .settings-list-name,
+  .settings-list-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* The section is a container (P6-R71 I4): its rows and toolbars fit its width at every window size,

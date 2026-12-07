@@ -6,6 +6,9 @@ import { createPortal } from 'react-dom';
 import type { AnyEditor } from '../editor/actions';
 import { formatDate, useT, type Messages } from '../i18n';
 import { Modal } from '../ui/Modal';
+import { useOverlayHistory } from '../ui/overlay-history';
+import { panelTag, phonePanelAttrs, wrapTab } from '../ui/phone-panel';
+import { useIsPhone } from '../ui/viewport';
 import { toast } from '../ui/toast';
 import { errorCode, type HistoryMeta } from './storage';
 import './history.css';
@@ -66,6 +69,9 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useOverlayHistory(true, onClose); // phone: full screen, Back closes it
+  const phone = useIsPhone();
+  const Panel = panelTag(phone);
 
   useEffect(() => {
     try {
@@ -130,19 +136,20 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
 
   const host = document.querySelector<HTMLElement>('[data-testid="main"]') ?? document.body;
   return createPortal(
-    <aside
+    <Panel
       ref={panel}
       className="history-panel"
       aria-label={m.history.title}
       tabIndex={-1}
       data-testid="history-panel"
+      {...phonePanelAttrs(phone)}
       // Not a modal, but ⌘P / ⌘K open no search over a version being looked at (shell/shortcuts.ts).
       data-search-blocks=""
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !confirm) {
           e.stopPropagation();
           close.current();
-        }
+        } else if (phone) wrapTab(e, panel.current);
       }}
     >
       <header className="history-head">
@@ -183,7 +190,7 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
       {confirm && (
         <RestoreConfirm text={m.history.confirmText} busy={restoring} onCancel={() => setConfirm(null)} onConfirm={() => void restore(confirm)} />
       )}
-    </aside>,
+    </Panel>,
     host,
   );
 }

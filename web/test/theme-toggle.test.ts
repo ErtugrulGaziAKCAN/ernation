@@ -62,4 +62,19 @@ describe('toggleTheme', () => {
     expect(resolvedTheme()).toBe('light');
     expect(localStorage.getItem('ern.theme')).toBe('light');
   });
+
+  it('choosing dark sets theme-color to the dark --bg', async () => {
+    const LIGHT = { bg: '#fafafa' };
+    const DARK = { bg: '#123456' };
+    document.head.innerHTML = '<meta name="theme-color" content="#ffffff">';
+    // jsdom resolves no stylesheet: a fake computed --bg per theme stands in through getComputedStyle.
+    const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation(
+      () => ({ getPropertyValue: () => (document.documentElement.dataset.theme === 'dark' ? DARK.bg! : LIGHT.bg!) }) as unknown as CSSStyleDeclaration,
+    );
+    setTheme('dark');
+    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe(DARK.bg);
+    setTheme('light');
+    expect(document.querySelector('meta[name="theme-color"]')!.getAttribute('content')).toBe(LIGHT.bg);
+    spy.mockRestore();
+  });
 });

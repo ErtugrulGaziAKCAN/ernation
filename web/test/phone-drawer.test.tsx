@@ -104,9 +104,13 @@ describe('PhoneDrawer', () => {
     expect(document.querySelector('[data-testid="state"]')!.textContent).toBe('false');
   });
 
-  it('a route change closes it', () => {
+  it('a route change closes it', async () => {
     open();
     act(() => navigate('/p/00000000-0000-4000-8000-000000000001'));
+    // A navigation waits for a pop of the drawer's own history entry still in flight (ui/overlay-history.ts).
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
     expect(document.querySelector('[data-testid="state"]')!.textContent).toBe('false');
   });
 

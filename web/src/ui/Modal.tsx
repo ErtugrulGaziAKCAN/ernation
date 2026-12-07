@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
 import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
 import { tabWrap } from './menu-keys';
+import { useOverlayHistory } from './overlay-history';
 import './layers.css';
 import './modal.css';
 
@@ -28,6 +29,7 @@ export function Modal(props: {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useOverlayHistory(true, onClose); // phone: full screen, Back closes it
 
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;

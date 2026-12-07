@@ -287,3 +287,13 @@
   width: 16px;
   padding-top: 2px;
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+@media (max-width: 767px) {
+  /* A name or email wraps rather than cuts: a phone row has no room to spare and no hover to reveal the rest. */
+  .share-row-name,
+  .share-row-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}

@@ -73,6 +73,9 @@ export function createWatch(expected: RegExp[]) {
     page.on('console', (m) => {
       if (m.type() !== 'error') return;
       if (m.text().startsWith('Failed to load resource') && allowedUrls.has(m.location().url)) return;
+      // WebKit reports the viewport's `interactive-widget` key (read by Android Chrome, web/index.html) as an
+      // unknown key: harmless, the rest of the viewport tag still applies.
+      if (m.text().startsWith('Viewport argument key "interactive-widget" not recognized')) return;
       errors.push(`${who} console: ${m.text()} (${m.location().url})`);
     });
   };

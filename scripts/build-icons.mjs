@@ -1,7 +1,7 @@
 // Builds every raster app icon from the two drawings (spec §2):
 //   brand/icon.svg          the full icon (skewed box with depth and a serif E), 1024 viewBox
 //   web/public/favicon.svg  the 32-grid simplification for 16 and 24 px (box and E, no skew)
-// Outputs (committed): web/public/icon-192.png, icon-512.png, apple-touch-icon.png (180),
+// Outputs (committed): web/public/icon-192.png, icon-512.png, icon-maskable-512.png, apple-touch-icon.png (180),
 // desktop/build/icon.png (1024), icon.icns, icon.ico.
 // Deterministic: the same SVGs give the same bytes, so re-running leaves git clean.
 //
@@ -115,6 +115,12 @@ function buildIco() {
 
 write('web/public/icon-192.png', at(192));
 write('web/public/icon-512.png', at(512));
+// Maskable icon for the web app manifest: the drawing at 80 % (the maskable safe zone) on the light
+// page colour, read from theme.css so the script holds no colour of its own.
+const LIGHT_BG = /:root\s*\{[\s\S]*?--bg:\s*(#[0-9a-f]{6})\s*;/i.exec(read('web/src/theme.css'))?.[1];
+if (!LIGHT_BG) throw new Error('light --bg not found in web/src/theme.css');
+const inner = ICON.replace(/^<svg[^>]*>/, '<svg x="102.4" y="102.4" width="819.2" height="819.2" viewBox="0 0 1024 1024">');
+write('web/public/icon-maskable-512.png', render(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><rect width="1024" height="1024" fill="${LIGHT_BG}"/>${inner}</svg>`, 512));
 // iOS fills transparent pixels with black, so the touch icon gets an opaque white ground.
 write('web/public/apple-touch-icon.png', render(ICON, 180, '#ffffff'));
 write('desktop/build/icon.png', at(1024));
