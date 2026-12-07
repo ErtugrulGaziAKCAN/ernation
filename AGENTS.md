@@ -89,6 +89,8 @@ Device copies (IndexedDB, `page/unsynced.ts` `localCopyName`) carry the version 
 
 **Roll forward, never roll back the Worker** once content of a newer schema exists (comments, buttons): the older bundle it serves would strip that content.
 
+**No service worker.** Rooms refuse old bundles, so a worker caching `index.html` or bundles would keep serving an older editor (the mobile plan R5). The home-screen app is only `web/public/manifest.webmanifest` plus the meta tags in `web/index.html`; `web/test/manifest.test.ts` fails if `serviceWorker.register` appears in `web/src`.
+
 ## Reading the tree
 
 `GET /api/tree` returns pages **unsorted** (D1 builds the JSON without an `ORDER BY`, to keep the request inside its CPU budget). Every consumer — the web sidebar, the MCP tools, Atlas — sorts siblings by `position` itself (fractional keys compared as plain strings, `id` breaking a tie, as `web/src/shell/tree-model.ts` does). Do not add a sort to the tree query; the MCP tools that list pages (`fetch` children, `get-teamspace` pages) sort in SQL because they read a bounded slice.
