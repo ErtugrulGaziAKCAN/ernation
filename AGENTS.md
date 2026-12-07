@@ -73,6 +73,7 @@ Work test-first: write the failing test, run it and see it fail for the right re
 
 - Every UI string exists in both `web/src/i18n/tr.ts` (which sets the shape) and `web/src/i18n/en.ts`; a new server error code goes into `shared/src/errors.ts` (Turkish) and `en.ts` `errors` (English). `web/test/i18n.test.ts` checks the shapes match.
 - Colours, sizes and spacing come from CSS variables in `web/src/theme.css` (values from the parity spec's "Görsel tasarım değerleri"); never hard-code a colour in a component. Text must pass WCAG 2.1 AA in light and dark (`web/test/contrast.test.ts`; add new foreground/background pairs to `web/test/contrast-lib.ts`).
+- **Phone layout.** One breakpoint: `web/src/ui/viewport.ts` (`PHONE_QUERY` `(max-width: 767px)` for layout, `TOUCH_QUERY` for touch affordances). CSS writes the literal query, in one `/* ---------- Phone (≤ 767 px) ---------- */` section at the end of each file; `web/test/phone-breakpoint.test.ts` fails on any other phone-range `max-width`. Desktop (≥ 768 px) and the Electron app (`minWidth: 900`) must look exactly as before; phone specs are `e2e/phone-*.spec.ts` (project `phone`).
 - The look follows Notion, but never Notion's name, logo, icons or code. Icons are Lucide; fonts are openly licensed.
 
 ## The editor schema version

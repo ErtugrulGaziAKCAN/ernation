@@ -13,6 +13,15 @@ body,
   margin: 0;
 }
 
+html {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+html,
+body {
+  overscroll-behavior: none;
+}
+
 body {
   font-family: var(--font-sans);
   font-size: var(--body-size);
@@ -30,6 +39,7 @@ button {
   border: 0;
   padding: 0;
   cursor: pointer;
+  touch-action: manipulation;
 }
 button:disabled {
   cursor: default;
@@ -59,6 +69,9 @@ body.resizing {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
+  /* The notch and the rounded corners (0 on a desktop); bottom insets are added by the sheets, the drawer and the keyboard bar. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 .app-body {
   position: relative;
@@ -76,6 +89,7 @@ body.resizing {
 }
 .boot {
   height: 100vh;
+  height: 100dvh;
   background: var(--bg);
 }
 
@@ -1731,4 +1745,31 @@ body.resizing {
   height: var(--control-height-small);
   padding: 0 10px;
   gap: 6px;
+}
+
+/* Scrollers do not chain their scroll to the page behind them. */
+.page-scroll,
+.sidebar-scroll,
+.popover,
+.modal-body,
+.comments-panel-list {
+  overscroll-behavior: contain;
+}
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* 16 px keeps iOS from zooming in on focus. !important: most field classes set their own 14 px with a selector this one cannot outrank. */
+  input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']),
+  textarea,
+  select {
+    font-size: max(var(--phone-input-size), 1em) !important;
+  }
+  .bn-editor[contenteditable] {
+    font-size: max(var(--phone-input-size), 1em);
+  }
+  /* Overrides the 900 px rule above. */
+  .page-frame {
+    padding: 0 var(--phone-page-padding);
+  }
 }

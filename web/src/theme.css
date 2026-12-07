@@ -97,6 +97,19 @@
   --slash-menu-width: 324px;
   --slash-menu-max-height: 330px;
 
+  /* Phones (mobile web plan Task 1.1): sizes the phone layout uses; the @media block at the end overrides the layout tokens. */
+  --phone-header-height: 48px;
+  --phone-page-padding: 16px;
+  --phone-title-size: 30px;
+  --phone-title-line: 38px;
+  --phone-input-size: 16px;
+  --touch-target: 44px;
+  --drawer-width: min(86vw, 340px);
+  --sheet-radius: 12px;
+  --sheet-max-height: 85dvh;
+  --kb-bar-height: 44px;
+  --kb-inset: 0px;
+
   /* Databases (Plan 4 Task 10; parity §3.1 and §3.3 "32–36 px / 5–8 px": topluluk, ölçülemedi in Plan 5 Task 5) */
   --db-text-size: 14px;
   --db-text-line: 21px;
@@ -371,6 +384,20 @@
   --board-card-lift: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 6px 18px rgba(0, 0, 0, 0.5);
   --danger-text: #df8b85;
   --link: #61a4e7;
+}
+
+/* Phone (≤ 767 px): the layout tokens a phone reads. After the dark block, so contrast-lib's block(':root') still reads the first one. */
+@media (max-width: 767px) {
+  :root {
+    --topbar-height: var(--phone-header-height);
+    --full-width-padding: var(--phone-page-padding);
+    --title-size: var(--phone-title-size);
+    --title-line: var(--phone-title-line);
+    --cover-height: 22vh;
+    --no-cover-top: 32px;
+    --sidebar-row: var(--touch-target);
+    --page-icon-emoji: 56px;
+  }
 }
 
 /* Reduced motion (parity 2.22): no hover fades, no menu scale. */
