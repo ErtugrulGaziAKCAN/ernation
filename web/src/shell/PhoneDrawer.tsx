@@ -93,7 +93,7 @@ export function PhoneDrawer(props: { user: User; model: Model; activePageId: str
   if (!phone) return null;
   return (
     <>
-      <div className={`drawer-scrim${open ? ' open' : ''}`} aria-hidden onClick={closeDrawer} />
+      <div className={`drawer-scrim${open ? ' open' : ''}`} aria-hidden data-layer={open ? '' : undefined} onClick={closeDrawer} />
       <div
         ref={setPanel}
         className={`drawer${open ? ' open' : ''}`}

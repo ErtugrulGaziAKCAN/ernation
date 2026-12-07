@@ -5,6 +5,8 @@ import { api, ApiError, type DbVersion } from '../api';
 import { HistoryList, RestoreConfirm, type HistoryItem } from '../history/HistoryPanel';
 import '../history/history.css';
 import { errorText, formatDate, useT } from '../i18n';
+import { panelTag, phonePanelAttrs, wrapTab } from '../ui/phone-panel';
+import { useIsPhone } from '../ui/viewport';
 import { toast } from '../ui/toast';
 import { PropertyName } from './Table';
 
@@ -33,6 +35,8 @@ export function restoreError(e: unknown, m: ReturnType<typeof useT>): string {
 }
 
 export function DatabaseHistory(props: { dbId: string; onPreview(v: ShownVersion | null): void; onRestored(): void; onClose(): void }) {
+  const phone = useIsPhone();
+  const Panel = panelTag(phone);
   const m = useT();
   const { dbId } = props;
   const [items, setItems] = useState<HistoryItem[]>([]);
@@ -114,17 +118,18 @@ export function DatabaseHistory(props: { dbId: string; onPreview(v: ShownVersion
 
   const host = document.querySelector<HTMLElement>('[data-testid="main"]') ?? document.body;
   return createPortal(
-    <aside
+    <Panel
       ref={panel}
       className="history-panel"
       aria-label={m.database.history.title}
       tabIndex={-1}
       data-testid="history-panel"
+      {...phonePanelAttrs(phone)}
       onKeyDown={(e) => {
         if (e.key === 'Escape' && !confirm) {
           e.stopPropagation();
           props.onClose();
-        }
+        } else if (phone) wrapTab(e, panel.current);
       }}
     >
       <header className="history-head">
@@ -165,7 +170,7 @@ export function DatabaseHistory(props: { dbId: string; onPreview(v: ShownVersion
           onConfirm={() => void restore()}
         />
       )}
-    </aside>,
+    </Panel>,
     host,
   );
 }

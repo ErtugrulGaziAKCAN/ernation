@@ -20,7 +20,7 @@ export function Agenda(props: { days: AgendaDay[]; today: string; onOpen(rowId: 
         </p>
       )}
       {props.days.map((d) => (
-        <section key={d.day} className={`cal-agenda-day${d.day === props.today ? ' today' : ''}`} role="listitem" data-day={d.day} data-testid="cal-agenda-day">
+        <div key={d.day} className={`cal-agenda-day${d.day === props.today ? ' today' : ''}`} role="listitem" data-day={d.day} data-testid="cal-agenda-day">
           <h3 className="cal-agenda-heading">{long.format(new Date(`${d.day}T00:00:00Z`))}</h3>
           {d.events.map((ev) => (
             <button
@@ -38,7 +38,7 @@ export function Agenda(props: { days: AgendaDay[]; today: string; onOpen(rowId: 
               {ev.time && <span className="cal-agenda-time">{ev.time}</span>}
             </button>
           ))}
-        </section>
+        </div>
       ))}
     </div>
   );

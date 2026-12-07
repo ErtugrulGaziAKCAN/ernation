@@ -554,7 +554,14 @@
   .db-view-bar .primary-button.db-new-more {
     width: var(--touch-target);
   }
-  /* The search field takes the row once it is open; 16 px so the browser does not zoom into it. */
+  /* The search field takes a row of its own once it is open (beside the icon buttons it was squeezed under them); 16 px so the browser does not zoom into it. */
+  .db-view-bar .db-tools {
+    flex-wrap: wrap;
+  }
+  .db-view-bar .db-search-box {
+    order: 20;
+    flex: 1 1 100%;
+  }
   .db-search-box {
     flex: 1;
     min-width: 0;
@@ -581,5 +588,21 @@
   .sheet-layer .popover.sheet .db-rule-row {
     flex-direction: column;
     align-items: stretch;
+  }
+  /* The advanced filter's rows: the lead ("Nerede", "Ve") above its rule instead of beside it, so a group three levels deep still fits. */
+  .sheet-layer .popover.sheet .db-filter-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .sheet-layer .popover.sheet .db-filter-row > * {
+    min-width: 0;
+  }
+  .sheet-layer .popover.sheet .db-filter-lead {
+    width: auto;
+    min-height: 0;
+  }
+  .sheet-layer .popover.sheet .db-filter-lead .db-rule-select.text-input {
+    width: auto;
   }
 }

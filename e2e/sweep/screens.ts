@@ -2,6 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
+import type { Cell } from './matrix';
 import { COMMENT_TITLES, LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
@@ -12,7 +13,7 @@ import { COMMENT_TITLES, LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey
 // Texts come from the UI's own catalogs, so the same steps work in Turkish
 // and English.
 
-export type Ctx = { m: Messages; seed: Seed; cell: string };
+export type Ctx = { m: Messages; seed: Seed; cell: string; /** A phone cell (390 or 412 px wide): the sidebar is a drawer, the topbar is the compact header. */ phone: boolean };
 export type Screen = {
   name: string;
   /** Whose saved session the screen opens with; 'anon' is signed out. */
@@ -26,20 +27,30 @@ export type Screen = {
    * signed in, none signed out.
    */
   ellipsis?: string[];
+  /** Cut elements allowed in phone cells only (a narrow list cuts what a desktop window shows whole). */
+  phoneEllipsis?: string[];
   /** Every control of the screen is disabled on purpose (it then must have no enabled one). */
   allDisabled?: true;
   /** The window widths the screen exists at (a layout only a wide window has); every width when absent. */
   widths?: number[];
+  /**
+   * Which layout the screen exists in: 'desktop' (hover, the tab strip, a docked sidebar, margins: not swept in phone cells)
+   * or 'phone' (the drawer, sheets, the agenda: swept only in phone cells). Absent: both.
+   */
+  form?: 'desktop' | 'phone';
 };
 
-/** Whether `screen` is visited in a cell `width` px wide. */
-export const sweptAt = (screen: Screen, width: number) => !screen.widths || screen.widths.includes(width);
+/** Whether `screen` is visited in `cell` (its widths and its form allow the cell). */
+export const sweptAt = (screen: Screen, cell: Pick<Cell, 'width' | 'phone'>) =>
+  (!screen.widths || screen.widths.includes(cell.width)) && (!screen.form || (screen.form === 'phone') === cell.phone);
 
 /** Long names in the shell are cut like Notion's, the full text in a tooltip and on the page. */
 export const SHELL_ELLIPSIS = [
   '[data-testid="sidebar"] .row-title', // sidebar page and teamspace rows
   '[data-testid="tab"] .tab-title', // tab titles
   '.breadcrumb .crumb-label', // breadcrumb items
+  '.phone-topbar .phone-title', // the phone header's page title (one line; the full title is in the page and the tooltip)
+  '.phone-topbar .phone-title-text',
   // A database table with wrap off cuts its cells, as Notion's (Plan 5 Task 5): the full value is in the cell's editor and on the row page.
   '.db-table.nowrap .db-cell-button',
   '.db-table.nowrap .db-cell-static',
@@ -51,29 +62,62 @@ export const SHELL_ELLIPSIS = [
 /** A page picker (Taşı, the import target): its rows' labels may be cut like the sidebar's. */
 const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
 const SEARCH_ELLIPSIS = [...SHELL_ELLIPSIS, '.search-item-title', '.search-item-path', '.search-item-snippet', '.search-chip-label'];
-export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
+export const ellipsisFor = (s: Screen, phone = false) => [...(s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS)), ...(phone ? (s.phoneEllipsis ?? []) : [])];
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
 
 const NO_PAGE = '00000000-0000-4000-8000-000000000000';
 const sidebar = (page: Page) => page.getByTestId('sidebar');
+/** Whether the page is laid out as a phone (viewport.ts PHONE_MAX_PX): the sidebar is then an off-canvas drawer behind ☰. */
+const onPhone = (page: Page) => (page.viewportSize()?.width ?? Infinity) <= 767;
+/** The sidebar, ready to use: on a phone the drawer is opened first (a no-op once it is open or while it is docked). */
+async function inSidebar(page: Page) {
+  if (onPhone(page) && !(await sidebar(page).isVisible())) {
+    await page.getByTestId('drawer-button').click();
+    await expect(sidebar(page)).toBeVisible();
+  }
+  return sidebar(page);
+}
+/** The app is loaded: its main area shows (the sidebar may be a closed drawer). */
+const appLoaded = (page: Page) => expect(page.getByTestId('main')).toBeVisible({ timeout: 15_000 });
 // A row's accessible name may add its badge ("Ayarlar, 1 bekleyen katılma isteği").
-const navButton = (page: Page, label: string) =>
-  sidebar(page).getByRole('button', { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(, .+)?$`) });
-const pageRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
-const tsRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
+async function navButton(page: Page, label: string) {
+  return (await inSidebar(page)).getByRole('button', { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(, .+)?$`) });
+}
+async function pageRow(page: Page, title: string) {
+  return (await inSidebar(page)).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
+}
+async function tsRow(page: Page, name: string) {
+  return (await inSidebar(page)).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
+}
+
+/**
+ * A page action of the top bar: a button on the desktop; on a phone it is an item of the "⋯" menu (the compact
+ * header has only ☰, back, the title and ⋯).
+ */
+async function topbarAction(page: Page, m: Messages, action: 'share' | 'history' | 'comments') {
+  if (onPhone(page)) {
+    await page.getByTestId('phone-more').click();
+    const name = action === 'comments' ? new RegExp(`^${m.phone.commentsCount(0)}`) : action === 'share' ? m.topbar.share : m.topbar.history;
+    await page.getByRole('menuitem', { name, exact: action !== 'comments' }).click();
+    return;
+  }
+  const bar = page.getByTestId('topbar');
+  if (action === 'comments') await bar.getByTestId('comments-button').click();
+  else await bar.getByRole('button', { name: action === 'share' ? m.topbar.share : m.topbar.history, exact: true }).click();
+}
 
 /** The signed-in app on a non-page path ("/"), loaded: the sidebar is there. */
 async function app(page: Page, path: string) {
   if (path.startsWith('/p/')) throw new Error(`app(${path}): open a page with seededPage() or notFoundPage()`);
   await page.goto(path);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
 }
 
 /** The signed-in app with the Inbox panel open and its first page of items (or its empty state) shown. */
 async function inboxPanel(page: Page, m: Messages) {
   await app(page, '/');
-  await navButton(page, m.sidebar.inbox).click();
+  await (await navButton(page, m.sidebar.inbox)).click();
   const box = page.getByRole('dialog', { name: m.inbox.title });
   await expect(box.getByTestId('inbox-item').or(box.getByTestId('inbox-empty')).first()).toBeVisible();
   return box;
@@ -82,7 +126,7 @@ async function inboxPanel(page: Page, m: Messages) {
 /** A seeded page, loaded: its own title shows (a 404 or another page is a failure, not a pass). */
 async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await page.goto(`/p/${seed[key]}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId('page-not-found')).toHaveCount(0);
 }
@@ -127,7 +171,7 @@ async function cellCommentPage(page: Page, { seed, cell }: Ctx, which: 'page' | 
   const id = (which === 'page' ? seed.commentsPages : seed.commentsScratches)[cell];
   if (!id) throw new Error(`no comment ${which} seeded for ${cell}`);
   await page.goto(`/p/${id}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(COMMENT_TITLES[which]);
   await expect(page.getByTestId('page-not-found')).toHaveCount(0);
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
@@ -144,7 +188,7 @@ async function commentsPage(page: Page, ctx: Ctx) {
 /** A seeded page with its comments panel open from the topbar's "Yorumlar" (Plan 6 Task 5). */
 async function commentsPanelOf(page: Page, ctx: Ctx, key: PageKey, text: string) {
   await editorPage(page, ctx.seed, key, text);
-  await page.getByTestId('topbar').getByTestId('comments-button').click();
+  await topbarAction(page, ctx.m, 'comments');
   const panel = page.getByTestId('comments-panel');
   await expect(panel.getByTestId('comments-panel-thread').first()).toBeVisible();
   return panel;
@@ -153,7 +197,7 @@ async function commentsPanelOf(page: Page, ctx: Ctx, key: PageKey, text: string)
 /** The history page with its version history open: both seeded versions listed. */
 async function historyPanel(page: Page, { seed, m }: Ctx) {
   await editorPage(page, seed, 'history', 'İkinci sürüm');
-  await page.getByTestId('topbar').getByRole('button', { name: m.topbar.history, exact: true }).click();
+  await topbarAction(page, m, 'history');
   const panel = page.getByTestId('history-panel');
   await expect(panel.locator('.history-row')).toHaveCount(2);
   return panel;
@@ -195,7 +239,7 @@ async function mediaPage(page: Page, { seed }: Ctx) {
  */
 async function menusPage(page: Page, { seed }: Ctx, line: string) {
   await page.goto('/');
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'page', id: seed.menus }, title: TITLES.menus })).page.id;
   await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: MENUS_BODY });
   await page.goto(`/p/${id}`);
@@ -237,7 +281,7 @@ async function presencePage(page: Page, { seed, m }: Ctx) {
 /** A page id nobody has: the not-found view, and no page title. */
 async function notFoundPage(page: Page) {
   await page.goto(`/p/${NO_PAGE}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-not-found')).toBeVisible();
   await expect(page.getByTestId('page-title')).toHaveCount(0);
 }
@@ -280,7 +324,7 @@ async function tableMenu(page: Page, ctx: Ctx) {
 /** "Satır düzeni"'s first row in a peek of the side or center view (Plan 5 Task 9): its relation table read, its body synced. */
 async function layoutPeek(page: Page, seed: Seed, view: 'side' | 'center') {
   await page.goto(`/p/${seed.rowLayout}?v=${seed.layoutViews[view]}&peek=${seed.layoutRows[0]}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(3, { timeout: 15_000 });
   const pk = page.getByTestId('peek');
   await expect(pk).toHaveAttribute('data-mode', view);
@@ -293,7 +337,7 @@ async function layoutPeek(page: Page, seed: Seed, view: 'side' | 'center') {
 /** "Satır düzeni"'s first row as a full page: the pinned header, two sections and the folded Metin. */
 async function layoutRowPage(page: Page, seed: Seed) {
   await page.goto(`/p/${seed.layoutRows[0]}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(LAYOUT_ROW, { timeout: 15_000 });
   await expect(page.getByTestId('row-pinned')).toBeVisible();
   await expect(page.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
@@ -356,7 +400,7 @@ async function formulaEditor(page: Page, ctx: Ctx) {
 /** A database's version history from the topbar. */
 async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
   await databasePage(page, seed, key, rows);
-  await page.getByTestId('topbar').getByRole('button', { name: m.topbar.history, exact: true }).click();
+  await topbarAction(page, m, 'history');
   const panel = page.getByTestId('history-panel');
   await expect(panel.getByRole('heading', { name: m.database.history.title })).toBeVisible();
   return panel;
@@ -384,7 +428,9 @@ async function viewSettings(page: Page, { seed, m }: Ctx) {
 /** Görevler with the shown view's tab menu open. */
 async function viewMenu(page: Page, { seed, m }: Ctx) {
   await viewTabs(page, seed);
-  await page.getByTestId('db-view-tab-menu').click();
+  // A phone hides the tab's "⋯"; a tap on the active tab opens the menu.
+  if (onPhone(page)) await page.locator('.db-tab.active').getByTestId('db-view-tab').click();
+  else await page.getByTestId('db-view-tab-menu').click();
   const menu = page.getByRole('menu', { name: m.database.views.tabMenu(m.database.views.types.table) });
   await expect(menu).toBeVisible();
   return menu;
@@ -421,7 +467,7 @@ async function statusChip(page: Page, ctx: Ctx) {
 /** A chart view of `db` opened by its link, its chart (or its state) drawn. */
 async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'chart-svg' | 'chart-empty' | 'chart-no-axis' = 'chart-svg') {
   await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId(state)).toBeVisible();
 }
@@ -429,7 +475,7 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
 /** A board or list view of a seeded database opened by its link, drawn (`ready`: a test id that shows it). */
 async function boardPage(page: Page, seed: Seed, key: PageKey, view: string, ready = 'board-card') {
   await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId(ready).first()).toBeVisible({ timeout: 15_000 });
 }
@@ -437,7 +483,7 @@ async function boardPage(page: Page, seed: Seed, key: PageKey, view: string, rea
 /** A calendar view of `db` opened by its link: its grid (or its prompt for a date property) drawn. */
 async function calendarPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'cal-grid' | 'cal-no-date-property' = 'cal-grid') {
   await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId(state)).toBeVisible();
 }
@@ -455,7 +501,7 @@ async function sundayWeeks(page: Page) {
 /** "Form denemesi"'s form view opened by its link: the builder (owner) or the form to fill (member) drawn. */
 async function formPage(page: Page, seed: Seed, state: 'form-builder' | 'form-fill') {
   await page.goto(`/p/${seed.forms}?v=${encodeURIComponent(seed.formView)}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES.forms);
   await expect(page.getByTestId(state)).toBeVisible({ timeout: 15_000 });
 }
@@ -478,7 +524,7 @@ const TABLE_ELLIPSIS = VIEW_TAB_ELLIPSIS;
 /** A view of a seeded database's table (`view`, else its first), drawn. */
 async function tablePage(page: Page, seed: Seed, key: PageKey, view?: string) {
   await page.goto(`/p/${seed[key]}${view ? `?v=${encodeURIComponent(view)}` : ''}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId('db-table').locator('tbody tr[data-row]').first()).toBeVisible({ timeout: 15_000 });
 }
@@ -489,7 +535,7 @@ const GALLERY_ELLIPSIS = [...VIEW_TAB_ELLIPSIS, '.gallery-card-name', '.gallery-
 /** A gallery view of a seeded database opened by its link, its cards drawn and their images loaded. */
 async function galleryPage(page: Page, seed: Seed, key: PageKey, view: string) {
   await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
-  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await appLoaded(page);
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId('gallery-card').first()).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => page.locator('.gallery-card-image').evaluateAll((imgs) => imgs.every((i) => (i as HTMLImageElement).complete))).toBe(true);
@@ -497,13 +543,13 @@ async function galleryPage(page: Page, seed: Seed, key: PageKey, view: string) {
 
 async function share(page: Page, ctx: Ctx, key: PageKey) {
   await seededPage(page, ctx.seed, key);
-  await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
+  await topbarAction(page, ctx.m, 'share');
   await expect(page.getByRole('dialog', { name: ctx.m.share.title }).getByTestId('share-list')).toBeVisible();
 }
 
 async function settings(page: Page, ctx: Ctx, tab: keyof Messages['settings']['tabs'], testId: string) {
   await app(page, '/');
-  await navButton(page, ctx.m.sidebar.settings).click();
+  await (await navButton(page, ctx.m.sidebar.settings)).click();
   const win = page.getByRole('dialog', { name: ctx.m.settings.title });
   await win.getByRole('tab', { name: ctx.m.settings.tabs[tab], exact: true }).click();
   await expect(win.getByTestId(testId)).toBeVisible();
@@ -519,7 +565,7 @@ async function people(page: Page, ctx: Ctx, tab: 'members' | 'guests' | 'invites
 
 async function teamspaceSettings(page: Page, ctx: Ctx, tab: 'general' | 'members' | 'permissions') {
   await app(page, '/');
-  await navButton(page, ctx.m.sidebar.browseTeamspaces).click();
+  await (await navButton(page, ctx.m.sidebar.browseTeamspaces)).click();
   const browse = page.getByRole('dialog', { name: ctx.m.teamspace.browse });
   await browse.locator('[data-testid="ts-browse-row"][data-name="Genel"]').getByRole('button', { name: ctx.m.teamspace.settings }).click();
   const win = page.getByRole('dialog', { name: ctx.m.teamspace.settingsTitle('Genel') });
@@ -538,7 +584,7 @@ async function account(page: Page, ctx: Ctx, button: string, dialog: string) {
 /** The sidebar's "İçe aktar" window (Plan 6 Task 10), on the start page. */
 async function importDialog(page: Page, { m }: Ctx) {
   await app(page, '/');
-  await navButton(page, m.importer.entry).click();
+  await (await navButton(page, m.importer.entry)).click();
   const dialog = page.getByTestId('import-dialog');
   await expect(dialog.getByTestId('import-target')).toHaveText(m.importer.private);
   return dialog;
@@ -551,7 +597,7 @@ async function hoverButton(page: Page, row: ReturnType<typeof pageRow>, label: s
 
 const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url');
 
-export const SCREENS: Screen[] = [
+const ALL_SCREENS: Screen[] = [
   // ---- signed out ----
   {
     name: 'login',
@@ -716,7 +762,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.home).click();
+      await (await navButton(page, m.sidebar.home)).click();
       await expect(page.getByTestId('home-view')).toBeVisible();
     },
   },
@@ -1631,9 +1677,11 @@ export const SCREENS: Screen[] = [
     name: 'gallery',
     who: 'owner',
     ellipsis: GALLERY_ELLIPSIS,
-    open: async (page, { seed }) => {
+    open: async (page, { seed, phone }) => {
       await galleryPage(page, seed, 'tasks', seed.taskGallery);
-      await expect(page.getByTestId('gallery-card')).toHaveCount(8);
+      // A phone draws the cards of the screen only (one wide column, a window of them).
+      if (phone) await expect(page.getByTestId('gallery-card').first()).toBeVisible();
+      else await expect(page.getByTestId('gallery-card')).toHaveCount(8);
       await expect(page.getByTestId('gallery-content').first()).toBeVisible();
     },
   },
@@ -1641,8 +1689,12 @@ export const SCREENS: Screen[] = [
     name: 'gallery-cover',
     who: 'owner',
     ellipsis: GALLERY_ELLIPSIS,
-    open: async (page, { seed }) => {
+    open: async (page, { seed, phone }) => {
       await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.cover);
+      if (phone) {
+        await expect(page.getByTestId('gallery-preview').first()).toBeVisible();
+        return;
+      }
       await expect(page.locator('[data-testid="gallery-preview"][data-kind="image"] img')).toHaveCount(1);
       await expect(page.locator('[data-testid="gallery-preview"][data-kind="fill"]')).toHaveCount(4);
     },
@@ -1712,7 +1764,7 @@ export const SCREENS: Screen[] = [
     ellipsis: GALLERY_ELLIPSIS,
     open: async (page, { seed, m }) => {
       await page.goto(`/p/${seed.galleryDemo}?v=${encodeURIComponent(seed.galleryViews.empty)}`);
-      await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+      await appLoaded(page);
       await expect(page.getByTestId('page-title')).toHaveText(TITLES.galleryDemo);
       await expect(page.getByTestId('gallery-empty')).toHaveText(m.database.galleryView.empty);
     },
@@ -1874,6 +1926,8 @@ export const SCREENS: Screen[] = [
       const block = await inlineBlock(page, ctx, 'inline');
       await block.getByRole('tab', { name: 'Pano' }).click();
       await expect(block.getByRole('tab', { name: 'Pano' })).toHaveAttribute('aria-selected', 'true');
+      // The tap put the caret in the page text and raised the keyboard bar over the board: put it away.
+      if (ctx.phone) await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     },
   },
   {
@@ -1958,7 +2012,9 @@ export const SCREENS: Screen[] = [
     who: 'guest',
     open: async (page, ctx) => {
       await editorPage(page, ctx.seed, 'shared', 'Proje notları');
-      await expect(page.getByTestId('read-only-chip')).toHaveText(ctx.m.topbar.readOnly);
+      // The phone header shows the chip as an icon with the text as its name.
+      if (ctx.phone) await expect(page.getByTestId('read-only-chip')).toHaveAccessibleName(ctx.m.topbar.readOnly);
+      else await expect(page.getByTestId('read-only-chip')).toHaveText(ctx.m.topbar.readOnly);
     },
   },
   {
@@ -2080,7 +2136,7 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       await seededPage(page, ctx.seed, 'historyEmpty');
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
-      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.history, exact: true }).click();
+      await topbarAction(page, ctx.m, 'history');
       await expect(page.getByTestId('history-panel')).toContainText(ctx.m.history.empty);
     },
   },
@@ -2459,7 +2515,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m, seed }) => {
       await seededPage(page, seed, 'plan');
-      await hoverButton(page, pageRow(page, 'İş Ağacı 🧪'), m.sidebar.more);
+      await hoverButton(page, await pageRow(page, 'İş Ağacı 🧪'), m.sidebar.more);
       await expect(page.getByRole('menu', { name: 'İş Ağacı 🧪' })).toBeVisible();
     },
   },
@@ -2468,7 +2524,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await hoverButton(page, tsRow(page, 'Genel'), m.sidebar.teamspaceMore);
+      await hoverButton(page, await tsRow(page, 'Genel'), m.sidebar.teamspaceMore);
       await expect(page.getByRole('menu', { name: 'Genel' })).toBeVisible();
     },
   },
@@ -2477,7 +2533,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await sidebar(page).getByRole('button', { name: m.sidebar.workspaceMenu }).click();
+      await (await inSidebar(page)).getByRole('button', { name: m.sidebar.workspaceMenu }).click();
       await expect(page.getByRole('menu', { name: m.sidebar.workspaceMenu })).toBeVisible();
     },
   },
@@ -2555,7 +2611,12 @@ export const SCREENS: Screen[] = [
     who: 'member',
     open: async (page, { m }) => {
       await app(page, '/');
-      await expect(navButton(page, m.sidebar.inbox)).toHaveAccessibleName(`${m.sidebar.inbox}, ${m.inbox.unread(4)}`);
+      await expect(await navButton(page, m.sidebar.inbox)).toHaveAccessibleName(`${m.sidebar.inbox}, ${m.inbox.unread(4)}`);
+      if (onPhone(page)) {
+        // The header's ☰ carries the badge too; the drawer closes so nothing dims the page.
+        await page.keyboard.press('Escape');
+        await expect(page.getByTestId('drawer-button')).toHaveAccessibleName(m.phone.openMenuUnread(4));
+      }
     },
   },
   {
@@ -2563,7 +2624,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.trash).click();
+      await (await navButton(page, m.sidebar.trash)).click();
       // The two seeded pages, Çöp Özeti's inline database (Plan 5 Task 10) and Çöpteki Not (its sub-page went with it, Plan 6 Task 13).
       await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(4);
     },
@@ -2574,7 +2635,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.trash).click();
+      await (await navButton(page, m.sidebar.trash)).click();
       const trash = page.getByRole('dialog', { name: m.trash.title });
       await trash.getByTestId('trash-item').first().getByRole('button', { name: m.trash.deleteForever }).click();
       await expect(page.getByRole('dialog', { name: m.trash.confirmTitle })).toBeVisible();
@@ -2610,7 +2671,7 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.search).click();
+      await (await navButton(page, m.sidebar.search)).click();
       await expect(page.getByRole('dialog', { name: m.search.title }).getByRole('option').first()).toBeVisible();
     },
   },
@@ -2735,9 +2796,10 @@ export const SCREENS: Screen[] = [
   {
     name: 'teamspace-browser',
     who: 'owner',
+    phoneEllipsis: ['.ts-browse-name'],
     open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.browseTeamspaces).click();
+      await (await navButton(page, m.sidebar.browseTeamspaces)).click();
       await expect(page.getByRole('dialog', { name: m.teamspace.browse }).getByTestId('ts-browse-row')).toHaveCount(3);
     },
   },
@@ -2746,15 +2808,15 @@ export const SCREENS: Screen[] = [
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
-      const header = sidebar(page).getByTestId('section-teamspaces').locator('.section-header');
+      const header = (await inSidebar(page)).getByTestId('section-teamspaces').locator('.section-header');
       await header.hover();
       await header.getByRole('button', { name: m.sidebar.addTeamspace }).click();
       await expect(page.getByRole('dialog', { name: m.teamspace.create })).toBeVisible();
     },
   },
   { name: 'teamspace-settings-general', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'general') },
-  { name: 'teamspace-settings-members', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'members') },
-  { name: 'teamspace-settings-permissions', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'permissions') },
+  { name: 'teamspace-settings-members', who: 'owner', phoneEllipsis: ['.ts-member-email'], open: (page, ctx) => teamspaceSettings(page, ctx, 'members') },
+  { name: 'teamspace-settings-permissions', who: 'owner', phoneEllipsis: ['.ts-member-email'], open: (page, ctx) => teamspaceSettings(page, ctx, 'permissions') },
 
   // ---- the settings window ----
   { name: 'settings-account', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
@@ -2889,7 +2951,7 @@ export const SCREENS: Screen[] = [
       await expect(win.getByTestId('signup-row')).toHaveCount(1);
     },
   },
-  { name: 'settings-teamspaces', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'teamspaces', 'settings-teamspaces')) },
+  { name: 'settings-teamspaces', who: 'owner', phoneEllipsis: ['.settings-list-name'], open: async (page, ctx) => void (await settings(page, ctx, 'teamspaces', 'settings-teamspaces')) },
   { name: 'dialog-change-password', who: 'owner', open: (page, ctx) => account(page, ctx, ctx.m.settings.changePassword, ctx.m.settings.changePassword) },
   { name: 'confirm-logout-all', who: 'owner', open: (page, ctx) => account(page, ctx, ctx.m.settings.logoutAll, ctx.m.settings.logoutAllConfirm) },
   {
@@ -2987,4 +3049,165 @@ export const SCREENS: Screen[] = [
       await expect(dialog.getByTestId('import-problems')).toContainText(ctx.m.importer.tooLargeForPage);
     },
   },
+
+  // ---- phone-only screens (phone cells: the drawer, sheets, the keyboard bar, the agenda) ----
+  {
+    name: 'phone-drawer',
+    who: 'owner',
+    form: 'phone',
+    open: async (page) => {
+      await app(page, '/');
+      const drawer = await inSidebar(page);
+      await expect(drawer.getByTestId('section-teamspaces')).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-page-menu',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, { seed }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByTestId('phone-more').click();
+      await expect(page.locator('.sheet-layer .popover.sheet').getByRole('menuitem').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-share-sheet',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByTestId('phone-more').click();
+      await page.getByRole('menuitem', { name: m.topbar.share, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: m.share.title }).getByTestId('share-list')).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-comments',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, ctx) => {
+      await cellCommentPage(page, ctx, 'page', 'Yorumlu toplantı');
+      await page.getByTestId('phone-more').click();
+      await page.getByRole('menuitem', { name: new RegExp(`^${ctx.m.phone.commentsCount(0)}`) }).click();
+      await expect(page.getByTestId('comments-panel').getByTestId('comments-panel-thread').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-keyboard-bar',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await expect(page.getByTestId('keyboard-bar')).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-slash-docked',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      await expect(page.getByTestId('suggestion-menu').getByRole('group', { name: ctx.m.editor.slash.groups.basic })).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-block-menu-sheet',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.getByTestId('keyboard-bar').getByRole('button', { name: ctx.m.editor.blockMenu.label }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.editor.blockMenu.label })).toBeVisible();
+    },
+  },
+  {
+    name: 'phone-table',
+    who: 'owner',
+    form: 'phone',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: (page, { seed }) => databasePage(page, seed, 'tasks', 8),
+  },
+  {
+    name: 'phone-board',
+    who: 'owner',
+    form: 'phone',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'tasks', seed.taskBoard);
+      await expect(page.getByTestId('board-card')).toHaveCount(8);
+    },
+  },
+  {
+    name: 'phone-row-full',
+    who: 'owner',
+    form: 'phone',
+    open: async (page, { seed }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.locator('tbody tr[data-row]').first().locator('th [data-testid="db-cell-value"]').tap();
+      await expect(page.getByTestId('peek')).toHaveAttribute('data-mode', 'center');
+    },
+  },
+  {
+    name: 'phone-calendar-agenda',
+    who: 'owner',
+    form: 'phone',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await page.goto(`/p/${seed.tasks}?v=${encodeURIComponent(seed.taskCalendar)}`);
+      await appLoaded(page);
+      await expect(page.getByTestId('cal-agenda')).toBeVisible({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'phone-filter-sheet',
+    who: 'owner',
+    form: 'phone',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-filter-button').click();
+      await expect(page.locator('.sheet-layer .popover.sheet')).toBeVisible();
+    },
+  },
 ];
+
+/**
+ * Screens whose way in is desktop-only (a hover, the tab strip, a docked or peeking sidebar, margins beside the text,
+ * the floating selection toolbar): swept in the desktop cells only. A phone has its own screens for the same
+ * functions (the `phone-*` screens below). Each entry says why.
+ */
+const DESKTOP_ONLY: Record<string, string> = {
+  'sidebar-collapsed-peek': 'the docked sidebar collapses and peeks on hover; a phone has the drawer',
+  'peek-side': 'the side peek; a row opens full screen on a phone (phone-row-full)',
+  'peek-side-narrow': 'the side peek',
+  'comments-margin': 'comment threads in the page margin; a phone uses the comments sheet (phone-comments)',
+  'comments-minimal': 'the margin bubbles',
+  'selection-toolbar': 'the floating selection toolbar; a phone has the keyboard bar (phone-keyboard-bar)',
+  'search-new-tab': 'the tab strip\'s "+"; a phone has no tabs',
+  'row-menu': 'a hover-revealed button on a sidebar row (the drawer shows it always: phone-drawer)',
+  'teamspace-menu': 'a hover-revealed button on a sidebar row',
+  'teamspace-create': 'a hover-revealed button on a sidebar section header',
+  'calendar-month': 'the month grid; a phone shows the agenda (phone-calendar-agenda)',
+  'calendar-month-sunday': 'the month grid',
+  'calendar-week': 'the week grid',
+  'calendar-overflow': 'the grid\'s "+n more" cells',
+  'calendar-no-date': 'the grid\'s "no date" panel',
+  'calendar-no-weekends': 'the month grid without weekends',
+  'calendar-settings': 'opened from the grid toolbar',
+  'calendar-keyboard-focus': 'arrow-key focus in the grid',
+  'calendar-readonly': 'the read-only grid',
+  'views-tabs-overflow': 'the view tabs\' "+n more" menu; the phone\'s tabs scroll sideways',
+  'board-large-cards': 'a fixed 320 px column; a phone column takes 85 % of the screen',
+  'table-frozen': 'two frozen columns; a phone freezes only the first (the table fits the screen)',
+  'comment-composer': 'starts from the floating selection toolbar',
+  'comment-thread-resolved': 'starts from the floating selection toolbar',
+  'comment-reaction-picker': 'starts from the floating selection toolbar',
+  'presence': 'the page\'s presence avatars are a desktop top-bar part; the compact header has none',
+  'block-menu-turn-into-database': 'opened from the hover handle; BlockNote\'s unlabeled table handles show while a table is focused on touch (see the phone report)',
+  'table-to-database-progress': 'opened from the hover handle; same BlockNote table handles',
+  'find-bar': 'opened with the Find shortcut on a keyboard',
+  'block-menu': 'opened from the hover handle; a phone has the keyboard bar\'s button (phone-block-menu-sheet)',
+};
+export const SCREENS: Screen[] = ALL_SCREENS.map((s) => (DESKTOP_ONLY[s.name] ? { ...s, form: 'desktop' as const } : s));

@@ -42,6 +42,8 @@ async function openScreen(browser: Browser, cell: Cell, screen: Screen, seed: Se
   const started = Date.now();
   const ctx = await browser.newContext({
     viewport: { width: cell.width, height: cell.height },
+    // A phone cell is a touch phone (the phone layout and touch affordances, as a Pixel 7 gets them).
+    ...(cell.phone ? { isMobile: true, hasTouch: true, deviceScaleFactor: cell.width === 390 ? 3 : 2.625 } : {}),
     locale: cell.lang === 'tr' ? 'tr-TR' : 'en-US',
     colorScheme: cell.theme,
     storageState: screen.who === 'anon' ? undefined : stateFile(screen.who),
@@ -73,13 +75,16 @@ async function openScreen(browser: Browser, cell: Cell, screen: Screen, seed: Se
 
   const result: ScreenResult = { screen: screen.name, who: screen.who, cell: cell.id, shot: null, ms: 0, findings, ellipsis: [] };
   try {
-    await screen.open(page, { m: catalog(cell.lang), seed, cell: cell.id });
+    // A phone cell reaches screens by steps written for the desktop layout: a missing control must fail the
+    // screen in seconds (Playwright's actions wait for ever by default), not hold the whole cell.
+    if (cell.phone) page.setDefaultTimeout(15_000);
+    await screen.open(page, { m: catalog(cell.lang), seed, cell: cell.id, phone: cell.phone });
     await settle(page);
     findings.push(...(await themeFindings(page, cell.theme)));
     const shot = `${screen.name}--${cell.id}.png`;
     await page.screenshot({ path: join(shotDir, shot), fullPage: true, animations: 'disabled' });
     result.shot = shot;
-    const dom = await domFindings(page, ellipsisFor(screen));
+    const dom = await domFindings(page, ellipsisFor(screen, cell.phone));
     findings.push(...dom.findings);
     // Every screen has text and controls; measuring none means the checks looked at nothing.
     if (dom.counted.text === 0) findings.push({ check: 'open', detail: 'no visible text was measured' });
@@ -145,7 +150,7 @@ for (const cell of CELLS) {
     const results: ScreenResult[] = [];
     expect(screens.length, 'no screen to sweep').toBeGreaterThan(0);
     for (const screen of screens) {
-      if (sweptAt(screen, cell.width)) results.push(await openScreen(browser, cell, screen, seed, shotDir));
+      if (sweptAt(screen, cell)) results.push(await openScreen(browser, cell, screen, seed, shotDir));
     }
     writeFileSync(join(OUT, 'results', `${cell.id}${sliceTag}.json`), JSON.stringify(results, null, 2));
     const failed = results.flatMap((r) => r.findings.map((f) => `${r.screen} [${f.check}] ${f.detail}`));
