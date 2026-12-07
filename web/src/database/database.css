@@ -1756,3 +1756,53 @@ a.db-embed-title:hover,
     display: none;
   }
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The table scrolls sideways inside the page; the scroll does not chain to the page behind it. */
+  .db-scroll {
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  /* The title opens the row on a tap: "Aç" is not needed, and the row's "⋯" takes a finger-sized place. */
+  .db-title-cell > .db-open-row:not(.db-row-menu) {
+    display: none;
+  }
+  .db-title-cell > .db-row-menu {
+    align-self: center;
+    justify-content: center;
+    width: var(--touch-target);
+    height: var(--touch-target);
+    margin: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  /* A row's properties: the name above its value, one column. */
+  .row-prop {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 4px 0;
+  }
+  .row-prop-name {
+    width: auto;
+  }
+  .row-prop-value {
+    flex: none;
+    width: 100%;
+  }
+  /* The menus of a database that open as sheets: fields, pickers and links are finger-sized. A native
+     checkbox is its label's row, which is 44 px tall. */
+  .sheet-layer .popover.sheet:is(.db-popover, .chart-settings, .db-rule-pop) :is(.text-input, .link-button, .secondary-button, .db-small-button, .icon-button, .db-props-handle),
+  .sheet-layer .popover.sheet :is(.db-settings, .db-prop-menu, .db-date-fields) :is(.text-input, .link-button, .secondary-button, .db-small-button, .icon-button, .db-props-handle) {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    height: auto;
+  }
+  .sheet-layer .popover.sheet:is(.db-popover, .chart-settings, .db-rule-pop) .text-input {
+    min-width: 0;
+  }
+  .sheet-layer .popover.sheet .db-toggle {
+    min-height: var(--touch-target);
+  }
+}

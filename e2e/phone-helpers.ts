@@ -35,6 +35,12 @@ export async function smallTargets(scope: Locator, min = 44): Promise<string[]> 
       if (cs.visibility === 'hidden' || cs.display === 'none') continue;
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
+      // A native checkbox or radio inside a label is hit through the label's row.
+      const label = el.closest('label');
+      if (label && /^(checkbox|radio)$/.test((el as HTMLInputElement).type)) {
+        const lr = label.getBoundingClientRect();
+        if (lr.height >= min - 0.5) continue;
+      }
       if (r.width < min - 0.5 || r.height < min - 0.5)
         out.push(
           `${el.tagName.toLowerCase()} "${el.getAttribute('aria-label') ?? el.textContent?.trim().slice(0, 30) ?? ''}" ${Math.round(r.width)}x${Math.round(r.height)}`,
