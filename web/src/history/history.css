@@ -183,3 +183,26 @@
 .bn-editor .ern-diff-removed del {
   text-decoration: line-through;
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The version history fills the screen (a panel beside the page has no room); its own close button stays in the head. */
+  .main:has(> .history-panel) .page-scroll {
+    margin-right: 0;
+  }
+  .history-panel {
+    position: fixed;
+    inset: 0;
+    z-index: 1450;
+    width: auto;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .history-head {
+    height: var(--phone-header-height);
+  }
+  .history-head .icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+}

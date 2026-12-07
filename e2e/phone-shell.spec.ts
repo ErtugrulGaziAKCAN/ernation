@@ -279,3 +279,79 @@ test('back returns to the previous page', async () => {
   await page.getByRole('button', { name: 'Geri' }).click();
   await expect(page).toHaveURL(new RegExp(`/p/${a}`));
 });
+
+async function open(id: string) {
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-editor').first()).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+test('a long title wraps by words, not letters (the title box is ≥ 300 px wide at 412 px)', async () => {
+  const id = await privatePage(`Telefonda okunacak uzun bir sayfa başlığı ${Date.now().toString(36)}`);
+  await open(id);
+  const title = page.getByTestId('page-title');
+  const box = (await title.boundingBox())!;
+  expect(box.width).toBeGreaterThanOrEqual(300);
+  // Words break at spaces: no line holds a lone fragment of a word. The longest word fits a line, so the title is 2-3 lines.
+  const lines = await title.evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+  expect(lines).toBeLessThanOrEqual(3);
+});
+
+test('page text starts 16–24 px from the left edge', async () => {
+  const id = await privatePage(`Okuma düzeni ${Date.now().toString(36)}`);
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: 'Telefonda okunan bir paragraf.' });
+  await open(id);
+  const x = await page
+    .getByTestId('editor-body')
+    .locator('.bn-block-content')
+    .first()
+    .evaluate((el) => {
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      return r.getBoundingClientRect().left;
+    });
+  expect(x).toBeGreaterThanOrEqual(16);
+  expect(x).toBeLessThanOrEqual(24);
+});
+
+test('an inline table scrolls inside the text column (its left edge equals the text’s)', async () => {
+  const id = await privatePage(`Satır içi tablo ${Date.now().toString(36)}`);
+  await apiIn(page, 'POST', '/api/databases', {
+    parent: { kind: 'page', id },
+    title: 'Dar ekran tablosu',
+    inline: true,
+    properties: [
+      { name: 'Birinci sütun', type: 'rich_text' },
+      { name: 'İkinci sütun', type: 'rich_text' },
+      { name: 'Üçüncü sütun', type: 'rich_text' },
+    ],
+  });
+  await open(id);
+  const block = page.getByTestId('editor-body').getByTestId('database-block').first();
+  await expect(block).toBeVisible();
+  // The title's text, as the page's text starts (the title box has 8 px of padding).
+  const textLeft = await page.getByTestId('page-title').evaluate((el) => {
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    return r.getBoundingClientRect().left;
+  });
+  const box = (await block.boundingBox())!;
+  // Inside the column: from the text's left edge, not wider than the screen, and the page itself does not scroll sideways.
+  expect(Math.abs(box.x - textLeft)).toBeLessThanOrEqual(2);
+  expect(box.x + box.width).toBeLessThanOrEqual(412 + 0.5);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test('the history panel opens full screen and closes', async () => {
+  const id = await privatePage(`Geçmişi olan ${Date.now().toString(36)}`);
+  await open(id);
+  await page.getByTestId('phone-more').click();
+  await page.getByRole('menuitem', { name: 'Geçmiş' }).click();
+  const panel = page.getByTestId('history-panel');
+  await expect(panel).toBeVisible();
+  const vp = page.viewportSize()!;
+  const box = (await panel.boundingBox())!;
+  expect(Math.round(box.width)).toBe(vp.width);
+  expect(Math.round(box.height)).toBe(vp.height);
+  await panel.getByRole('button', { name: 'Kapat' }).click();
+  await expect(panel).toHaveCount(0);
+});

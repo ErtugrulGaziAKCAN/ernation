@@ -211,15 +211,7 @@
   box-shadow: none;
 }
 
-/* Columns: no gutter shadow until hovered while editing; stacked on narrow screens (parity 2.6). */
-@media (max-width: 600px) {
-  .ern-editor .bn-block-column-list {
-    flex-direction: column;
-  }
-  .ern-editor .bn-block-column {
-    padding: 0;
-  }
-}
+/* Columns: no gutter shadow until hovered while editing; stacked on narrow screens (parity 2.6; ≤ 767 px, see the phone section at the end). */
 
 /* ---------- Our blocks (web/src/editor/blocks) ---------- */
 
@@ -1502,4 +1494,16 @@
 .ern-button-foot {
   display: flex;
   justify-content: flex-end;
+}
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* Columns stack (parity 2.6). */
+  .ern-editor .bn-block-column-list {
+    flex-direction: column;
+  }
+  .ern-editor .bn-block-column {
+    padding: 0;
+  }
 }

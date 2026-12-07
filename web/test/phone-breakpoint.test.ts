@@ -14,7 +14,6 @@ const LEGACY: Record<string, number[]> = {
   'settings/settings.css': [720],
   'database/board/board.css': [600],
   'database/peek/peek.css': [900],
-  'editor/editor.css': [600],
 };
 
 describe('phone breakpoint', () => {
