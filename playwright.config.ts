@@ -61,7 +61,17 @@ export default defineConfig({
     { name: 'phone', testMatch: /\/phone-[^/]*\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Pixel 7'], locale: 'tr-TR' } },
     // The same phone specs on WebKit (iPhone 14), only when E2E_WEBKIT=1. The chain shell → … → signup still runs in Chromium.
     ...(webkit
-      ? [{ name: 'phone-webkit', testMatch: /\/phone-[^/]*\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['iPhone 14'], locale: 'tr-TR' } }]
+      ? [
+          {
+            name: 'phone-webkit',
+            testMatch: /\/phone-[^/]*\.spec\.ts$/,
+            dependencies: ['signup'],
+            use: { ...devices['iPhone 14'], locale: 'tr-TR' },
+            // Linux WebKit's iPhone emulation drops a tap or a focus now and then, a different test each run;
+            // one retry there (only on CI). A test that fails twice still fails the job.
+            retries: process.env.CI ? 1 : 0,
+          },
+        ]
       : []),
     // backups.spec.ts (plan 9 Task 3): Ayarlar › Yedekler, backup alerts in the Inbox, the permanent delete's backup line; a leaf off 'signup'.
     { name: 'backups', testMatch: /\/backups\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
