@@ -413,5 +413,6 @@ test('GET /manifest.webmanifest answers 200 with a manifest content type', async
   // The page links it and its theme colour is the light page colour.
   await page.goto('/');
   await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
-  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#ffffff');
+  // The built CSS is minified, so the computed --bg may read #fff.
+  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', /^#(fff|ffffff)$/i);
 });
