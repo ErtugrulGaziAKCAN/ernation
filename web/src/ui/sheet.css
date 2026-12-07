@@ -1,0 +1,100 @@
+/* Bottom sheets: a Popover on a phone (ui/Popover.tsx). Phone rules only, so nothing here reaches a desktop. */
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The same level as the other layers; DOM order stacks them. */
+  .sheet-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 1500;
+  }
+  .sheet-backdrop {
+    position: absolute;
+    inset: 0;
+    background: var(--modal-backdrop);
+  }
+  /* Three classes: outranks a popover's own width and position (.popover.inbox-panel …). */
+  .sheet-layer .popover.sheet {
+    display: flex;
+    flex-direction: column;
+    left: 0;
+    right: 0;
+    bottom: var(--kb-inset);
+    top: auto;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    max-height: min(var(--sheet-max-height), calc(var(--vv-height, 100dvh) - 24px));
+    overflow: hidden;
+    padding: 0 0 env(safe-area-inset-bottom);
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+    animation: sheet-in 160ms ease-out;
+  }
+  .sheet-layer .popover.sheet.full {
+    top: env(safe-area-inset-top);
+    max-height: none;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
+  }
+  .sheet-head {
+    position: relative;
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: var(--touch-target);
+    padding: 12px 4px 0 16px;
+    /* The drag is ours (ui/swipe.ts): the browser must not scroll or zoom from here. */
+    touch-action: none;
+  }
+  .sheet-grab {
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    width: 36px;
+    height: 4px;
+    margin-left: -18px;
+    border-radius: 2px;
+    background: var(--divider);
+  }
+  .sheet-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font-size: var(--topbar-text-size);
+    font-weight: 600;
+  }
+  .sheet-close {
+    flex: none;
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px;
+  }
+}
+
+@keyframes sheet-in {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sheet-layer .popover.sheet {
+    animation: none;
+  }
+}

@@ -1,9 +1,13 @@
-import { Check } from 'lucide-react';
+import { Check, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useT } from '../i18n';
 import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
 import { menuMove, tabWrap } from './menu-keys';
+import { useSwipe } from './swipe';
+import { useIsPhone } from './viewport';
 import './layers.css';
+import './sheet.css';
 
 // A floating panel anchored to an element or a rectangle (menus, pickers).
 // Closes on Escape and on a press outside it (only the topmost layer: a menu
@@ -15,6 +19,11 @@ import './layers.css';
 // focus, and keeps Tab and Shift+Tab inside it, wrapping (a focus trap, as
 // Modal). On close (Escape included), focus goes back to the anchor element
 // when it was inside the popover.
+// On a phone (≤ 767 px) the same content is a bottom sheet (`sheet`: 'auto', the default; 'full'
+// fills the screen; 'none' keeps the anchored popover): the portal holds a layer with a backdrop and
+// the panel, and the layer is what focus, Tab, the arrows and Escape work on. The backdrop is inside
+// the layer, so a tap on it is not an outside press for the sheet below it (inLaterLayer) and only
+// the top sheet closes.
 
 export type Anchor = HTMLElement | DOMRect | { x: number; y: number };
 type Placement = 'bottom-start' | 'bottom-end' | 'right-start';
@@ -33,17 +42,34 @@ export function Popover(props: {
   role?: string;
   label?: string;
   className?: string;
+  /** On a phone: a bottom sheet ('auto'), a full-screen one ('full') or the anchored popover ('none'). */
+  sheet?: 'auto' | 'full' | 'none';
   children: ReactNode;
 }) {
-  const { anchor, onClose, placement = 'bottom-start', width, role = 'dialog', label, className, children } = props;
+  const { anchor, onClose, placement = 'bottom-start', width, role = 'dialog', label, className, sheet = 'auto', children } = props;
+  const m = useT();
+  const phone = useIsPhone() && sheet !== 'none';
   const ref = useRef<HTMLDivElement>(null);
+  const [head, setHead] = useState<HTMLElement | null>(null);
+  const [panel, setPanel] = useState<HTMLElement | null>(null);
+  useSwipe(head, {
+    axis: 'y',
+    sign: 1,
+    onMove: (d) => {
+      if (panel) panel.style.transform = d > 0 ? `translateY(${d}px)` : '';
+    },
+    onEnd: (close) => {
+      if (panel) panel.style.transform = '';
+      if (close) onClose();
+    },
+  });
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
   // Placed again whenever its size changes: a list that loads after opening (Çöp kutusu) must not
   // grow past the bottom of the window.
   useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || phone) return;
     const place = () => {
       const r = rectOf(anchor);
       const w = el.offsetWidth;
@@ -59,7 +85,7 @@ export function Popover(props: {
     const watch = new ResizeObserver(place);
     watch.observe(el);
     return () => watch.disconnect();
-  }, [anchor, placement]);
+  }, [anchor, placement, phone]);
 
   // Focus in on open, back to the anchor on close (layout effects: the popover is still in the page at cleanup).
   useLayoutEffect(() => {
@@ -124,6 +150,27 @@ export function Popover(props: {
       document.removeEventListener('keydown', key, true);
     };
   }, [onClose, anchor]);
+
+  if (phone) {
+    return createPortal(
+      <div ref={ref} data-layer="" tabIndex={-1} onKeyDown={onKeyDown} className="sheet-layer">
+        <div className="sheet-backdrop" aria-hidden onPointerDown={onClose} />
+        <div ref={setPanel} className={`popover sheet${sheet === 'full' ? ' full' : ''} ${className ?? ''}`}>
+          <div ref={setHead} className="sheet-head">
+            <span className="sheet-grab" aria-hidden />
+            <span className="sheet-title">{label}</span>
+            <button type="button" className="icon-button sheet-close" aria-label={m.phone.close} onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
+          <div role={role} aria-modal={role === 'dialog' ? true : undefined} aria-label={label} className="sheet-body">
+            {children}
+          </div>
+        </div>
+      </div>,
+      document.body,
+    );
+  }
 
   return createPortal(
     <div

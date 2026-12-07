@@ -1768,6 +1768,9 @@ body.resizing {
   .bn-editor[contenteditable] {
     font-size: max(var(--phone-input-size), 1em);
   }
+  .menu-item {
+    min-height: var(--touch-target);
+  }
   /* Overrides the 900 px rule above. */
   .page-frame {
     padding: 0 var(--phone-page-padding);

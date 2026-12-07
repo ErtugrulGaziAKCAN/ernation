@@ -255,3 +255,16 @@
 .search-chip-remove:hover {
   background: var(--button-hover);
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* Full screen (ui/modal.css); the id of the window's own width and height rules above. */
+  .modal.search-dialog {
+    width: 100vw;
+    max-height: none;
+  }
+  .search-head {
+    padding-top: calc(12px + env(safe-area-inset-top));
+  }
+}

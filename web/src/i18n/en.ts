@@ -2170,4 +2170,8 @@ export const en: Messages = {
     unmatched: 'Unmatched columns are skipped.',
     appendOnly: 'Existing rows stay as they are; only new rows are added.',
   },
+  // The phone layout (mobile web plan): sheets, the drawer and the compact header.
+  phone: {
+    close: 'Close',
+  },
 };

@@ -9,7 +9,11 @@ import { devices, expect, test, type Browser, type BrowserContext, type Locator,
  */
 export async function phoneContext(browser: Browser, opts: { storageState?: string; locale?: string } = {}): Promise<BrowserContext> {
   const device = test.info().project.name === 'phone-webkit' ? devices['iPhone 14'] : devices['Pixel 7'];
-  return browser.newContext({ ...device, locale: opts.locale ?? 'tr-TR', ...(opts.storageState ? { storageState: opts.storageState } : {}) });
+  return browser.newContext({
+    ...device,
+    locale: opts.locale ?? 'tr-TR',
+    ...(opts.storageState ? { storageState: opts.storageState } : {}),
+  });
 }
 
 /** Signs in through the login form and waits for the app's main area (the sidebar is a drawer on a phone). */
@@ -31,8 +35,47 @@ export async function smallTargets(scope: Locator, min = 44): Promise<string[]> 
       if (cs.visibility === 'hidden' || cs.display === 'none') continue;
       const r = el.getBoundingClientRect();
       if (r.width === 0 || r.height === 0) continue;
-      if (r.width < min - 0.5 || r.height < min - 0.5) out.push(`${el.tagName.toLowerCase()} "${el.getAttribute('aria-label') ?? el.textContent?.trim().slice(0, 30) ?? ''}" ${Math.round(r.width)}x${Math.round(r.height)}`);
+      if (r.width < min - 0.5 || r.height < min - 0.5)
+        out.push(
+          `${el.tagName.toLowerCase()} "${el.getAttribute('aria-label') ?? el.textContent?.trim().slice(0, 30) ?? ''}" ${Math.round(r.width)}x${Math.round(r.height)}`,
+        );
     }
     return out;
   }, min);
+}
+
+/** Opens the sidebar when it is a drawer behind ☰ (a no-op while it is docked). */
+export async function showSidebar(page: Page) {
+  const sidebar = page.getByTestId('sidebar');
+  const opener = page.getByRole('button', { name: /^Menüyü aç/ });
+  await sidebar.or(opener).first().waitFor();
+  if (await sidebar.isVisible()) return;
+  await opener.click();
+  await expect(sidebar).toBeVisible();
+}
+
+/** A touch swipe on `target` as Pointer Events (what ui/swipe.ts listens to): from `from` to `to` px offsets inside its box. */
+export async function swipe(target: Locator, from: { x: number; y: number }, to: { x: number; y: number }) {
+  await target.evaluate(
+    (el, { from, to }) => {
+      const r = el.getBoundingClientRect();
+      const fire = (type: string, p: { x: number; y: number }) =>
+        el.dispatchEvent(
+          new PointerEvent(type, {
+            pointerId: 7,
+            pointerType: 'touch',
+            isPrimary: true,
+            bubbles: true,
+            cancelable: true,
+            clientX: r.x + p.x,
+            clientY: r.y + p.y,
+          }),
+        );
+      fire('pointerdown', from);
+      fire('pointermove', { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 });
+      fire('pointermove', to);
+      fire('pointerup', to);
+    },
+    { from, to },
+  );
 }

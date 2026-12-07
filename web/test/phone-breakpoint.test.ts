@@ -11,7 +11,7 @@ const REPO = new URL('../../', import.meta.url);
 /** The narrow-window rules that predate the phone layout, by file: their widths stay as they are. */
 const LEGACY: Record<string, number[]> = {
   'app.css': [900],
-  'settings/settings.css': [720, 600],
+  'settings/settings.css': [720],
   'database/board/board.css': [600],
   'database/peek/peek.css': [900],
   'editor/editor.css': [600],

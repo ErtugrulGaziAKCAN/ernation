@@ -7,7 +7,11 @@ type Listener = (e: MediaQueryListEvent) => void;
 
 export function stubMedia(initial: { phone?: boolean; touch?: boolean } = {}): (() => void) & { set(next: { phone?: boolean; touch?: boolean }): void } {
   const state = { phone: !!initial.phone, touch: !!initial.touch };
-  const lists = new Set<{ query: string; listeners: Set<Listener>; mql: MediaQueryList }>();
+  const lists = new Set<{
+    query: string;
+    listeners: Set<Listener>;
+    mql: MediaQueryList;
+  }>();
   const answer = (query: string) => (query === PHONE_QUERY ? state.phone : query === TOUCH_QUERY ? state.touch : false);
   const original = window.matchMedia;
   window.matchMedia = ((query: string) => {
