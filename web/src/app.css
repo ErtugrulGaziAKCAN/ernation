@@ -1874,4 +1874,8 @@ body.resizing {
     width: 32px;
     color: var(--icon-secondary);
   }
+  /* No room beside the page for the comments panel: it is a sheet (comments/comments.css). */
+  .main:has(> .comments-panel) .page-scroll {
+    margin-right: 0;
+  }
 }

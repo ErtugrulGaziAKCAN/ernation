@@ -1,5 +1,5 @@
 import { devices, expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { anyRow, apiIn, createWatch, OWNER } from './helpers';
+import { anyRow, apiIn, createWatch, MEMBER, OWNER } from './helpers';
 import { phoneContext, phoneSignIn, showSidebar, swipe } from './phone-helpers';
 
 // Mobile web plan, Phase 1: the shell on a phone (Chromium emulating a Pixel 7, 412 px wide). The
@@ -354,4 +354,53 @@ test('the history panel opens full screen and closes', async () => {
   expect(Math.round(box.height)).toBe(vp.height);
   await panel.getByRole('button', { name: 'Kapat' }).click();
   await expect(panel).toHaveCount(0);
+});
+
+test('⋯ › Yorumlar opens the comments full screen; Escape and the close button close it', async () => {
+  const id = await privatePage(`Yorumlanacak ${Date.now().toString(36)}`);
+  await open(id);
+  await page.getByTestId('phone-more').click();
+  await page.getByRole('menuitem', { name: /^Yorumlar/ }).click();
+  const panel = page.getByTestId('comments-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel).toHaveAttribute('role', 'dialog');
+  await expect(panel).toHaveAttribute('aria-modal', 'true');
+  const vp = page.viewportSize()!;
+  const box = (await panel.boundingBox())!;
+  expect(Math.round(box.x)).toBe(0);
+  expect(Math.round(box.width)).toBe(vp.width);
+  expect(Math.round(box.height)).toBe(vp.height);
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveCount(0);
+  // The same again, closed with its own button; focus goes back to the page's ⋯.
+  await page.getByTestId('phone-more').click();
+  await page.getByRole('menuitem', { name: /^Yorumlar/ }).click();
+  await expect(panel).toBeVisible();
+  await page.getByTestId('comments-panel-close').click();
+  await expect(panel).toHaveCount(0);
+});
+
+test('a new page discussion can be written and sent with the on-screen keyboard (fill + tap Send), and a desktop member sees it', async ({ browser }) => {
+  const id = await privatePage(`Tartışılacak ${Date.now().toString(36)}`);
+  // Share it with the member so a desktop browser can watch.
+  const member = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  const watcher = await member.newPage();
+  watch(watcher, 'phone');
+  await phoneSignIn(watcher, MEMBER);
+  const memberId = (await apiIn<{ user: { id: string } }>(watcher, 'GET', '/auth/me')).user.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
+  await open(id);
+  await watcher.goto(`/p/${id}`);
+  await expect(watcher.getByTestId('page-editor').first()).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+
+  await page.getByTestId('page-title').hover();
+  await page.getByTestId('page-comment-add').click();
+  const discussion = page.getByTestId('page-discussion');
+  const box = discussion.getByTestId('page-discussion-composer').locator('[contenteditable="true"]');
+  await box.click();
+  await page.keyboard.insertText('Telefondan yazılan genel not');
+  await page.getByTestId('page-discussion').getByRole('button', { name: 'Gönder' }).click();
+  await expect(discussion.getByTestId('comment-thread')).toContainText('Telefondan yazılan genel not');
+  await expect(watcher.getByTestId('page-discussion').getByTestId('comment-thread')).toContainText('Telefondan yazılan genel not', { timeout: 10_000 });
+  await member.close();
 });

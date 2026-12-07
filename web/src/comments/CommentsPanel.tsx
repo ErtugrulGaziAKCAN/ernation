@@ -9,6 +9,9 @@ import { blockContentOf, blockLabel, InEditorUi } from './BlockComments';
 import { commentPage, useCommentPage } from './comment-state';
 import { CommentThread } from './CommentThread';
 import { useThreadFocus } from './NewThread';
+import { tabbables } from '../ui/layers';
+import { tabWrap } from '../ui/menu-keys';
+import { useIsPhone } from '../ui/viewport';
 import { filterThreads, isOrphaned, orderThreads, threadAuthors, type OrderContext } from './panel-model';
 
 // The comments panel (Plan 6 Task 5, parity "Yorumlar paneli"): a column at the right of the page,
@@ -20,6 +23,8 @@ import { filterThreads, isOrphaned, orderThreads, threadAuthors, type OrderConte
 // silinmiş" with its saved quote. A click (or Tab: every thread is a tab stop, also for a reader who
 // cannot comment) selects the thread and scrolls the page to what it is on. The page's editor draws
 // it: into `.main` beside the page, or into the peek (the peek keeps a place for it).
+// On a phone (≤ 767 px) it is a full-screen modal sheet (comments.css): a dialog layer that keeps Tab inside, closes on Escape and
+// its close button, and gives focus back to what opened it.
 
 /**
  * Where the blocks of block threads are (review round 1, finding 2): only those blocks, looked up
@@ -90,6 +95,7 @@ type Status = 'open' | 'resolved';
 
 export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId: string; editor: AnyEditor; body: HTMLElement | null; host: HTMLElement; onClose: () => void }) {
   const m = useT();
+  const phone = useIsPhone();
   const mp = m.commentsPanel;
   const ext = useExtension(CommentsExtension);
   const threads = useThreads();
@@ -181,6 +187,16 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
   };
 
   const onKey = (e: KeyboardEvent) => {
+    // On a phone the panel is a modal dialog: Tab wraps inside it (a layer opened from it, a sheet, handles its own keys).
+    if (phone && e.key === 'Tab' && !e.defaultPrevented && panel.current?.contains(e.target as Node)) {
+      const controls = tabbables(panel.current);
+      const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
+      if (to !== null) {
+        e.preventDefault();
+        (to < 0 ? panel.current : controls[to]!).focus();
+      }
+      return;
+    }
     // Escape closes the panel from the panel itself, its header and tools, or a focused thread card;
     // inside a thread (writing, a menu, the emoji picker) the Escape is theirs.
     const target = e.target as HTMLElement;
@@ -191,7 +207,15 @@ export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId:
   };
 
   return createPortal(
-    <aside ref={panel} className="comments-panel" aria-label={mp.title} tabIndex={-1} data-testid="comments-panel" onKeyDown={onKey}>
+    <aside
+      ref={panel}
+      className="comments-panel"
+      aria-label={mp.title}
+      tabIndex={-1}
+      data-testid="comments-panel"
+      onKeyDown={onKey}
+      {...(phone ? { 'data-layer': '', role: 'dialog', 'aria-modal': true } : {})}
+    >
       <header className="comments-panel-head">
         <h2 className="comments-panel-title">{mp.title}</h2>
         <button type="button" className="icon-button" aria-label={mp.close} title={mp.close} data-testid="comments-panel-close" onClick={onClose}>

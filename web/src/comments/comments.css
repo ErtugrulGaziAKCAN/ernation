@@ -340,3 +340,31 @@
   position: absolute;
   margin-top: 2px;
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  /* The panel is a full-screen sheet over the page (comments/CommentsPanel.tsx makes it a modal dialog); the composer at the bottom
+     rides above the on-screen keyboard through --kb-inset. `body` outranks the side-panel rules of app.css and peek.css. */
+  body .comments-panel,
+  body .main > .comments-panel,
+  body .peek-comments-host > .comments-panel {
+    position: fixed;
+    inset: env(safe-area-inset-top) 0 var(--kb-inset) 0;
+    z-index: 1450;
+    width: auto;
+    max-width: none;
+    height: auto;
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .comments-panel-head {
+    height: var(--phone-header-height);
+  }
+  .comments-panel-head .icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+}
+
