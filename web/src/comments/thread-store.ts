@@ -7,6 +7,7 @@ import type { Person, ThreadsApi, ThreadWire } from '../api';
 import { errorText, messages } from '../i18n';
 import { currentUser } from '../me';
 import { toast } from '../ui/toast';
+import { CommentTime } from './comment-time';
 import { announce, confirmDelete } from './feedback';
 
 // The page's comment threads for BlockNote's comments (Plan 6 Task 4): reads come from the room's
@@ -106,8 +107,12 @@ function shownComment(c: CommentData): CommentData {
   return { ...c, body } as unknown as CommentData;
 }
 
-/** A thread for the editor: its deleted comments drawn as such. */
-const shown = (t: ThreadData): ThreadData => ({ ...t, comments: t.comments.map(shownComment) });
+/** A thread for the editor: its deleted comments drawn as such, its times with the time of day (comment-time.ts). */
+function shown(t: ThreadData): ThreadData {
+  const out: ThreadData = { ...t, comments: t.comments.map((c) => ({ ...shownComment(c), createdAt: new CommentTime(c.createdAt.getTime()) }) as CommentData) };
+  if (t.resolvedUpdatedAt) out.resolvedUpdatedAt = new CommentTime(t.resolvedUpdatedAt.getTime());
+  return out;
+}
 
 export type ThreadStoreOptions = {
   /** Asks before a comment or a thread is deleted ("Bu yorum silinsin mi?"): the app's confirm window by default (feedback.tsx). */
