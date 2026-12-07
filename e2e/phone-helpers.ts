@@ -8,12 +8,27 @@ import { devices, expect, test, type Browser, type BrowserContext, type Locator,
  * `browser.newContext`.
  */
 export async function phoneContext(browser: Browser, opts: { storageState?: string; locale?: string } = {}): Promise<BrowserContext> {
-  const device = test.info().project.name === 'phone-webkit' ? devices['iPhone 14'] : devices['Pixel 7'];
-  return browser.newContext({
-    ...device,
+  const webkit = test.info().project.name === 'phone-webkit';
+  const ctx = await browser.newContext({
+    ...(webkit ? devices['iPhone 14'] : devices['Pixel 7']),
     locale: opts.locale ?? 'tr-TR',
     ...(opts.storageState ? { storageState: opts.storageState } : {}),
   });
+  // Linux WebKit (the CI runner) drops a `Secure` cookie set over http://localhost, so the session the login
+  // sets never reaches the next request. The live site is HTTPS, where Safari keeps it: on the test server
+  // the auth responses hand their cookies over without the flag.
+  if (webkit) {
+    await ctx.route('**/auth/**', async (route) => {
+      const res = await route.fetch({ maxRedirects: 0 });
+      const headers = res.headersArray().filter((h) => h.name.toLowerCase() !== 'set-cookie');
+      const cookies = res.headersArray().filter((h) => h.name.toLowerCase() === 'set-cookie');
+      if (cookies.length === 0) return route.fulfill({ response: res });
+      const flat = Object.fromEntries(headers.map((h) => [h.name, h.value]));
+      flat['set-cookie'] = cookies.map((h) => h.value.replace(/;\s*Secure/gi, '')).join('\n');
+      return route.fulfill({ response: res, headers: flat });
+    });
+  }
+  return ctx;
 }
 
 /** Signs in through the login form and waits for the app's main area (the sidebar is a drawer on a phone). */
