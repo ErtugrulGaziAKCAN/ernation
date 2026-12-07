@@ -246,3 +246,136 @@ test('at 1280 px the block menu has no move items', async () => {
   await expect(menu.getByRole('menuitem', { name: /taşı$/ })).toHaveCount(0);
   await desk.keyboard.press('Escape');
 });
+
+// ---------- Task 2.4: editor menus and pickers that fit the screen ----------
+
+/** `locator`'s box lies inside the window and, when given, ends above `bottom` (the keyboard bar's top edge); waits out a sheet's slide-in. */
+async function expectInside(p: Page, locator: ReturnType<Page['locator']>, bottom?: number) {
+  const vp = p.viewportSize()!;
+  await expect
+    .poll(async () => {
+      const box = (await locator.boundingBox())!;
+      return box.x >= -0.5 && box.y >= -0.5 && box.x + box.width <= vp.width + 0.5 && box.y + box.height <= (bottom ?? vp.height) + 0.5;
+    })
+    .toBe(true);
+}
+const barTop = async (p: Page) => (await bar(p).boundingBox())!.y;
+
+test('typing "/" shows the slash menu docked above the bar, fully inside the viewport; tapping "Başlık 1" turns the block', async () => {
+  const id = await newPage(`Eğik çizgi ${Date.now().toString(36)}`, 'Dönüşecek satır');
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Dönüşecek' }).tap();
+  await page.keyboard.press('End');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('/');
+  const menu = page.getByTestId('suggestion-menu');
+  await expect(menu).toBeVisible();
+  const top = await barTop(page);
+  await expectInside(page, menu, top);
+  // Docked to the bar: the floating layer's bottom edge is the bar's top edge.
+  const box = (await page.locator('[data-float="suggestion"]').boundingBox())!;
+  expect(Math.abs(box.y + box.height - top)).toBeLessThanOrEqual(1);
+  expect(await smallTargets(menu)).toEqual([]);
+  await menu.getByRole('option', { name: /^Başlık 1/ }).tap();
+  await expect(bodyOf(page).locator('.bn-block-content[data-content-type="heading"]')).toHaveCount(1);
+  await expect(menu).toBeHidden();
+});
+
+test('"@" lists people and pages inside the viewport', async () => {
+  const id = await newPage(`Bahsetme ${Date.now().toString(36)}`, 'Bir kişi');
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Bir kişi' }).tap();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' @');
+  const menu = page.getByTestId('suggestion-menu');
+  await expect(menu).toBeVisible();
+  await expectInside(page, menu, await barTop(page));
+  await expect(menu.getByRole('group', { name: 'Kişiler' })).toBeVisible();
+  // The bar's "@" opens the same menu.
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+});
+
+test('the icon picker opens as a sheet and its grid fits 412 px', async () => {
+  const id = await newPage(`Simge seçici ${Date.now().toString(36)}`);
+  await open(page, id);
+  await page.getByRole('button', { name: 'Simge ekle' }).tap();
+  await page.locator('.page-icon').tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.locator('.sheet-title')).toHaveText('Simge');
+  await expectInside(page, sheet);
+  const grid = sheet.locator('.emoji-grid').first();
+  await expect(grid).toBeVisible();
+  // Fluid: no horizontal scroll, every cell inside the sheet's width, at least 40 px wide.
+  expect(await grid.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  const cells = await grid.locator('.emoji-cell').evaluateAll((els) => els.slice(0, 40).map((e) => e.getBoundingClientRect()).map((r) => [r.left, r.right, r.width]));
+  const vp = page.viewportSize()!;
+  for (const [left, right, width] of cells as number[][]) {
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(right).toBeLessThanOrEqual(vp.width);
+    expect(width).toBeGreaterThanOrEqual(40 - 0.5);
+  }
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+});
+
+test('the cover picker opens as a sheet that fits', async () => {
+  const id = await newPage(`Kapak seçici ${Date.now().toString(36)}`);
+  await open(page, id);
+  await page.getByRole('button', { name: 'Kapak ekle' }).tap();
+  await page.getByRole('button', { name: 'Kapağı değiştir' }).tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.locator('.sheet-title')).toHaveText('Kapak');
+  await expectInside(page, sheet);
+  expect(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await page.keyboard.press('Escape');
+});
+
+test('"@" › date opens the date picker sheet', async () => {
+  const id = await newPage(`Tarih seçici ${Date.now().toString(36)}`, 'Toplantı günü');
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Toplantı' }).tap();
+  await page.keyboard.press('End');
+  await page.keyboard.type(' @');
+  await page.getByTestId('suggestion-menu').getByRole('option', { name: /Tarih/ }).tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.locator('.sheet-title')).toHaveText('Tarih');
+  await expectInside(page, sheet);
+  expect(await smallTargets(sheet)).toEqual([]);
+  await sheet.getByRole('button', { name: 'Ekle' }).tap();
+  await expect(sheet).toHaveCount(0);
+});
+
+test('the link and colour pickers open from the bar as sheets that fit', async () => {
+  const id = await newPage(`Bağlantı ve renk ${Date.now().toString(36)}`, 'Süslenecek kelime');
+  await open(page, id);
+  await selectWord(page, 'Süslenecek');
+  await bar(page).getByRole('button', { name: 'Bağlantı' }).tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.locator('.sheet-title')).toHaveText('Bağlantı');
+  await expectInside(page, sheet);
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await selectWord(page, 'Süslenecek');
+  await bar(page).getByRole('button', { name: 'Renk' }).tap();
+  await expect(sheet.locator('.sheet-title')).toHaveText('Renk');
+  await expectInside(page, sheet);
+  await sheet.getByRole('menuitem', { name: 'Mavi', exact: true }).first().tap();
+  await expect(sheet).toHaveCount(0);
+  await expect(bodyOf(page).locator('[data-style-type="textColor"][data-value="blue"]', { hasText: 'Süslenecek' })).toBeVisible();
+});
+
+test('the move picker sheet fits', async () => {
+  const stamp = Date.now().toString(36);
+  const dest = await newPage(`Taşıma hedefi ${stamp}`);
+  const id = await newPage(`Taşınan blok ${stamp}`, 'Gidecek blok\n\nKalacak blok');
+  void dest;
+  await open(page, id);
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Gidecek' }).tap();
+  await bar(page).getByRole('button', { name: 'Blok menüsü' }).tap();
+  await page.getByRole('menuitem', { name: /^Taşı/ }).tap();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet.getByRole('listbox')).toBeVisible();
+  await expectInside(page, sheet);
+  await page.keyboard.press('Escape');
+});

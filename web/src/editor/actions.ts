@@ -37,6 +37,8 @@ export type EditorHost = {
   openDatePicker(): void;
   /** The selection toolbar's Dönüştür / Bağlantı / Renk menus. */
   openToolbarMenu(menu: ToolbarMenu): void;
+  /** Puts back the text selection a toolbar menu was opened on (touch browsers collapse it when the menu takes the focus). */
+  restoreSelection?(): void;
   /** The menu after a bare web address was pasted. */
   openPastedUrl(pasted: PastedUrl): void;
   /** Comments (Plan 6 Task 4): the entry points of the toolbar, the block menu, the media toolbar and ⌘⇧M. */

@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { FLOATING_LAYER, floatingLayer, SUGGESTION_LAYER, type FloatKind } from '../src/editor/SlashMenu';
 
 // The editor's stylesheet (web/src/editor/editor.css) against the theme tokens (web/src/theme.css):
 // reduced motion, the measured values of parity §3, and the BlockNote variables mapped onto ours.
@@ -78,5 +79,30 @@ describe('editor stylesheet', () => {
   it('stacks columns on a phone (≤ 767 px)', () => {
     const narrow = /@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*?)\n\}/.exec(editor)?.[1] ?? '';
     expect(rulesFor(narrow, '.bn-block-column-list').join(';')).toMatch(/flex-direction:\s*column/);
+  });
+
+  it('phone rules dock every data-float kind except side and toolbar', () => {
+    const kinds: FloatKind[] = ['suggestion', 'toolbar', 'link', 'side', 'composer', 'thread'];
+    const phone = /@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*?)\n\}/.exec(editor)?.[1] ?? '';
+    const docked = (kind: string) =>
+      [...phone.matchAll(/([^{}]+)\{([^{}]*)\}/g)].some(
+        ([, sel, body]) => sel!.includes(`[data-float='${kind}']`) && /position:\s*fixed\s*!important/.test(body!) && /bottom|inset/.test(body!),
+      );
+    for (const kind of kinds) {
+      // Every kind marks its floating element, so a rule can find it.
+      expect(floatingLayer(kind).elementProps).toMatchObject({ 'data-layer': '', 'data-float': kind });
+      expect(docked(kind), kind).toBe(!['side', 'toolbar'].includes(kind));
+    }
+    // The docked menus sit above the keyboard and its bar, and are capped to what the keyboard leaves.
+    const body = [...phone.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(([, sel]) => sel!.includes("[data-float='suggestion']"))?.[2] ?? '';
+    expect(body).toMatch(/var\(--kb-inset\)\s*\+\s*var\(--kb-bar-height\)/);
+    expect(body).toMatch(/max-height:[^;]*var\(--vv-height/);
+  });
+
+  it('keeps FLOATING_LAYER and SUGGESTION_LAYER as aliases; suggestions open without a fade', () => {
+    expect(FLOATING_LAYER.elementProps).toMatchObject({ 'data-layer': '', 'data-float': 'toolbar' });
+    expect(SUGGESTION_LAYER.elementProps).toMatchObject({ 'data-layer': '', 'data-float': 'suggestion' });
+    expect(SUGGESTION_LAYER.useTransitionStylesProps).toEqual({ initial: {}, duration: 0 });
+    expect(floatingLayer('thread').useTransitionStylesProps).toBeUndefined();
   });
 });
