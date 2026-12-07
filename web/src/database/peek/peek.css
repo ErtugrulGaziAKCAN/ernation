@@ -127,4 +127,30 @@
   .peek-side[data-comments='inside'] .peek-body {
     margin-right: 0;
   }
+  /* A row opens full screen (mobile web plan R4): the center layer without its window frame. */
+  .peek-backdrop {
+    padding: 0;
+  }
+  .peek.peek-phone {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    max-width: none;
+    height: auto;
+    border-radius: 0;
+    box-shadow: none;
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  }
+  .peek-phone .peek-header {
+    height: var(--phone-header-height);
+    gap: 0;
+    padding: 0 4px;
+  }
+  .peek-phone .peek-header .icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .peek-phone .peek-body .page-frame {
+    padding: 0 var(--phone-page-padding);
+  }
 }

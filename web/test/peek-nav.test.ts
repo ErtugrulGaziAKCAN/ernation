@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { focusAfterArrow, loaded, neighbours, NEXT_PAGE_TRIES, nextRow, peekKeys, peekOrder, peekStep, registerPeekSource, rowOrder, setDrawnOrder, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
-import { sidePeekBeside } from '../src/database/peek/peek-nav';
+import { peekMode, sidePeekBeside } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
 // and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers
@@ -185,5 +185,14 @@ describe('sidePeekBeside (Plan 6 Task 5 review round 1, finding 5)', () => {
     expect(sidePeekBeside(600, 1200, true, 400)).toEqual({ width: 600, inside: false });
     // Less than MIN_PEEK left beside a 400 px panel: the panel goes inside the peek (as in the center peek).
     expect(sidePeekBeside(700, 800, true, 400)).toEqual({ width: 700, inside: true });
+  });
+});
+
+describe('peek mode on phones (mobile web plan R4)', () => {
+  it('peek mode is center on phones whatever the view says', () => {
+    expect(peekMode('side', true)).toBe('center');
+    expect(peekMode('center', true)).toBe('center');
+    expect(peekMode('side', false)).toBe('side');
+    expect(peekMode('center', false)).toBe('center');
   });
 });

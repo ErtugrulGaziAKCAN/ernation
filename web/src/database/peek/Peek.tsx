@@ -13,6 +13,7 @@ import { COMMENTS_PANEL_WIDTH } from '../../comments/comment-state';
 import { loadOffTree, useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
+import { useIsPhone } from '../../ui/viewport';
 import { MenuDivider, MenuItem, Popover } from '../../ui/Popover';
 import type { DbState, DbStore } from '../db-store';
 import { RowLayoutEditor } from '../RowLayoutEditor';
@@ -25,6 +26,7 @@ import {
   neighbours,
   nextRow,
   peekKeys,
+  peekMode,
   peekOnTop,
   peekStepOver,
   rowControl,
@@ -65,7 +67,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const source = usePeekSource(rowId);
   const state = useMaybeDbState(source?.store ?? null);
   const open = source?.mode() ?? 'side';
-  const mode: Mode = open === 'center' ? 'center' : 'side';
+  const phone = useIsPhone();
+  const mode: Mode = peekMode(open, phone);
   const entry = useOffTreePage(rowId);
   const row = entry.page;
   const ref = useRef<HTMLDivElement>(null);
@@ -308,7 +311,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       data-search-over=""
       aria-label={mp.label(title)}
       tabIndex={-1}
-      className={`peek peek-${mode}`}
+      className={`peek peek-${mode}${phone ? ' peek-phone' : ''}`}
       data-testid="peek"
       data-mode={mode}
       data-row={rowId}
