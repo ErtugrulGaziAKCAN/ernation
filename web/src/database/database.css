@@ -1805,4 +1805,19 @@ a.db-embed-title:hover,
   .sheet-layer .popover.sheet .db-toggle {
     min-height: var(--touch-target);
   }
+  /* The row page: a property's add-comment button shows while its row has focus (tap its value); one that has
+     comments always shows its count. */
+  .prop-comment-button[data-count='0'] {
+    display: none;
+  }
+  .row-prop:focus-within .prop-comment-button[data-count='0'],
+  .row-pinned-prop:focus-within .prop-comment-button[data-count='0'],
+  .prop-comment-button[data-count='0'][aria-expanded='true'] {
+    display: inline-flex;
+  }
+  .prop-comment-button {
+    min-width: var(--touch-target);
+    min-height: var(--touch-target);
+    justify-content: center;
+  }
 }

@@ -272,6 +272,35 @@ test("the row's comments open full screen over it", async () => {
   await page.keyboard.press('Escape');
 });
 
+test("the row page shows a property's comment button only when it has comments or its row has focus", async () => {
+  await openTable();
+  await page.locator('tbody tr[data-row]').first().locator('th [data-testid="db-cell-value"]').tap();
+  await expect(peek()).toBeVisible();
+  const buttons = peek().getByTestId('property-comment-button');
+  await expect(peek().locator('.row-prop').first()).toBeVisible();
+  // Nothing has comments yet: no add-comment button is drawn on any property.
+  await expect(buttons.filter({ visible: true })).toHaveCount(0);
+  // Tapping a value puts the focus in its row, which shows that row's button.
+  const prop = peek().locator(`.row-prop[data-property="${props['Sayı']}"]`);
+  await prop.getByTestId('db-cell-value').tap();
+  const button = prop.getByTestId('property-comment-button');
+  await expect(button).toBeVisible();
+  expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await button.tap();
+  const popover = page.getByTestId('property-comment-popover');
+  await popover.getByTestId('property-comment-composer').locator('[contenteditable="true"]').click();
+  await page.keyboard.type('Telefondan not');
+  await page.keyboard.press('Enter');
+  await expect(popover.getByTestId('comment-thread')).toContainText('Telefondan not');
+  await page.keyboard.press('Escape');
+  // A property that has a comment keeps its count visible with no focus anywhere in the row.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect(button).toBeVisible();
+  await expect(button).toHaveAttribute('data-count', '1');
+  await expect(buttons.filter({ visible: true })).toHaveCount(1);
+  await shot('row-comment-count');
+});
+
 // ---------- Task 3.4: calendar agenda ----------
 
 test('the calendar shows an agenda list at 412 px', async () => {
