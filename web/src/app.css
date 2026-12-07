@@ -17,10 +17,6 @@ html {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
 }
-html,
-body {
-  overscroll-behavior: none;
-}
 
 body {
   font-family: var(--font-sans);
@@ -1747,15 +1743,6 @@ body.resizing {
   gap: 6px;
 }
 
-/* Scrollers do not chain their scroll to the page behind them. */
-.page-scroll,
-.sidebar-scroll,
-.popover,
-.modal-body,
-.comments-panel-list {
-  overscroll-behavior: contain;
-}
-
 /* ---------- Phone (≤ 767 px) ---------- */
 
 @media (max-width: 767px) {
@@ -1877,5 +1864,23 @@ body.resizing {
   /* No room beside the page for the comments panel: it is a sheet (comments/comments.css). */
   .main:has(> .comments-panel) .page-scroll {
     margin-right: 0;
+  }
+}
+
+/* ---------- Touch (hover: none) and (pointer: coarse) ---------- */
+
+@media (hover: none) and (pointer: coarse) {
+  /* No rubber-band or pull-to-refresh on the page itself (touch devices only: on a desktop browser the rule changed scrolling enough to break the collab offline e2e). */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+  /* Scrollers do not chain their scroll to the page behind them. */
+  .page-scroll,
+  .sidebar-scroll,
+  .popover,
+  .modal-body,
+  .comments-panel-list {
+    overscroll-behavior: contain;
   }
 }
