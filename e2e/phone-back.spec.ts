@@ -31,10 +31,13 @@ async function twoPages(): Promise<{ a: string; b: string }> {
   const b = await privatePage(`Geri B ${stamp}`);
   await page.goto(`/p/${a}`);
   await expect(page.getByTestId('phone-title')).toContainText(`Geri A ${stamp}`);
+  // WebKit logs a console error for a page room that is left while its socket is still connecting.
+  await expect(page.getByTestId('page-editor').first()).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await page.getByTestId('drawer-button').click();
   await anyRow(page, `Geri B ${stamp}`).first().click();
   await expect(page).toHaveURL(new RegExp(`/p/${b}`));
   await expect(drawer()).toBeHidden();
+  await expect(page.getByTestId('page-editor').first()).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   return { a, b };
 }
 

@@ -64,7 +64,7 @@ test('at 412 px the page has no horizontal overflow (scrollWidth ≤ innerWidth)
     scrollWidth: document.documentElement.scrollWidth,
     innerWidth: window.innerWidth,
   }));
-  expect(innerWidth).toBe(412);
+  expect(innerWidth).toBe(test.info().project.name === 'phone-webkit' ? 390 : 412); // Pixel 7 / iPhone 14
   expect(scrollWidth).toBeLessThanOrEqual(innerWidth);
 });
 
@@ -150,7 +150,7 @@ test('at 412 px the sidebar is hidden and ☰ opens it as a drawer', async () =>
   await expect(page.getByTestId('main')).toHaveAttribute('inert', '');
   // After its slide-in: at the left edge, 86 % of the screen but at most 340 px wide.
   await expect.poll(async () => Math.round((await page.locator('.drawer').boundingBox())!.x)).toBe(0);
-  expect(Math.round((await page.locator('.drawer').boundingBox())!.width)).toBe(Math.min(Math.round(412 * 0.86), 340));
+  expect(Math.round((await page.locator('.drawer').boundingBox())!.width)).toBe(Math.min(Math.round(page.viewportSize()!.width * 0.86), 340));
 });
 
 test('Escape closes the drawer and focus returns to ☰; the closed drawer is inert', async () => {
@@ -166,7 +166,7 @@ test('Escape closes the drawer and focus returns to ☰; the closed drawer is in
   // A tap on the dimmed page closes it too.
   await opener.click();
   await expect(page.getByTestId('sidebar')).toBeVisible();
-  await page.locator('.drawer-scrim').click({ position: { x: 395, y: 400 } });
+  await page.locator('.drawer-scrim').click({ position: { x: page.viewportSize()!.width - 12, y: 400 } });
   await expect(page.getByTestId('sidebar')).toBeHidden();
 });
 
@@ -410,9 +410,13 @@ test('GET /manifest.webmanifest answers 200 with a manifest content type', async
   expect(res.status()).toBe(200);
   expect(res.headers()['content-type']).toMatch(/manifest\+json|application\/json/);
   expect((await res.json()).display).toBe('standalone');
-  // The page links it and its theme colour is the light page colour.
-  await page.goto('/');
-  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
+  // The page links it and its theme colour is the light page colour (on a fresh page: no page room is mid-connect when it is left).
+  const fresh = await ctx.newPage();
+  watch(fresh, 'phone');
+  await fresh.goto('/');
+  await expect(fresh.locator('link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest');
   // The built CSS is minified, so the computed --bg may read #fff.
-  await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', /^#(fff|ffffff)$/i);
+  await expect(fresh.locator('meta[name="theme-color"]')).toHaveAttribute('content', /^#(fff|ffffff)$/i);
+  await expect(fresh.getByTestId('main')).toBeVisible();
+  await fresh.close();
 });

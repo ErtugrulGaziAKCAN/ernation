@@ -27,9 +27,13 @@ export async function phoneSignIn(page: Page, who: { email: string; password: st
 
 /** Names of the visible, enabled buttons, links and inputs in `scope` whose box is under `min` × `min` CSS px. */
 export async function smallTargets(scope: Locator, min = 44): Promise<string[]> {
-  return scope.evaluate((root, min) => {
+  // WebKit's menulist <select> ignores min-height and draws its own 23 px control (iOS shows a picker instead): on the
+  // WebKit project a native select is left out; the real-iPhone check (plan Task 4.4) covers it.
+  const webkit = test.info().project.name === 'phone-webkit';
+  return scope.evaluate((root, { min, webkit }) => {
     const out: string[] = [];
     for (const el of root.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, [role="button"]')) {
+      if (webkit && el.tagName === 'SELECT') continue;
       if ((el as HTMLButtonElement).disabled) continue;
       const cs = getComputedStyle(el);
       if (cs.visibility === 'hidden' || cs.display === 'none') continue;
@@ -47,7 +51,7 @@ export async function smallTargets(scope: Locator, min = 44): Promise<string[]> 
         );
     }
     return out;
-  }, min);
+  }, { min, webkit });
 }
 
 /** Opens the sidebar when it is a drawer behind ☰ (a no-op while it is docked). */
