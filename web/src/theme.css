@@ -103,6 +103,7 @@
   --phone-title-size: 30px;
   --phone-title-line: 38px;
   --phone-input-size: 16px;
+  --phone-board-column: 85vw;
   --touch-target: 44px;
   --drawer-width: min(86vw, 340px);
   --sheet-radius: 12px;
@@ -398,6 +399,8 @@
     --no-cover-top: 32px;
     --sidebar-row: var(--touch-target);
     --page-icon-emoji: 56px;
+    /* A table row (and a row page's property) is a finger-sized target. */
+    --db-row-height: var(--touch-target);
   }
 }
 

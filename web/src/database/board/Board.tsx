@@ -13,7 +13,7 @@ import { rowEditable } from '../Table';
 import { calcText } from '../table/CalcRow';
 import { groupColor, useStoredSet } from '../table/TableGroups';
 import { groupLabel } from '../views/GroupMenu';
-import { canAddTo, canWriteGroup, cardDrop, columnDrop, columnSettings, keyTarget, moveKey, type BoardGrouping, type BoardState, type DropOver } from './board-dnd';
+import { canAddTo, canWriteGroup, cardDrop, columnDrop, columnSettings, keyTarget, LONG_PRESS_MS, moveKey, touchPress, type BoardGrouping, type BoardState, type DropOver } from './board-dnd';
 import { ColumnCell, ColumnFoot, ColumnHeader, columnTone, type ColumnCalc } from './BoardColumn';
 import { Card } from './Card';
 import { cardPreviewSrc, createPreviewLoader, PREVIEW_BATCH, usePreviewLoader } from './card-preview';
@@ -41,6 +41,9 @@ import './board.css';
 type Drag = { key: string; id: string; x: number; y: number; dx: number; dy: number; width: number; over: DropOver | null };
 type ColumnDrag = { key: string; x: number; index: number | null };
 const MOVE_PX = 5;
+/** A finger this close to the board's side scrolls it while a card is held, by EDGE_STEP px every frame. */
+const EDGE_PX = 40;
+const EDGE_STEP = 14;
 const KEY_DIRS: Record<string, 'up' | 'down' | 'left' | 'right'> = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
 const cellId = (column: string, lane: string) => `${column}\u0000${lane}`;
 
@@ -261,20 +264,48 @@ export function Board(props: {
     const key = entryKey(r);
     const box = e.currentTarget.getBoundingClientRect();
     const start = { x: e.clientX, y: e.clientY };
+    // A finger: the card is picked up by a long press (LONG_PRESS_MS at rest); a swipe before that scrolls the board
+    // sideways, snapping column to column, and picks nothing up. A mouse or pen drags at once, after MOVE_PX.
+    const touch = e.pointerType === 'touch';
+    const t0 = Date.now();
+    let armed = !touch;
     let active = false;
     let last: Drag | null = null;
-    const move = (ev: globalThis.PointerEvent) => {
-      if (!active && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) < MOVE_PX) return;
+    let at = { x: start.x, y: start.y };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let edge: ReturnType<typeof setInterval> | undefined;
+    const lift = () => {
       active = true;
-      ev.preventDefault();
-      last = { key, id: r.id, x: ev.clientX, y: ev.clientY, dx: start.x - box.left, dy: start.y - box.top, width: box.width, over: hitCell(ev.clientX, ev.clientY, key) };
+      last = { key, id: r.id, x: at.x, y: at.y, dx: start.x - box.left, dy: start.y - box.top, width: box.width, over: hitCell(at.x, at.y, key) };
       setDrag(last);
     };
+    // While a finger holds a card, the page and the board do not scroll under it (touchmove is cancelled once the drag is active).
+    const hold = (ev: TouchEvent) => {
+      if (active && ev.cancelable) ev.preventDefault();
+    };
+    // The long press's own context menu (Android) and text selection stay away from the card.
+    const noMenu = (ev: Event) => ev.preventDefault();
+    const move = (ev: globalThis.PointerEvent) => {
+      at = { x: ev.clientX, y: ev.clientY };
+      const travel = Math.hypot(at.x - start.x, at.y - start.y);
+      if (touch && !armed) {
+        // Moving before the press is long enough is a swipe: let the browser scroll.
+        if (touchPress(Date.now() - t0, travel) === 'scroll') end(null);
+        return;
+      }
+      if (!active && travel < MOVE_PX) return;
+      ev.preventDefault();
+      lift();
+    };
     const end = (ev: globalThis.PointerEvent | null) => {
+      clearTimeout(timer);
+      clearInterval(edge);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', end);
       window.removeEventListener('pointercancel', end);
       window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('touchmove', hold);
+      window.removeEventListener('contextmenu', noMenu, true);
       setDrag(null);
       if (!active) return;
       suppressClick.current = true;
@@ -293,12 +324,30 @@ export function Board(props: {
     window.addEventListener('pointerup', end);
     window.addEventListener('pointercancel', end);
     window.addEventListener('keydown', onKey, true);
+    if (touch) {
+      window.addEventListener('touchmove', hold, { passive: false });
+      window.addEventListener('contextmenu', noMenu, true);
+      timer = setTimeout(() => {
+        armed = true;
+        lift();
+        // Near the board's left or right edge the board scrolls on, so a column off screen can be reached.
+        edge = setInterval(() => {
+          const scroller = root.current?.querySelector<HTMLElement>('.board-scroll');
+          if (!scroller) return;
+          const b = scroller.getBoundingClientRect();
+          const step = at.x < b.left + EDGE_PX ? -EDGE_STEP : at.x > b.right - EDGE_PX ? EDGE_STEP : 0;
+          if (!step) return;
+          scroller.scrollBy({ left: step, behavior: 'instant' });
+          lift();
+        }, 16);
+      }, LONG_PRESS_MS);
+    }
   };
 
   // Dragging a column by its header (`edit`): the view's manual order.
   const [colDrag, setColDrag] = useState<ColumnDrag | null>(null);
   const startColumnDrag = (e: PointerEvent<HTMLElement>, key: string) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === 'touch' || e.button !== 0) return;
     const start = e.clientX;
     let active = false;
     let index: number | null = null;
@@ -445,7 +494,7 @@ export function Board(props: {
 
   const restHeads = colDrag ? columns.filter((c) => c.key !== colDrag.key) : [];
   return (
-    <div className={`board size-${view.board.size}`} ref={root} data-testid="board" style={{ '--board-col': sizeVar } as CSSProperties}>
+    <div className={`board size-${view.board.size}${drag ? ' dragging' : ''}`} ref={root} data-testid="board" style={{ '--board-col': sizeVar } as CSSProperties}>
       <div className="board-scroll">
         <div className="board-head-row">
           {columns.map((c, i) => {

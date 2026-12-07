@@ -14,6 +14,11 @@ import type { DbStore } from '../db-store';
 
 export type Mode = 'side' | 'center';
 
+/** How a row opens: a phone always opens it as a full-screen center layer, whatever the view's `open_in` says (mobile web plan R4). */
+export function peekMode(open: string, phone: boolean): Mode {
+  return phone || open === 'center' ? 'center' : 'side';
+}
+
 /** Row ids in the order shown, each once (its first place: a row of a multi-value grouping shows in several groups, P5-R63). */
 export function peekOrder(items: Iterable<{ id: string } | { row: { id: string } }>): string[] {
   const seen = new Set<string>();

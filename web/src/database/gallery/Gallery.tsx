@@ -5,6 +5,7 @@ import { pagePath } from '../../router';
 import { currentPlatform } from '../../editor/shortcuts';
 import { errorText, useLocale, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
+import { useIsPhone } from '../../ui/viewport';
 import type { CellCtx } from '../cells';
 import type { DbState, DbStore } from '../db-store';
 import { anyRight, useRowActions } from '../RowActions';
@@ -99,7 +100,8 @@ export function Gallery(props: {
     watch.observe(el);
     return () => watch.disconnect();
   }, []);
-  const columns = columnsFor(width || 900, g.size);
+  const phone = useIsPhone();
+  const columns = columnsFor(width || 900, g.size, phone);
   const cardWidth = width ? (width - (columns - 1) * GALLERY_GAP) / columns : 260;
   const previewHeight = g.preview === 'none' ? 0 : Math.round(cardWidth * PREVIEW_RATIO);
   const cardProps = useMemo(() => props.properties.filter((p) => p.type !== 'title'), [props.properties]);

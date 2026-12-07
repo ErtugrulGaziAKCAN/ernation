@@ -1997,6 +1997,8 @@ export const tr = {
     indent: 'Girintile',
     outdent: 'Girintiyi azalt',
     mention: 'Bahset',
+    agendaLabel: 'Ajanda',
+    agendaEmpty: 'Bu ay etkinlik yok',
   },
 };
 

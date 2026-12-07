@@ -13,8 +13,13 @@ export const GALLERY_GAP = 16;
 /** The preview's height over the card's width (theme.css --gallery-preview-ratio). */
 export const PREVIEW_RATIO = 0.6;
 
-/** Cards per row in `width` px: as many cards of the size's least width as fit with their gaps, at least one. */
-export function columnsFor(width: number, size: CardSize): number {
+/**
+ * Cards per row in `width` px: as many cards of the size's least width as fit with their gaps, at
+ * least one. On a phone the least widths are ignored: small cards go two to a row, medium and large
+ * ones one.
+ */
+export function columnsFor(width: number, size: CardSize, phone = false): number {
+  if (phone) return size === 'small' ? 2 : 1;
   const min = CARD_MIN[size];
   return Math.max(1, Math.floor((width + GALLERY_GAP) / (min + GALLERY_GAP)));
 }

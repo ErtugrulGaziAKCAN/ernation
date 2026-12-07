@@ -38,6 +38,19 @@ describe('columnsFor', () => {
   });
 });
 
+describe('columnsFor on a phone', () => {
+  it('phone columns are 2 for small and 1 for medium and large', () => {
+    expect(columnsFor(372, 'small', true)).toBe(2);
+    expect(columnsFor(372, 'medium', true)).toBe(1);
+    expect(columnsFor(372, 'large', true)).toBe(1);
+    expect(columnsFor(700, 'small', true)).toBe(2);
+  });
+  it('desktop columns are unchanged', () => {
+    expect(columnsFor(1000, 'medium', false)).toBe(3);
+    expect(columnsFor(372, 'small')).toBe(columnsFor(372, 'small', false));
+  });
+});
+
 describe('cardRows', () => {
   it('puts a group header on its own row and wraps 7 cards into 3 + 3 + 1', () => {
     const cards = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((id) => row(id));

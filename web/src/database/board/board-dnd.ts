@@ -140,3 +140,17 @@ export function columnSettings(settings: GroupSettings, order: string[]): GroupS
   const drawn = new Set(order);
   return { ...settings, sort: 'manual', manual: [...order, ...settings.manual.filter((k) => !drawn.has(k))] };
 }
+
+/** How long a finger rests on a card before it is picked up (the platform's long press), in ms. */
+export const LONG_PRESS_MS = 450;
+/** How far a finger may drift while it waits before the press is a swipe, in px. */
+export const TOUCH_SLOP_PX = 10;
+
+/**
+ * What a finger on a card has become: `drag` once it rested for LONG_PRESS_MS, `scroll` when it
+ * travelled more than TOUCH_SLOP_PX before that (the board scrolls under it), else still `wait`.
+ */
+export function touchPress(elapsedMs: number, travelPx: number): 'wait' | 'scroll' | 'drag' {
+  if (elapsedMs >= LONG_PRESS_MS) return 'drag';
+  return travelPx > TOUCH_SLOP_PX ? 'scroll' : 'wait';
+}

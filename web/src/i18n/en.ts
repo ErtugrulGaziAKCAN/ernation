@@ -2185,5 +2185,7 @@ export const en: Messages = {
     indent: 'Indent',
     outdent: 'Outdent',
     mention: 'Mention',
+    agendaLabel: 'Agenda',
+    agendaEmpty: 'No events this month',
   },
 };

@@ -7,6 +7,7 @@ import { errorText, useT } from '../i18n';
 import { openPage } from '../shell/actions';
 import { DRAG_TYPE, endDrag, startDrag } from '../shell/drag-state';
 import { claim } from '../ui/layers';
+import { useIsPhone } from '../ui/viewport';
 import { toast } from '../ui/toast';
 import { AddProperty } from './AddProperty';
 import { writable, type CellCtx } from './cells';
@@ -17,7 +18,7 @@ import { PropertyMenu, type DbEdit } from './PropertyMenu';
 import { anyRight, useRowActions } from './RowActions';
 import { CalcCell } from './table/CalcRow';
 import { cellText, gridMove, keyAction, navKey, pasteValue, seedPickerSearch } from './table/grid-keys';
-import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, type TableSizes } from './table/layout';
+import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, tableLayout, type TableSizes } from './table/layout';
 import { dropTarget, moveKey } from './table/row-dnd';
 import { GroupEndRows, GroupHeaderRow, useStoredSet, type GroupNaming } from './table/TableGroups';
 import { ColumnViewItems, PropertyName, TableHeader } from './table/TableHeader';
@@ -127,10 +128,8 @@ export function Table(props: {
   }, []);
   const [live, setLive] = useState<{ prop: string; width: number } | null>(null);
   const widthOf = (p: PropertyDef) => (live?.prop === p.id ? live.width : (view?.widths[p.id] ?? (p.type === 'title' ? sizes.title : sizes.col)));
-  const widths = properties.map(widthOf);
-  const frozen = Math.min(settings.frozen, properties.length);
-  const lefts = widths.reduce<number[]>((acc, w, i) => [...acc, (acc[i] ?? sizes.gutter) + w], [sizes.gutter]);
-  const tableWidth = sizes.gutter + widths.reduce((a, b) => a + b, 0) + sizes.add;
+  const phone = useIsPhone();
+  const { widths, frozen, lefts, tableWidth } = tableLayout(properties.map(widthOf), settings.frozen, sizes, phone);
   // Frozen cells stay above what scrolls under them, a column's resize line (z-index 2) included.
   const frozenStyle = (c: number): CSSProperties | undefined => (c < frozen ? { position: 'sticky', left: lefts[c], zIndex: 3 } : undefined);
   const frozenClass = (c: number) => (c < frozen ? ` db-frozen${c === frozen - 1 ? ' last' : ''}` : '');
@@ -538,7 +537,20 @@ export function Table(props: {
     const Toggle = it.expanded ? ChevronDown : ChevronRight;
     return (
       <th key={p.id} scope="row" className={`db-td db-td-title${frozenClass(c)}${wrappedCols.has(p.id) ? ' wraps' : ''}`} style={frozenStyle(c)} data-property={p.id} aria-colindex={c + 1}>
-        <div className="db-title-cell" style={it.depth ? { paddingLeft: it.depth * sizes.indent } : undefined}>
+        <div
+          className="db-title-cell"
+          style={it.depth ? { paddingLeft: it.depth * sizes.indent } : undefined}
+          // On a phone a tap on the title opens the row (full screen); editing the title is the row page's job.
+          onClickCapture={
+            phone
+              ? (e) => {
+                  if (!(e.target as HTMLElement).closest('.db-cell-button, .db-cell-static')) return;
+                  e.stopPropagation();
+                  props.onOpenRow(r.id);
+                }
+              : undefined
+          }
+        >
           {it.children ? (
             <button
               type="button"

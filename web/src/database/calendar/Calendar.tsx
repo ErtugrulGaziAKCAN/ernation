@@ -26,11 +26,14 @@ import { currentPlatform } from '../../editor/shortcuts';
 import { useLocale, useT } from '../../i18n';
 import { currentUser } from '../../me';
 import { claim } from '../../ui/layers';
+import { useIsPhone } from '../../ui/viewport';
 import { Popover } from '../../ui/Popover';
 import { formulaTypesOf, type DbState, type DbStore, type ListRow } from '../db-store';
 import { setDrawnOrder } from '../peek/peek-nav';
 import { useRowActions, type RowRef } from '../RowActions';
 import type { CellCtx } from '../cells';
+import { Agenda } from './Agenda';
+import { agendaDays } from './agenda-days';
 import { dropDay, writeDate, type Drag } from './calendar-dnd';
 import { dayAction, eventAction, modsOf, nextDay, shownDay } from './calendar-keys';
 import { MonthGrid, type BarHandlers, type CalEvent } from './MonthGrid';
@@ -123,8 +126,11 @@ export function CalendarView(props: {
   const canCreate = props.canAddRows && dateWritable;
 
   // The view's default mode; the header's Ay/Hafta switches it for this reader until the view's changes.
-  const [mode, setMode] = useState<'month' | 'week'>(view.calendar.mode);
+  const phone = useIsPhone();
+  const [chosenMode, setMode] = useState<'month' | 'week'>(view.calendar.mode);
   useEffect(() => setMode(view.calendar.mode), [view.id, view.calendar.mode]);
+  // A phone lists the days of one month (an agenda): there is no week.
+  const mode = phone ? 'month' : chosenMode;
   const [anchor, setAnchor] = useState(today);
   const [focusDay, setFocusDay] = useState(today);
   const [noDateOpen, setNoDateOpen] = useState(false);
@@ -483,6 +489,7 @@ export function CalendarView(props: {
               {undatedTotal}
             </span>
           </button>
+          {!phone && (
           <div className="cal-modes" role="group" aria-label={mc.defaultView}>
             {(['month', 'week'] as const).map((mm) => (
               <button key={mm} type="button" className={`text-button cal-mode${mode === mm ? ' active' : ''}`} aria-pressed={mode === mm} data-testid={`cal-mode-${mm}`} onClick={() => setMode(mm)}>
@@ -490,6 +497,7 @@ export function CalendarView(props: {
               </button>
             ))}
           </div>
+          )}
           <button type="button" className="icon-button" data-testid="cal-prev" aria-label={mode === 'month' ? mc.prevMonth : mc.prevWeek} onClick={() => navigate(-1)}>
             <ChevronLeft size={16} aria-hidden />
           </button>
@@ -512,6 +520,9 @@ export function CalendarView(props: {
         </p>
       )}
       <div className="cal-body">
+        {phone ? (
+          <Agenda days={agendaDays(events, monthSpan(anchor), today)} today={today} onOpen={props.onOpenRow} />
+        ) : (
         <div ref={gridRef} role="grid" aria-label={view.name || m.database.views.types.calendar} className={`cal-grid cal-${mode}`} data-testid="cal-grid" onKeyDown={onKeyDown}>
           {mode === 'month' ? (
             <MonthGrid {...rowProps} month={month} events={events} header={header} weeks={weeks.map(shownDays)} />
@@ -519,6 +530,7 @@ export function CalendarView(props: {
             <WeekGrid {...rowProps} events={events} days={shownDays(weeks[0]!)} />
           )}
         </div>
+        )}
         {noDateOpen && <NoDateList rows={undated} hasMore={state.noDate?.hasMore ?? false} bar={bar} onLoadMore={() => void store.loadMoreNoDate()} />}
       </div>
       {rowMenu.node}
@@ -561,6 +573,11 @@ function addMonthsKey(anchor: string, n: number): string {
   const [y, mo] = anchor.split('-').map(Number) as [number, number];
   const total = y * 12 + (mo - 1) + n;
   return `${String(Math.floor(total / 12)).padStart(4, '0')}-${String((total % 12) + 1).padStart(2, '0')}-01`;
+}
+
+/** The first and last day of the month holding `anchor`. */
+function monthSpan(anchor: string): { start: string; end: string } {
+  return { start: `${anchor.slice(0, 7)}-01`, end: addDays(addMonthsKey(anchor, 1), -1) };
 }
 
 /** `value` with its `edge` moved by `days` from its own stored day (its time and zone kept; resizeDate clamps). */

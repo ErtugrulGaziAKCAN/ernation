@@ -5,6 +5,7 @@ import { currentPlatform, type Platform } from '../../editor/shortcuts';
 import { useT, type Messages } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { Popover } from '../../ui/Popover';
+import { useIsPhone } from '../../ui/viewport';
 
 // The view tabs of a database (Plan 5 Task 3, parity "Görünüm sekmeleri"): a tab list ("Görünümler")
 // of each view's icon and name (an empty name reads as its type), the one shown underlined and
@@ -131,14 +132,16 @@ export function ViewTabs(props: {
 
   const activeIndex = Math.max(0, views.findIndex((v) => v.id === active));
   /** The tabs drawn: the first `fit`, the shown one in the last place when it is further. */
-  const drawn = drawnTabs(views, activeIndex, fit);
+  const phone = useIsPhone();
+  // A phone draws every tab in a row that scrolls sideways: no "{n} daha" menu.
+  const drawn = phone ? views : drawnTabs(views, activeIndex, fit);
   const hidden = views.filter((v) => !drawn.includes(v));
   const key = (v: FullView) => `${v.id}|${v.name}|${v.icon ?? ''}|${v.type}`;
 
   // Counts the tabs that fit from the widths drawn so far; a tab not drawn yet counts as the widest seen.
   useLayoutEffect(() => {
     const el = row.current;
-    if (!el) return;
+    if (!el || phone) return;
     // Widths per tab and state: the shown tab is wider by its "⋯" (Task 12 merge: a shown tab
     // measured unshown made the strip run under "{n} daha").
     for (const tab of el.querySelectorAll<HTMLElement>('[data-view-tab]')) widths.current.set(`${tab.dataset.viewTab!}|${tab.classList.contains('active') ? 1 : 0}`, tab.offsetWidth);
