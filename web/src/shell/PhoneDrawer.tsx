@@ -4,6 +4,7 @@ import { useT } from '../i18n';
 import { useRoute } from '../router';
 import { claim, isTopLayer, tabbables } from '../ui/layers';
 import { tabWrap } from '../ui/menu-keys';
+import { useOverlayHistory } from '../ui/overlay-history';
 import { useSwipe } from '../ui/swipe';
 import { useIsPhone } from '../ui/viewport';
 import { closeDrawer, useDrawerOpen } from './drawer-store';
@@ -27,6 +28,7 @@ export function PhoneDrawer(props: { user: User; model: Model; activePageId: str
   const [panel, setPanel] = useState<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
+  useOverlayHistory(open && phone, closeDrawer); // Back closes it
   // Any route change closes it.
   useEffect(() => closeDrawer(), [route]);
   // A window that grew past the phone range has no drawer.

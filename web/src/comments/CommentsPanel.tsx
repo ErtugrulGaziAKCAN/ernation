@@ -10,6 +10,7 @@ import { commentPage, useCommentPage } from './comment-state';
 import { CommentThread } from './CommentThread';
 import { useThreadFocus } from './NewThread';
 import { tabbables } from '../ui/layers';
+import { useOverlayHistory } from '../ui/overlay-history';
 import { panelTag, phonePanelAttrs } from '../ui/phone-panel';
 import { tabWrap } from '../ui/menu-keys';
 import { useIsPhone } from '../ui/viewport';
@@ -95,6 +96,7 @@ export function revealAnchor(editor: AnyEditor, body: HTMLElement | null, pageId
 type Status = 'open' | 'resolved';
 
 export function CommentsPanel({ pageId, editor, body, host, onClose }: { pageId: string; editor: AnyEditor; body: HTMLElement | null; host: HTMLElement; onClose: () => void }) {
+  useOverlayHistory(true, onClose); // phone: full screen, Back closes it
   const m = useT();
   const phone = useIsPhone();
   const Panel = panelTag(phone);

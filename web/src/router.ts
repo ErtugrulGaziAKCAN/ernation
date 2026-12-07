@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { afterSettled, overlayDepth } from './ui/overlay-history';
 
 // A tiny router (no library): history.pushState + popstate.
 // Routes: /login, /join (token in the fragment), /signup, / (home), /p/<pageId> (`?v=<view>` a
@@ -81,9 +82,15 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
   if (!path.includes('#') && location.pathname + location.search === path) return;
   // The same page without a query: a page address keeps its view and peek (`?v=`, `?peek=`, Plan 5).
   if (path.startsWith('/p/') && !path.includes('?') && !path.includes('#') && location.pathname === path) return;
-  if (opts.replace) history.replaceState(entry(depth(), history.state), '', path);
-  else history.pushState(entry(depth() + 1, history.state), '', path);
-  notify();
+  // A phone overlay's history entry (ui/overlay-history.ts) is waiting to pop: go on after it.
+  afterSettled(() => {
+    // The current entry is one an open overlay pushed (same page, same depth): a new page takes its place,
+    // so closing the overlay finds nothing to pop and Back from the page goes where it went before.
+    if (opts.replace) history.replaceState(entry(depth(), history.state), '', path);
+    else if (overlayDepth() > 0) history.replaceState(entry(depth() + 1, history.state), '', path);
+    else history.pushState(entry(depth() + 1, history.state), '', path);
+    notify();
+  });
 }
 
 /** How many of the app's own steps lie behind this history entry (0 on the first page it showed). */

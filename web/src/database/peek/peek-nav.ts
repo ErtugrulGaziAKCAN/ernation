@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { Platform } from '../../editor/shortcuts';
 import { navigate } from '../../router';
+import { afterSettled, overlayDepth } from '../../ui/overlay-history';
 import type { DbStore } from '../db-store';
 
 // How the peek (Peek.tsx, Plan 5 Task 9) moves: the previous and next row in the order the view
@@ -244,20 +245,25 @@ const mark = () => history.replaceState({ ...(history.state as object | null), [
 export function openPeek(pageId: string, view: string | null, row: string): void {
   const path = peekPath(pageId, view, row);
   if (location.pathname + location.search === path) return;
-  navigate(path);
-  mark();
+  afterSettled(() => {
+    navigate(path);
+    mark();
+  });
 }
 
 /** Shows another row in the open peek (the entry is replaced: Back still closes the peek). */
 export function movePeek(pageId: string, view: string | null, row: string): void {
-  const was = marked();
-  navigate(peekPath(pageId, view, row), { replace: true });
-  if (was) mark();
+  afterSettled(() => {
+    const was = marked();
+    navigate(peekPath(pageId, view, row), { replace: true });
+    if (was) mark();
+  });
 }
 
 /** Closes the peek: back to the entry it opened from when it opened here, else the address without it. */
 export function closePeek(pageId: string, view: string | null): void {
-  if (marked()) history.back();
+  // Phone overlays opened over the peek pushed entries of their own (copies of its state): back past them too.
+  if (marked()) history.go(-(1 + overlayDepth()));
   else navigate(peekPath(pageId, view, null), { replace: true });
 }
 

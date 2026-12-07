@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import type { AnyEditor } from '../editor/actions';
 import { formatDate, useT, type Messages } from '../i18n';
 import { Modal } from '../ui/Modal';
+import { useOverlayHistory } from '../ui/overlay-history';
 import { panelTag, phonePanelAttrs, wrapTab } from '../ui/phone-panel';
 import { useIsPhone } from '../ui/viewport';
 import { toast } from '../ui/toast';
@@ -68,6 +69,7 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
   const panel = useRef<HTMLElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useOverlayHistory(true, onClose); // phone: full screen, Back closes it
   const phone = useIsPhone();
   const Panel = panelTag(phone);
 

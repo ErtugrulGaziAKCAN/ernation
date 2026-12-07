@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
 import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
 import { menuMove, tabWrap } from './menu-keys';
+import { useOverlayHistory } from './overlay-history';
 import { useSwipe } from './swipe';
 import { useIsPhone } from './viewport';
 import './layers.css';
@@ -49,6 +50,7 @@ export function Popover(props: {
   const { anchor, onClose, placement = 'bottom-start', width, role = 'dialog', label, className, sheet = 'auto', children } = props;
   const m = useT();
   const phone = useIsPhone() && sheet !== 'none';
+  useOverlayHistory(phone, onClose); // a sheet: Back closes it
   const ref = useRef<HTMLDivElement>(null);
   const [head, setHead] = useState<HTMLElement | null>(null);
   const [panel, setPanel] = useState<HTMLElement | null>(null);
