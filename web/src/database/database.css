@@ -1791,6 +1791,10 @@ a.db-embed-title:hover,
     flex: none;
     width: 100%;
   }
+  /* The comment slot under a value takes no room until its button shows (the button is 44 px itself). */
+  .row-prop-comments {
+    min-height: 0;
+  }
   /* The menus of a database that open as sheets: fields, pickers and links are finger-sized. A native
      checkbox is its label's row, which is 44 px tall. */
   .sheet-layer .popover.sheet:is(.db-popover, .chart-settings, .db-rule-pop) :is(.text-input, .link-button, .secondary-button, .db-small-button, .icon-button, .db-props-handle),

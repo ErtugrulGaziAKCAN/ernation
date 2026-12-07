@@ -326,6 +326,10 @@ test("the row page shows a property's comment button only when it has comments o
   await expect(peek().locator('.row-prop').first()).toBeVisible();
   // Nothing has comments yet: no add-comment button is drawn on any property.
   await expect(buttons.filter({ visible: true })).toHaveCount(0);
+  // …and its empty slot takes no room: a property is its name plus its value, no gap under it.
+  const first = peek().locator('.row-prop').first();
+  const [propBox, valueBox] = [await first.boundingBox(), await first.locator('.row-prop-value').boundingBox()];
+  expect(propBox!.y + propBox!.height - (valueBox!.y + valueBox!.height)).toBeLessThanOrEqual(8);
   // Tapping a value puts the focus in its row, which shows that row's button.
   const prop = peek().locator(`.row-prop[data-property="${props['Sayı']}"]`);
   await prop.getByTestId('db-cell-value').tap();
