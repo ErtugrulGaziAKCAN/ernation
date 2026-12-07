@@ -1820,4 +1820,12 @@ a.db-embed-title:hover,
     min-height: var(--touch-target);
     justify-content: center;
   }
+  /* A row is moved from the row's own menu or a peek on a phone: the grip has no finger use. */
+  .db-row-handle {
+    display: none;
+  }
+  .db-add-property {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
 }

@@ -399,6 +399,8 @@
     --no-cover-top: 32px;
     --sidebar-row: var(--touch-target);
     --page-icon-emoji: 56px;
+    /* A table row (and a row page's property) is a finger-sized target. */
+    --db-row-height: var(--touch-target);
   }
 }
 

@@ -9,6 +9,13 @@ const read = (rel: string) => readFileSync(new URL(`../src/${rel}`, import.meta.
 const phoneBlock = (css: string) => css.slice(css.lastIndexOf('@media (max-width: 767px)'));
 
 describe('phone database CSS', () => {
+  it('table rows are as tall as a finger on a phone and unchanged elsewhere', () => {
+    const theme = read('theme.css');
+    expect(phoneBlock(theme)).toMatch(/--db-row-height:\s*var\(--touch-target\)/);
+    // The desktop token is still 33 px (the first :root block).
+    expect(theme.slice(0, theme.indexOf('@media (max-width: 767px)'))).toMatch(/--db-row-height:\s*33px/);
+  });
+
   it('a property with no comments shows its add-comment button only while its row has focus', () => {
     const phone = phoneBlock(read('database/database.css'));
     expect(phone).toMatch(/\.prop-comment-button\[data-count='0'\]\s*\{\s*display:\s*none/);

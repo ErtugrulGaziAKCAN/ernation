@@ -150,6 +150,17 @@ test('the view toolbar fits 412 px without overflow', async () => {
   await expect(page.getByTestId('chart-svg')).toBeVisible();
 });
 
+test('table rows are finger-sized', async () => {
+  await openTable();
+  const rows = page.locator('tbody tr[data-row]');
+  for (let i = 0; i < 3; i++) {
+    const row = rows.nth(i);
+    expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+    expect(await smallTargets(row)).toEqual([]);
+  }
+  expect(await smallTargets(page.locator('thead').first())).toEqual([]);
+});
+
 test('a cell edit by tap saves', async () => {
   await openTable();
   const row = page.locator('tbody tr[data-row]').first();
