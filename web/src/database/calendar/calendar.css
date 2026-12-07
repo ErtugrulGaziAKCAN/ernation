@@ -322,3 +322,87 @@
     opacity: 1;
   }
 }
+
+/* ---------- Phone (≤ 767 px) ---------- */
+
+@media (max-width: 767px) {
+  .cal-head {
+    gap: 4px;
+  }
+  .cal-tools {
+    flex-wrap: wrap;
+    gap: 0;
+  }
+  .cal-tools .icon-button,
+  .cal-tools .secondary-button.db-small-button {
+    min-width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .cal-body {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  /* "Tarihsiz": rows are 44 px and a finger on one scrolls the page (there is no grid to drop it on). */
+  .cal-panel-row {
+    height: var(--touch-target);
+  }
+  .cal-panel-row.editable {
+    touch-action: pan-y;
+  }
+  /* The agenda: a heading per day, 44 px event rows under it. */
+  .cal-agenda {
+    flex: 1;
+    min-width: 0;
+  }
+  .cal-agenda-empty {
+    margin: 0;
+    padding: 12px 0;
+    color: var(--text-secondary);
+  }
+  .cal-agenda-day {
+    border-top: 1px solid var(--table-line);
+  }
+  .cal-agenda-heading {
+    margin: 0;
+    padding: 12px 0 4px;
+    color: var(--text-secondary);
+    font-size: var(--ui-small);
+    font-weight: 600;
+  }
+  .cal-agenda-day.today .cal-agenda-heading {
+    color: var(--text);
+  }
+  .cal-agenda-event {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: var(--touch-target);
+    padding: 0 4px;
+    border-radius: var(--radius-control);
+    text-align: left;
+  }
+  .cal-agenda-event:active {
+    background: var(--button-hover);
+  }
+  .cal-agenda-dot {
+    flex: none;
+    width: 10px;
+    height: 10px;
+    padding: 0;
+    border-radius: 50%;
+  }
+  .cal-agenda-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cal-agenda-time {
+    flex: none;
+    color: var(--text-secondary);
+    font-size: var(--ui-small);
+    font-variant-numeric: tabular-nums;
+  }
+}
