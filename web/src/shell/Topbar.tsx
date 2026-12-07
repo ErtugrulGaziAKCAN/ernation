@@ -4,7 +4,7 @@ import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
 import { openImport } from '../io/import-ui';
 import { useT } from '../i18n';
-import { bodyEditable, closeComments, closeHistory, historyAllowed, openComments, openHistory, savePage, useCommentsOpen, useHistoryOpen, usePageState } from '../page/page-state';
+import { closeComments, closeHistory, openComments, openHistory, savePage, useCommentsOpen } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
 import { CustomizePage } from '../page/CustomizePage';
 import { useCommentPage } from '../comments/comment-state';
@@ -15,10 +15,8 @@ import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
 import { useOffTreeChain } from './off-tree';
-import { currentUser } from '../me';
 import { ExportDialog } from '../io/ExportDialog';
-import { useIsPhone } from '../ui/viewport';
-import { DrawerButton } from './DrawerButton';
+import { usePageActions, type PageActions } from './page-actions';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
@@ -33,7 +31,6 @@ export function Topbar(props: {
 }) {
   const m = useT();
   const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek, onPeekEnd } = props;
-  const phone = useIsPhone();
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [share, setShare] = useState<HTMLElement | null>(null);
   const [customize, setCustomize] = useState(false);
@@ -42,25 +39,14 @@ export function Topbar(props: {
     setShare(null);
     setCustomize(false);
   }, [page?.id]);
-  const state = usePageState(page?.id ?? null);
-  const detail = state.detail;
-  const readOnly = !!page && !!detail && !bodyEditable(page, state);
-  const favorite = !!page && !!model?.favorites.includes(page.id);
-  // A page's history needs the content-write level; a database's needs `edit` (P4-R16), and opens DatabaseHistory.
-  const dbHistory = !!detail && detail.kind === 'database' && (detail.level === 'edit' || detail.level === 'full') && detail.trashed_at === null;
-  const history = !!page && (historyAllowed(state) || dbHistory);
-  const historyOpen = useHistoryOpen(page?.id ?? null);
-  // "Dışa aktar" (Plan 6 Task 9): anyone who sees the page; a guest only with full access (parity §2.3).
+  const actions = usePageActions(page, model);
+  const { detail, readOnly, favorite, history, historyOpen, canExport, importable, canEditOptions } = actions;
+  // "Dışa aktar" (Plan 6 Task 9): the dialog's page.
   const [exporting, setExporting] = useState<string | null>(null);
-  const level = detail?.level ?? page?.level ?? 'none';
-  const canExport = !!page && level !== 'none' && (currentUser()?.role !== 'guest' || level === 'full');
-  // Import into this page: a live, unlocked page (not a database) whose body this person may write.
-  const importable = !!detail && detail.kind === 'page' && detail.trashed_at === null && !detail.locked && ['edit_content', 'edit', 'full'].includes(detail.level);
 
   return (
     <header className="topbar" data-testid="topbar">
-      {phone && <DrawerButton />}
-      {!phone && sidebarCollapsed && (
+      {sidebarCollapsed && (
         <button
           type="button"
           className="icon-button"
@@ -144,23 +130,43 @@ export function Topbar(props: {
           inTopbar
           onClose={() => setMenu(null)}
           extra={
-            history || canExport || importable || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
-              <>
-                {history && <MenuItem icon={<History size={16} />} label={m.topbar.versionHistory} onSelect={() => (setMenu(null), openHistory(page.id))} />}
-                {canExport && <MenuItem icon={<Download size={16} />} label={m.exportDialog.title} onSelect={() => (setMenu(null), setExporting(page.id))} />}
-                {/* "İçe aktar" (Plan 6 Task 10): files become pages under this page. */}
-                {importable && <MenuItem icon={<Import size={16} />} label={m.importer.entry} onSelect={() => (setMenu(null), openImport({ target: { kind: 'page', id: page.id } }))} />}
-                {(history || canExport || importable) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
-                {detail && (detail.level === 'edit' || detail.level === 'full') && (
-                  <PageOptions detail={detail} onCustomize={() => (setMenu(null), setCustomize(true))} />
-                )}
-              </>
+            history || canExport || importable || canEditOptions ? (
+              <PageMenuExtra page={page} actions={actions} closeMenu={() => setMenu(null)} onExport={() => setExporting(page.id)} onCustomize={() => setCustomize(true)} />
             ) : undefined
           }
         />
       )}
       {exporting && <ExportDialog target={{ page: exporting }} onClose={() => setExporting(null)} />}
     </header>
+  );
+}
+
+/**
+ * What the "⋯" page menu holds after the row actions (Topbar's, and the phone header's): Sürüm geçmişi, Dışa aktar, İçe aktar and the
+ * page options. `withoutHistory`: the phone header lists "Geçmiş" among its own first items, so the menu does not repeat it.
+ */
+export function PageMenuExtra(props: {
+  page: TreePage;
+  actions: PageActions;
+  closeMenu: () => void;
+  onExport: () => void;
+  onCustomize: () => void;
+  withoutHistory?: boolean;
+}): ReactNode {
+  const m = useT();
+  const { page, actions, closeMenu, onExport, onCustomize, withoutHistory } = props;
+  const { detail, canExport, importable, canEditOptions } = actions;
+  const history = actions.history && !withoutHistory;
+  if (!(history || canExport || importable || canEditOptions)) return null;
+  return (
+    <>
+      {history && <MenuItem icon={<History size={16} />} label={m.topbar.versionHistory} onSelect={() => (closeMenu(), openHistory(page.id))} />}
+      {canExport && <MenuItem icon={<Download size={16} />} label={m.exportDialog.title} onSelect={() => (closeMenu(), onExport())} />}
+      {/* "İçe aktar" (Plan 6 Task 10): files become pages under this page. */}
+      {importable && <MenuItem icon={<Import size={16} />} label={m.importer.entry} onSelect={() => (closeMenu(), openImport({ target: { kind: 'page', id: page.id } }))} />}
+      {(history || canExport || importable) && canEditOptions && <MenuDivider />}
+      {canEditOptions && detail && <PageOptions detail={detail} onCustomize={() => (closeMenu(), onCustomize())} />}
+    </>
   );
 }
 

@@ -1836,4 +1836,42 @@ body.resizing {
     border-radius: 50%;
     background: var(--accent);
   }
+  /* The compact header (shell/PhoneTopbar.tsx): ☰, back, icon + title on one line, the eye, ⋯. */
+  .phone-topbar {
+    gap: 0;
+    padding: 0 4px;
+  }
+  .phone-topbar .icon-button {
+    width: var(--touch-target);
+    height: var(--touch-target);
+  }
+  .phone-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    padding: 0 4px;
+    font-size: var(--body-size);
+    font-weight: 600;
+  }
+  .phone-title-icon {
+    display: flex;
+    flex: none;
+    color: var(--icon-secondary);
+  }
+  .phone-title-text {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .phone-readonly {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    color: var(--icon-secondary);
+  }
 }

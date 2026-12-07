@@ -221,3 +221,61 @@ test('at 1280 px the docked sidebar and tab strip are unchanged', async ({ brows
   expect(Math.round(box.width)).toBe(270);
   await context.close();
 });
+
+test('the header shows ☰, back and the page title on one line at 412 px', async () => {
+  const title = `Çok uzun bir sayfa başlığı ki dar bir ekranda tek satıra sığmaz ${Date.now().toString(36)}`;
+  const id = await privatePage(title);
+  await page.goto(`/p/${id}`);
+  const bar = page.getByTestId('topbar');
+  await expect(bar.getByTestId('drawer-button')).toBeVisible();
+  await expect(bar.getByRole('button', { name: 'Geri' })).toBeVisible();
+  const text = bar.locator('.phone-title-text');
+  await expect(text).toHaveText(title);
+  const box = (await text.boundingBox())!;
+  // One line of 16 px text: it truncates with an ellipsis instead of wrapping.
+  expect(box.height).toBeLessThan(30);
+  expect(box.x + box.width).toBeLessThanOrEqual(412);
+  // The header does not scroll away with the page: it is outside the scroller.
+  expect(await bar.evaluate((el) => !el.closest('.page-scroll'))).toBe(true);
+  // Home names itself and has no back.
+  await page.goto('/');
+  await page.getByTestId('drawer-button').click();
+  await page.getByTestId('sidebar').getByRole('button', { name: 'Ana sayfa' }).click();
+  await expect(bar.locator('.phone-title')).toHaveText('Ana sayfa');
+  await expect(bar.getByRole('button', { name: 'Geri' })).toHaveCount(0);
+});
+
+test('⋯ › Favorilere ekle stars the page (it appears under Favoriler in the drawer)', async () => {
+  const title = `Yıldızlanacak ${Date.now().toString(36)}`;
+  const id = await privatePage(title);
+  await page.goto(`/p/${id}`);
+  await page.getByTestId('phone-more').click();
+  await page.getByRole('menuitem', { name: 'Favorilere ekle' }).click();
+  await page.getByTestId('drawer-button').click();
+  const favorites = page.getByTestId('sidebar').getByRole('region', { name: 'Favoriler' });
+  await expect(favorites.locator(`[data-testid="page-row"][data-title="${title}"]`)).toBeVisible();
+});
+
+test('⋯ › Paylaş opens the share sheet', async () => {
+  const id = await privatePage(`Paylaşılacak ${Date.now().toString(36)}`);
+  await page.goto(`/p/${id}`);
+  await page.getByTestId('phone-more').click();
+  await page.getByRole('menuitem', { name: 'Paylaş' }).click();
+  const sheet = page.locator('.sheet-layer .popover.sheet');
+  await expect(sheet).toBeVisible();
+  await expect(sheet.locator('.sheet-title')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+});
+
+test('back returns to the previous page', async () => {
+  const stamp = Date.now().toString(36);
+  const a = await privatePage(`Önceki ${stamp}`);
+  const b = await privatePage(`Sonraki ${stamp}`);
+  await page.goto(`/p/${a}`);
+  await page.getByTestId('drawer-button').click();
+  await anyRow(page, `Sonraki ${stamp}`).first().click();
+  await expect(page).toHaveURL(new RegExp(`/p/${b}`));
+  await page.getByRole('button', { name: 'Geri' }).click();
+  await expect(page).toHaveURL(new RegExp(`/p/${a}`));
+});

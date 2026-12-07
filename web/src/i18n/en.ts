@@ -2172,6 +2172,8 @@ export const en: Messages = {
   },
   // The phone layout (mobile web plan): sheets, the drawer and the compact header.
   phone: {
+    back: 'Back',
+    commentsCount: (n: number) => (n ? `Comments (${n})` : 'Comments'),
     openMenu: 'Open menu',
     closeMenu: 'Close menu',
     openMenuUnread: (n: number) => `Open menu, ${n} unread`,

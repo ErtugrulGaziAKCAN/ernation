@@ -26,6 +26,7 @@ import { Tabs } from './Tabs';
 import { ignoresRepeat, modalBlocks, shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
+import { PhoneTopbar } from './PhoneTopbar';
 import { startTreeSync, useTree } from './tree-store';
 import { refTitles } from '../editor/blocks/ref-titles-store';
 import { ancestors, type Model } from './tree-model';
@@ -267,15 +268,19 @@ export function Shell({ user }: { user: User }) {
           <Sidebar user={user} model={model} activePageId={active.pageId} variant="floating" onEnter={peek.show} onLeave={peek.hide} />
         )}
         <main className="main" data-testid="main">
-          <Topbar
-            model={model}
-            page={page}
-            meId={user.id}
-            sidebarCollapsed={layout.collapsed}
-            onExpandSidebar={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
-            onPeek={peek.show}
-            onPeekEnd={peek.hide}
-          />
+          {phone ? (
+            <PhoneTopbar model={model} page={page} meId={user.id} />
+          ) : (
+            <Topbar
+              model={model}
+              page={page}
+              meId={user.id}
+              sidebarCollapsed={layout.collapsed}
+              onExpandSidebar={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
+              onPeek={peek.show}
+              onPeekEnd={peek.hide}
+            />
+          )}
           {tree.status === 'error' && !model && (
             <div className="state-view">
               <div className="empty-title">{tree.error}</div>
