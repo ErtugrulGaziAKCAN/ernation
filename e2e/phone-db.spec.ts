@@ -320,10 +320,8 @@ test("the row's comments open full screen over it", async () => {
 });
 
 test("the row page shows a property's comment button only when it has comments or its row has focus", async () => {
-  // Found by the first WebKit run (Phase 4), and it fails there with the Back-key change switched off too: after a tap on the
-  // button the row page is gone and the comment popover never opens (WebKit only). Not an engine gap in the test; an open
-  // WebKit follow-up, skipped here so the other phone specs run on WebKit.
-  test.skip(test.info().project.name === 'phone-webkit', 'WebKit: the property comment popover does not open from the row page (open follow-up, see the Phase 4 report)');
+  // Found by the first WebKit run (Phase 4): Safari does not focus a tapped button, so the tap took the focus out of the row,
+  // which hid the button before its click (PropertyComments.tsx keeps the focus on the press now).
   await openTable();
   await page.locator('tbody tr[data-row]').first().locator('th [data-testid="db-cell-value"]').tap();
   await expect(peek()).toBeVisible();

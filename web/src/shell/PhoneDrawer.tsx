@@ -14,7 +14,7 @@ import type { Model } from './tree-model';
 // The sidebar on a phone: an off-canvas drawer from the left (≤ 767 px). Open: a dialog layer (data-layer,
 // aria-modal) that takes focus (the active page's row, else the first control), keeps Tab inside, closes on
 // Escape (only when it is the top layer: a sheet opened from it closes first), on a tap on the scrim, on a
-// swipe to the left and on any route change (a page pick, Home, a search result); focus goes back to the
+// swipe to the left and on any route change after it mounted (a page pick, Home, a search result); focus goes back to the
 // header's ☰ (data-drawer-opener). The page behind it is inert. Closed: inert and hidden (visibility), so Tab,
 // screen readers and axe never reach it.
 
@@ -29,8 +29,14 @@ export function PhoneDrawer(props: { user: User; model: Model; activePageId: str
   const wasOpen = useRef(false);
 
   useOverlayHistory(open && phone, closeDrawer); // Back closes it
-  // Any route change closes it.
-  useEffect(() => closeDrawer(), [route]);
+  // A route change closes it; mounting does not. The drawer mounts once the tree has loaded, so a ☰ tapped
+  // while the page was still loading opens it then, rather than being undone by the mount.
+  const shownRoute = useRef(route);
+  useEffect(() => {
+    if (shownRoute.current === route) return;
+    shownRoute.current = route;
+    closeDrawer();
+  }, [route]);
   // A window that grew past the phone range has no drawer.
   useEffect(() => {
     if (!phone) closeDrawer();

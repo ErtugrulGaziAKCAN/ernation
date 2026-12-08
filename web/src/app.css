@@ -1868,6 +1868,38 @@ body.resizing {
     white-space: nowrap;
     text-overflow: ellipsis;
   }
+  /* The other people on the page (editor/Presence.tsx PhonePresence): up to two overlapping avatars and "+N" in one touch target. */
+  .phone-presence {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--touch-target);
+    height: var(--touch-target);
+    padding: 0 4px;
+    border-radius: var(--radius-control);
+  }
+  .phone-presence[aria-expanded='true'] {
+    background: var(--button-hover);
+  }
+  .phone-presence-avatar {
+    display: flex;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--bg);
+  }
+  .phone-presence-avatar + .phone-presence-avatar {
+    margin-left: -6px;
+  }
+  .phone-presence-more {
+    margin-left: 2px;
+    color: var(--text-secondary);
+    font-size: var(--ui-small);
+    font-weight: 600;
+  }
+  /* The people sheet: rows a finger can hit. */
+  .presence-list-row {
+    height: var(--touch-target);
+  }
   .phone-readonly {
     display: flex;
     flex: none;

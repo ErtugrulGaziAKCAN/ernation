@@ -94,12 +94,8 @@ export async function showSidebar(page: Page) {
   // The drawer's sidebar is in the page but hidden while closed: only a visible one counts.
   await sidebar.filter({ visible: true }).or(opener).first().waitFor();
   if (await sidebar.isVisible()) return;
-  // The drawer closes on every route change (shell/PhoneDrawer.tsx): a tap that lands while the app is still
-  // moving from '/' to its first page is undone, so tap again until it stays open.
-  await expect(async () => {
-    if (!(await sidebar.isVisible())) await opener.click();
-    await expect(sidebar).toBeVisible({ timeout: 2_000 });
-  }).toPass({ timeout: 15_000 });
+  await opener.click();
+  await expect(sidebar).toBeVisible({ timeout: 15_000 });
 }
 
 /** A touch swipe on `target` as Pointer Events (what ui/swipe.ts listens to): from `from` to `to` px offsets inside its box. */

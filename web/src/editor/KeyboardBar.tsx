@@ -1,20 +1,23 @@
 import { SuggestionMenu } from '@blocknote/core/extensions';
 import { useEditorState } from '@blocknote/react';
-import { AtSign, Bold, Check, Code, Ellipsis, IndentDecrease, IndentIncrease, Italic, Link, MessageSquare, Plus, Repeat2, Strikethrough, Underline } from 'lucide-react';
+import { AtSign, Bold, Check, Code, Ellipsis, IndentDecrease, IndentIncrease, Italic, Link, MessageSquare, Plus, Repeat2, Strikethrough, Table2, Underline } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { selectionInOneBlock } from '../comments/anchors';
 import { useT } from '../i18n';
 import { menuMove } from '../ui/menu-keys';
+import { MenuItem, Popover } from '../ui/Popover';
 import { useIsPhone } from '../ui/viewport';
 import { useKeyboardInset } from '../ui/visual-viewport';
 import { editorHost, turnIntoKeyOf, type AnyEditor } from './actions';
+import { inTable, TABLE_ACTIONS, type TableAction } from './table-actions';
 
 // The formatting bar above the on-screen keyboard (mobile web plan, Task 2.2). On a phone the
 // selection toolbar collides with the native selection callout, so this bar replaces it: it
 // shows while the text has the focus, sits on the keyboard's top edge (`--kb-inset`, see
 // ui/visual-viewport.ts) and drives the same BlockNote and host actions as the toolbar and the
 // block menu, so other people see ordinary edits. Every button cancels its pointerdown: the text
-// keeps the focus and the keyboard stays up.
+// keeps the focus and the keyboard stays up. In a table cell it adds "Tablo", a sheet of row and
+// column actions (table-actions.ts): a phone has no hover, so BlockNote's table handles are off there.
 
 const STYLES = [
   { style: 'bold', icon: Bold },
@@ -46,6 +49,8 @@ export function KeyboardBar({ editor }: { editor: AnyEditor }) {
   const [shown, setShown] = useState(false);
   const bar = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
+  // "Tablo"'s sheet: it takes the focus, so it outlives the bar while it is open.
+  const [tableMenu, setTableMenu] = useState<HTMLElement | null>(null);
 
   // Visible while the focus is in the text (or on the bar itself, for a hardware keyboard).
   useEffect(() => {
@@ -84,11 +89,30 @@ export function KeyboardBar({ editor }: { editor: AnyEditor }) {
         oneBlock: selectionInOneBlock(e.prosemirrorState.selection),
         canNest: e.canNestBlock(),
         canUnnest: e.canUnnestBlock(),
+        table: inTable(e.prosemirrorState),
       };
     },
   });
 
-  if (!phone || !shown || !editor.isEditable) return null;
+  if (!phone || !editor.isEditable) return null;
+  const sheet = tableMenu && (
+    <Popover anchor={tableMenu} label={m.phone.table.label} role="menu" onClose={() => setTableMenu(null)}>
+      {TABLE_ACTIONS.map((a: TableAction) => (
+        <MenuItem
+          key={a.key}
+          label={m.phone.table[a.key]}
+          danger={a.danger}
+          disabled={!a.command(editor.prosemirrorState)}
+          onSelect={() => {
+            setTableMenu(null);
+            editor.exec(a.command);
+            editor.focus();
+          }}
+        />
+      ))}
+    </Popover>
+  );
+  if (!shown) return sheet || null;
   const host = editorHost(editor);
   const suggestion = () => editor.getExtension(SuggestionMenu);
   const comments = host?.comments?.can() ? host.comments : null;
@@ -135,6 +159,7 @@ export function KeyboardBar({ editor }: { editor: AnyEditor }) {
     },
     { key: 'mention', label: m.phone.mention, icon: <AtSign size={20} />, run: () => suggestion()?.openSuggestionMenu('@') },
     ...(comments && state.oneBlock ? [{ key: 'comment', label: m.comments.comment, icon: <MessageSquare size={20} />, run: () => comments.onSelection() }] : []),
+    ...(state.table ? [{ key: 'table', label: m.phone.table.label, icon: <Table2 size={20} />, run: (b: HTMLElement) => setTableMenu(b) }] : []),
     { key: 'block', label: m.editor.blockMenu.label, icon: <Ellipsis size={20} />, run: (b) => host?.openBlockMenu(state.blockId, b) },
     { key: 'indent', label: m.phone.indent, icon: <IndentIncrease size={20} />, disabled: !state.canNest, run: () => editor.nestBlock() },
     { key: 'outdent', label: m.phone.outdent, icon: <IndentDecrease size={20} />, disabled: !state.canUnnest, run: () => editor.unnestBlock() },
@@ -153,6 +178,7 @@ export function KeyboardBar({ editor }: { editor: AnyEditor }) {
   };
 
   return (
+    <>
     <div ref={bar} className="kb-bar" role="toolbar" aria-label={m.phone.keyboardBar} onKeyDown={onKeyDown} data-testid="keyboard-bar">
       {items.map((item, i) => (
         <button
@@ -173,5 +199,7 @@ export function KeyboardBar({ editor }: { editor: AnyEditor }) {
         </button>
       ))}
     </div>
+    {sheet}
+    </>
   );
 }

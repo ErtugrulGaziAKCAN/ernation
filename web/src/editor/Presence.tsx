@@ -163,6 +163,67 @@ export function Presence({ pageId }: { pageId: string }) {
   );
 }
 
+/** Avatars the phone header stacks in its one button before "+N". */
+export const PHONE_AVATARS = 2;
+
+/**
+ * The phone header's presence (shell/PhoneTopbar.tsx): the other people as one touch-sized button of up to
+ * two overlapping avatars and "+N"; a tap opens a sheet listing everyone, and a pick there shows that
+ * person's place on the page, as a desktop avatar does.
+ */
+export function PhonePresence({ pageId }: { pageId: string }) {
+  const m = useT();
+  const presence = usePagePresence(pageId);
+  const [list, setList] = useState<HTMLElement | null>(null);
+  if (!presence || presence.people.length === 0) return null;
+  const people = presence.people;
+  const shown = people.slice(0, PHONE_AVATARS);
+  const more = people.length - shown.length;
+  return (
+    <>
+      <button
+        type="button"
+        className="phone-presence"
+        data-testid="presence"
+        aria-label={m.presence.phoneButton(people.length)}
+        aria-haspopup="dialog"
+        aria-expanded={!!list}
+        onClick={(e) => setList(list ? null : e.currentTarget)}
+      >
+        {shown.map((p) => (
+          <span key={p.uid} className="phone-presence-avatar">
+            <Avatar id={p.uid} name={p.name} small />
+          </span>
+        ))}
+        {more > 0 && <span className="phone-presence-more">{m.presence.more(more)}</span>}
+      </button>
+      {list && (
+        <Popover anchor={list} placement="bottom-end" label={m.presence.label} onClose={() => setList(null)}>
+          <ul className="presence-list" data-testid="presence-list">
+            {people.map((p) => (
+              <li key={p.uid}>
+                <button
+                  type="button"
+                  className="presence-list-row"
+                  aria-label={labelOf(m, p)}
+                  onClick={() => {
+                    setList(null);
+                    presence.reveal(p.uid);
+                  }}
+                >
+                  <Avatar id={p.uid} name={p.name} small />
+                  <span className="presence-list-name">{p.name}</span>
+                  <span className="presence-list-status">{p.editing ? m.presence.editingShort : m.presence.viewingShort}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Popover>
+      )}
+    </>
+  );
+}
+
 // ---- In the live editor (PageEditor.tsx) ----
 
 /** Other people's cursors as the editor draws them (PageEditor's renderCursor marks each with its account). */
