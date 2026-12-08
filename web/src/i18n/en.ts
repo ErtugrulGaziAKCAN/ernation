@@ -806,6 +806,7 @@ export const en: Messages = {
     others: 'Other people on this page',
     editingShort: 'editing',
     viewingShort: 'viewing',
+    phoneButton: (n: number) => `People on this page: ${n}`,
     noCursor: (name: string) => `${name} is on this page but their cursor isn't visible`,
   },
   find: {
@@ -2174,6 +2175,15 @@ export const en: Messages = {
   },
   // The phone layout (mobile web plan): sheets, the drawer and the compact header.
   phone: {
+    table: {
+      label: 'Table',
+      rowAbove: 'Add row above',
+      rowBelow: 'Add row below',
+      colLeft: 'Add column left',
+      colRight: 'Add column right',
+      deleteRow: 'Delete row',
+      deleteCol: 'Delete column',
+    },
     back: 'Back',
     commentsCount: (n: number) => (n ? `Comments (${n})` : 'Comments'),
     openMenu: 'Open menu',

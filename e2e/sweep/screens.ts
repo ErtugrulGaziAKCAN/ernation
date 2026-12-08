@@ -73,12 +73,8 @@ const onPhone = (page: Page) => (page.viewportSize()?.width ?? Infinity) <= 767;
 /** The sidebar, ready to use: on a phone the drawer is opened first (a no-op once it is open or while it is docked). */
 async function inSidebar(page: Page) {
   if (onPhone(page) && !(await sidebar(page).isVisible())) {
-    // A tap on ☰ while the app is still settling after load can be undone (the drawer closes on a route
-    // change): tap again until it stays open.
-    await expect(async () => {
-      if (!(await sidebar(page).isVisible())) await page.getByTestId('drawer-button').click();
-      await expect(sidebar(page)).toBeVisible({ timeout: 2_000 });
-    }).toPass({ timeout: 15_000 });
+    await page.getByTestId('drawer-button').click();
+    await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
   }
   return sidebar(page);
 }

@@ -66,6 +66,10 @@ export function PropertyComments({ pageId }: { pageId: string }) {
             aria-label={m.commentsPanel.onProperty(label, nameOf(property))}
             title={label}
             aria-expanded={shown?.property === property}
+            // The press keeps the focus where it is. Safari never focuses a tapped button, so the focus would leave the
+            // row, its :focus-within would hide this button (no comments yet) before the click, and the tap would land on
+            // whatever is under it (database.css: a property's comment button).
+            onPointerDown={(e) => e.preventDefault()}
             onClick={(e) => show(shown?.property === property ? null : { property, anchor: e.currentTarget })}
           >
             {count > 0 ? <MessageSquare size={14} aria-hidden /> : <MessageSquarePlus size={14} aria-hidden />}

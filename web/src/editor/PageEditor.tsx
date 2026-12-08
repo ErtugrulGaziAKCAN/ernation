@@ -388,6 +388,8 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           emojiPicker={false}
           filePanel={false}
           comments={false}
+          // A phone has no hover: its table actions are the keyboard bar's "Tablo" sheet (KeyboardBar.tsx).
+          tableHandles={!phone}
         >
           <SlashMenu />
           <MentionMenus />

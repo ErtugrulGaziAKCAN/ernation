@@ -541,6 +541,7 @@ export const tr = {
     others: 'Sayfadaki diğer kişiler',
     editingShort: 'düzenliyor',
     viewingShort: 'bakıyor',
+    phoneButton: (n: number) => `Sayfadaki kişiler: ${n}`,
     noCursor: (name: string) => `${name} bu sayfada ama imleci görünmüyor`,
   },
   /** Find in page, ⌘F (web/src/editor/FindBar.tsx). */
@@ -1986,6 +1987,15 @@ export const tr = {
   },
   // The phone layout (mobile web plan): sheets, the drawer and the compact header.
   phone: {
+    table: {
+      label: 'Tablo',
+      rowAbove: 'Üste satır ekle',
+      rowBelow: 'Alta satır ekle',
+      colLeft: 'Sola sütun ekle',
+      colRight: 'Sağa sütun ekle',
+      deleteRow: 'Satırı sil',
+      deleteCol: 'Sütunu sil',
+    },
     back: 'Geri',
     commentsCount: (n: number) => (n ? `Yorumlar (${n})` : 'Yorumlar'),
     openMenu: 'Menüyü aç',

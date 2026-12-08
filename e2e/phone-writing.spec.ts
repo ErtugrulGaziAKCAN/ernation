@@ -177,6 +177,54 @@ test('select a word, tap Kalın: the text is bold and a desktop member sees it b
   await expect(bodyOf(desk).locator('strong', { hasText: 'yapılacak' })).toBeVisible();
 });
 
+test('in a table cell the bar adds "Tablo": its sheet adds and deletes rows and columns, and no hover handle covers the cells', async () => {
+  const id = await newPage(`Telefon tablosu ${Date.now().toString(36)}`, ['Üstteki satır', '', '| A | B |', '| --- | --- |', '| 1 | 2 |'].join('\n'));
+  await open(page, id);
+  const table = bodyOf(page).locator('table');
+  const rows = table.locator('tr');
+  const cols = table.locator('tr').first().locator('th, td');
+  await expect(rows).toHaveCount(2);
+  await table.locator('td', { hasText: '1' }).tap();
+  await expect(bar(page)).toBeVisible();
+  // BlockNote's hover handles stay off on a phone: nothing is drawn over the table.
+  await expect(page.locator('.bn-table-handle, .bn-extend-button, .bn-table-cell-handle').filter({ visible: true })).toHaveCount(0);
+  const tableButton = bar(page).getByRole('button', { name: 'Tablo' });
+  await expect(tableButton).toBeVisible();
+  const menu = () => page.getByRole('menu', { name: 'Tablo' });
+  // Not in a table: no "Tablo".
+  await bodyOf(page).locator('.bn-inline-content', { hasText: 'Üstteki' }).tap();
+  await expect(bar(page).getByRole('button', { name: 'Kalın' })).toBeVisible();
+  await expect(tableButton).toHaveCount(0);
+  await table.locator('td', { hasText: '1' }).tap();
+
+  await tableButton.tap();
+  await expect(menu()).toBeVisible();
+  expect(await smallTargets(menu())).toEqual([]);
+  await menu().getByRole('menuitem', { name: 'Alta satır ekle' }).tap();
+  await expect(menu()).toHaveCount(0);
+  await expect(rows).toHaveCount(3);
+  // The caret stays in the table: the bar and its "Tablo" are still there.
+  await expect(tableButton).toBeVisible();
+  await tableButton.tap();
+  await menu().getByRole('menuitem', { name: 'Sağa sütun ekle' }).tap();
+  await expect(cols).toHaveCount(3);
+  // The delete items act on the caret's row and column: the new ones, in the table's last cell.
+  const lastCell = () => rows.last().locator('td').last();
+  await lastCell().tap();
+  await tableButton.tap();
+  await menu().getByRole('menuitem', { name: 'Sütunu sil' }).tap();
+  await expect(cols).toHaveCount(2);
+  await lastCell().tap();
+  await tableButton.tap();
+  await menu().getByRole('menuitem', { name: 'Satırı sil' }).tap();
+  await expect(rows).toHaveCount(2);
+  await expect(table.locator('td', { hasText: '1' })).toHaveCount(1);
+  // A desktop member sees the same table.
+  await open(desk, id);
+  await expect(bodyOf(desk).locator('table tr')).toHaveCount(2);
+  await expect(bodyOf(desk).locator('table tr').first().locator('th, td')).toHaveCount(2);
+});
+
 test('Bitti hides the bar', async () => {
   const id = await newPage(`Bitti ${Date.now().toString(36)}`, 'Bir satır daha');
   await open(page, id);

@@ -2,6 +2,7 @@ import { ArrowLeft, Eye, FileText, History, MessageSquare, MoreHorizontal, Share
 import { useEffect, useState } from 'react';
 import type { TreePage } from '../api';
 import { useCommentPage } from '../comments/comment-state';
+import { PhonePresence } from '../editor/Presence';
 import { useT } from '../i18n';
 import { ExportDialog } from '../io/ExportDialog';
 import { CustomizePage } from '../page/CustomizePage';
@@ -18,8 +19,8 @@ import { RowMenu } from './RowMenu';
 import { PageMenuExtra } from './Topbar';
 import { ancestors, type Model } from './tree-model';
 
-// The compact header of a phone (≤ 767 px): ☰ (the drawer), back, the page's icon and title on one line, "Salt okunur" as an eye and
-// ⋯. The ⋯ menu (a sheet) lists Paylaş, Yorumlar with the open count and Geçmiş before the row actions (Favori, Bağlantıyı kopyala, …)
+// The compact header of a phone (≤ 767 px): ☰ (the drawer), back, the page's icon and title on one line, the other people on the page
+// (editor/Presence.tsx PhonePresence), "Salt okunur" as an eye and ⋯. The ⋯ menu (a sheet) lists Paylaş, Yorumlar with the open count and Geçmiş before the row actions (Favori, Bağlantıyı kopyala, …)
 // and the page options after them. It sits outside the page's scroller, so it stays put while the page scrolls.
 
 /**
@@ -76,6 +77,7 @@ export function PhoneTopbar(props: { model: Model | null; page: TreePage | null;
           m.sidebar.home
         )}
       </div>
+      {page && <PhonePresence pageId={page.id} />}
       {page && readOnly && (
         <span className="phone-readonly" data-testid="read-only-chip" role="img" aria-label={m.topbar.readOnly}>
           <Eye size={18} aria-hidden />

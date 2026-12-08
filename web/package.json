@@ -26,6 +26,7 @@
     "mermaid": "12.3.0",
     "prosemirror-model": "1.25.13",
     "prosemirror-state": "1.4.4",
+    "prosemirror-tables": "1.8.5",
     "prosemirror-view": "1.44.0",
     "react": "19.1.10",
     "react-dom": "19.1.10",

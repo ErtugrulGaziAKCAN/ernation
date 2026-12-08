@@ -154,6 +154,29 @@ test('at 412 px the sidebar is hidden and ☰ opens it as a drawer', async () =>
   expect(Math.round((await page.locator('.drawer').boundingBox())!.width)).toBe(Math.min(Math.round(page.viewportSize()!.width * 0.86), 340));
 });
 
+test('☰ tapped while the page tree is still loading opens the drawer once it arrives, and it stays open', async () => {
+  // The drawer mounts with the tree (shell/Shell.tsx): its mount used to count as a route change and close it.
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  await page.route('**/api/tree', async (route) => (await held, route.continue()));
+  try {
+    await page.goto('/');
+    const opener = page.getByTestId('drawer-button');
+    await opener.click();
+    await expect(page.getByTestId('sidebar')).toHaveCount(0);
+    release();
+    await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+    // Still open after the load settles (the first page's address is put back on '/').
+    await page.waitForTimeout(1_000);
+    await expect(page.getByTestId('sidebar')).toBeVisible();
+  } finally {
+    release();
+    await page.unroute('**/api/tree');
+  }
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('sidebar')).toBeHidden();
+});
+
 test('Escape closes the drawer and focus returns to ☰; the closed drawer is inert', async () => {
   await page.goto('/');
   const opener = page.getByTestId('drawer-button');
@@ -406,6 +429,36 @@ test('a new page discussion can be written and sent with the on-screen keyboard 
   await expect(discussion.getByTestId('comment-thread')).toContainText('Telefondan yazılan genel not');
   await expect(watcher.getByTestId('page-discussion').getByTestId('comment-thread')).toContainText('Telefondan yazılan genel not', { timeout: 10_000 });
   await member.close();
+});
+
+test('the header shows who else is on the page; a tap lists them in a sheet', async ({ browser }) => {
+  const id = await privatePage(`Birlikte ${Date.now().toString(36)}`);
+  const member = await browser.newContext({ ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  await keepSessionCookie(member);
+  const watcher = await member.newPage();
+  watch(watcher, 'phone');
+  await phoneSignIn(watcher, MEMBER);
+  const memberId = (await apiIn<{ user: { id: string } }>(watcher, 'GET', '/auth/me')).user.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'view' });
+  await open(id);
+  await watcher.goto(`/p/${id}`);
+
+  const presence = page.getByTestId('topbar').getByTestId('presence');
+  await expect(presence).toHaveAttribute('aria-label', 'Sayfadaki kişiler: 1', { timeout: 15_000 });
+  const box = (await presence.boundingBox())!;
+  expect(box.height).toBeGreaterThanOrEqual(43.5);
+  expect(box.width).toBeGreaterThanOrEqual(43.5);
+  // The title keeps its line: the header does not grow past the screen.
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await presence.click();
+  const row = page.getByTestId('presence-list').getByRole('button', { name: 'Üye Kişi bakıyor' });
+  await expect(row).toBeVisible();
+  expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await row.click();
+  await expect(page.getByTestId('presence-list')).toHaveCount(0);
+  // The member leaves: the button goes.
+  await member.close();
+  await expect(presence).toHaveCount(0, { timeout: 15_000 });
 });
 
 test('GET /manifest.webmanifest answers 200 with a manifest content type', async () => {
